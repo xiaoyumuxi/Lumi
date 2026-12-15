@@ -53,8 +53,9 @@ def publish(tag):
     if os.getenv('GITHUB_ACTIONS'):
         ra.require(os.getenv('GITHUB_REPOSITORY') == ra.SOURCE and
                    (os.getenv('GITHUB_REF') == 'refs/heads/main' or
-                    (os.getenv('GITHUB_EVENT_NAME') == 'release' and os.getenv('GITHUB_REF') == 'refs/tags/' + tag)),
-                   'Only the trusted main workflow or this published release may write')
+                    (os.getenv('GITHUB_EVENT_NAME') in ('release', 'push') and
+                     os.getenv('GITHUB_REF') == 'refs/tags/' + tag)),
+                   'Only the trusted main workflow or this release tag may write')
     full = set(ra.installers(tag).values()) | {ra.SUMS}
     history = ra.releases(ra.SOURCE)
     with tempfile.TemporaryDirectory() as folder:
