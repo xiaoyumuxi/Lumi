@@ -1,0 +1,13 @@
+{
+  "name": "Nexa",
+  "id": "com.example.nexa",
+  "version": "0.1.0",
+  "build": 1,
+  "theme": "theme.json",
+  "window": {
+    "title": "Nexa",
+    "defaultSize": { "width": 1240, "height": 800 },
+    "minSize": { "width": 380, "height": 560 },
+    "titleBar": { "style": "hidden", "height": 52 }
+  }
+}

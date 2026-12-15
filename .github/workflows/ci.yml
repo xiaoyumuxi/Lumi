@@ -1,0 +1,114 @@
+name: Test, build and release
+
+on:
+  pull_request:
+  push:
+    branches: ['**']
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            platform: macos-arm64
+            binary: nexa-core
+            archive: nsh-macos-arm64.tar.gz
+            sha256: eed54ce5bdcafee33fcc99d63203b5bfcae478cb805c72df35c8b65aa27a9913
+          - os: windows-2025
+            platform: windows-x64
+            binary: nexa-core.exe
+            archive: nsh-windows-x86_64.zip
+            sha256: 2fded0e8d9634a81e4d9cabba297a7e1a17786664f318eb19851c873e856a8c4
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: core/go.mod
+          cache: false
+      - name: Install longbridge/nsh 0.9.0
+        shell: pwsh
+        env:
+          ARCHIVE: ${{ matrix.archive }}
+          SHA256: ${{ matrix.sha256 }}
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'nsh-install'
+          New-Item -ItemType Directory -Path $dir | Out-Null
+          $file = Join-Path $dir $env:ARCHIVE
+          Invoke-WebRequest "https://github.com/longbridge/nsh/releases/download/v0.9.0/$env:ARCHIVE" -OutFile $file
+          if ((Get-FileHash $file -Algorithm SHA256).Hash -ne $env:SHA256) { throw 'Invalid nsh checksum' }
+          if ($IsWindows) {
+            Expand-Archive $file -DestinationPath $dir
+          } else {
+            tar -xzf $file -C $dir
+            if ($LASTEXITCODE) { throw 'Cannot extract nsh' }
+          }
+          Join-Path $dir 'nsh/bin' >> $env:GITHUB_PATH
+      - name: Test and compile UI (not distributed)
+        run: |
+          nsh --version
+          nsh check .
+          nsh test .
+          nsh build . --release
+          test -s .nsh/out/bundle.nshc
+      - name: Test and build core
+        working-directory: core
+        env:
+          BINARY: ${{ matrix.binary }}
+          TAGS: with_gvisor,with_quic,with_dhcp,with_wireguard,with_utls,with_clash_api,with_tailscale,badlinkname,tfogo_checklinkname0
+          LDFLAGS: -checklinkname=0 -X github.com/sagernet/sing-box/constant.Version=1.14.9
+        run: |
+          go test -mod=readonly -tags "$TAGS" -ldflags "$LDFLAGS" ./...
+          go build -mod=readonly -trimpath -buildvcs=false -tags "$TAGS" -ldflags "$LDFLAGS" -o "bin/$BINARY" ./cmd/nexa-core
+          test -s "bin/$BINARY"
+      - name: Archive only the core executable
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          BINARY: ${{ matrix.binary }}
+        run: |
+          tar -czf "nexa-core-$PLATFORM.tar.gz" -C core/bin "$BINARY"
+          test "$(tar -tzf "nexa-core-$PLATFORM.tar.gz")" = "$BINARY"
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        with:
+          name: nexa-core-${{ matrix.platform }}
+          path: nexa-core-${{ matrix.platform }}.tar.gz
+          if-no-files-found: error
+          retention-days: 3
+
+  release:
+    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: nexa-core-*
+          merge-multiple: true
+      - name: Release both core archives
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          files=(nexa-core-macos-arm64.tar.gz nexa-core-windows-x64.tar.gz)
+          sha256sum "${files[@]}" > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Nexa Core $GITHUB_REF_NAME" \
+            --notes 'Core executables only. No desktop UI, installer, signing or notarization.' \
+            "${files[@]}" SHA256SUMS
