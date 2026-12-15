@@ -89,7 +89,7 @@ func detectAppRoot(exe, goos string) (string, error) {
 			!strings.HasSuffix(appDir, ".app") {
 			return "", ErrUnsupported
 		}
-		if strings.HasPrefix(appDir, "/Volumes/") {
+		if strings.HasPrefix(filepath.ToSlash(appDir), "/Volumes/") {
 			return "", ErrPermission
 		}
 		return appDir, nil

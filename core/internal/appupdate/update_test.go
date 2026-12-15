@@ -286,7 +286,7 @@ func TestApplyRejectsInvalidSignatureAndVersions(t *testing.T) {
 
 func TestDetectAppRoot(t *testing.T) {
 	got, err := detectAppRoot("/Applications/Lumi.app/Contents/MacOS/nexa-core", "darwin")
-	if err != nil || got != "/Applications/Lumi.app" {
+	if err != nil || filepath.ToSlash(got) != "/Applications/Lumi.app" {
 		t.Fatalf("darwin app root: got %q, %v", got, err)
 	}
 	if _, err := detectAppRoot("/Volumes/Lumi/Lumi.app/Contents/MacOS/nexa-core", "darwin"); !errors.Is(err, ErrPermission) {
