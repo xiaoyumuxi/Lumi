@@ -419,8 +419,14 @@ func mergeTailscaleEndpoint(raw any, tsEp map[string]any, ts model.TailscaleConf
 			} else if ts.AuthKey != "" {
 				ep["auth_key"] = ts.AuthKey
 			}
-			if ts.ExitNode != "" {
-				ep["exit_node"] = ts.ExitNode
+			// Legacy UI preferences stored display names, which need not match MagicDNS.
+			// A verified IP selection still overrides the imported endpoint.
+			if target := strings.TrimSpace(ts.ExitNode); target != "" {
+				original, _ := ep["exit_node"].(string)
+				_, originalErr := netip.ParseAddr(original)
+				if _, err := netip.ParseAddr(target); err == nil || originalErr != nil {
+					ep["exit_node"] = target
+				}
 			}
 			return eps, tag
 		}
