@@ -266,9 +266,9 @@ export interface ConnectivityResult {
 const connectivityPath = "/api/v1/connectivity";
 
 export const api = {
-  downloadAppDelta: (fromVersion: string, toVersion: string) =>
-    request<{ installer: string; downloadedBytes: number; fullBytes: number }>(
-      "/api/v1/app-update/delta", { method: "POST", body: JSON.stringify({ fromVersion, toVersion }) }, 300000),
+  applyAppUpdate: (fromVersion: string, toVersion: string) =>
+    request<{ version: string; mode: "delta" | "full"; downloadedBytes: number; fullBytes: number; restarting: boolean }>(
+      "/api/v1/app-update/apply", { method: "POST", body: JSON.stringify({ fromVersion, toVersion }) }, 300000),
   connectivityTargets: (signal: AbortSignal) => request<{ targets: ConnectivityTarget[] }>(connectivityPath, { signal }),
   checkConnectivity: (target: { id: string; url?: string }, signal: AbortSignal) =>
     request<ConnectivityResult>(connectivityPath, { method: "POST", body: JSON.stringify(target), signal }, 30000),

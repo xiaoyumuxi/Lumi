@@ -1,10 +1,14 @@
 package appupdate
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,257 +16,293 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
+
+	"nexa-core/internal/updatesig"
 )
 
-// Generated offline by gabstv/go-bsdiff v1.0.5 from the buffers below. The
-// two control triples include a negative seek, nonzero diff and two inserts.
-const fixture = "QlNESUZGNDA5AAAAAAAAADMAAAAAAAAACRAAAAAAAABCWmg5MUFZJlNZNTzFbgAADEFAfsAgAEAAIAAhKaTU9qn6EAMG0N4UGy6LSmeJOF3JFOFCQNTzFbhCWmg5MUFZJlNZysDuqQAAAGABwAAQAAABBAggACEVHtQYG0rYEbwBwu5IpwoSGVgd1SBCWmg5MUFZJlNZZzUUGwAAAAWAAAQmJgYAIAAjHqPw0IBg6tWAYXckU4UJBnNRQbA="
+// Generated offline by gabstv/go-bsdiff v1.0.5 from the buffers in testFixture().
+const bsdiffFixture = "QlNESUZGNDA5AAAAAAAAADMAAAAAAAAACRAAAAAAAABCWmg5MUFZJlNZNTzFbgAADEFAfsAgAEAAIAAhKaTU9qn6EAMG0N4UGy6LSmeJOF3JFOFCQNTzFbhCWmg5MUFZJlNZysDuqQAAAGABwAAQAAABBAggACEVHtQYG0rYEbwBwu5IpwoSGVgd1SBCWmg5MUFZJlNZZzUUGwAAAAWAAAQmJgYAIAAjHqPw0IBg6tWAYXckU4UJBnNRQbA="
 
 const (
-	api    = "https://api.github.com/repos/xiaoyumuxi/Lumi-release/releases/tags/"
-	assets = "https://github.com/xiaoyumuxi/Lumi-release/releases/download/"
-	cdn    = "https://release-assets.githubusercontent.com/github-production-release-asset/123/abc?sig=test"
+	testAPI    = "https://api.github.com/repos/xiaoyumuxi/Lumi-release/releases/tags/"
+	testAssets = "https://github.com/xiaoyumuxi/Lumi-release/releases/download/"
 )
 
-type scenario struct {
-	t                   *testing.T
-	home, dir, platform string
-	old, full, patch    []byte
-	previous, next      release
-	calls               []string
-	redirect            string
-	beforePatch         func()
-}
-
-func testAsset(tag, name string, data []byte) asset {
-	return asset{Name: name, Size: int64(len(data)), Digest: fmt.Sprintf("sha256:%x", sha256.Sum256(data)),
-		State: "uploaded", URL: assets + tag + "/" + name}
-}
-
-func setup(t *testing.T, platform string) *scenario {
+func testFixture(t *testing.T) (oldBuf, newBuf, patchBuf []byte) {
 	t.Helper()
-	s := &scenario{t: t, home: t.TempDir(), platform: platform}
-	s.dir = filepath.Join(s.home, "Downloads")
-	if err := os.Mkdir(s.dir, 0700); err != nil {
-		t.Fatal(err)
+	oldBuf = make([]byte, 4096)
+	for i := range oldBuf {
+		oldBuf[i] = byte(i)
 	}
-	s.old = make([]byte, 4096)
-	for i := range s.old {
-		s.old[i] = byte(i)
-	}
-	s.full = append(bytes.Clone(s.old[2048:]), "Lumi"...)
-	s.full[22] = 4
-	s.full = append(append(s.full, s.old[:2048]...), "delta"...)
+	newBuf = append(bytes.Clone(oldBuf[2048:]), "Lumi"...)
+	newBuf[22] = 4
+	newBuf = append(append(newBuf, oldBuf[:2048]...), "delta"...)
 	var err error
-	s.patch, err = base64.StdEncoding.DecodeString(fixture)
+	patchBuf, err = base64.StdEncoding.DecodeString(bsdiffFixture)
 	if err != nil {
 		t.Fatal(err)
 	}
-	old := testAsset("v0.0.1", "Lumi-0.0.1-"+platform, s.old)
-	full := testAsset("v0.0.2", "Lumi-0.0.2-"+platform, s.full)
-	patch := testAsset("v0.0.2", full.Name+".from-0.0.1.bsdiff", s.patch)
-	s.previous = release{"v0.0.1", new(bool), new(bool), []asset{old}}
-	s.next = release{"v0.0.2", new(bool), new(bool), []asset{full, patch}}
-	s.write(old.Name, s.old)
-	return s
+	return oldBuf, newBuf, patchBuf
 }
 
-func (s *scenario) write(name string, data []byte) {
-	s.t.Helper()
-	if err := os.WriteFile(filepath.Join(s.dir, name), data, 0600); err != nil {
-		s.t.Fatal(err)
-	}
+func shaHex(b []byte) string {
+	s := sha256.Sum256(b)
+	return hex.EncodeToString(s[:])
 }
 
-func (s *scenario) RoundTrip(r *http.Request) (*http.Response, error) {
-	if r.Method != "GET" || r.Body != nil || r.Header.Get("Authorization") != "" {
-		s.t.Fatal("unexpected request payload or credentials")
+func makeZip(t *testing.T, files map[string][]byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for name, data := range files {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write(data); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if _, ok := r.Context().Deadline(); !ok {
-		s.t.Fatal("missing deadline")
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
 	}
-	url := r.URL.String()
-	s.calls = append(s.calls, url)
+	return buf.Bytes()
+}
+
+type fakeReleaseServer struct {
+	t       *testing.T
+	tag     string
+	rel     release
+	blobs   map[string][]byte
+	fetched []string
+}
+
+func (f *fakeReleaseServer) addAsset(name string, data []byte) asset {
+	a := asset{
+		Name:   name,
+		State:  "uploaded",
+		Size:   int64(len(data)),
+		Digest: "sha256:" + shaHex(data),
+		URL:    testAssets + f.tag + "/" + name,
+	}
+	f.rel.Assets = append(f.rel.Assets, a)
+	f.blobs[a.URL] = data
+	return a
+}
+
+func (f *fakeReleaseServer) RoundTrip(r *http.Request) (*http.Response, error) {
+	u := r.URL.String()
+	f.fetched = append(f.fetched, u)
 	resp := &http.Response{StatusCode: 200, Header: make(http.Header), ContentLength: -1, Body: http.NoBody}
-	var data []byte
-	switch url {
-	case api + "v0.0.1":
-		data, _ = json.Marshal(s.previous)
-	case api + "v0.0.2":
-		data, _ = json.Marshal(s.next)
-	case assets + "v0.0.2/Lumi-0.0.2-" + s.platform + ".from-0.0.1.bsdiff":
-		if s.beforePatch != nil {
-			s.beforePatch()
-		}
-		if s.redirect != "" {
-			resp.StatusCode = 302
-			resp.Header.Set("Location", s.redirect)
-			return resp, nil
-		}
-		data = s.patch
-	case cdn:
-		data = s.patch
-	default:
-		s.t.Fatalf("unexpected request: %s", url)
+	if u == testAPI+f.tag {
+		data, _ := json.Marshal(f.rel)
+		resp.Body = io.NopCloser(bytes.NewReader(data))
+		return resp, nil
 	}
-	resp.Body = io.NopCloser(bytes.NewReader(data))
+	if data, ok := f.blobs[u]; ok {
+		resp.ContentLength = int64(len(data))
+		resp.Body = io.NopCloser(bytes.NewReader(data))
+		return resp, nil
+	}
+	resp.StatusCode = 404
 	return resp, nil
 }
 
-func (s *scenario) run(ctx context.Context) (Result, error) {
-	return prepare(ctx, s.home, s.platform, "0.0.1", "0.0.2", github{s})
-}
-
-func (s *scenario) checkFiles(count int) {
-	s.t.Helper()
-	entries, err := os.ReadDir(s.dir)
-	if err != nil || len(entries) != count {
-		s.t.Fatalf("unexpected files: %v, %v", entries, err)
+func setupUpdateScenario(t *testing.T) (
+	appDir string,
+	srv *fakeReleaseServer,
+	verify verifierFunc,
+	priv ed25519.PrivateKey,
+) {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, entry := range entries {
-		if strings.HasPrefix(entry.Name(), ".lumi-") {
-			s.t.Fatal("leaked temporary file")
+	verify = func(env []byte) (*updatesig.Manifest, error) {
+		var parsed updatesig.Envelope
+		if err := json.Unmarshal(env, &parsed); err != nil {
+			return nil, updatesig.ErrInvalid
 		}
+		raw, err1 := base64.StdEncoding.DecodeString(parsed.Manifest)
+		sig, err2 := base64.StdEncoding.DecodeString(parsed.Signature)
+		if err1 != nil || err2 != nil || !ed25519.Verify(pub, updatesig.Message(raw), sig) {
+			return nil, updatesig.ErrInvalid
+		}
+		var m updatesig.Manifest
+		if err := json.Unmarshal(raw, &m); err != nil || m.Validate() != nil {
+			return nil, updatesig.ErrInvalid
+		}
+		return &m, nil
 	}
-}
 
-func TestPrepare(t *testing.T) {
-	for _, platform := range []string{"macOS-arm64.dmg", "Windows-x64.exe"} {
-		t.Run(platform, func(t *testing.T) {
-			s := setup(t, platform)
-			s.redirect = cdn
-			result, err := s.run(t.Context())
-			if err != nil || result != (Result{"Lumi-0.0.2-" + platform, 188, 4105}) || len(s.calls) != 4 {
-				t.Fatalf("result=%+v err=%v requests=%v", result, err, s.calls)
-			}
-			for name, want := range map[string][]byte{result.Installer: s.full, s.previous.Assets[0].Name: s.old} {
-				data, err := os.ReadFile(filepath.Join(s.dir, name))
-				if err != nil || !bytes.Equal(data, want) {
-					t.Fatalf("wrong file %s: %v", name, err)
-				}
-			}
-			s.checkFiles(2)
-		})
-	}
-}
+	parent := t.TempDir()
+	appDir = filepath.Join(parent, "Lumi.app")
+	oldCore, newCore, patchCore := testFixture(t)
+	unchanged := []byte("unchanged-icon-data")
+	added := []byte("brand-new-resource")
 
-func TestRejectInvalidAssets(t *testing.T) {
-	for _, tc := range []struct {
-		name  string
-		calls int
-		alter func(*scenario)
-	}{
-		{"wrong old tag", 1, func(s *scenario) { s.previous.Tag = "v0.0.3" }},
-		{"missing draft", 1, func(s *scenario) { s.previous.Draft = nil }},
-		{"wrong old size", 1, func(s *scenario) { s.previous.Assets[0].Size++ }},
-		{"wrong old bytes", 1, func(s *scenario) { s.write(s.previous.Assets[0].Name, make([]byte, len(s.old))) }},
-		{"old URL", 1, func(s *scenario) { s.previous.Assets[0].URL += "?q" }},
-		{"wrong new tag", 2, func(s *scenario) { s.next.Tag = "v0.0.1" }},
-		{"prerelease", 2, func(s *scenario) { *s.next.Prerelease = true }},
-		{"draft", 2, func(s *scenario) { *s.next.Draft = true }},
-		{"wrong platform", 2, func(s *scenario) { s.next.Assets[0].Name = "Lumi-0.0.2-Windows-x64.exe" }},
-		{"not uploaded", 2, func(s *scenario) { s.next.Assets[1].State = "new" }},
-		{"missing digest", 2, func(s *scenario) { s.next.Assets[1].Digest = "" }},
-		{"full URL", 2, func(s *scenario) { s.next.Assets[0].URL = "https://example.org/full" }},
-		{"patch URL", 2, func(s *scenario) { s.next.Assets[1].URL += "?q" }},
-		{"duplicate", 2, func(s *scenario) { s.next.Assets = append(s.next.Assets, s.next.Assets[1]) }},
-		{"oversize", 2, func(s *scenario) { s.next.Assets[0].Size = maxAsset + 1 }},
-		{"exactly 90 percent", 2, func(s *scenario) { s.next.Assets[0].Size, s.next.Assets[1].Size = 1000, 900 }},
-		{"over 90 percent", 2, func(s *scenario) { s.next.Assets[0].Size, s.next.Assets[1].Size = 1000, 901 }},
-		{"fraction below 90 percent", 3, func(s *scenario) { s.next.Assets[0].Size, s.next.Assets[1].Size = 1001, 900 }},
-		{"patch size", 3, func(s *scenario) { s.patch = append(s.patch, 0) }},
-		{"patch digest", 3, func(s *scenario) { s.next.Assets[1].Digest = s.next.Assets[0].Digest }},
-		{"full digest", 3, func(s *scenario) { s.next.Assets[0].Digest = s.next.Assets[1].Digest }},
-		{"redirect host", 3, func(s *scenario) { s.redirect = "https://example.org/patch" }},
-		{"redirect scheme", 3, func(s *scenario) { s.redirect = strings.Replace(cdn, "https:", "http:", 1) }},
-		{"redirect credentials", 3, func(s *scenario) { s.redirect = strings.Replace(cdn, "//", "//user@", 1) }},
+	// Write currently installed v0.0.3 files.
+	for rel, data := range map[string][]byte{
+		"Contents/MacOS/nexa-core": oldCore,
+		"Contents/Resources/icon":  unchanged,
+		"Contents/OldObsolete":     []byte("should-be-removed"),
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			s := setup(t, "macOS-arm64.dmg")
-			tc.alter(s)
-			if _, err := s.run(t.Context()); err == nil || len(s.calls) != tc.calls {
-				t.Fatalf("err=%v calls=%v", err, s.calls)
-			}
-			s.checkFiles(1)
-		})
-	}
-}
-
-func TestNoOverwriteAndBusy(t *testing.T) {
-	s := setup(t, "Windows-x64.exe")
-	name := s.next.Assets[0].Name
-	s.beforePatch = func() {
-		if _, err := s.run(t.Context()); !errors.Is(err, ErrBusy) {
-			t.Fatalf("concurrent update: %v", err)
+		p := filepath.Join(appDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
 		}
-		s.write(name, []byte("keep"))
-	}
-	for range 2 {
-		if _, err := s.run(t.Context()); err == nil || len(s.calls) != 3 {
-			t.Fatalf("err=%v calls=%v", err, s.calls)
+		if err := os.WriteFile(p, data, 0o644); err != nil {
+			t.Fatal(err)
 		}
 	}
-	if data, err := os.ReadFile(filepath.Join(s.dir, name)); err != nil || string(data) != "keep" {
-		t.Fatal("destination was replaced")
+
+	fullZip := makeZip(t, map[string][]byte{
+		"Contents/MacOS/nexa-core":  newCore,
+		"Contents/Resources/icon":   unchanged,
+		"Contents/Resources/new.js": added,
+	})
+	deltaZip := makeZip(t, map[string][]byte{
+		"Contents/MacOS/nexa-core.bsdiff": patchCore,
+		"Contents/Resources/new.js":       added,
+		// Contents/Resources/icon intentionally omitted (unchanged!)
+	})
+
+	manifest := updatesig.Manifest{
+		Schema:   updatesig.Schema,
+		App:      updatesig.AppID,
+		Version:  "0.0.4",
+		Platform: "macOS-arm64",
+		Root:     "Lumi.app",
+		Files: []updatesig.File{
+			{Path: "Contents/MacOS/nexa-core", Mode: 0o755, Size: int64(len(newCore)), SHA256: shaHex(newCore)},
+			{Path: "Contents/Resources/icon", Mode: 0o644, Size: int64(len(unchanged)), SHA256: shaHex(unchanged)},
+			{Path: "Contents/Resources/new.js", Mode: 0o644, Size: int64(len(added)), SHA256: shaHex(added)},
+		},
+		Full: updatesig.Package{
+			Name:   "Lumi-0.0.4-macOS-arm64.update.zip",
+			Size:   int64(len(fullZip)),
+			SHA256: shaHex(fullZip),
+		},
+		Delta: &updatesig.Delta{
+			From: "0.0.3",
+			Package: updatesig.Package{
+				Name:   "Lumi-0.0.4-macOS-arm64.from-0.0.3.update.zip",
+				Size:   int64(len(deltaZip)),
+				SHA256: shaHex(deltaZip),
+			},
+			Bases: map[string]string{
+				"Contents/MacOS/nexa-core": shaHex(oldCore),
+			},
+		},
 	}
-	s.checkFiles(2)
+	rawManifest, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	envelope, err := updatesig.Sign(rawManifest, priv.Seed())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv = &fakeReleaseServer{
+		t:     t,
+		tag:   "v0.0.4",
+		rel:   release{Tag: "v0.0.4", Draft: new(bool), Prerelease: new(bool)},
+		blobs: map[string][]byte{},
+	}
+	srv.addAsset("Lumi-0.0.4-macOS-arm64.update.json", envelope)
+	srv.addAsset(manifest.Full.Name, fullZip)
+	srv.addAsset(manifest.Delta.Name, deltaZip)
+	return appDir, srv, verify, priv
 }
 
-func TestLocalRestrictions(t *testing.T) {
-	kinds := []string{"case", "other", "directory", "symlink", "downloads link", "destination link"}
-	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
-		kinds = append(kinds, "hard link")
+func TestApplyDeltaUpdate(t *testing.T) {
+	appDir, srv, verify, _ := setupUpdateScenario(t)
+	_, wantCore, _ := testFixture(t)
+
+	res, err := applyUpdate(t.Context(), appDir, "macOS-arm64", "0.0.3", "0.0.4", github{srv}, verify, swapDirectories)
+	if err != nil {
+		t.Fatalf("delta applyUpdate failed: %v", err)
 	}
-	for _, kind := range kinds {
-		t.Run(kind, func(t *testing.T) {
-			s := setup(t, "macOS-arm64.dmg")
-			old := filepath.Join(s.dir, s.previous.Assets[0].Name)
-			link := func(src, dst string) {
-				if err := os.Symlink(src, dst); err != nil {
-					t.Skipf("symlinks unavailable: %v", err)
-				}
-			}
-			var err error
-			switch kind {
-			case "case":
-				err = os.Rename(old, filepath.Join(s.dir, strings.ToLower(filepath.Base(old))))
-			case "other":
-				err = os.Rename(old, old+".bak")
-			case "directory":
-				if err = os.Remove(old); err == nil {
-					err = os.Mkdir(old, 0700)
-				}
-			case "hard link":
-				err = os.Link(old, filepath.Join(s.home, "outside"))
-			case "symlink":
-				err = os.Rename(old, old+".bak")
-				link(filepath.Base(old)+".bak", old)
-			case "downloads link":
-				err = os.Rename(s.dir, s.dir+"-other")
-				link("Downloads-other", s.dir)
-			case "destination link":
-				link("missing", filepath.Join(s.dir, s.next.Assets[0].Name))
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := s.run(t.Context()); err == nil || len(s.calls) != 0 {
-				t.Fatalf("err=%v calls=%v", err, s.calls)
-			}
-		})
+	if res.Mode != "delta" || !res.Restarting || res.Version != "0.0.4" {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+	gotCore, err := os.ReadFile(filepath.Join(appDir, "Contents/MacOS/nexa-core"))
+	if err != nil || !bytes.Equal(gotCore, wantCore) {
+		t.Fatalf("patched core mismatch: err=%v", err)
+	}
+	gotNew, err := os.ReadFile(filepath.Join(appDir, "Contents/Resources/new.js"))
+	if err != nil || string(gotNew) != "brand-new-resource" {
+		t.Fatalf("new file mismatch: err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(appDir, "Contents/OldObsolete")); !os.IsNotExist(err) {
+		t.Fatal("obsolete file should have been removed after swap")
+	}
+	// Ensure full zip was NOT downloaded when delta succeeded.
+	for _, u := range srv.fetched {
+		if strings.HasSuffix(u, "Lumi-0.0.4-macOS-arm64.update.zip") {
+			t.Fatalf("full zip should not have been fetched: %v", srv.fetched)
+		}
 	}
 }
 
-func TestCanceled(t *testing.T) {
-	s := setup(t, "macOS-arm64.dmg")
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	s.beforePatch = cancel
-	if _, err := s.run(ctx); err == nil {
-		t.Fatal("canceled request published a file")
+func TestApplyFallsBackToFullWhenInstalledFileModified(t *testing.T) {
+	appDir, srv, verify, _ := setupUpdateScenario(t)
+	// Tamper with the locally installed unchanged file so delta staging fails
+	// and must transparently fall back to full update.zip.
+	if err := os.WriteFile(filepath.Join(appDir, "Contents/Resources/icon"), []byte("corrupted"), 0o644); err != nil {
+		t.Fatal(err)
 	}
-	s.checkFiles(1)
+
+	res, err := applyUpdate(t.Context(), appDir, "macOS-arm64", "0.0.3", "0.0.4", github{srv}, verify, swapDirectories)
+	if err != nil {
+		t.Fatalf("full fallback failed: %v", err)
+	}
+	if res.Mode != "full" {
+		t.Fatalf("expected fallback to full, got %+v", res)
+	}
+	gotIcon, err := os.ReadFile(filepath.Join(appDir, "Contents/Resources/icon"))
+	if err != nil || string(gotIcon) != "unchanged-icon-data" {
+		t.Fatalf("icon not restored by full update: %q %v", gotIcon, err)
+	}
 }
+
+func TestApplyRejectsInvalidSignatureAndVersions(t *testing.T) {
+	appDir, srv, _, _ := setupUpdateScenario(t)
+	rejectVerify := func([]byte) (*updatesig.Manifest, error) { return nil, updatesig.ErrInvalid }
+	if _, err := applyUpdate(t.Context(), appDir, "macOS-arm64", "0.0.3", "0.0.4", github{srv}, rejectVerify, swapDirectories); err == nil {
+		t.Fatal("expected signature failure")
+	}
+	if _, err := applyUpdate(t.Context(), appDir, "macOS-arm64", "0.0.4", "0.0.4", github{srv}, rejectVerify, swapDirectories); !errors.Is(err, ErrVersion) {
+		t.Fatalf("expected ErrVersion for equal versions, got %v", err)
+	}
+	if _, err := applyUpdate(t.Context(), appDir, "macOS-arm64", "0.0.5", "0.0.4", github{srv}, rejectVerify, swapDirectories); !errors.Is(err, ErrVersion) {
+		t.Fatalf("expected ErrVersion for downgrade, got %v", err)
+	}
+}
+
+func TestDetectAppRoot(t *testing.T) {
+	got, err := detectAppRoot("/Applications/Lumi.app/Contents/MacOS/nexa-core", "darwin")
+	if err != nil || got != "/Applications/Lumi.app" {
+		t.Fatalf("darwin app root: got %q, %v", got, err)
+	}
+	if _, err := detectAppRoot("/Volumes/Lumi/Lumi.app/Contents/MacOS/nexa-core", "darwin"); !errors.Is(err, ErrPermission) {
+		t.Fatalf("expected ErrPermission for DMG volume, got %v", err)
+	}
+	if _, err := detectAppRoot("/usr/local/bin/nexa-core", "darwin"); !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("expected ErrUnsupported for dev binary, got %v", err)
+	}
+}
+
+func TestPlatformHelper(t *testing.T) {
+	if Platform("darwin", "arm64") != "macOS-arm64" || Platform("windows", "amd64") != "Windows-x64" ||
+		Platform("darwin", "amd64") != "" || Platform("android", "arm64") != "" {
+		t.Fatal("unexpected Platform mapping")
+	}
+}
+
+var _ = fmt.Sprintf
+var _ = context.Background

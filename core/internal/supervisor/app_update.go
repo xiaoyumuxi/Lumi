@@ -13,7 +13,20 @@ import (
 	"nexa-core/internal/appupdate"
 )
 
-const deltaPath = "/api/v1/app-update/delta"
+const applyUpdatePath = "/api/v1/app-update/apply"
+
+// UpdateExitCh closes when an in-place update has been staged and the daemon
+// should exit cleanly with appupdate.RestartExitCode so the launcher restarts.
+func (s *Supervisor) UpdateExitCh() <-chan struct{} {
+	return s.updateExitCh
+}
+
+func (s *Supervisor) requestUpdateExit() {
+	if s.updateExitCh == nil {
+		return
+	}
+	s.updateExitOnce.Do(func() { close(s.updateExitCh) })
+}
 
 // NSH uses native HTTP without a browser Origin. Don't give this file-writing
 // endpoint the wildcard CORS policy of the legacy control API.
@@ -34,7 +47,7 @@ func localUpdateRequest(r *http.Request) bool {
 	return len(sites) == 0 || (len(sites) == 1 && sites[0] == "same-origin")
 }
 
-func updateVersions(body io.Reader) (string, string, bool) {
+func parseUpdateRequest(body io.Reader) (string, string, bool) {
 	// Decode exact keys once each, rejecting duplicates, case aliases, unknown
 	// fields (including paths and URLs), and trailing JSON.
 	d := json.NewDecoder(body)
@@ -42,19 +55,22 @@ func updateVersions(body io.Reader) (string, string, bool) {
 		return "", "", false
 	}
 	var from, to string
+	var sawFrom, sawTo bool
 	for d.More() {
 		key, err := d.Token()
 		if err != nil {
 			return "", "", false
 		}
 		var value string
-		if err := d.Decode(&value); err != nil || value == "" {
+		if err := d.Decode(&value); err != nil {
 			return "", "", false
 		}
 		switch {
-		case key == "fromVersion" && from == "":
+		case key == "fromVersion" && !sawFrom:
+			sawFrom = true
 			from = value
-		case key == "toVersion" && to == "":
+		case key == "toVersion" && !sawTo && value != "":
+			sawTo = true
 			to = value
 		default:
 			return "", "", false
@@ -64,10 +80,10 @@ func updateVersions(body io.Reader) (string, string, bool) {
 		return "", "", false
 	}
 	_, err := d.Token()
-	return from, to, err == io.EOF && from != "" && to != ""
+	return from, to, err == io.EOF && sawTo && to != ""
 }
 
-func (s *Supervisor) handleAppDelta(w http.ResponseWriter, r *http.Request) {
+func (s *Supervisor) handleAppUpdate(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	if r.Method != http.MethodPost {
 		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -84,22 +100,33 @@ func (s *Supervisor) handleAppDelta(w http.ResponseWriter, r *http.Request) {
 	}
 	controller := http.NewResponseController(w)
 	_ = controller.SetReadDeadline(time.Now().Add(5 * time.Second))
-	from, to, ok := updateVersions(http.MaxBytesReader(w, r.Body, 512))
+	from, to, ok := parseUpdateRequest(http.MaxBytesReader(w, r.Body, 512))
 	if !ok || r.URL.RawQuery != "" {
 		writeErr(w, http.StatusBadRequest, "invalid update request")
 		return
 	}
 	_ = controller.SetReadDeadline(time.Time{})
-	result, err := appupdate.Prepare(r.Context(), from, to)
+	result, err := appupdate.Apply(r.Context(), from, to)
 	switch {
 	case errors.Is(err, appupdate.ErrVersion):
 		writeErr(w, http.StatusBadRequest, "invalid update versions")
 	case errors.Is(err, appupdate.ErrBusy):
-		writeErr(w, http.StatusConflict, "update in progress")
+		writeErr(w, http.StatusConflict, "正在更新中，请稍候")
+	case errors.Is(err, appupdate.ErrPermission):
+		writeErr(w, http.StatusForbidden, "应用目录不可写，请将 Lumi 移至应用程序目录后重试，或使用完整安装包")
+	case errors.Is(err, appupdate.ErrUnsupported):
+		writeErr(w, http.StatusUnprocessableEntity, "当前运行模式不支持自动更新，请下载完整安装包")
 	case err != nil:
 		// Never expose local paths, file contents, or signed download URLs.
-		writeErr(w, http.StatusUnprocessableEntity, "增量更新不可用，请下载完整安装包")
+		writeErr(w, http.StatusUnprocessableEntity, "自动更新失败，请稍后重试或下载完整安装包")
 	default:
 		writeJSON(w, http.StatusOK, result)
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		go func() {
+			time.Sleep(250 * time.Millisecond)
+			s.requestUpdateExit()
+		}()
 	}
 }

@@ -47,6 +47,8 @@
 !/core/cmd/
 !/core/cmd/nexa-core/
 !/core/cmd/nexa-core/main.go
+!/core/cmd/lumi-updatesign/
+!/core/cmd/lumi-updatesign/main.go
 !/core/internal/
 !/core/internal/*/
 !/core/internal/*/*.go

@@ -98,33 +98,36 @@ function LumiUpdate() {
   const version = appInfo().version;
   const update = signal<AppUpdate | null>(null);
   const status = signal<"idle" | "checking" | "failed" | "current" | "available" | "opening" | "opened" | "blocked">("idle");
-  const deltaState = signal<"idle" | "working" | "failed" | "ready">("idle");
-  const busy = () => status() === "checking" || status() === "opening" || deltaState() === "working";
-  const deltaLabel = () => deltaState() === "working" ? "正在准备安装包…" : deltaState() === "failed" ? "重试增量更新" : "增量更新";
+  const applyState = signal<"idle" | "working" | "failed" | "restarting">("idle");
+  const applyError = signal("");
+  const busy = () => status() === "checking" || status() === "opening" || applyState() === "working" || applyState() === "restarting";
+  const applyLabel = () => applyState() === "working" ? "正在下载并更新…" : applyState() === "restarting" ? "正在重启…" : applyState() === "failed" ? "重试更新" : "立即更新";
   const checkLabel = () => status() === "checking" ? "正在检查…" : status() === "failed" ? "重试检查" : "检查 Lumi 更新";
   const openLabel = () => status() === "opening" ? "正在打开…" : status() === "blocked" ? "重试打开"
-    : update()?.delta ? "全量下载" : update()?.installer ? "下载更新" : "查看发布页";
+    : update()?.autoUpdate ? "下载安装包" : update()?.installer ? "下载更新" : "查看发布页";
 
-  async function downloadDelta() {
+  async function applyAutoUpdate() {
     const target = update();
-    if (!target?.delta || busy() || deltaState() === "ready") return;
+    if (!target?.autoUpdate || busy()) return;
     status.set("available");
-    deltaState.set("working");
+    applyState.set("working");
+    applyError.set("");
     try {
-      const result = await api.downloadAppDelta(target.delta.fromVersion, target.version);
-      if (result?.installer !== target.installer || !Number.isSafeInteger(result.downloadedBytes) ||
-          result.downloadedBytes <= 0 || !Number.isSafeInteger(result.fullBytes) || result.fullBytes <= 0) {
-        throw new Error("无法确认安装包");
+      const result = await api.applyAppUpdate(target.autoUpdate.fromVersion, target.version);
+      if (result?.version !== target.version || !result.restarting) {
+        throw new Error("无法确认更新结果");
       }
-      deltaState.set("ready");
-    } catch {
-      deltaState.set("failed");
+      applyState.set("restarting");
+    } catch (err) {
+      applyError.set(err instanceof Error && err.message ? err.message : "自动更新失败，请稍后重试或下载安装包。");
+      applyState.set("failed");
     }
   }
 
   async function check() {
     if (busy()) return;
-    deltaState.set("idle");
+    applyState.set("idle");
+    applyError.set("");
     status.set("checking");
     update.set(null);
     try {
@@ -170,32 +173,35 @@ function LumiUpdate() {
         {(target) => (
           <View class="gap-2">
             <Text class="text-xs font-medium text-foreground">{`发现新版本 v${target().version}`}</Text>
-            <If when={target().delta}>
-              {(delta) => (
+            <If when={target().autoUpdate}>
+              {(auto) => (
                 <View class="gap-1">
-                  <Text class="text-xs text-foreground">{`增量 ${fmtBytes(delta().patchBytes)} · 全量 ${fmtBytes(delta().fullBytes)}`}</Text>
-                  <Text class="text-[11px] text-muted-foreground">{`增量更新需要在下载文件夹保留 v${delta().fromVersion} 的旧安装包。`}</Text>
-                  <If when={deltaState() === "failed"}>
-                    <Text class="text-[11px] text-bad">增量更新失败。请确认旧安装包仍在下载文件夹，或直接选择全量下载。</Text>
+                  <Text class="text-xs text-foreground">
+                    {auto().deltaBytes
+                      ? `增量 ${fmtBytes(auto().deltaBytes!)} · 全量 ${fmtBytes(auto().fullBytes)}`
+                      : `更新包 ${fmtBytes(auto().fullBytes)}`}
+                  </Text>
+                  <If when={applyState() === "failed"}>
+                    <Text class="text-[11px] text-bad">{applyError() || "自动更新失败，请稍后重试或下载安装包。"}</Text>
                   </If>
-                  <If when={deltaState() === "ready"}>
-                    <Text class="text-xs text-foreground">{`安装包已就绪，请在下载文件夹中打开 ${target().installer} 手动安装。`}</Text>
+                  <If when={applyState() === "restarting"}>
+                    <Text class="text-xs text-foreground">更新已就绪，正在重启 Lumi…</Text>
                   </If>
                 </View>
               )}
             </If>
             <View class="flex-row items-center gap-2">
-              <If when={target().delta && deltaState() !== "ready"}>
-                <Btn size="xs" accessibilityLabel={deltaLabel()} disabled={busy()} onPress={downloadDelta}>
-                  <Text class="text-xs text-primary-foreground">{deltaLabel()}</Text>
+              <If when={target().autoUpdate && applyState() !== "restarting"}>
+                <Btn size="xs" accessibilityLabel={applyLabel()} disabled={busy()} onPress={applyAutoUpdate}>
+                  <Text class="text-xs text-primary-foreground">{applyLabel()}</Text>
                 </Btn>
               </If>
-              <Btn kind={target().delta ? "outline" : "primary"} size="xs" accessibilityLabel={openLabel()} disabled={busy()} onPress={openUpdate}>
-                <Text class={target().delta ? "text-xs text-foreground" : "text-xs text-primary-foreground"}>{openLabel()}</Text>
+              <Btn kind={target().autoUpdate ? "outline" : "primary"} size="xs" accessibilityLabel={openLabel()} disabled={busy()} onPress={openUpdate}>
+                <Text class={target().autoUpdate ? "text-xs text-foreground" : "text-xs text-primary-foreground"}>{openLabel()}</Text>
               </Btn>
             </View>
             <Text class="text-[11px] text-muted-foreground">
-              {target().delta ? "全量下载会打开系统浏览器，下载后需手动安装。"
+              {target().autoUpdate ? "点击立即更新会自动下载、校验并替换应用后重启，无需手动解压或保留旧安装包。"
                 : target().installer ? `使用系统浏览器下载 ${target().installer}，下载后需手动安装。`
                 : "未找到适配此设备的正式安装包。请在 GitHub 发布页核对版本，下载后需手动安装。"}
             </Text>

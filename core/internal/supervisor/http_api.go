@@ -49,7 +49,7 @@ func (s *Supervisor) Handler() http.Handler {
 	mux.HandleFunc("/api/v1/clash/", s.handleClashProxy)
 
 	api := http.NewServeMux()
-	api.HandleFunc(deltaPath, s.handleAppDelta)
+	api.HandleFunc(applyUpdatePath, s.handleAppUpdate)
 	api.Handle("/", corsMiddleware(mux))
 	return api
 }

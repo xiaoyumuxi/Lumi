@@ -1,14 +1,17 @@
 """Offline release contract tests. Only the local pinned diff worker may run."""
 import copy
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+import zipfile
 
 import bsdiff4
 import bsdiff_worker
@@ -253,3 +256,39 @@ class ReleaseTests(unittest.TestCase):
             with patch.object(bsdiff4, 'file_patch', side_effect=lambda a, b, c: b.write_bytes(b'bad')):
                 with self.assertRaisesRegex(ValueError, 'Replay SHA256'):
                     bsdiff_worker.generate(old, new, out)
+
+    def test_desktop_update_archive_and_signed_manifest(self):
+        def make_zip(entries):
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+                for rel, (mode, payload) in entries.items():
+                    info = zipfile.ZipInfo(rel, date_time=(2026, 1, 1, 0, 0, 0))
+                    info.compress_type = zipfile.ZIP_DEFLATED
+                    info.external_attr = (stat.S_IFREG | mode) << 16
+                    zf.writestr(info, payload)
+            return buf.getvalue()
+
+        common = bytes(range(256)) * 200
+        old_core = common + b'v0.0.2-core'
+        new_core = common + b'v0.0.3-core'
+        unchanged = b'unchanged-ui-binary-' * 1000
+        for plat in ra.DESKTOP_PLATFORMS:
+            self.add(ra.SOURCE, self.old, f'Lumi-0.0.2-{plat}.update.zip',
+                     make_zip({'nexa-core': (0o755, old_core), 'ui': (0o644, unchanged)}))
+            self.add(ra.SOURCE, self.new, f'Lumi-0.0.3-{plat}.update.zip',
+                     make_zip({'nexa-core': (0o755, new_core), 'ui': (0o644, unchanged)}))
+
+        def fake_sign(manifest_obj, dst_envelope, _work_dir):
+            dst_envelope.write_bytes(json.dumps({'manifest': manifest_obj, 'signature': 'sig'}).encode())
+
+        with patch.object(delta, 'sign_manifest', side_effect=fake_sign):
+            delta.publish(NEW)
+        mirror.mirror(NEW)
+        names = {a['name'] for a in self.repos[ra.PUBLIC][NEW]['assets']}
+        for plat in ra.DESKTOP_PLATFORMS:
+            self.assertIn(f'Lumi-0.0.3-{plat}.update.zip', names)
+            self.assertIn(f'Lumi-0.0.3-{plat}.from-0.0.2.update.zip', names)
+            self.assertIn(f'Lumi-0.0.3-{plat}.update.json', names)
+        self.assertIn(ra.UPDATE_SUMS, names)
+        self.assertEqual(self.writes[-2], (ra.PUBLIC, ra.UPDATE_SUMS))
+        self.assertEqual(self.writes[-1], (ra.PUBLIC, 'make_latest=true'))

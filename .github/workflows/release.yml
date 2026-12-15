@@ -121,6 +121,7 @@ jobs:
           path: |
             packaging/out/*.dmg
             packaging/out/*.exe
+            packaging/out/*.update.zip
           if-no-files-found: error
           retention-days: 3
 
@@ -217,14 +218,20 @@ jobs:
           set -euo pipefail
           mkdir -p dist
           mac=$(find stage/mac -name '*.dmg' -print -quit)
+          mac_zip=$(find stage/mac -name '*.update.zip' -print -quit)
           win=$(find stage/win -name '*.exe' -print -quit)
+          win_zip=$(find stage/win -name '*.update.zip' -print -quit)
           apk=$(find stage/android -name '*.apk' -print -quit)
           test -s "$mac"
+          test -s "$mac_zip"
           test -s "$win"
+          test -s "$win_zip"
           test -s "$apk"
           cp "$apk" "dist/Lumi-${VERSION}-Android-arm64.apk"
           cp "$win" "dist/Lumi-${VERSION}-Windows-x64.exe"
+          cp "$win_zip" "dist/Lumi-${VERSION}-Windows-x64.update.zip"
           cp "$mac" "dist/Lumi-${VERSION}-macOS-arm64.dmg"
+          cp "$mac_zip" "dist/Lumi-${VERSION}-macOS-arm64.update.zip"
           cd dist
           LC_ALL=C sha256sum \
             "Lumi-${VERSION}-Android-arm64.apk" \
@@ -250,13 +257,15 @@ jobs:
           gh release create "$TAG" \
             "dist/Lumi-${VERSION}-Android-arm64.apk" \
             "dist/Lumi-${VERSION}-Windows-x64.exe" \
+            "dist/Lumi-${VERSION}-Windows-x64.update.zip" \
             "dist/Lumi-${VERSION}-macOS-arm64.dmg" \
+            "dist/Lumi-${VERSION}-macOS-arm64.update.zip" \
             dist/SHA256SUMS \
             --target "$GITHUB_SHA" \
             --draft \
             --title "Lumi ${TAG}" \
             "${notes_args[@]}"
-          gh release view "$TAG" --json assets | jq -e '(.assets | length) == 4 and all(.assets[]; .size > 0 and .state == "uploaded")'
+          gh release view "$TAG" --json assets | jq -e '(.assets | length) == 6 and all(.assets[]; .size > 0 and .state == "uploaded")'
           gh release edit "$TAG" --draft=false --latest
 
   # GITHUB_TOKEN publishing does not trigger a separate release event workflow.
@@ -267,3 +276,5 @@ jobs:
     uses: ./.github/workflows/delta.yml
     with:
       tag: ${{ needs.prepare.outputs.tag }}
+    secrets:
+      LUMI_UPDATE_KEY: ${{ secrets.LUMI_UPDATE_KEY }}

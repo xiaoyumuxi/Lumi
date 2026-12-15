@@ -6,7 +6,11 @@ export interface AppUpdate {
   version: string;
   installer: string | null;
   url: string;
-  delta?: { fromVersion: string; patchBytes: number; fullBytes: number };
+  autoUpdate?: {
+    fromVersion: string;
+    fullBytes: number;
+    deltaBytes?: number;
+  };
 }
 
 function parseVersion(value: unknown) {
@@ -20,6 +24,12 @@ function installerSuffix(os: string, arch: string) {
   if (os === "macos" && arch === "aarch64") return "macOS-arm64.dmg";
   if (os === "windows" && arch === "x86_64") return "Windows-x64.exe";
   if (os === "android" && arch === "aarch64") return "Android-arm64.apk";
+  return null;
+}
+
+function desktopPlatform(os: string, arch: string) {
+  if (os === "macos" && arch === "aarch64") return "macOS-arm64";
+  if (os === "windows" && arch === "x86_64") return "Windows-x64";
   return null;
 }
 
@@ -49,12 +59,18 @@ export function resolveAppUpdate(data: unknown, current: string | null, os: stri
     const fullBytes = officialSize(installer);
     if (fullBytes) {
       const result: AppUpdate = { version, installer, url: base + installer };
-      if (os === "macos" || os === "windows") {
+      const plat = desktopPlatform(os, arch);
+      if (plat) {
         const fromVersion = local.join(".");
-        const patchBytes = officialSize(`${installer}.from-${fromVersion}.bsdiff`);
-        // For integer sizes, saving more than 10% excludes exactly 90%.
-        if (patchBytes && fullBytes - patchBytes > fullBytes / 10) {
-          result.delta = { fromVersion, patchBytes, fullBytes };
+        const manifestBytes = officialSize(`Lumi-${version}-${plat}.update.json`);
+        const updateZipBytes = officialSize(`Lumi-${version}-${plat}.update.zip`);
+        if (manifestBytes && updateZipBytes) {
+          const auto: NonNullable<AppUpdate["autoUpdate"]> = { fromVersion, fullBytes: updateZipBytes };
+          const deltaBytes = officialSize(`Lumi-${version}-${plat}.from-${fromVersion}.update.zip`);
+          if (deltaBytes && updateZipBytes - deltaBytes > updateZipBytes / 10) {
+            auto.deltaBytes = deltaBytes;
+          }
+          result.autoUpdate = auto;
         }
       }
       return result;

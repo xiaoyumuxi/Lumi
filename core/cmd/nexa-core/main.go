@@ -15,6 +15,7 @@ import (
 
 	C "github.com/sagernet/sing-box/constant"
 
+	"nexa-core/internal/appupdate"
 	"nexa-core/internal/storage"
 	"nexa-core/internal/supervisor"
 	"nexa-core/internal/tunhelper"
@@ -52,6 +53,10 @@ func main() {
 	case "helper":
 		if err := tunhelper.Run(os.Args[2:]); err != nil {
 			log.Fatalf("helper error: %v", err)
+		}
+	case "apply-update":
+		if err := appupdate.RunApplyHelper(os.Args[2:]); err != nil {
+			log.Fatalf("apply-update error: %v", err)
 		}
 	case "daemon":
 		if err := runDaemon(os.Args[2:]); err != nil {
@@ -121,6 +126,13 @@ func runDaemon(args []string) error {
 		defer cancel()
 		_ = srv.Shutdown(ctx)
 		sup.Shutdown()
+		return nil
+	case <-sup.UpdateExitCh():
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+		sup.Shutdown()
+		os.Exit(appupdate.RestartExitCode)
 		return nil
 	}
 }

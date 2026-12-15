@@ -9,32 +9,32 @@ import (
 )
 
 func TestMalformedBSDIFF40(t *testing.T) {
-	s := setup(t, "macOS-arm64.dmg")
+	oldBuf, fullBuf, patchBuf := testFixture(t)
 	reject := func(ctx context.Context, patch []byte) {
 		t.Helper()
 		var dst bytes.Buffer
-		err := apply(ctx, &dst, bytes.NewReader(s.old), bytes.NewReader(patch), int64(len(s.old)), int64(len(patch)), int64(len(s.full)))
-		if err == nil || dst.Len() > len(s.full) {
+		err := apply(ctx, &dst, bytes.NewReader(oldBuf), bytes.NewReader(patch), int64(len(oldBuf)), int64(len(patch)), int64(len(fullBuf)))
+		if err == nil || dst.Len() > len(fullBuf) {
 			t.Fatalf("invalid patch accepted or output exceeded bound: err=%v size=%d", err, dst.Len())
 		}
 	}
-	for _, i := range []int{0, 8, 16, 24, 32, 89, 140, len(s.patch) - 3} {
-		p := bytes.Clone(s.patch)
+	for _, i := range []int{0, 8, 16, 24, 32, 89, 140, len(patchBuf) - 3} {
+		p := bytes.Clone(patchBuf)
 		p[i] ^= 0xff
 		reject(t.Context(), p)
 	}
-	for _, i := range []int{0, 31, 32, 89, 140, len(s.patch) - 1} {
-		reject(t.Context(), s.patch[:i])
+	for _, i := range []int{0, 31, 32, 89, 140, len(patchBuf) - 1} {
+		reject(t.Context(), patchBuf[:i])
 	}
-	reject(t.Context(), append(bytes.Clone(s.patch), 0))
+	reject(t.Context(), append(bytes.Clone(patchBuf), 0))
 	for _, i := range []int{8, 16, 24} {
-		p := bytes.Clone(s.patch)
+		p := bytes.Clone(patchBuf)
 		binary.LittleEndian.PutUint64(p[i:], 1<<63-1)
 		reject(t.Context(), p)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	reject(ctx, s.patch)
+	reject(ctx, patchBuf)
 
 	// Independently bzip2-compressed little-endian signed-magnitude triples.
 	for _, encoded := range []string{
@@ -57,18 +57,8 @@ func TestMalformedBSDIFF40(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		p := append(bytes.Clone(s.patch[:32]), ctrl...)
+		p := append(bytes.Clone(patchBuf[:32]), ctrl...)
 		binary.LittleEndian.PutUint64(p[8:], uint64(len(ctrl)))
-		reject(t.Context(), append(p, s.patch[89:]...))
-	}
-}
-
-func TestPlatformAndVersions(t *testing.T) {
-	if suffix("darwin", "arm64") != "macOS-arm64.dmg" || suffix("windows", "amd64") != "Windows-x64.exe" ||
-		suffix("darwin", "amd64") != "" || suffix("windows", "arm64") != "" || suffix("android", "arm64") != "" {
-		t.Fatal("unexpected update platform")
-	}
-	if _, err := prepare(t.Context(), t.TempDir(), "macOS-arm64.dmg", "0.0.9", "0.0.10", github{}); err == ErrVersion {
-		t.Fatal("versions must be ordered numerically")
+		reject(t.Context(), append(p, patchBuf[89:]...))
 	}
 }

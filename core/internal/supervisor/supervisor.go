@@ -80,6 +80,8 @@ type Supervisor struct {
 	crashTimes     []time.Time
 	stopping       bool
 	rules          []model.RuleInfo
+	updateExitOnce sync.Once
+	updateExitCh   chan struct{}
 }
 
 // New creates a Supervisor bound to store and loopback IPC address.
@@ -90,6 +92,7 @@ func New(store *storage.Store, ipcAddr string) (*Supervisor, error) {
 	}
 	return &Supervisor{
 		store:          store,
+		updateExitCh:   make(chan struct{}),
 		elevate:        spawnElevatedWorker,
 		stopElevated:   stopElevatedWorker,
 		needsElevation: needsElevationForTun,

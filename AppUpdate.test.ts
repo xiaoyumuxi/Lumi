@@ -5,75 +5,81 @@ const latest = "https://api.github.com/repos/xiaoyumuxi/Lumi-release/releases/la
 const releases = "https://github.com/xiaoyumuxi/Lumi-release/releases";
 const stable = { tag_name: "v10.2.3", draft: false, prerelease: false, html_url: "https://example.invalid/" };
 const page = `${releases}/tag/v10.2.3`;
-function asset(name: string) {
-  return { name, size: 123, state: "uploaded", browser_download_url: `${releases}/download/v10.2.3/${name}` };
+function asset(name: string, size = 123) {
+  return { name, size, state: "uploaded", browser_download_url: `${releases}/download/v10.2.3/${name}` };
 }
 const mac = asset("Lumi-10.2.3-macOS-arm64.dmg");
 const win = asset("Lumi-10.2.3-Windows-x64.exe");
 const android = asset("Lumi-10.2.3-Android-arm64.apk");
+const macManifest = asset("Lumi-10.2.3-macOS-arm64.update.json", 50);
+const macFullZip = asset("Lumi-10.2.3-macOS-arm64.update.zip", 100);
+const macDeltaZip = asset("Lumi-10.2.3-macOS-arm64.from-0.0.3.update.zip", 40);
+const winManifest = asset("Lumi-10.2.3-Windows-x64.update.json", 50);
+const winFullZip = asset("Lumi-10.2.3-Windows-x64.update.zip", 100);
 const release = { ...stable, assets: [mac, win, android, asset("SHA256SUMS")] };
 
-const deltaUrl = "http://127.0.0.1:9091/api/v1/app-update/delta";
-const patch = (installer: typeof mac) => ({ ...asset(`${installer.name}.from-0.0.3.bsdiff`), size: 89 });
+const applyUrl = "http://127.0.0.1:9091/api/v1/app-update/apply";
 
-test("Lumi only offers official desktop deltas below 90% for the exact version pair", () => {
-  const full = { ...mac, size: 100 };
-  const valid = patch(mac);
+test("Lumi offers desktop auto-update with optional delta below 90%", () => {
   const check = (assets: unknown[]) => resolveAppUpdate({ ...stable, assets }, "v0.0.3", "macos", "aarch64");
-  expect(check([full, valid])?.delta).toEqual({ fromVersion: "0.0.3", patchBytes: 89, fullBytes: 100 });
-  expect(check([valid])?.delta).toBeUndefined();
-  const small = (name: string) => ({ ...asset(name), size: 10 });
-  for (const bad of [patch(win), patch(android), small(`${mac.name}.from-0.0.9.bsdiff`),
-    small(valid.name.replace("10.2.3", "10.2.2")), small(valid.name.replace("from-", "from-v")),
-    { ...valid, state: "starter" }, { ...valid, browser_download_url: "https://example.invalid/" },
-    ...[0, -1, 1.5, 90, 91].map(size => ({ ...valid, size }))]) {
-    expect(check([full, bad])?.delta).toBeUndefined();
-  }
-  expect(resolveAppUpdate({ ...release, assets: [android, patch(android)] }, "0.0.3", "android", "aarch64")?.delta).toBeUndefined();
+  expect(check([mac, macManifest, macFullZip, macDeltaZip])?.autoUpdate).toEqual({
+    fromVersion: "0.0.3", fullBytes: 100, deltaBytes: 40,
+  });
+  expect(check([mac, macManifest, macFullZip])?.autoUpdate).toEqual({
+    fromVersion: "0.0.3", fullBytes: 100,
+  });
+  // Missing manifest or full zip disables auto-update.
+  expect(check([mac, macFullZip])?.autoUpdate).toBeUndefined();
+  expect(check([mac, macManifest])?.autoUpdate).toBeUndefined();
+  // Oversized delta (>= 90%) is ignored while full auto-update remains available.
+  expect(check([mac, macManifest, macFullZip, { ...macDeltaZip, size: 90 }])?.autoUpdate).toEqual({
+    fromVersion: "0.0.3", fullBytes: 100,
+  });
+  // Android never gets desktop auto-update.
+  expect(resolveAppUpdate({ ...release, assets: [android, macManifest, macFullZip] }, "0.0.3", "android", "aarch64")?.autoUpdate).toBeUndefined();
 });
 
-test("Lumi posts versions only on click and waits minutes for a local installer", async () => {
+test("Lumi applies in-place update on click without needing old installers", async () => {
   const app = await open("./App.tsx", { width: 1240, height: 1100, platform: "macos", clock: {},
     modules: { os: { arch: "aarch64" } },
     network: {
-      [latest]: { body: { ...stable, assets: [mac, patch(mac)] } },
-      [`POST ${deltaUrl}`]: { delay: 121000, body: { installer: mac.name, downloadedBytes: 89, fullBytes: 123 } },
+      [latest]: { body: { ...stable, assets: [mac, macManifest, macFullZip, macDeltaZip] } },
+      [`POST ${applyUrl}`]: { delay: 5000, body: { version: "10.2.3", mode: "delta", downloadedBytes: 40, fullBytes: 100, restarting: true } },
     },
   });
   await app.press("label:设置");
   await app.press("label:检查 Lumi 更新");
   await app.clock!.runFor(100);
-  const requests = () => app.requests().filter(r => r.url === deltaUrl);
+  const requests = () => app.requests().filter(r => r.url === applyUrl);
   expect(requests().length).toBe(0);
-  expect(app.texts()).toContain("增量 89 B · 全量 123 B");
-  expect(app.texts().join(" ")).toContain("下载文件夹保留 v0.0.3 的旧安装包");
-  await app.press("label:增量更新");
-  await app.press("label:正在准备安装包…");
-  await app.clock!.runFor(122000);
+  expect(app.texts()).toContain("增量 40 B · 全量 100 B");
+  expect(app.texts().join(" ")).toContain("无需手动解压或保留旧安装包");
+  await app.press("label:立即更新");
+  await app.press("label:正在下载并更新…");
+  await app.clock!.runFor(6000);
   expect(requests().length).toBe(1);
   expect(requests()[0].method).toBe("POST");
   expect(JSON.parse(requests()[0].body!)).toEqual({ fromVersion: "0.0.3", toVersion: "10.2.3" });
-  expect(app.texts().join(" ")).toContain(`下载文件夹中打开 ${mac.name} 手动安装`);
-  expect(app.texts()).toContain("全量下载");
+  expect(app.texts().join(" ")).toContain("正在重启 Lumi");
   expect(app.openedUrls()).toEqual([]);
 });
 
-test("Lumi leaves full download to the user after a failed Windows delta", async () => {
+test("Lumi falls back to installer download after a failed Windows auto-update", async () => {
   const app = await open("./App.tsx", { width: 1240, height: 1100, platform: "windows", clock: {},
     modules: { os: { arch: "x86_64" } },
     network: {
-      [latest]: { body: { ...stable, assets: [win, patch(win)] } },
-      [`POST ${deltaUrl}`]: { status: 404, body: {} },
+      [latest]: { body: { ...stable, assets: [win, winManifest, winFullZip] } },
+      [`POST ${applyUrl}`]: { status: 422, body: { error: "自动更新失败，请稍后重试或下载完整安装包" } },
     },
   });
   await app.press("label:设置");
   await app.press("label:检查 Lumi 更新");
   await app.clock!.runFor(100);
-  await app.press("label:增量更新");
+  await app.press("label:立即更新");
   await app.clock!.runFor(100);
-  expect(app.texts().join(" ")).toContain("增量更新失败");
+  expect(app.texts().join(" ")).toContain("自动更新失败");
   expect(app.openedUrls()).toEqual([]);
-  await app.press("label:全量下载");
+  await app.press("label:下载安装包");
   expect(app.openedUrls()).toEqual([win.browser_download_url]);
 });
 

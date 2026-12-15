@@ -149,6 +149,10 @@ func run(ctx context.Context) error {
 	case <-ctx.Done():
 		return nil
 	case <-daemon.done:
+		var exitErr *exec.ExitError
+		if errors.As(daemon.err, &exitErr) && exitErr.ExitCode() == 42 {
+			return nil
+		}
 		return fmt.Errorf("nexa-core exited unexpectedly: %v", daemon.err)
 	case <-ui.done:
 		return ui.err
