@@ -5,7 +5,7 @@ import type { JSX } from "nsh";
 import { Input, Select, Switch } from "nsh/base";
 import { Icon, type IconName } from "../icons";
 import { Badge, Btn, SectionHeader, SWITCH_THUMB, SWITCH_TRACK, isCompact } from "../ui";
-import { api, daemonUrl, type ApiCoreReleaseInfo } from "../api";
+import { api, daemonUrl, type ApiCoreReleaseInfo, type ApiGeoItem } from "../api";
 import {
   allowLan,
   apiPort,
@@ -14,7 +14,7 @@ import {
   daemonVersion,
   delayTestTimeout,
   delayTestUrl,
-  engine,
+  dnsConfig,
   fakeIp,
   fmtBytes,
   installTunServiceAction,
@@ -27,8 +27,13 @@ import {
   reconnectDaemon,
   restartCore,
   restartCount,
+  shortcuts,
+  silentStart,
   strictRoute,
   systemProxy,
+  systemProxyBypass,
+  systemProxyGuard,
+  systemProxyMode,
   tunMode,
   tunMtu,
   tunService,
@@ -36,14 +41,22 @@ import {
   tunStack,
   uninstallTunServiceAction,
   updateSettingsPatch,
+  webdavConfig,
   workerPid,
   type LogLevel,
   type TunStack,
 } from "../store";
 
-const ENGINE_ITEMS = [
-  { value: "sing-box", title: "sing-box（推荐 · 原生 Tailscale）" },
-  { value: "mihomo", title: "mihomo（Clash Meta）" },
+const PROXY_MODE_ITEMS = [
+  { value: "manual", title: "手动代理（HTTP / SOCKS5）" },
+  { value: "pac", title: "PAC 自动配置脚本" },
+];
+
+const DNS_STRATEGY_ITEMS = [
+  { value: "prefer_ipv4", title: "优先 IPv4" },
+  { value: "prefer_ipv6", title: "优先 IPv6" },
+  { value: "ipv4_only", title: "仅 IPv4" },
+  { value: "ipv6_only", title: "仅 IPv6" },
 ];
 
 const STACK_ITEMS: { value: TunStack; title: string }[] = [
@@ -232,6 +245,137 @@ export function Settings() {
   const releaseChannel = signal<"release" | "beta">("release");
   const checkingUpdate = signal(false);
   const releaseInfo = signal<ApiCoreReleaseInfo | null>(null);
+  const geoItems = signal<ApiGeoItem[]>([]);
+  const geoUpdating = signal(false);
+  const geoLoaded = signal(false);
+
+  const loadGeoStatus = () => {
+    if (backendMode() !== "live") return;
+    api.geoStatus()
+      .then((res) => {
+        geoItems.set(Array.isArray(res?.items) ? res.items : []);
+        geoLoaded.set(true);
+      })
+      .catch(() => {});
+  };
+  if (backendMode() === "live" && !geoLoaded()) {
+    loadGeoStatus();
+  }
+  const updateGeoRules = () => {
+    if (geoUpdating()) return;
+    geoUpdating.set(true);
+    api.geoUpdate()
+      .then((res) => {
+        geoItems.set(Array.isArray(res?.items) ? res.items : []);
+        geoLoaded.set(true);
+        notify("Geo 规则集已更新并生效");
+      })
+      .catch((err: any) => notify(err?.message ?? "更新 Geo 规则集失败", "err"))
+      .finally(() => geoUpdating.set(false));
+  };
+
+  // DNS override local drafts
+  const dnsDirect = signal(dnsConfig().directServer);
+  const dnsRemote = signal(dnsConfig().remoteServer);
+  const dnsFakeV4 = signal(dnsConfig().fakeIpv4Range);
+  const dnsHosts = signal(dnsConfig().hosts.join("\n"));
+  const saveDns = (overrideVal?: boolean, sniffVal?: boolean, strategyVal?: typeof dnsConfig extends { (): infer T } ? T extends { strategy: infer S } ? S : never : never) => {
+    const cur = dnsConfig();
+    const hosts = dnsHosts().split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    updateSettingsPatch({
+      dns: {
+        ...cur,
+        override: overrideVal ?? cur.override,
+        sniff: sniffVal ?? cur.sniff,
+        strategy: strategyVal ?? cur.strategy,
+        directServer: dnsDirect().trim(),
+        remoteServer: dnsRemote().trim(),
+        fakeIpv4Range: dnsFakeV4().trim() || "198.18.0.0/15",
+        hosts,
+      },
+    }, "DNS 配置已保存并生效");
+  };
+
+  // Global shortcuts local drafts
+  const scWindow = signal(shortcuts().toggleWindow);
+  const scProxy = signal(shortcuts().toggleSystemProxy);
+  const scTun = signal(shortcuts().toggleTun);
+  const saveShortcuts = () => {
+    updateSettingsPatch({
+      shortcuts: {
+        toggleWindow: scWindow().trim(),
+        toggleSystemProxy: scProxy().trim(),
+        toggleTun: scTun().trim(),
+      },
+    }, "全局快捷键已更新");
+  };
+
+  // Backup & WebDAV state
+  const backupJsonInput = signal("");
+  const backupBusy = signal(false);
+  const davUrl = signal(webdavConfig().url);
+  const davUser = signal(webdavConfig().username);
+  const davPass = signal(webdavConfig().password ?? "");
+  const davPath = signal(webdavConfig().path || "lumi-backup.json");
+
+  const saveWebDAV = () => {
+    updateSettingsPatch({
+      webdav: {
+        url: davUrl().trim(),
+        username: davUser().trim(),
+        password: davPass(),
+        path: davPath().trim() || "lumi-backup.json",
+      },
+    }, "WebDAV 配置已保存");
+  };
+  const exportLocalBackup = () => {
+    if (backupBusy()) return;
+    backupBusy.set(true);
+    api.backupExport()
+      .then((snap) => {
+        Clipboard.writeText(JSON.stringify(snap, null, 2));
+        notify("已导出配置备份到剪贴板");
+      })
+      .catch((err: any) => notify(err?.message ?? "导出备份失败", "err"))
+      .finally(() => backupBusy.set(false));
+  };
+  const importLocalBackup = () => {
+    if (backupBusy()) return;
+    const raw = backupJsonInput().trim();
+    if (!raw) {
+      notify("请先粘贴备份 JSON 内容", "err");
+      return;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      notify("备份 JSON 格式无效", "err");
+      return;
+    }
+    backupBusy.set(true);
+    api.backupImport(parsed)
+      .then((res) => {
+        backupJsonInput.set("");
+        notify(`已恢复备份（${res.profiles} 个订阅配置）`);
+      })
+      .catch((err: any) => notify(err?.message ?? "恢复备份失败", "err"))
+      .finally(() => backupBusy.set(false));
+  };
+  const runWebDAV = (action: "test" | "upload" | "download") => {
+    if (backupBusy()) return;
+    const cfg = { url: davUrl().trim(), username: davUser().trim(), password: davPass(), path: davPath().trim() || "lumi-backup.json" };
+    backupBusy.set(true);
+    const call = action === "test" ? api.webdavTest(cfg) : action === "upload" ? api.webdavUpload(cfg) : api.webdavDownload(cfg);
+    call
+      .then((res: any) => {
+        if (action === "test") notify("WebDAV 连接测试成功");
+        else if (action === "upload") notify(`已上传备份到 WebDAV (${fmtBytes(res.bytes || 0)})`);
+        else notify(`已从 WebDAV 恢复备份（${res.profiles || 0} 个订阅）`);
+      })
+      .catch((err: any) => notify(err?.message ?? "WebDAV 操作失败", "err"))
+      .finally(() => backupBusy.set(false));
+  };
 
   const checkCoreUpdate = (ch?: "release" | "beta") => {
     const channel = ch ?? releaseChannel();
@@ -260,10 +404,22 @@ export function Settings() {
       <View class="grid gap-4" classList={{ "grid-cols-1": compact(), "grid-cols-2": !compact() }}>
         <View class="gap-4">
           <SettingCard icon="sliders" iconColor="primary" title="常规" subtitle="启动与系统驻留">
-            <SettingRow title="登录时自动启动" desc="开机自动驻留菜单栏与守护进程">
+            <SettingRow title="登录时自动启动" desc="写入系统登录项，开机自动启动 Lumi">
               <Switch
                 checked={launchAtLogin()}
-                onChange={({ checked }) => launchAtLogin.set(checked)}
+                onChange={({ checked }) =>
+                  updateSettingsPatch({ launchAtLogin: checked }, checked ? "已开启开机自启" : "已关闭开机自启")
+                }
+                trackClass={SWITCH_TRACK}
+                thumbClass={SWITCH_THUMB}
+              />
+            </SettingRow>
+            <SettingRow title="静默启动" desc="启动时隐藏主窗口，仅驻留托盘 / 菜单栏">
+              <Switch
+                checked={silentStart()}
+                onChange={({ checked }) =>
+                  updateSettingsPatch({ silentStart: checked }, checked ? "已开启静默启动" : "已关闭静默启动")
+                }
                 trackClass={SWITCH_TRACK}
                 thumbClass={SWITCH_THUMB}
               />
@@ -296,24 +452,23 @@ export function Settings() {
                 <Text class="text-[11px] text-bad">{lastCoreError()}</Text>
               </If>
             </View>
-            <SettingRow title="代理内核" desc="sing-box 原生支持 Tailscale endpoint">
-              <Select
-                items={ENGINE_ITEMS}
-                value={engine()}
-                onChange={({ value }) => {
-                  const v = value === "mihomo" ? "mihomo" : "sing-box";
-                  updateSettingsPatch({ engine: v }, `已切换为 ${v}`);
-                }}
-                offset={4}
-                popupClass="rounded-xl border border-border bg-popover p-1 shadow-lg"
-                itemClass="rounded-lg px-2.5 py-1.5 text-sm text-popover-foreground focus:bg-accent focus:text-accent-foreground"
-                trigger={
-                  <View class="h-8 w-[154px] flex-row items-center justify-between gap-2 rounded-lg border border-border bg-surface px-2.5">
-                    <Text class="truncate text-xs font-medium text-foreground">{engine()}</Text>
-                    <Icon name="chevronDown" size={12} color="muted-foreground" />
-                  </View>
-                }
-              />
+            <SettingRow title="内置代理内核" desc="sing-box 引擎（原生支持 Tailscale 与 Clash 订阅）">
+              <Badge text="sing-box" tone="blue" />
+            </SettingRow>
+            <SettingRow
+              title="Geo 规则集（SRS）"
+              desc={(() => {
+                const items = geoItems();
+                const installed = items.filter((i) => i.installed);
+                if (installed.length === 0) return "尚未下载本地 GeoIP/GeoSite 规则集（当前使用离线兜底）";
+                const total = installed.reduce((acc, i) => acc + i.size, 0);
+                return `已安装 ${installed.length}/${items.length} 项 · ${fmtBytes(total)}`;
+              })()}
+            >
+              <Btn kind="outline" size="xs" disabled={geoUpdating()} onPress={updateGeoRules}>
+                <Icon name="download" size={12} color="muted-foreground" />
+                <Text class="text-xs text-foreground">{geoUpdating() ? "更新中…" : "更新 Geo 规则集"}</Text>
+              </Btn>
             </SettingRow>
             <SettingRow
               title="内核状态"
@@ -541,7 +696,7 @@ export function Settings() {
                 thumbClass={SWITCH_THUMB}
               />
             </SettingRow>
-            <SettingRow title="系统代理" desc="自动配置系统 HTTP / SOCKS5 代理">
+            <SettingRow title="系统代理" desc="自动配置系统 HTTP / SOCKS5 或 PAC 代理">
               <Switch
                 checked={systemProxy()}
                 onChange={({ checked }) => updateSettingsPatch({ systemProxy: checked }, checked ? "已开启系统代理" : "已关闭系统代理")}
@@ -549,6 +704,56 @@ export function Settings() {
                 thumbClass={SWITCH_THUMB}
               />
             </SettingRow>
+            <SettingRow title="系统代理模式" desc="手动代理或动态 PAC 脚本（http://127.0.0.1:9091/pac）">
+              <Select
+                items={PROXY_MODE_ITEMS}
+                value={systemProxyMode()}
+                onChange={({ value }) => {
+                  const m = value === "pac" ? "pac" : "manual";
+                  updateSettingsPatch({ systemProxyMode: m }, m === "pac" ? "已切换为 PAC 模式" : "已切换为手动代理模式");
+                }}
+                offset={4}
+                popupClass="rounded-xl border border-border bg-popover p-1 shadow-lg"
+                itemClass="rounded-lg px-2.5 py-1.5 text-sm text-popover-foreground focus:bg-accent focus:text-accent-foreground"
+                trigger={
+                  <View class="h-8 w-44 flex-row items-center justify-between rounded-lg border border-border bg-surface px-2.5">
+                    <Text class="truncate text-xs text-foreground">{systemProxyMode() === "pac" ? "PAC 自动配置" : "手动代理"}</Text>
+                    <Icon name="chevronDown" size={12} color="muted-foreground" />
+                  </View>
+                }
+              />
+            </SettingRow>
+            <SettingRow title="系统代理守卫" desc="定时巡检并在系统代理被其他软件改写时自动恢复">
+              <Switch
+                checked={systemProxyGuard()}
+                onChange={({ checked }) => updateSettingsPatch({ systemProxyGuard: checked }, checked ? "已开启系统代理守卫" : "已关闭系统代理守卫")}
+                trackClass={SWITCH_TRACK}
+                thumbClass={SWITCH_THUMB}
+              />
+            </SettingRow>
+            <View class="gap-1.5 border-t border-border px-4 py-3">
+              <View class="flex-row items-center justify-between">
+                <Text class="text-xs font-medium text-foreground">代理绕过列表（Bypass）</Text>
+                <Btn
+                  kind="ghost"
+                  size="xs"
+                  onPress={() => {
+                    Clipboard.writeText(`${daemonUrl()}/pac`);
+                    notify("已复制 PAC 地址");
+                  }}
+                >
+                  <Text class="text-[11px] text-muted-foreground">复制 PAC 地址</Text>
+                </Btn>
+              </View>
+              <View class="h-8 flex-row items-center rounded-lg border border-input bg-surface px-2.5">
+                <Input
+                  class="h-8 flex-1 font-mono text-xs text-foreground"
+                  value={systemProxyBypass()}
+                  onChange={({ value }) => systemProxyBypass.set(value)}
+                  onSubmit={({ text }) => updateSettingsPatch({ systemProxyBypass: text }, "已更新代理绕过列表")}
+                />
+              </View>
+            </View>
             <SettingRow title="混合代理端口" desc="HTTP 与 SOCKS5 共用入站端口">
               <View class="h-8 w-24 flex-row items-center rounded-lg border border-input bg-surface px-2.5">
                 <Input
@@ -599,6 +804,146 @@ export function Settings() {
                 thumbClass={SWITCH_THUMB}
               />
             </SettingRow>
+          </SettingCard>
+
+          <SettingCard icon="globe" iconColor="primary" title="DNS 设置与覆写" subtitle="自定义国内外 DNS、策略、嗅探与 Hosts">
+            <SettingRow title="启用 DNS 覆写" desc="接管订阅中的 DNS 配置并使用下方自定义项">
+              <Switch
+                checked={dnsConfig().override}
+                onChange={({ checked }) => saveDns(checked)}
+                trackClass={SWITCH_TRACK}
+                thumbClass={SWITCH_THUMB}
+              />
+            </SettingRow>
+            <SettingRow title="流量嗅探（Sniff）" desc="自动还原 TLS/HTTP 目标域名以提升规则命中率">
+              <Switch
+                checked={dnsConfig().sniff}
+                onChange={({ checked }) => saveDns(undefined, checked)}
+                trackClass={SWITCH_TRACK}
+                thumbClass={SWITCH_THUMB}
+              />
+            </SettingRow>
+            <SettingRow title="域名解析策略">
+              <Select
+                items={DNS_STRATEGY_ITEMS}
+                value={dnsConfig().strategy || "prefer_ipv4"}
+                onChange={({ value }) => {
+                  if (value === "prefer_ipv4" || value === "prefer_ipv6" || value === "ipv4_only" || value === "ipv6_only") {
+                    saveDns(undefined, undefined, value);
+                  }
+                }}
+                offset={4}
+                popupClass="rounded-xl border border-border bg-popover p-1 shadow-lg"
+                itemClass="rounded-lg px-2.5 py-1.5 text-sm text-popover-foreground focus:bg-accent focus:text-accent-foreground"
+                trigger={
+                  <View class="h-8 w-32 flex-row items-center justify-between rounded-lg border border-border bg-surface px-2.5">
+                    <Text class="text-xs text-foreground">{dnsConfig().strategy || "prefer_ipv4"}</Text>
+                    <Icon name="chevronDown" size={12} color="muted-foreground" />
+                  </View>
+                }
+              />
+            </SettingRow>
+            <View class="gap-2 border-t border-border px-4 py-3">
+              <Text class="text-xs font-medium text-foreground">国内直连 DNS（支持 IP / tls:// / https://）</Text>
+              <View class="h-8 flex-row items-center rounded-lg border border-input bg-surface px-2.5">
+                <Input class="h-8 flex-1 font-mono text-xs text-foreground" value={dnsDirect()} onChange={({ value }) => dnsDirect.set(value)} />
+              </View>
+              <Text class="text-xs font-medium text-foreground">国外远程 DNS（经代理节点解析）</Text>
+              <View class="h-8 flex-row items-center rounded-lg border border-input bg-surface px-2.5">
+                <Input class="h-8 flex-1 font-mono text-xs text-foreground" value={dnsRemote()} onChange={({ value }) => dnsRemote.set(value)} />
+              </View>
+              <Text class="text-xs font-medium text-foreground">FakeIP IPv4 网段</Text>
+              <View class="h-8 flex-row items-center rounded-lg border border-input bg-surface px-2.5">
+                <Input class="h-8 flex-1 font-mono text-xs text-foreground" value={dnsFakeV4()} onChange={({ value }) => dnsFakeV4.set(value)} />
+              </View>
+              <Text class="text-xs font-medium text-foreground">自定义 Hosts（每行一条 domain=ip）</Text>
+              <View class="min-h-14 rounded-lg border border-input bg-surface px-2.5 py-1.5">
+                <Input class="flex-1 font-mono text-xs text-foreground" value={dnsHosts()} onChange={({ value }) => dnsHosts.set(value)} />
+              </View>
+              <View class="flex-row justify-end">
+                <Btn size="xs" onPress={() => saveDns()}>
+                  <Text class="text-xs text-primary-foreground">保存 DNS 配置</Text>
+                </Btn>
+              </View>
+            </View>
+          </SettingCard>
+
+          <If when={platform.os === "macos" || platform.os === "windows"}>
+            <SettingCard icon="sliders" iconColor="primary" title="全局快捷键" subtitle="如 mod+shift+l（留空表示不启用）">
+              <View class="gap-2 border-t border-border px-4 py-3">
+                <Text class="text-xs font-medium text-foreground">显示 / 隐藏主窗口</Text>
+                <View class="h-8 flex-row items-center rounded-lg border border-input bg-surface px-2.5">
+                  <Input class="h-8 flex-1 font-mono text-xs text-foreground" value={scWindow()} onChange={({ value }) => scWindow.set(value)} />
+                </View>
+                <Text class="text-xs font-medium text-foreground">切换系统代理</Text>
+                <View class="h-8 flex-row items-center rounded-lg border border-input bg-surface px-2.5">
+                  <Input class="h-8 flex-1 font-mono text-xs text-foreground" value={scProxy()} onChange={({ value }) => scProxy.set(value)} />
+                </View>
+                <Text class="text-xs font-medium text-foreground">切换 TUN 虚拟网卡</Text>
+                <View class="h-8 flex-row items-center rounded-lg border border-input bg-surface px-2.5">
+                  <Input class="h-8 flex-1 font-mono text-xs text-foreground" value={scTun()} onChange={({ value }) => scTun.set(value)} />
+                </View>
+                <View class="flex-row justify-end">
+                  <Btn size="xs" onPress={saveShortcuts}>
+                    <Text class="text-xs text-primary-foreground">保存快捷键</Text>
+                  </Btn>
+                </View>
+              </View>
+            </SettingCard>
+          </If>
+
+          <SettingCard icon="shield" iconColor="chart-5" title="备份与恢复" subtitle="本地 JSON 快照与 WebDAV 云端同步">
+            <View class="gap-2 border-t border-border px-4 py-3">
+              <View class="flex-row items-center justify-between gap-2">
+                <Text class="text-xs font-medium text-foreground">本地配置快照</Text>
+                <Btn kind="outline" size="xs" disabled={backupBusy()} onPress={exportLocalBackup}>
+                  <Text class="text-xs text-foreground">导出到剪贴板</Text>
+                </Btn>
+              </View>
+              <View class="h-8 flex-row items-center rounded-lg border border-input bg-surface px-2.5">
+                <Input
+                  class="h-8 flex-1 font-mono text-xs text-foreground"
+                  value={backupJsonInput()}
+                  onChange={({ value }) => backupJsonInput.set(value)}
+                />
+              </View>
+              <View class="flex-row justify-end">
+                <Btn kind="outline" size="xs" disabled={backupBusy()} onPress={importLocalBackup}>
+                  <Text class="text-xs text-foreground">从 JSON 恢复</Text>
+                </Btn>
+              </View>
+            </View>
+            <View class="gap-2 border-t border-border px-4 py-3">
+              <Text class="text-xs font-medium text-foreground">WebDAV 云端备份</Text>
+              <View class="h-8 flex-row items-center rounded-lg border border-input bg-surface px-2.5">
+                <Input class="h-8 flex-1 font-mono text-xs text-foreground" value={davUrl()} onChange={({ value }) => davUrl.set(value)} />
+              </View>
+              <View class="flex-row gap-2">
+                <View class="h-8 flex-1 flex-row items-center rounded-lg border border-input bg-surface px-2.5">
+                  <Input class="h-8 flex-1 text-xs text-foreground" value={davUser()} onChange={({ value }) => davUser.set(value)} />
+                </View>
+                <View class="h-8 flex-1 flex-row items-center rounded-lg border border-input bg-surface px-2.5">
+                  <Input class="h-8 flex-1 text-xs text-foreground" value={davPass()} onChange={({ value }) => davPass.set(value)} />
+                </View>
+              </View>
+              <View class="h-8 flex-row items-center rounded-lg border border-input bg-surface px-2.5">
+                <Input class="h-8 flex-1 font-mono text-xs text-foreground" value={davPath()} onChange={({ value }) => davPath.set(value)} />
+              </View>
+              <View class="flex-row flex-wrap items-center justify-end gap-2">
+                <Btn kind="outline" size="xs" disabled={backupBusy()} onPress={saveWebDAV}>
+                  <Text class="text-xs text-foreground">保存配置</Text>
+                </Btn>
+                <Btn kind="outline" size="xs" disabled={backupBusy()} onPress={() => runWebDAV("test")}>
+                  <Text class="text-xs text-foreground">测试连接</Text>
+                </Btn>
+                <Btn size="xs" disabled={backupBusy()} onPress={() => runWebDAV("upload")}>
+                  <Text class="text-xs text-primary-foreground">上传备份</Text>
+                </Btn>
+                <Btn kind="outline" size="xs" disabled={backupBusy()} onPress={() => runWebDAV("download")}>
+                  <Text class="text-xs text-foreground">云端恢复</Text>
+                </Btn>
+              </View>
+            </View>
           </SettingCard>
 
           <SettingCard icon="gauge" iconColor="chart-5" title="延迟测速偏好" subtitle="URLTest 与节点测速设置">

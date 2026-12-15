@@ -16,20 +16,30 @@ import (
 	"strings"
 	"time"
 
+	"nexa-core/internal/autostart"
 	"nexa-core/internal/converter"
 	"nexa-core/internal/model"
+	"nexa-core/internal/sysproxy"
 	"nexa-core/internal/worker"
 )
 
 // Handler exposes the single-origin HTTP + WebSocket Control API on :9091.
 func (s *Supervisor) Handler() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("/pac", s.handlePAC)
 	mux.HandleFunc("/api/v1/connectivity", s.handleConnectivity)
 	mux.HandleFunc("/api/v1/status", s.handleStatus)
 	mux.HandleFunc("/api/v1/core/start", s.handleCoreStart)
 	mux.HandleFunc("/api/v1/core/stop", s.handleCoreStop)
 	mux.HandleFunc("/api/v1/core/restart", s.handleCoreRestart)
 	mux.HandleFunc("/api/v1/core/releases", s.handleCoreReleases)
+	mux.HandleFunc("/api/v1/geo/status", s.handleGeoStatus)
+	mux.HandleFunc("/api/v1/geo/update", s.handleGeoUpdate)
+	mux.HandleFunc("/api/v1/backup/export", s.handleBackupExport)
+	mux.HandleFunc("/api/v1/backup/import", s.handleBackupImport)
+	mux.HandleFunc("/api/v1/backup/webdav/test", s.handleWebDAVTest)
+	mux.HandleFunc("/api/v1/backup/webdav/upload", s.handleWebDAVUpload)
+	mux.HandleFunc("/api/v1/backup/webdav/download", s.handleWebDAVDownload)
 	mux.HandleFunc("/api/v1/tun/service", s.handleTunServiceStatus)
 	mux.HandleFunc("/api/v1/tun/service/install", s.handleTunServiceInstall)
 	mux.HandleFunc("/api/v1/tun/service/uninstall", s.handleTunServiceUninstall)
@@ -65,6 +75,23 @@ func corsMiddleware(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func (s *Supervisor) handlePAC(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	st := s.store.Settings()
+	port := st.MixedPort
+	if port <= 0 {
+		port = 7890
+	}
+	pac := sysproxy.GeneratePAC("127.0.0.1", port, sysproxy.ParseBypass(st.SystemProxyBypass))
+	w.Header().Set("Content-Type", "application/x-ns-proxy-autoconfig; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(pac))
 }
 
 func (s *Supervisor) handleStatus(w http.ResponseWriter, r *http.Request) {
@@ -143,6 +170,16 @@ func (s *Supervisor) handleSettings(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	next.Engine = "sing-box"
+	if next.SystemProxyMode != "pac" {
+		next.SystemProxyMode = "manual"
+	}
+	if next.LaunchAtLogin != prev.LaunchAtLogin && s.mobile == nil {
+		if err := autostart.Set(next.LaunchAtLogin, s.selfExe); err != nil {
+			writeErr(w, http.StatusInternalServerError, fmt.Sprintf("设置开机自启失败: %v", err))
+			return
+		}
+	}
 	// On platforms with a persistent privileged TUN helper (macOS), install/update it
 	// once only when the user explicitly turns TUN on and the helper is not ready yet.
 	if next.TunMode && !prev.TunMode && s.needsElevation() {
@@ -160,13 +197,19 @@ func (s *Supervisor) handleSettings(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Update system proxy live if changed.
-	if next.SystemProxy != prev.SystemProxy || (next.SystemProxy && next.MixedPort != prev.MixedPort) {
+	if next.SystemProxy != prev.SystemProxy ||
+		(next.SystemProxy && (next.MixedPort != prev.MixedPort ||
+			next.SystemProxyMode != prev.SystemProxyMode ||
+			next.SystemProxyBypass != prev.SystemProxyBypass ||
+			next.SystemProxyGuard != prev.SystemProxyGuard)) {
 		if err := s.applySystemProxy(next.SystemProxy); err != nil {
 			writeErr(w, http.StatusInternalServerError, fmt.Sprintf("system proxy error: %v", err))
 			return
 		}
 	}
 
+	prevDNS, _ := json.Marshal(prev.Dns)
+	nextDNS, _ := json.Marshal(next.Dns)
 	needReload := next.Engine != prev.Engine ||
 		next.TunMode != prev.TunMode ||
 		next.TunStack != prev.TunStack ||
@@ -179,7 +222,8 @@ func (s *Supervisor) handleSettings(w http.ResponseWriter, r *http.Request) {
 		next.FakeIP != prev.FakeIP ||
 		next.LogLevel != prev.LogLevel ||
 		next.DelayTestURL != prev.DelayTestURL ||
-		next.ActiveProfileID != prev.ActiveProfileID
+		next.ActiveProfileID != prev.ActiveProfileID ||
+		!bytes.Equal(prevDNS, nextDNS)
 
 	if needReload {
 		if state := s.Status().CoreState; state == "running" || state == "error" {

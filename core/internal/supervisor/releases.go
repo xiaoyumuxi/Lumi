@@ -56,15 +56,9 @@ func (s *Supervisor) handleCoreReleases(w http.ResponseWriter, r *http.Request) 
 	}
 
 	settings := s.store.Settings()
-	engine := settings.Engine
-	if engine == "" {
-		engine = "sing-box"
-	}
+	engine := "sing-box"
 	repo := "SagerNet/sing-box"
 	current := normalizeVer(C.Version)
-	if engine == "mihomo" {
-		repo = "MetaCubeX/mihomo"
-	}
 
 	apiURL := fmt.Sprintf("https://api.github.com/repos/%s/releases?per_page=20", repo)
 	rels, err := s.fetchGitHubReleases(r.Context(), apiURL, settings.MixedPort)

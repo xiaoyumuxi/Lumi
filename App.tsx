@@ -1,7 +1,7 @@
 import mark from "./assets/mark.png";
-import { cleanup, Image, colorScheme, mount, platform, signal, Text, View, windowSize } from "nsh";
+import { cleanup, effect, Image, colorScheme, mount, platform, signal, Text, View, windowSize } from "nsh";
 import { Switch } from "nsh/base";
-import { Application, isAvailable, titleBar, Window, windowState } from "nsh/desktop";
+import { Application, GlobalShortcut, isAvailable, titleBar, Tray, Window, windowState } from "nsh/desktop";
 import { Icon, type IconName } from "./src/icons";
 import { Badge, Btn, Progress, SideSheet, SWITCH_THUMB, SWITCH_TRACK, isCompact } from "./src/ui";
 import { daemonUrl } from "./src/api";
@@ -38,7 +38,9 @@ import {
   profiles,
   reconnectDaemon,
   setMode,
+  shortcuts,
   sidebarCollapsed,
+  silentStart,
   startedAt,
   systemProxy,
   toast,
@@ -696,18 +698,92 @@ function App() {
 
 function MainWindow() {
   const open = signal(true);
+  let silentApplied = false;
+
+  const showMainWindow = () => {
+    if (!open()) open.set(true);
+    const win = Window.get("main");
+    win?.show();
+    win?.focus();
+  };
+
+  const toggleMainWindow = () => {
+    const win = Window.get("main");
+    if (open() && win) {
+      open.set(false);
+    } else {
+      showMainWindow();
+    }
+  };
 
   if (isAvailable) {
-    cleanup(
-      Application.on("reopen", () => {
-        if (!open()) {
-          open.set(true);
+    cleanup(Application.on("reopen", showMainWindow));
+
+    // Apply silent start once after initial settings hydrate from daemon.
+    effect(() => {
+      if (!silentApplied && backendMode() === "live") {
+        silentApplied = true;
+        if (silentStart()) {
+          open.set(false);
         }
-        const win = Window.get("main");
-        win?.show();
-        win?.focus();
-      }),
-    );
+      }
+    });
+
+    // Native system tray / macOS menu bar icon & dynamic menu.
+    effect(() => {
+      const m = mode();
+      const sys = systemProxy();
+      const tun = tunMode();
+      const running = coreState() === "running";
+      Tray.set({
+        icon: mark,
+        tooltip: `Lumi · ${running ? "运行中" : "已停止"} (${MODE_LABEL[m]})`,
+        onClick: toggleMainWindow,
+        menu: [
+          { label: open() ? "隐藏主窗口" : "显示 Lumi", onSelect: toggleMainWindow },
+          { type: "separator" },
+          { label: "规则模式", checked: m === "rule", onSelect: () => setMode("rule") },
+          { label: "全局模式", checked: m === "global", onSelect: () => setMode("global") },
+          { label: "直连模式", checked: m === "direct", onSelect: () => setMode("direct") },
+          { type: "separator" },
+          {
+            label: "系统代理",
+            checked: sys,
+            onSelect: () => updateSettingsPatch({ systemProxy: !sys }, !sys ? "已开启系统代理" : "已关闭系统代理"),
+          },
+          {
+            label: "TUN 虚拟网卡",
+            checked: tun,
+            onSelect: () => updateSettingsPatch({ tunMode: !tun }, !tun ? "已开启 TUN 模式" : "已关闭 TUN 模式"),
+          },
+          { type: "separator" },
+          { label: "退出 Lumi", onSelect: () => Application.quit() },
+        ],
+      });
+    });
+    cleanup(() => Tray.set(null));
+
+    // Global shortcuts bound from persisted settings.
+    effect(() => {
+      const sc = shortcuts();
+      GlobalShortcut.unregisterAll();
+      if (sc.toggleWindow.trim()) {
+        void GlobalShortcut.register(sc.toggleWindow.trim(), toggleMainWindow);
+      }
+      if (sc.toggleSystemProxy.trim()) {
+        void GlobalShortcut.register(sc.toggleSystemProxy.trim(), () => {
+          const next = !systemProxy();
+          updateSettingsPatch({ systemProxy: next }, next ? "已开启系统代理" : "已关闭系统代理");
+        });
+      }
+      if (sc.toggleTun.trim()) {
+        void GlobalShortcut.register(sc.toggleTun.trim(), () => {
+          const next = !tunMode();
+          updateSettingsPatch({ tunMode: next }, next ? "已开启 TUN 模式" : "已关闭 TUN 模式");
+        });
+      }
+    });
+    cleanup(() => GlobalShortcut.unregisterAll());
   }
 
   return (

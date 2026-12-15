@@ -80,6 +80,7 @@ type Supervisor struct {
 	crashTimes     []time.Time
 	stopping       bool
 	rules          []model.RuleInfo
+	proxyGuardStop chan struct{}
 	updateExitOnce sync.Once
 	updateExitCh   chan struct{}
 }
@@ -361,6 +362,7 @@ func (s *Supervisor) StopWorker() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.stopping = true
+	s.stopProxyGuardLocked()
 	s.stopWorkerLocked()
 	s.coreState = "stopped"
 	_ = sysproxy.Clear()
@@ -529,21 +531,84 @@ func (s *Supervisor) RestartWorker() error {
 	return nil
 }
 
+func (s *Supervisor) stopProxyGuardLocked() {
+	if s.proxyGuardStop != nil {
+		close(s.proxyGuardStop)
+		s.proxyGuardStop = nil
+	}
+}
+
+func (s *Supervisor) startProxyGuardLocked() {
+	s.stopProxyGuardLocked()
+	if s.mobile != nil {
+		return
+	}
+	st := s.store.Settings()
+	if !st.SystemProxy || !st.SystemProxyGuard {
+		return
+	}
+	stopCh := make(chan struct{})
+	s.proxyGuardStop = stopCh
+	go func() {
+		ticker := time.NewTicker(5 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopCh:
+				return
+			case <-ticker.C:
+				cur := s.store.Settings()
+				if !cur.SystemProxy || !cur.SystemProxyGuard || s.Status().CoreState != "running" {
+					continue
+				}
+				port := cur.MixedPort
+				if port <= 0 {
+					port = 7890
+				}
+				mode := cur.SystemProxyMode
+				if mode != "pac" {
+					mode = "manual"
+				}
+				pacURL := "http://127.0.0.1:9091/pac"
+				if !sysproxy.Matches("127.0.0.1", port, mode, pacURL) {
+					_ = s.applySystemProxy(true)
+				}
+			}
+		}
+	}()
+}
+
 func (s *Supervisor) applySystemProxy(enable bool) error {
 	if !enable {
+		s.mu.Lock()
+		s.stopProxyGuardLocked()
+		s.mu.Unlock()
 		if err := sysproxy.Clear(); err != nil {
 			return err
 		}
 		return s.store.SetProxyDirty(false)
 	}
-	port := s.store.Settings().MixedPort
+	st := s.store.Settings()
+	port := st.MixedPort
 	if port <= 0 {
 		port = 7890
 	}
 	if err := s.store.SetProxyDirty(true); err != nil {
 		return err
 	}
-	return sysproxy.Enable("127.0.0.1", port)
+	var err error
+	if st.SystemProxyMode == "pac" {
+		err = sysproxy.EnablePAC("http://127.0.0.1:9091/pac")
+	} else {
+		bypass := sysproxy.ParseBypass(st.SystemProxyBypass)
+		err = sysproxy.EnableWithBypass("127.0.0.1", port, bypass)
+	}
+	if err == nil {
+		s.mu.Lock()
+		s.startProxyGuardLocked()
+		s.mu.Unlock()
+	}
+	return err
 }
 
 func (s *Supervisor) checkWorkerHealth(pid int) bool {

@@ -1,44 +1,104 @@
 package model
 
-// Settings stores core, proxy, TUN, and delay test configuration.
-type Settings struct {
-	Engine           string `json:"engine"`
-	Mode             string `json:"mode"`
-	TunMode          bool   `json:"tunMode"`
-	TunStack         string `json:"tunStack"`
-	StrictRoute      bool   `json:"strictRoute"`
-	SystemProxy      bool   `json:"systemProxy"`
-	MixedPort        int    `json:"mixedPort"`
-	ApiPort          int    `json:"apiPort"`
-	TunMtu           int    `json:"tunMtu"`
-	AllowLan         bool   `json:"allowLan"`
-	IPv6             bool   `json:"ipv6"`
-	FakeIP           bool   `json:"fakeIp"`
-	LogLevel         string `json:"logLevel"`
-	DelayTestURL     string `json:"delayTestUrl"`
-	DelayTestTimeout int    `json:"delayTestTimeout"`
-	ActiveProfileID  string `json:"activeProfileId"`
+// DnsConfig stores user-configurable DNS & sniffing overrides.
+type DnsConfig struct {
+	Override      bool     `json:"override"`
+	DirectServer  string   `json:"directServer"`
+	RemoteServer  string   `json:"remoteServer"`
+	Strategy      string   `json:"strategy"` // "" | "prefer_ipv4" | "prefer_ipv6" | "ipv4_only" | "ipv6_only"
+	FakeIPv4Range string   `json:"fakeIpv4Range"`
+	FakeIPv6Range string   `json:"fakeIpv6Range"`
+	Sniff         bool     `json:"sniff"`
+	Hosts         []string `json:"hosts"` // "domain=ip" lines
 }
+
+// ShortcutConfig stores desktop global shortcut bindings.
+type ShortcutConfig struct {
+	ToggleWindow      string `json:"toggleWindow"`
+	ToggleSystemProxy string `json:"toggleSystemProxy"`
+	ToggleTun         string `json:"toggleTun"`
+}
+
+// WebDAVConfig stores WebDAV backup target settings.
+type WebDAVConfig struct {
+	URL      string `json:"url"`
+	Username string `json:"username"`
+	Password string `json:"password,omitempty"`
+	Path     string `json:"path"`
+}
+
+// Settings stores core, proxy, TUN, DNS, desktop, and delay test configuration.
+type Settings struct {
+	Engine            string         `json:"engine"`
+	Mode              string         `json:"mode"`
+	TunMode           bool           `json:"tunMode"`
+	TunStack          string         `json:"tunStack"`
+	StrictRoute       bool           `json:"strictRoute"`
+	SystemProxy       bool           `json:"systemProxy"`
+	SystemProxyMode   string         `json:"systemProxyMode"` // "manual" | "pac"
+	SystemProxyBypass string         `json:"systemProxyBypass"`
+	SystemProxyGuard  bool           `json:"systemProxyGuard"`
+	MixedPort         int            `json:"mixedPort"`
+	ApiPort           int            `json:"apiPort"`
+	TunMtu            int            `json:"tunMtu"`
+	AllowLan          bool           `json:"allowLan"`
+	IPv6              bool           `json:"ipv6"`
+	FakeIP            bool           `json:"fakeIp"`
+	LogLevel          string         `json:"logLevel"`
+	DelayTestURL      string         `json:"delayTestUrl"`
+	DelayTestTimeout  int            `json:"delayTestTimeout"`
+	ActiveProfileID   string         `json:"activeProfileId"`
+	LaunchAtLogin     bool           `json:"launchAtLogin"`
+	SilentStart       bool           `json:"silentStart"`
+	Dns               DnsConfig      `json:"dns"`
+	Shortcuts         ShortcutConfig `json:"shortcuts"`
+	WebDAV            WebDAVConfig   `json:"webdav"`
+}
+
+const DefaultSystemProxyBypass = "localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10,*.local"
 
 // DefaultSettings returns safe non-root defaults so the worker boots cleanly on macOS/dev.
 func DefaultSettings() Settings {
 	return Settings{
-		Engine:           "sing-box",
-		Mode:             "rule",
-		TunMode:          false,
-		TunStack:         "mixed",
-		StrictRoute:      true,
-		SystemProxy:      false,
-		MixedPort:        7890,
-		ApiPort:          9090,
-		TunMtu:           9000,
-		AllowLan:         false,
-		IPv6:             true,
-		FakeIP:           false,
-		LogLevel:         "info",
-		DelayTestURL:     "https://www.gstatic.com/generate_204",
-		DelayTestTimeout: 5000,
-		ActiveProfileID:  "local-default",
+		Engine:            "sing-box",
+		Mode:              "rule",
+		TunMode:           false,
+		TunStack:          "mixed",
+		StrictRoute:       true,
+		SystemProxy:       false,
+		SystemProxyMode:   "manual",
+		SystemProxyBypass: DefaultSystemProxyBypass,
+		SystemProxyGuard:  true,
+		MixedPort:         7890,
+		ApiPort:           9090,
+		TunMtu:            9000,
+		AllowLan:          false,
+		IPv6:              true,
+		FakeIP:            false,
+		LogLevel:          "info",
+		DelayTestURL:      "https://www.gstatic.com/generate_204",
+		DelayTestTimeout:  5000,
+		ActiveProfileID:   "local-default",
+		LaunchAtLogin:     false,
+		SilentStart:       false,
+		Dns: DnsConfig{
+			Override:      false,
+			DirectServer:  "223.5.5.5",
+			RemoteServer:  "https://dns.google/dns-query",
+			Strategy:      "prefer_ipv4",
+			FakeIPv4Range: "198.18.0.0/15",
+			FakeIPv6Range: "fc00::/18",
+			Sniff:         true,
+			Hosts:         []string{},
+		},
+		Shortcuts: ShortcutConfig{
+			ToggleWindow:      "",
+			ToggleSystemProxy: "",
+			ToggleTun:         "",
+		},
+		WebDAV: WebDAVConfig{
+			Path: "lumi-backup.json",
+		},
 	}
 }
 

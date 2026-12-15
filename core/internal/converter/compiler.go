@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/netip"
+	"net/url"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 
 	"nexa-core/internal/model"
@@ -21,25 +23,29 @@ func Compile(profile model.Profile, settings model.Settings, ts model.TailscaleC
 }
 
 func compileClashProfile(profile model.Profile, settings model.Settings, ts model.TailscaleConfig, dataDir string) ([]byte, []model.RuleInfo, error) {
-	outbounds, clashRules, clashRuleInfos, _, err := ConvertClashToComponents(profile.RawConfig, settings.DelayTestURL)
+	outbounds, clashRules, ruleSets, clashRuleInfos, clashMeta, _, err := ConvertClashFull(profile.RawConfig, settings.DelayTestURL, dataDir)
 	if err != nil {
 		return nil, nil, err
 	}
 
 	tsActive := ts.Enabled && profile.InjectTailscale
+	effectiveSniff := true
+	if settings.Dns.Override {
+		effectiveSniff = settings.Dns.Sniff
+	} else if clashMeta.SniffDisable {
+		effectiveSniff = false
+	}
 	cfg := map[string]any{
 		"log":          buildLogSection(settings),
-		"dns":          buildDNSSection(settings, tsActive),
+		"dns":          buildDNSSectionWithMeta(settings, tsActive, clashMeta),
 		"inbounds":     buildInboundsSection(settings),
 		"outbounds":    outbounds,
-		"route":        buildRouteSection(settings, tsActive, clashRules),
+		"route":        buildRouteSectionWithSets(settings, tsActive, clashRules, ruleSets, effectiveSniff),
 		"experimental": buildExperimentalSection(settings, dataDir),
 	}
 
 	if tsActive {
 		cfg["endpoints"] = []map[string]any{buildTailscaleEndpoint(ts, dataDir)}
-		// Add a dedicated selector if tailscale endpoint tag is allowed, otherwise route directly.
-		// Note: routing 100.64.0.0/10 and .ts.net directly to endpoint tag "tailscale" is canonical in sing-box.
 	}
 
 	raw, err := json.MarshalIndent(cfg, "", "  ")
@@ -68,7 +74,9 @@ func compileSingBoxProfile(profile model.Profile, settings model.Settings, ts mo
 		cfg["endpoints"] = eps
 	}
 
-	if _, ok := cfg["dns"]; !ok {
+	if settings.Dns.Override {
+		cfg["dns"] = buildDNSSectionWithMeta(settings, tsActive, ClashMeta{})
+	} else if _, ok := cfg["dns"]; !ok {
 		cfg["dns"] = buildDNSSection(settings, tsActive)
 	} else if tsActive {
 		cfg["dns"] = ensureTailscaleInDNS(cfg["dns"], tsTag)
@@ -171,10 +179,83 @@ func buildLogSection(s model.Settings) map[string]any {
 }
 
 func buildDNSSection(s model.Settings, tsActive bool) map[string]any {
+	return buildDNSSectionWithMeta(s, tsActive, ClashMeta{})
+}
+
+func parseDNSServer(tag, raw, detour string) map[string]any {
+	addr := strings.TrimSpace(raw)
+	if addr == "" || strings.EqualFold(addr, "system") || strings.EqualFold(addr, "local") {
+		return nil
+	}
+	if strings.HasPrefix(addr, "https://") {
+		u, err := url.Parse(addr)
+		if err != nil || u.Hostname() == "" {
+			return nil
+		}
+		srv := map[string]any{
+			"type":   "https",
+			"tag":    tag,
+			"server": u.Hostname(),
+		}
+		if p, err := strconv.Atoi(u.Port()); err == nil && p > 0 {
+			srv["server_port"] = p
+		}
+		if u.Path != "" && u.Path != "/dns-query" {
+			srv["path"] = u.Path
+		}
+		if detour != "" {
+			srv["detour"] = detour
+		}
+		return srv
+	}
+	if strings.HasPrefix(addr, "tls://") {
+		u, err := url.Parse(addr)
+		if err != nil || u.Hostname() == "" {
+			return nil
+		}
+		srv := map[string]any{
+			"type":   "tls",
+			"tag":    tag,
+			"server": u.Hostname(),
+		}
+		if p, err := strconv.Atoi(u.Port()); err == nil && p > 0 {
+			srv["server_port"] = p
+		}
+		if detour != "" {
+			srv["detour"] = detour
+		}
+		return srv
+	}
+	host := strings.TrimPrefix(addr, "udp://")
+	port := 53
+	if h, pStr, ok := strings.Cut(host, ":"); ok && !strings.Contains(host, "]") {
+		if p, err := strconv.Atoi(pStr); err == nil && p > 0 {
+			host = h
+			port = p
+		}
+	}
+	if host == "" {
+		return nil
+	}
+	srv := map[string]any{
+		"type":        "udp",
+		"tag":         tag,
+		"server":      host,
+		"server_port": port,
+	}
+	if detour != "" {
+		srv["detour"] = detour
+	}
+	return srv
+}
+
+func buildDNSSectionWithMeta(s model.Settings, tsActive bool, meta ClashMeta) map[string]any {
 	servers := []map[string]any{
 		{"type": "local", "tag": "dns-local"},
 	}
 	var rules []map[string]any
+	finalTag := "dns-local"
+
 	if tsActive {
 		servers = append(servers, map[string]any{
 			"type":                     "tailscale",
@@ -187,21 +268,90 @@ func buildDNSSection(s model.Settings, tsActive bool) map[string]any {
 			"server":        "dns-tailscale",
 		})
 	}
-	if s.FakeIP {
-		servers = append(servers, map[string]any{
+
+	// Custom DNS override from UI settings or Clash YAML dns section.
+	useCustom := s.Dns.Override || meta.HasDNS
+	directAddr := meta.DirectDNS
+	remoteAddr := meta.RemoteDNS
+	hostLines := meta.Hosts
+	if s.Dns.Override {
+		directAddr = s.Dns.DirectServer
+		remoteAddr = s.Dns.RemoteServer
+		hostLines = s.Dns.Hosts
+	}
+	if useCustom {
+		if ds := parseDNSServer("dns-direct", directAddr, ""); ds != nil {
+			servers = append(servers, ds)
+			finalTag = "dns-direct"
+		}
+		if rs := parseDNSServer("dns-remote", remoteAddr, "节点选择"); rs != nil {
+			servers = append(servers, rs)
+			finalTag = "dns-remote"
+			if directAddr != "" {
+				rules = append(rules, map[string]any{
+					"domain_suffix": []string{".cn"},
+					"server":        "dns-direct",
+				})
+			}
+		}
+	}
+
+	// Optional static hosts mapping ("domain=ip").
+	if len(hostLines) > 0 {
+		predefined := map[string][]string{}
+		for _, line := range hostLines {
+			k, v, ok := strings.Cut(strings.TrimSpace(line), "=")
+			k, v = strings.TrimSpace(k), strings.TrimSpace(v)
+			if ok && k != "" && v != "" {
+				predefined[k] = append(predefined[k], v)
+			}
+		}
+		if len(predefined) > 0 {
+			servers = append(servers, map[string]any{
+				"type":       "hosts",
+				"tag":        "dns-hosts",
+				"predefined": predefined,
+			})
+			rules = append([]map[string]any{{
+				"domain": keysOf(predefined),
+				"server": "dns-hosts",
+			}}, rules...)
+		}
+	}
+
+	fakeIP := s.FakeIP || (!s.Dns.Override && meta.FakeIP)
+	if fakeIP {
+		v4Range := firstNonEmpty(s.Dns.FakeIPv4Range, meta.FakeIPRange, "198.18.0.0/15")
+		fSrv := map[string]any{
 			"type":        "fakeip",
 			"tag":         "dns-fakeip",
-			"inet4_range": "198.18.0.0/15",
-		})
+			"inet4_range": v4Range,
+		}
+		if s.IPv6 {
+			fSrv["inet6_range"] = firstNonEmpty(s.Dns.FakeIPv6Range, "fc00::/18")
+		}
+		servers = append(servers, fSrv)
 	}
+
 	dns := map[string]any{
 		"servers": servers,
-		"final":   "dns-local",
+		"final":   finalTag,
+	}
+	if s.Dns.Override && s.Dns.Strategy != "" {
+		dns["strategy"] = s.Dns.Strategy
 	}
 	if len(rules) > 0 {
 		dns["rules"] = rules
 	}
 	return dns
+}
+
+func keysOf(m map[string][]string) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	return out
 }
 
 func buildInboundsSection(s model.Settings) []map[string]any {
@@ -273,13 +423,21 @@ func buildTailscaleEndpoint(ts model.TailscaleConfig, dataDir string) map[string
 }
 
 func buildRouteSection(s model.Settings, tsActive bool, extraRules []map[string]any) map[string]any {
-	rules := mergePreRules(s, tsActive, extraRules)
-	return map[string]any{
+	return buildRouteSectionWithSets(s, tsActive, extraRules, nil, true)
+}
+
+func buildRouteSectionWithSets(s model.Settings, tsActive bool, extraRules, ruleSets []map[string]any, sniff bool) map[string]any {
+	rules := mergePreRulesWithOpts(s, tsActive, "tailscale", "DIRECT", extraRules, sniff)
+	route := map[string]any{
 		"default_domain_resolver": "dns-local",
 		"auto_detect_interface":   true,
 		"rules":                   rules,
 		"final":                   "节点选择",
 	}
+	if len(ruleSets) > 0 {
+		route["rule_set"] = ruleSets
+	}
+	return route
 }
 
 func mergePreRules(s model.Settings, tsActive bool, existing []map[string]any) []map[string]any {
@@ -287,6 +445,14 @@ func mergePreRules(s model.Settings, tsActive bool, existing []map[string]any) [
 }
 
 func mergePreRulesWithTags(s model.Settings, tsActive bool, tsTag, directTag string, existing []map[string]any) []map[string]any {
+	sniff := true
+	if s.Dns.Override {
+		sniff = s.Dns.Sniff
+	}
+	return mergePreRulesWithOpts(s, tsActive, tsTag, directTag, existing, sniff)
+}
+
+func mergePreRulesWithOpts(s model.Settings, tsActive bool, tsTag, directTag string, existing []map[string]any, sniff bool) []map[string]any {
 	if tsTag == "" {
 		tsTag = "tailscale"
 	}
@@ -300,12 +466,15 @@ func mergePreRulesWithTags(s model.Settings, tsActive bool, tsTag, directTag str
 		// Don't also redirect packets meant for more specific split resolvers.
 		hijack["inbound"] = "mixed-in"
 	}
-	rules := []map[string]any{
-		{"action": "sniff"},
-		hijack,
-		{"clash_mode": "direct", "outbound": directTag},
-		{"clash_mode": "global", "outbound": "节点选择"},
+	var rules []map[string]any
+	if sniff {
+		rules = append(rules, map[string]any{"action": "sniff"})
 	}
+	rules = append(rules,
+		hijack,
+		map[string]any{"clash_mode": "direct", "outbound": directTag},
+		map[string]any{"clash_mode": "global", "outbound": "节点选择"},
+	)
 	if tsActive {
 		rules = append(rules,
 			map[string]any{"ip_cidr": []string{"100.64.0.0/10"}, "outbound": tsTag},

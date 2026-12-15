@@ -2,13 +2,48 @@ import { signal } from "nsh";
 
 export const daemonUrl = signal("http://127.0.0.1:9091");
 
+export interface ApiDnsConfig {
+  override: boolean;
+  directServer: string;
+  remoteServer: string;
+  strategy: "" | "prefer_ipv4" | "prefer_ipv6" | "ipv4_only" | "ipv6_only";
+  fakeIpv4Range: string;
+  fakeIpv6Range: string;
+  sniff: boolean;
+  hosts: string[];
+}
+
+export interface ApiShortcutConfig {
+  toggleWindow: string;
+  toggleSystemProxy: string;
+  toggleTun: string;
+}
+
+export interface ApiWebDAVConfig {
+  url: string;
+  username: string;
+  password?: string;
+  path: string;
+}
+
+export interface ApiGeoItem {
+  tag: string;
+  label: string;
+  installed: boolean;
+  size: number;
+  updatedAt: number;
+}
+
 export interface ApiSettings {
-  engine: "sing-box" | "mihomo";
+  engine: "sing-box";
   mode: "rule" | "global" | "direct";
   tunMode: boolean;
   tunStack: "mixed" | "system" | "gvisor";
   strictRoute: boolean;
   systemProxy: boolean;
+  systemProxyMode: "manual" | "pac";
+  systemProxyBypass: string;
+  systemProxyGuard: boolean;
   mixedPort: number;
   apiPort: number;
   tunMtu: number;
@@ -19,6 +54,11 @@ export interface ApiSettings {
   delayTestUrl: string;
   delayTestTimeout: number;
   activeProfileId: string;
+  launchAtLogin: boolean;
+  silentStart: boolean;
+  dns: ApiDnsConfig;
+  shortcuts: ApiShortcutConfig;
+  webdav: ApiWebDAVConfig;
 }
 
 export interface ApiProfile {
@@ -123,7 +163,7 @@ export interface ApiTunServiceStatus {
 export interface ApiDaemonStatus {
   warnings?: string[];
   coreState: "running" | "restarting" | "stopped" | "error";
-  engine: "sing-box" | "mihomo";
+  engine: "sing-box";
   version: string;
   workerPid: number;
   startedAt: number;
@@ -278,6 +318,17 @@ export const api = {
   coreRestart: () => request<ApiDaemonStatus>("/api/v1/core/restart", { method: "POST" }, 90000),
   checkCoreReleases: (channel: "release" | "beta") =>
     request<ApiCoreReleaseInfo>(`/api/v1/core/releases?channel=${channel}`, undefined, 14000),
+  geoStatus: () => request<{ items: ApiGeoItem[] }>("/api/v1/geo/status", undefined, 5000),
+  geoUpdate: () => request<{ items: ApiGeoItem[] }>("/api/v1/geo/update", { method: "POST" }, 120000),
+  backupExport: () => request<Record<string, unknown>>("/api/v1/backup/export", undefined, 10000),
+  backupImport: (snapshot: unknown) =>
+    request<{ ok: boolean; profiles: number }>("/api/v1/backup/import", { method: "POST", body: JSON.stringify(snapshot) }, 30000),
+  webdavTest: (cfg?: Partial<ApiWebDAVConfig>) =>
+    request<{ ok: boolean; status: number }>("/api/v1/backup/webdav/test", { method: "POST", body: JSON.stringify(cfg ?? {}) }, 25000),
+  webdavUpload: (cfg?: Partial<ApiWebDAVConfig>) =>
+    request<{ ok: boolean; bytes: number }>("/api/v1/backup/webdav/upload", { method: "POST", body: JSON.stringify(cfg ?? {}) }, 30000),
+  webdavDownload: (cfg?: Partial<ApiWebDAVConfig>) =>
+    request<{ ok: boolean; profiles: number }>("/api/v1/backup/webdav/download", { method: "POST", body: JSON.stringify(cfg ?? {}) }, 30000),
 
   getSettings: () => request<ApiSettings>("/api/v1/settings"),
   patchSettings: (patch: Partial<ApiSettings>) =>

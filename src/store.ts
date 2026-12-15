@@ -6,11 +6,14 @@ import {
   daemonUrl,
   type ApiClashConnSnapshot,
   type ApiDaemonStatus,
+  type ApiDnsConfig,
   type ApiProfile,
   type ApiSettings,
+  type ApiShortcutConfig,
   type ApiTailscaleConfig,
   type ApiTailscaleStatus,
   type ApiTunServiceStatus,
+  type ApiWebDAVConfig,
 } from "./api";
 
 // ───────────────────────── navigation & core state ─────────────────────────
@@ -26,7 +29,7 @@ export type Page =
   | "logs"
   | "settings";
 export type Mode = "rule" | "global" | "direct";
-export type Engine = "sing-box" | "mihomo";
+export type Engine = "sing-box";
 export type CoreState = "running" | "restarting" | "stopped" | "error";
 export type ThemePref = "light" | "dark" | "system";
 export type TunStack = "system" | "gvisor" | "mixed";
@@ -50,8 +53,33 @@ export const tunMode = signal(false);
 export const tunService = signal<ApiTunServiceStatus | null>(null);
 export const tunServiceBusy = signal(false);
 export const systemProxy = signal(false);
+export const systemProxyMode = signal<"manual" | "pac">("manual");
+export const systemProxyBypass = signal("localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10,*.local");
+export const systemProxyGuard = signal(true);
 export const allowLan = signal(false);
 export const launchAtLogin = signal(false);
+export const silentStart = signal(false);
+export const dnsConfig = signal<ApiDnsConfig>({
+  override: false,
+  directServer: "223.5.5.5",
+  remoteServer: "https://dns.google/dns-query",
+  strategy: "prefer_ipv4",
+  fakeIpv4Range: "198.18.0.0/15",
+  fakeIpv6Range: "fc00::/18",
+  sniff: true,
+  hosts: [],
+});
+export const shortcuts = signal<ApiShortcutConfig>({
+  toggleWindow: "",
+  toggleSystemProxy: "",
+  toggleTun: "",
+});
+export const webdavConfig = signal<ApiWebDAVConfig>({
+  url: "",
+  username: "",
+  password: "",
+  path: "lumi-backup.json",
+});
 export const ipv6 = signal(true);
 export const fakeIp = signal(false);
 export const strictRoute = signal(true);
@@ -901,12 +929,15 @@ let prevConnBytes: Record<string, { up: number; down: number }> = {};
 let closedHistory: Conn[] = [];
 
 function applySettings(s: ApiSettings) {
-  engine.set(s.engine || "sing-box");
+  engine.set("sing-box");
   mode.set(s.mode || "rule");
   tunMode.set(!!s.tunMode);
   tunStack.set(s.tunStack || "mixed");
   strictRoute.set(s.strictRoute ?? true);
   systemProxy.set(!!s.systemProxy);
+  systemProxyMode.set(s.systemProxyMode === "pac" ? "pac" : "manual");
+  if (typeof s.systemProxyBypass === "string") systemProxyBypass.set(s.systemProxyBypass);
+  systemProxyGuard.set(s.systemProxyGuard ?? true);
   mixedPort.set(String(s.mixedPort || 7890));
   apiPort.set(String(s.apiPort || 9090));
   tunMtu.set(String(s.tunMtu || 9000));
@@ -916,6 +947,35 @@ function applySettings(s: ApiSettings) {
   logLevel.set(s.logLevel || "info");
   delayTestUrl.set(s.delayTestUrl || "https://www.gstatic.com/generate_204");
   delayTestTimeout.set(String(s.delayTestTimeout || 5000));
+  launchAtLogin.set(!!s.launchAtLogin);
+  silentStart.set(!!s.silentStart);
+  if (s.dns) {
+    dnsConfig.set({
+      override: !!s.dns.override,
+      directServer: s.dns.directServer ?? "223.5.5.5",
+      remoteServer: s.dns.remoteServer ?? "https://dns.google/dns-query",
+      strategy: s.dns.strategy ?? "prefer_ipv4",
+      fakeIpv4Range: s.dns.fakeIpv4Range ?? "198.18.0.0/15",
+      fakeIpv6Range: s.dns.fakeIpv6Range ?? "fc00::/18",
+      sniff: s.dns.sniff ?? true,
+      hosts: Array.isArray(s.dns.hosts) ? s.dns.hosts : [],
+    });
+  }
+  if (s.shortcuts) {
+    shortcuts.set({
+      toggleWindow: s.shortcuts.toggleWindow ?? "",
+      toggleSystemProxy: s.shortcuts.toggleSystemProxy ?? "",
+      toggleTun: s.shortcuts.toggleTun ?? "",
+    });
+  }
+  if (s.webdav) {
+    webdavConfig.set({
+      url: s.webdav.url ?? "",
+      username: s.webdav.username ?? "",
+      password: s.webdav.password ?? "",
+      path: s.webdav.path || "lumi-backup.json",
+    });
+  }
   if (s.activeProfileId) activeProfile.set(s.activeProfileId);
 }
 
@@ -1397,6 +1457,14 @@ export function updateSettingsPatch(patch: Partial<ApiSettings>, okMsg?: string)
   if (patch.tunStack !== undefined) tunStack.set(patch.tunStack);
   if (patch.strictRoute !== undefined) strictRoute.set(patch.strictRoute);
   if (patch.systemProxy !== undefined) systemProxy.set(patch.systemProxy);
+  if (patch.systemProxyMode !== undefined) systemProxyMode.set(patch.systemProxyMode);
+  if (patch.systemProxyBypass !== undefined) systemProxyBypass.set(patch.systemProxyBypass);
+  if (patch.systemProxyGuard !== undefined) systemProxyGuard.set(patch.systemProxyGuard);
+  if (patch.launchAtLogin !== undefined) launchAtLogin.set(patch.launchAtLogin);
+  if (patch.silentStart !== undefined) silentStart.set(patch.silentStart);
+  if (patch.dns !== undefined) dnsConfig.set(patch.dns);
+  if (patch.shortcuts !== undefined) shortcuts.set(patch.shortcuts);
+  if (patch.webdav !== undefined) webdavConfig.set(patch.webdav);
   if (patch.mixedPort !== undefined) mixedPort.set(String(patch.mixedPort));
   if (patch.apiPort !== undefined) apiPort.set(String(patch.apiPort));
   if (patch.tunMtu !== undefined) tunMtu.set(String(patch.tunMtu));

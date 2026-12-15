@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"os/exec"
+	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
@@ -106,7 +107,7 @@ func (c *warningCache) get(settings model.Settings, ipc, state string) []string 
 	defer c.mu.Unlock()
 	// A starting or running worker may already own all three listeners.
 	checkPorts := state == "error" || state == "stopped"
-	if time.Now().After(c.until) || c.settings != settings || c.checkPorts != checkPorts {
+	if time.Now().After(c.until) || !reflect.DeepEqual(c.settings, settings) || c.checkPorts != checkPorts {
 		c.values = c.read(settings, ipc, checkPorts)
 		c.settings, c.checkPorts = settings, checkPorts
 		c.until = time.Now().Add(3 * time.Second)

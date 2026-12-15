@@ -1,6 +1,8 @@
 import { expect, open, test } from "nsh/test";
+import nshConfig from "./nsh.json";
 import { resolveAppUpdate } from "./src/appUpdate";
 
+const currentVersion = nshConfig.version;
 const latest = "https://api.github.com/repos/xiaoyumuxi/Lumi-release/releases/latest";
 const releases = "https://github.com/xiaoyumuxi/Lumi-release/releases";
 const stable = { tag_name: "v10.2.3", draft: false, prerelease: false, html_url: "https://example.invalid/" };
@@ -13,7 +15,7 @@ const win = asset("Lumi-10.2.3-Windows-x64.exe");
 const android = asset("Lumi-10.2.3-Android-arm64.apk");
 const macManifest = asset("Lumi-10.2.3-macOS-arm64.update.json", 50);
 const macFullZip = asset("Lumi-10.2.3-macOS-arm64.update.zip", 100);
-const macDeltaZip = asset("Lumi-10.2.3-macOS-arm64.from-0.0.3.update.zip", 40);
+const macDeltaZip = asset(`Lumi-10.2.3-macOS-arm64.from-${currentVersion}.update.zip`, 40);
 const winManifest = asset("Lumi-10.2.3-Windows-x64.update.json", 50);
 const winFullZip = asset("Lumi-10.2.3-Windows-x64.update.zip", 100);
 const release = { ...stable, assets: [mac, win, android, asset("SHA256SUMS")] };
@@ -21,22 +23,22 @@ const release = { ...stable, assets: [mac, win, android, asset("SHA256SUMS")] };
 const applyUrl = "http://127.0.0.1:9091/api/v1/app-update/apply";
 
 test("Lumi offers desktop auto-update with optional delta below 90%", () => {
-  const check = (assets: unknown[]) => resolveAppUpdate({ ...stable, assets }, "v0.0.3", "macos", "aarch64");
+  const check = (assets: unknown[]) => resolveAppUpdate({ ...stable, assets }, `v${currentVersion}`, "macos", "aarch64");
   expect(check([mac, macManifest, macFullZip, macDeltaZip])?.autoUpdate).toEqual({
-    fromVersion: "0.0.3", fullBytes: 100, deltaBytes: 40,
+    fromVersion: currentVersion, fullBytes: 100, deltaBytes: 40,
   });
   expect(check([mac, macManifest, macFullZip])?.autoUpdate).toEqual({
-    fromVersion: "0.0.3", fullBytes: 100,
+    fromVersion: currentVersion, fullBytes: 100,
   });
   // Missing manifest or full zip disables auto-update.
   expect(check([mac, macFullZip])?.autoUpdate).toBeUndefined();
   expect(check([mac, macManifest])?.autoUpdate).toBeUndefined();
   // Oversized delta (>= 90%) is ignored while full auto-update remains available.
   expect(check([mac, macManifest, macFullZip, { ...macDeltaZip, size: 90 }])?.autoUpdate).toEqual({
-    fromVersion: "0.0.3", fullBytes: 100,
+    fromVersion: currentVersion, fullBytes: 100,
   });
   // Android never gets desktop auto-update.
-  expect(resolveAppUpdate({ ...release, assets: [android, macManifest, macFullZip] }, "0.0.3", "android", "aarch64")?.autoUpdate).toBeUndefined();
+  expect(resolveAppUpdate({ ...release, assets: [android, macManifest, macFullZip] }, currentVersion, "android", "aarch64")?.autoUpdate).toBeUndefined();
 });
 
 test("Lumi applies in-place update on click without needing old installers", async () => {
@@ -59,7 +61,7 @@ test("Lumi applies in-place update on click without needing old installers", asy
   await app.clock!.runFor(6000);
   expect(requests().length).toBe(1);
   expect(requests()[0].method).toBe("POST");
-  expect(JSON.parse(requests()[0].body!)).toEqual({ fromVersion: "0.0.3", toVersion: "10.2.3" });
+  expect(JSON.parse(requests()[0].body!)).toEqual({ fromVersion: currentVersion, toVersion: "10.2.3" });
   expect(app.texts().join(" ")).toContain("正在重启 Lumi");
   expect(app.openedUrls()).toEqual([]);
 });
