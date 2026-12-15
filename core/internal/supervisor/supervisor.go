@@ -67,6 +67,8 @@ type Supervisor struct {
 	elevatedStop   chan struct{}
 	coreState      string
 	workerPID      int
+	mixedPort      int // Port compiled for the worker, independent of pending settings.
+	activeChecks   int
 	startedAt      int64
 	restartCount   int
 	lastError      string
@@ -172,6 +174,10 @@ func (s *Supervisor) startWorkerLocked() (err error) {
 		return err
 	}
 	s.rules = rules
+	s.mixedPort = settings.MixedPort
+	if s.mixedPort <= 0 {
+		s.mixedPort = 7890 // Match converter.buildInboundsSection.
+	}
 	if s.mobile != nil {
 		return s.startMobile(compiled)
 	}
@@ -536,7 +542,15 @@ type workerHealth struct {
 }
 
 func (s *Supervisor) fetchWorkerHealth(pid int) *workerHealth {
-	resp, err := s.httpCli.Get("http://" + s.ipcAddr + "/internal/health")
+	return fetchHealth(context.Background(), s.httpCli, s.ipcAddr, pid)
+}
+
+func fetchHealth(ctx context.Context, client *http.Client, addr string, pid int) *workerHealth {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/internal/health", nil)
+	if err != nil {
+		return nil
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil
 	}

@@ -1,5 +1,87 @@
 import { expect, open, test } from "nsh/test";
 
+const targets = ["a", "b", "c", "d", "e", "f"].map((id) => ({ id, name: `目标 ${id}`, url: `https://${id}.invalid` }));
+const response = { status: "reachable", httpStatus: 204, latencyMs: 37, checkedAt: 1700000000000, detail: "" };
+
+test("connectivity batches four IDs, reports each outcome and retests one", async () => {
+  const app = await open("./App.tsx", {
+    width: 1024, height: 776, platform: "macos", clock: {},
+    network: {
+      "*/api/v1/status": { body: { coreState: "running" } },
+      "*/api/v1/connectivity": { body: { targets } },
+      "POST */api/v1/connectivity": ({ body }) => {
+        const { id } = JSON.parse(body!);
+        if (id === "e") return { status: 503, body: { error: "接口繁忙" } };
+        if (id === "f") return { body: { ...response, id: "wrong" } };
+        const extra = id === "b" ? { status: "redirect", httpStatus: 302 }
+          : id === "c" ? { status: "restricted", httpStatus: 403 }
+          : id === "d" ? { status: "failed", httpStatus: 0, detail: "DNS 查询失败" } : {};
+        return { delay: 600, body: { ...response, id, ...extra } };
+      },
+    },
+  });
+  const posts = () => app.requests().filter((r) => r.method === "POST" && r.url.endsWith("/connectivity"));
+  await app.clock!.runFor(200);
+  await app.press("label:测试");
+  await app.clock!.runFor(150);
+  expect(app.layout("label:重测 目标 a")!.y).toBe(app.layout("label:重测 目标 c")!.y);
+  await app.press("label:测试全部");
+  await app.press("label:重测 目标 a");
+  await app.clock!.runFor(100);
+  expect(posts().length).toBe(4);
+  await app.clock!.runFor(900);
+  expect(posts().map((r) => JSON.parse(r.body!))).toEqual(targets.map(({ id }) => ({ id })));
+  for (const text of ["可达", "HTTP 204", "37 ms", "重定向", "HTTP 302", "访问受限", "HTTP 403", "测试失败",
+    "无 HTTP 响应", "DNS 查询失败", "接口繁忙", "测试响应无效"]) expect(app.texts()).toContain(text);
+  expect(app.texts().join(" ")).toContain("2023-11-");
+  await app.press("label:重测 目标 b");
+  await app.clock!.runFor(100);
+  expect(posts().length).toBe(7);
+  expect(posts()[6].body).toBe('{"id":"b"}');
+  expect(app.texts()).not.toContain("HTTP 302");
+  expect(app.texts()).toContain("HTTP 204");
+});
+
+test("mobile connectivity stacks cards and discards results on node, profile and network changes", async () => {
+  let node = "first";
+  let profile = "one";
+  let delay = 0;
+  const app = await open("./App.tsx", {
+    width: 390, height: 844, platform: "android", clock: {},
+    network: {
+      "*/api/v1/status": () => ({ body: { coreState: "running", activeProfileId: profile } }),
+      "*/api/v1/clash/proxies": () => ({ body: { proxies: { group: { type: "Selector", all: ["first", "second"], now: node } } } }),
+      "*/api/v1/connectivity": { body: { targets } },
+      "POST */api/v1/connectivity": ({ body }) => ({ delay, body: { ...response, id: JSON.parse(body!).id } }),
+    },
+  });
+  await app.clock!.runFor(200);
+  await app.press("label:更多");
+  await app.clock!.runFor(400);
+  await app.press("label:测试");
+  await app.clock!.runFor(400);
+  const a = app.layout("label:重测 目标 a")!;
+  const b = app.layout("label:重测 目标 b")!;
+  expect(a.x === b.x && a.y + a.height < b.y && a.width >= 44 && a.x + a.width <= 390 && !a.clipped).toBe(true);
+  await app.press("label:重测 目标 a");
+  await app.clock!.runFor(200);
+  expect(app.texts()).toContain("可达");
+  await app.clock!.runFor(3000);
+  expect(app.texts()).toContain("可达");
+  node = "second";
+  await app.clock!.runFor(3000);
+  expect(app.texts()).not.toContain("可达");
+  delay = 3500;
+  await app.press("label:测试全部");
+  profile = "two";
+  await app.clock!.runFor(4200);
+  expect(app.texts()).not.toContain("可达");
+  expect(app.texts()).toContain("未测试");
+  expect(app.requests().filter((r) => r.url.endsWith("/connectivity") && r.method === "POST").length).toBe(5);
+  await app.setNetworkState({ kind: "none" });
+  expect(app.texts()).toContain("请连接网络并启动核心后再测试");
+});
+
 test("opens desktop dashboard in honest offline state with zero mock data", async () => {
   const app = await open("./App.tsx", { width: 1240, height: 800, platform: "macos" });
   const texts = app.texts();
@@ -102,6 +184,11 @@ test("switches pages cleanly when offline", async () => {
   await app.press("label:订阅");
   expect(app.texts()).toContain("自动注入 Tailscale Endpoint");
   expect(app.texts()).toContain("暂无配置");
+
+  await app.press("label:测试");
+  expect(app.texts()).toContain("请连接网络并启动核心后再测试");
+  await app.press("label:测试全部");
+  expect(app.requests().some((r) => r.url.endsWith("/connectivity"))).toBe(false);
 
   await app.press("label:设置");
   expect(app.texts()).toContain("重启内核");

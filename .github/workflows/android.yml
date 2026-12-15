@@ -51,9 +51,24 @@ jobs:
           apk=$(find android/out -name '*.apk' -print -quit)
           test -s "$apk"
           python3 -c 'import os,sys; n=os.path.getsize(sys.argv[1]); print(f"APK: {n} bytes, {(1-n/61261825)*100:.2f}% smaller than v0.0.1")' "$apk"
-          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose "$apk"
-          unzip -Z1 "$apk" | grep '^lib/arm64-v8a/libgojni.so$'
-          "$ANDROID_HOME/build-tools/36.0.0/aapt" dump xmltree "$apk" AndroidManifest.xml | grep LumiVpnService
+          bt="$ANDROID_HOME/build-tools/36.0.0"
+          signatures=$("$bt/apksigner" verify --verbose "$apk")
+          printf '%s\n' "$signatures"
+          for scheme in v2 v3; do
+            grep -E "^Verified using $scheme scheme .*: true$" <<< "$signatures"
+          done
+          for lib in libgojni libnsh; do
+            unzip -t "$apk" "lib/arm64-v8a/$lib.so"
+          done
+          manifest=$("$bt/aapt" dump xmltree "$apk" AndroidManifest.xml)
+          for component in LumiVpnService VpnActivity; do
+            grep -F "io.github.xiaoyumuxi.lumi.$component" <<< "$manifest"
+          done
+          "$bt/dexdump" "$apk" > "$RUNNER_TEMP/lumi.dexdump"
+          for cls in go/Seq lumicore/Lumicore com/longbridge/nsh/AppActivity \
+              io/github/xiaoyumuxi/lumi/{LumiVpnService,VpnActivity}; do
+            grep -E "Class descriptor +: 'L$cls;'" "$RUNNER_TEMP/lumi.dexdump"
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: Lumi-arm64-test-only

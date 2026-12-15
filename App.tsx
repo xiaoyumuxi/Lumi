@@ -11,6 +11,7 @@ import { Profiles } from "./src/pages/Profiles";
 import { Tailscale } from "./src/pages/Tailscale";
 import { Rules } from "./src/pages/Rules";
 import { Connections } from "./src/pages/Connections";
+import { Connectivity } from "./src/pages/Connectivity";
 import { Logs } from "./src/pages/Logs";
 import { Settings } from "./src/pages/Settings";
 import {
@@ -58,6 +59,7 @@ const NAV: { id: Page; label: string; icon: IconName }[] = [
   { id: "rules", label: "规则", icon: "route" },
   { id: "connections", label: "连接", icon: "globe" },
   { id: "logs", label: "日志", icon: "logs" },
+  { id: "connectivity", label: "测试", icon: "activity" },
   { id: "settings", label: "设置", icon: "sliders" },
 ];
 
@@ -65,6 +67,7 @@ const MORE_NAV: { id: Page; label: string; desc: string; icon: IconName }[] = [
   { id: "rules", label: "规则", desc: "分流策略与域名匹配测试", icon: "route" },
   { id: "connections", label: "连接", desc: "实时活动连接与流量明细", icon: "globe" },
   { id: "logs", label: "日志", desc: "内核实时输出与过滤", icon: "logs" },
+  { id: "connectivity", label: "测试", desc: "HTTP 连通性与响应延迟", icon: "activity" },
   { id: "settings", label: "设置", desc: "内核切换、TUN 与外观", icon: "sliders" },
 ];
 
@@ -84,6 +87,7 @@ const PAGE_TITLE: Record<Page, { title: string; sub: string }> = {
   rules: { title: "规则", sub: "分流规则列表与路由命中测试" },
   connections: { title: "连接", sub: "当前转发连接与进程明细" },
   logs: { title: "日志", sub: "内核实时日志输出" },
+  connectivity: { title: "测试", sub: "HTTP 状态与响应延迟" },
   settings: { title: "设置", sub: "内核、网络栈与外观偏好" },
 };
 
@@ -439,7 +443,7 @@ function MobileTopBar() {
 
 function MobileTabBar() {
   const isMoreActive = () =>
-    page() === "rules" || page() === "connections" || page() === "logs" || page() === "settings";
+    MORE_NAV.some((item) => item.id === page());
 
   return (
     <View class="h-[56px] shrink-0 flex-row items-center border-t border-border bg-card px-1">
@@ -522,6 +526,7 @@ function MobileMoreSheet() {
               return (
                 <View
                   role="button"
+                  accessibilityLabel={item().label}
                   onPress={() => {
                     page.set(item().id);
                     mobileMoreOpen.set(false);
@@ -612,6 +617,9 @@ function PageContent() {
       </If>
       <If when={page() === "logs"}>
         <Logs />
+      </If>
+      <If when={page() === "connectivity"}>
+        <Connectivity />
       </If>
       <If when={page() === "settings"}>
         <Settings />

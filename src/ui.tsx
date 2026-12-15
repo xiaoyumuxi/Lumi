@@ -276,7 +276,7 @@ export function SideSheet(props: {
       backdropClass="bg-foreground/25"
       popupClass={
         isCompact()
-          ? "max-h-[88%] w-full flex-col overflow-hidden rounded-t-2xl border-t border-border bg-card shadow-2xl"
+          ? "h-[88%] w-full flex-col overflow-hidden rounded-t-2xl border-t border-border bg-card shadow-2xl"
           : `${props.widthClass ?? "w-[460px]"} max-w-full h-full flex-col overflow-hidden border-l border-border bg-card shadow-2xl`
       }
       footer={props.footer}

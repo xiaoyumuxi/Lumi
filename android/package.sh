@@ -33,7 +33,23 @@ PY
 )
 [[ -n "$abis" ]] || fail 'AAR 缺少 jni/<abi>/*.so。'
 "$compiler" src/*.kt -classpath "$platform:$work/classes.jar" -jvm-target 1.8 \
-    -include-runtime -d "$stage/lumi-vpn.jar"
+    -include-runtime -d "$work/vpn-full.jar"
+
+# Only shrink Kotlin dependencies. NSH dexes the app and the untouched JNI AAR.
+r8="$sdk/build-tools/${ANDROID_BUILD_TOOLS_VERSION:-36.0.0}/lib/d8.jar"
+[[ -f "$r8" ]] || fail "找不到 SDK R8: $r8"
+cat > "$work/vpn.pro" <<'PRO'
+-dontoptimize
+-dontobfuscate
+# D8 desugars lambda bootstraps; Kotlin nullability annotations are compile-only.
+-dontwarn java.lang.invoke.LambdaMetafactory
+-dontwarn org.jetbrains.annotations.NotNull
+-dontwarn org.jetbrains.annotations.Nullable
+-keep class io.github.xiaoyumuxi.lumi.** { *; }
+PRO
+java -cp "$r8" com.android.tools.r8.R8 --release --classfile \
+    --lib "$platform" --classpath "$work/classes.jar" --pg-conf "$work/vpn.pro" \
+    --output "$stage/lumi-vpn.jar" "$work/vpn-full.jar"
 cp "$aar" ../App.tsx ../theme.json "$stage/"
 cp -R ../src ../assets "$stage/"
 python3 - "$stage/nsh.json" <<'PY'

@@ -219,7 +219,27 @@ async function requestText(path: string, timeoutMs = 4500): Promise<string> {
   return text;
 }
 
+export interface ConnectivityTarget {
+  id: string;
+  name: string;
+  url: string;
+}
+
+export interface ConnectivityResult {
+  id: string;
+  status: "reachable" | "restricted" | "failed" | "redirect";
+  httpStatus: number;
+  latencyMs: number;
+  checkedAt: number;
+  detail: string;
+}
+
+const connectivityPath = "/api/v1/connectivity";
+
 export const api = {
+  connectivityTargets: (signal: AbortSignal) => request<{ targets: ConnectivityTarget[] }>(connectivityPath, { signal }),
+  checkConnectivity: (id: string, signal: AbortSignal) =>
+    request<ConnectivityResult>(connectivityPath, { method: "POST", body: JSON.stringify({ id }), signal }, 30000),
   status: () => request<ApiDaemonStatus>("/api/v1/status", undefined, 2000),
   coreStart: () => request<ApiDaemonStatus>("/api/v1/core/start", { method: "POST" }, 90000),
   coreStop: () => request<ApiDaemonStatus>("/api/v1/core/stop", { method: "POST" }, 8000),

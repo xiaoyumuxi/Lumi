@@ -78,7 +78,7 @@ def package_ui(work, mac):
               'assets/lumi.png', 'assets/lumi-mac.png', 'src/api.ts', 'src/store.ts',
               'src/ui.tsx', 'src/icons.tsx']
     inputs += ['src/pages/' + page + '.tsx' for page in (
-        'Connections', 'Dashboard', 'Logs', 'Profiles', 'Proxies', 'Rules', 'Settings', 'Tailscale')]
+        'Connections', 'Connectivity', 'Dashboard', 'Logs', 'Profiles', 'Proxies', 'Rules', 'Settings', 'Tailscale')]
     for name in inputs:
         source = ROOT / name
         require(source.resolve() == source and source.is_file(), f'Invalid UI input: {name}')

@@ -19,6 +19,7 @@ export type Page =
   | "tailscale"
   | "rules"
   | "connections"
+  | "connectivity"
   | "logs"
   | "settings";
 export type Mode = "rule" | "global" | "direct";
@@ -915,6 +916,8 @@ function applyDaemonStatus(st: ApiDaemonStatus) {
   goroutines.set(st.goroutines || 0);
   if (st.tailscaleState) tsBackendState.set(st.tailscaleState);
   if (st.settings) applySettings(st.settings);
+  const profileId = st.activeProfileId ?? st.settings?.activeProfileId;
+  if (profileId !== undefined) activeProfile.set(profileId);
 }
 
 function applyTailscaleStatus(st: ApiTailscaleStatus) {
@@ -1012,6 +1015,8 @@ function mapProxyProto(type: string, isGroup: boolean): Proto {
   }
 }
 
+export const selectedGlobal = signal("");
+
 export async function syncClashProxies() {
   if (backendMode() !== "live") return;
   try {
@@ -1053,6 +1058,7 @@ export async function syncClashProxies() {
       }
     }
 
+    selectedGlobal.set(map.GLOBAL?.now ?? "");
     nodes.set(nextNodes);
     nextGroups.sort((a, b) => (a.name === "节点选择" ? -1 : b.name === "节点选择" ? 1 : 0));
     groups.set(nextGroups);
@@ -1315,7 +1321,9 @@ async function checkDaemon(): Promise<boolean> {
         if (current()) rules.set((res.rules ?? []) as RuleItem[]);
       }).catch(() => {}),
     ]);
-    if (current() && connected()) await syncClashProxies();
+  }
+  if (current() && connected() && (initial || !wasRunning || page() === "connectivity")) {
+    await syncClashProxies();
   }
   await devices;
   return current();

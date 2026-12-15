@@ -23,6 +23,7 @@ import (
 // Handler exposes the single-origin HTTP + WebSocket Control API on :9091.
 func (s *Supervisor) Handler() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/connectivity", s.handleConnectivity)
 	mux.HandleFunc("/api/v1/status", s.handleStatus)
 	mux.HandleFunc("/api/v1/core/start", s.handleCoreStart)
 	mux.HandleFunc("/api/v1/core/stop", s.handleCoreStop)
