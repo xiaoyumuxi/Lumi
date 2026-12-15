@@ -7,6 +7,8 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+
+	"nexa-core/internal/model"
 )
 
 func needsElevationForTun() bool {
@@ -51,4 +53,18 @@ func spawnElevatedWorker(selfExe, configPath, ipcAddr, crashLogPath string) (int
 		return 0, false, fmt.Errorf("解析提权进程 PID 失败: %q", trimmed)
 	}
 	return pid, false, nil
+}
+
+func stopElevatedWorker(_ int) {}
+
+func tunServiceStatus(_ string) model.TunServiceStatus {
+	return model.TunServiceStatus{}
+}
+
+func installTunService(_ string) (bool, error) {
+	return false, fmt.Errorf("当前平台无需单独安装 TUN 后台服务")
+}
+
+func uninstallTunService() (bool, error) {
+	return false, fmt.Errorf("当前平台不支持卸载 TUN 后台服务")
 }

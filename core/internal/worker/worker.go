@@ -89,6 +89,7 @@ func Run(args []string) error {
 	defer boxCancel()
 
 	prepareTailscaleDNS(opts)
+	prepareLocalDNS(opts)
 	instance, err := box.New(box.Options{
 		Context: boxCtx,
 		Options: opts,

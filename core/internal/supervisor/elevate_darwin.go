@@ -5,38 +5,61 @@ package supervisor
 import (
 	"fmt"
 	"os"
-	"os/exec"
-	"strconv"
-	"strings"
+	"path/filepath"
+
+	"nexa-core/internal/model"
+	"nexa-core/internal/storage"
+	"nexa-core/internal/tunhelper"
 )
 
 func needsElevationForTun() bool {
 	return os.Geteuid() != 0
 }
 
-// Pass arguments as data, not AppleScript source. Only the worker runs as root.
-// Do not open user-controlled log paths from the privileged shell.
-const workerScript = `on run argv
-set cmd to ""
-repeat with arg in argv
-set cmd to cmd & quoted form of (contents of arg) & " "
-end repeat
-return do shell script (cmd & "</dev/null >/dev/null 2>&1 & echo $!") with prompt "Nexa 需要管理员授权以启动 TUN 内核" with administrator privileges
-end run`
-
+// spawnElevatedWorker never prompts for a password. It delegates exclusively to
+// the installed macOS LaunchDaemon TUN helper over its root-protected Unix socket.
+// Password prompts only happen explicitly when installing or uninstalling the TUN service.
 func spawnElevatedWorker(selfExe, configPath, ipcAddr, _ string) (int, bool, error) {
-	out, err := exec.Command("/usr/bin/osascript", "-e", workerScript,
-		selfExe, "worker", "--config", configPath, "--ipc", ipcAddr).CombinedOutput()
-	text := strings.TrimSpace(string(out))
-	if err != nil {
-		if strings.Contains(text, "-128") || strings.Contains(strings.ToLower(text), "user canceled") || strings.Contains(text, "取消") {
-			return 0, true, fmt.Errorf("已取消管理员授权，TUN 模式未开启")
+	st := tunhelper.GetStatus(selfExe)
+	if !st.Running || !st.UpToDate {
+		if st.Installed {
+			return 0, false, fmt.Errorf("TUN 后台服务未运行或版本已更新，请在「设置 → 代理与 TUN 网络」中点击更新 TUN 服务（仅需一次授权）")
 		}
-		return 0, false, fmt.Errorf("TUN 授权失败: %w: %s", err, text)
+		return 0, false, fmt.Errorf("TUN 后台服务尚未安装，请在「设置 → 代理与 TUN 网络」中安装 TUN 服务（仅需一次授权）")
 	}
-	pid, err := strconv.Atoi(text)
-	if err != nil || pid <= 0 {
-		return 0, false, fmt.Errorf("无效的 TUN 内核 PID: %q", text)
+	cfgBytes, err := os.ReadFile(configPath)
+	if err != nil {
+		return 0, false, fmt.Errorf("读取编译配置失败: %w", err)
+	}
+	tsCfg, err := storage.ReadTailscale(filepath.Dir(configPath))
+	if err != nil {
+		return 0, false, fmt.Errorf("读取 Tailscale 配置失败: %w", err)
+	}
+	pid, err := tunhelper.StartWorker(cfgBytes, tsCfg, ipcAddr)
+	if err != nil {
+		return 0, false, err
 	}
 	return pid, false, nil
+}
+
+func stopElevatedWorker(pid int) {
+	_ = tunhelper.StopWorker(pid)
+}
+
+func tunServiceStatus(selfExe string) model.TunServiceStatus {
+	st := tunhelper.GetStatus(selfExe)
+	return model.TunServiceStatus{
+		Supported: st.Supported,
+		Installed: st.Installed,
+		Running:   st.Running,
+		UpToDate:  st.UpToDate,
+	}
+}
+
+func installTunService(selfExe string) (bool, error) {
+	return tunhelper.Install(selfExe)
+}
+
+func uninstallTunService() (bool, error) {
+	return tunhelper.Uninstall()
 }

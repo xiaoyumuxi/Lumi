@@ -127,3 +127,57 @@ utun0: flags=UP`)
 		t.Fatal(got)
 	}
 }
+
+func TestTunServiceInstallOnlyWhenMissing(t *testing.T) {
+	s := testSupervisor(t)
+	s.needsElevation = func() bool { return true }
+	installs := 0
+	runningHelper := false
+	s.tunService = func(string) model.TunServiceStatus {
+		return model.TunServiceStatus{
+			Supported: true,
+			Installed: runningHelper,
+			Running:   runningHelper,
+			UpToDate:  runningHelper,
+		}
+	}
+	s.installTun = func(string) (bool, error) {
+		installs++
+		runningHelper = true
+		return false, nil
+	}
+
+	patch := func(body string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPatch, "/api/v1/settings", strings.NewReader(body))
+		s.Handler().ServeHTTP(w, req)
+		return w
+	}
+
+	// First enable: installs TUN helper exactly once.
+	if w := patch(`{"tunMode":true}`); w.Code != http.StatusOK {
+		t.Fatalf("first enable failed: %d %s", w.Code, w.Body.String())
+	}
+	if installs != 1 {
+		t.Fatalf("expected 1 install on first enable, got %d", installs)
+	}
+
+	// Toggle off, then back on: helper is already up-to-date, so 0 additional installs!
+	if w := patch(`{"tunMode":false}`); w.Code != http.StatusOK {
+		t.Fatalf("disable failed: %d %s", w.Code, w.Body.String())
+	}
+	if w := patch(`{"tunMode":true}`); w.Code != http.StatusOK {
+		t.Fatalf("re-enable failed: %d %s", w.Code, w.Body.String())
+	}
+	if installs != 1 {
+		t.Fatalf("expected no re-install when helper already running, got %d", installs)
+	}
+
+	// Other setting changes while TUN is on must never install again.
+	if w := patch(`{"tunMtu":1500}`); w.Code != http.StatusOK {
+		t.Fatalf("mtu change failed: %d %s", w.Code, w.Body.String())
+	}
+	if installs != 1 {
+		t.Fatalf("unexpected install on non-TUN setting change: %d", installs)
+	}
+}

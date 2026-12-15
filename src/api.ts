@@ -113,6 +113,13 @@ export interface ApiCoreReleaseInfo {
   publishedAt: string;
 }
 
+export interface ApiTunServiceStatus {
+  supported: boolean;
+  installed: boolean;
+  running: boolean;
+  upToDate: boolean;
+}
+
 export interface ApiDaemonStatus {
   warnings?: string[];
   coreState: "running" | "restarting" | "stopped" | "error";
@@ -127,6 +134,7 @@ export interface ApiDaemonStatus {
   activeProfileId: string;
   settings: ApiSettings;
   tailscaleState: string;
+  tunService?: ApiTunServiceStatus;
 }
 
 export interface ApiRule {
@@ -278,6 +286,15 @@ export const api = {
       { method: "PATCH", body: JSON.stringify(patch) },
       patch.tunMode ? 90000 : 12000,
     ),
+  getTunService: () => request<ApiTunServiceStatus>("/api/v1/tun/service"),
+  installTunService: (enableTun = false) =>
+    request<ApiDaemonStatus>(
+      "/api/v1/tun/service/install",
+      { method: "POST", body: JSON.stringify({ enableTun }) },
+      90000,
+    ),
+  uninstallTunService: () =>
+    request<ApiDaemonStatus>("/api/v1/tun/service/uninstall", { method: "POST" }, 90000),
 
   getProfiles: () =>
     request<{ profiles: ApiProfile[]; activeProfileId: string }>("/api/v1/profiles"),

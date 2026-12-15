@@ -17,6 +17,7 @@ import (
 
 	"nexa-core/internal/storage"
 	"nexa-core/internal/supervisor"
+	"nexa-core/internal/tunhelper"
 	"nexa-core/internal/worker"
 )
 
@@ -37,7 +38,7 @@ func main() {
 		log.Fatal("refusing to run nexa-core as setuid")
 	}
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: nexa-core <daemon|worker|version> [flags]")
+		fmt.Fprintln(os.Stderr, "usage: nexa-core <daemon|worker|helper|version> [flags]")
 		os.Exit(2)
 	}
 
@@ -47,6 +48,10 @@ func main() {
 	case "worker":
 		if err := worker.Run(os.Args[2:]); err != nil {
 			log.Fatalf("worker error: %v", err)
+		}
+	case "helper":
+		if err := tunhelper.Run(os.Args[2:]); err != nil {
+			log.Fatalf("helper error: %v", err)
 		}
 	case "daemon":
 		if err := runDaemon(os.Args[2:]); err != nil {

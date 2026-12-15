@@ -58,7 +58,11 @@ type Supervisor struct {
 	httpCli *http.Client
 
 	elevate        func(string, string, string, string) (int, bool, error)
+	stopElevated   func(int)
 	needsElevation func() bool
+	tunService     func(string) model.TunServiceStatus
+	installTun     func(string) (bool, error)
+	uninstallTun   func() (bool, error)
 	warnings       warningCache
 	starting       bool
 	mu             sync.Mutex
@@ -87,7 +91,11 @@ func New(store *storage.Store, ipcAddr string) (*Supervisor, error) {
 	return &Supervisor{
 		store:          store,
 		elevate:        spawnElevatedWorker,
+		stopElevated:   stopElevatedWorker,
 		needsElevation: needsElevationForTun,
+		tunService:     tunServiceStatus,
+		installTun:     installTunService,
+		uninstallTun:   uninstallTunService,
 		warnings:       warningCache{read: systemWarnings},
 		ipcAddr:        ipcAddr,
 		selfExe:        exe,
@@ -466,6 +474,9 @@ func (s *Supervisor) stopWorkerLocked() {
 				close(stopCh)
 			}
 			s.requestWorkerShutdown(pid)
+			if s.stopElevated != nil {
+				s.stopElevated(pid)
+			}
 			deadline := time.Now().Add(2500 * time.Millisecond)
 			for time.Now().Before(deadline) {
 				if !s.checkWorkerHealth(pid) {
@@ -641,6 +652,14 @@ func (s *Supervisor) Status() model.DaemonStatus {
 		}
 	}
 
+	var tunSvc *model.TunServiceStatus
+	if s.mobile == nil {
+		svc := s.TunServiceStatus()
+		if svc.Supported {
+			tunSvc = &svc
+		}
+	}
+
 	return model.DaemonStatus{
 		Warnings:        s.warnings.get(settings, s.ipcAddr, state),
 		CoreState:       state,
@@ -655,7 +674,53 @@ func (s *Supervisor) Status() model.DaemonStatus {
 		ActiveProfileID: settings.ActiveProfileID,
 		Settings:        settings,
 		TailscaleState:  tsState,
+		TunService:      tunSvc,
 	}
+}
+
+// TunServiceStatus reports whether the persistent privileged TUN helper is installed and ready.
+func (s *Supervisor) TunServiceStatus() model.TunServiceStatus {
+	if s.mobile != nil || s.tunService == nil {
+		return model.TunServiceStatus{}
+	}
+	return s.tunService(s.selfExe)
+}
+
+// InstallTunService installs or updates the persistent privileged TUN helper (one-time admin prompt).
+func (s *Supervisor) InstallTunService() error {
+	if s.mobile != nil || s.installTun == nil {
+		return fmt.Errorf("当前平台不支持安装 TUN 后台服务")
+	}
+	_, err := s.installTun(s.selfExe)
+	return err
+}
+
+// UninstallTunService stops TUN if active and removes the persistent privileged TUN helper.
+func (s *Supervisor) UninstallTunService() error {
+	if s.mobile != nil || s.uninstallTun == nil {
+		return fmt.Errorf("当前平台不支持卸载 TUN 后台服务")
+	}
+	settings := s.store.Settings()
+	wasTun := settings.TunMode
+	wasRunning := s.Status().CoreState == "running"
+	if wasTun {
+		settings.TunMode = false
+		if err := s.store.SaveSettings(settings); err != nil {
+			return err
+		}
+		_ = s.StopWorker()
+	}
+	if _, err := s.uninstallTun(); err != nil {
+		if wasTun {
+			settings.TunMode = true
+			_ = s.store.SaveSettings(settings)
+		}
+		return err
+	}
+	if wasTun && wasRunning {
+		_ = s.StartWorker()
+	}
+	return nil
 }
 
 // Rules returns compiled rules for the active profile.

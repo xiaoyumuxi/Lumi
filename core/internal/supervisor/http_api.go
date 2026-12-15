@@ -30,6 +30,9 @@ func (s *Supervisor) Handler() http.Handler {
 	mux.HandleFunc("/api/v1/core/stop", s.handleCoreStop)
 	mux.HandleFunc("/api/v1/core/restart", s.handleCoreRestart)
 	mux.HandleFunc("/api/v1/core/releases", s.handleCoreReleases)
+	mux.HandleFunc("/api/v1/tun/service", s.handleTunServiceStatus)
+	mux.HandleFunc("/api/v1/tun/service/install", s.handleTunServiceInstall)
+	mux.HandleFunc("/api/v1/tun/service/uninstall", s.handleTunServiceUninstall)
 	mux.HandleFunc("/api/v1/settings", s.handleSettings)
 	mux.HandleFunc("/api/v1/profiles", s.handleProfilesRoot)
 	mux.HandleFunc("/api/v1/profiles/import", s.handleProfilesImport)
@@ -140,6 +143,17 @@ func (s *Supervisor) handleSettings(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	// On platforms with a persistent privileged TUN helper (macOS), install/update it
+	// once only when the user explicitly turns TUN on and the helper is not ready yet.
+	if next.TunMode && !prev.TunMode && s.needsElevation() {
+		svc := s.TunServiceStatus()
+		if svc.Supported && (!svc.Running || !svc.UpToDate) {
+			if err := s.InstallTunService(); err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+		}
+	}
 	if err := s.store.SaveSettings(next); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -168,9 +182,9 @@ func (s *Supervisor) handleSettings(w http.ResponseWriter, r *http.Request) {
 		next.ActiveProfileID != prev.ActiveProfileID
 
 	if needReload {
-		if state := s.Status().CoreState; state == "running" || (state == "error" && !next.TunMode) {
+		if state := s.Status().CoreState; state == "running" || state == "error" {
 			if err := s.RestartWorker(); err != nil {
-				// If enabling TUN failed (e.g., user canceled macOS admin dialog), revert TUN and restore worker.
+				// If enabling TUN failed (e.g., user canceled admin dialog), revert TUN and restore worker.
 				if next.TunMode && !prev.TunMode {
 					next.TunMode = false
 					_ = s.store.SaveSettings(next)
@@ -185,6 +199,58 @@ func (s *Supervisor) handleSettings(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, next)
+}
+
+func (s *Supervisor) handleTunServiceStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	writeJSON(w, http.StatusOK, s.TunServiceStatus())
+}
+
+func (s *Supervisor) handleTunServiceInstall(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req struct {
+		EnableTun bool `json:"enableTun"`
+	}
+	_ = json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req)
+	if err := s.InstallTunService(); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	settings := s.store.Settings()
+	if req.EnableTun && !settings.TunMode {
+		settings.TunMode = true
+		if err := s.store.SaveSettings(settings); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+	if settings.TunMode {
+		if state := s.Status().CoreState; state == "running" || state == "error" || req.EnableTun {
+			if err := s.RestartWorker(); err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, s.Status())
+}
+
+func (s *Supervisor) handleTunServiceUninstall(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if err := s.UninstallTunService(); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, s.Status())
 }
 
 func (s *Supervisor) patchClashMode(apiPort int, mode string) error {

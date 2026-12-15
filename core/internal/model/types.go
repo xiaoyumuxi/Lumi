@@ -143,21 +143,30 @@ type TailscalePingResult struct {
 	Error          string  `json:"error"`
 }
 
+// TunServiceStatus reports whether the platform's persistent privileged TUN helper is ready.
+type TunServiceStatus struct {
+	Supported bool `json:"supported"`
+	Installed bool `json:"installed"`
+	Running   bool `json:"running"`
+	UpToDate  bool `json:"upToDate"`
+}
+
 // DaemonStatus is returned by GET /api/v1/status.
 type DaemonStatus struct {
-	Warnings        []string `json:"warnings"`
-	CoreState       string   `json:"coreState"`
-	Engine          string   `json:"engine"`
-	Version         string   `json:"version"`
-	WorkerPID       int      `json:"workerPid"`
-	StartedAt       int64    `json:"startedAt"`
-	RestartCount    int      `json:"restartCount"`
-	LastError       string   `json:"lastError,omitempty"`
-	MemoryBytes     uint64   `json:"memoryBytes"`
-	Goroutines      int      `json:"goroutines"`
-	ActiveProfileID string   `json:"activeProfileId"`
-	Settings        Settings `json:"settings"`
-	TailscaleState  string   `json:"tailscaleState"`
+	Warnings        []string          `json:"warnings"`
+	CoreState       string            `json:"coreState"`
+	Engine          string            `json:"engine"`
+	Version         string            `json:"version"`
+	WorkerPID       int               `json:"workerPid"`
+	StartedAt       int64             `json:"startedAt"`
+	RestartCount    int               `json:"restartCount"`
+	LastError       string            `json:"lastError,omitempty"`
+	MemoryBytes     uint64            `json:"memoryBytes"`
+	Goroutines      int               `json:"goroutines"`
+	ActiveProfileID string            `json:"activeProfileId"`
+	Settings        Settings          `json:"settings"`
+	TailscaleState  string            `json:"tailscaleState"`
+	TunService      *TunServiceStatus `json:"tunService,omitempty"`
 }
 
 // RuleInfo describes a compiled active routing rule.

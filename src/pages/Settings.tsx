@@ -17,6 +17,7 @@ import {
   engine,
   fakeIp,
   fmtBytes,
+  installTunServiceAction,
   ipv6,
   lastCoreError,
   launchAtLogin,
@@ -30,7 +31,10 @@ import {
   systemProxy,
   tunMode,
   tunMtu,
+  tunService,
+  tunServiceBusy,
   tunStack,
+  uninstallTunServiceAction,
   updateSettingsPatch,
   workerPid,
   type LogLevel,
@@ -447,7 +451,16 @@ export function Settings() {
 
         <View class="gap-4">
           <SettingCard icon="globe" iconColor="good" title="代理与 TUN 网络" subtitle="虚拟网卡、系统代理与 DNS">
-            <SettingRow title="TUN 虚拟网卡" desc="接管设备全部 TCP/UDP 流量（需管理员权限）">
+            <SettingRow
+              title="TUN 虚拟网卡"
+              desc={
+                tunService()?.supported
+                  ? tunService()?.running && tunService()?.upToDate
+                    ? "接管设备全部 TCP/UDP 流量（后台服务已安装，启停免密）"
+                    : "首次开启时安装 TUN 后台服务（仅需一次管理员授权）"
+                  : "接管设备全部 TCP/UDP 流量（需管理员权限）"
+              }
+            >
               <Switch
                 checked={tunMode()}
                 onChange={({ checked }) => updateSettingsPatch({ tunMode: checked }, checked ? "已开启 TUN 模式" : "已关闭 TUN 模式")}
@@ -455,6 +468,45 @@ export function Settings() {
                 thumbClass={SWITCH_THUMB}
               />
             </SettingRow>
+            <If when={!!tunService()?.supported}>
+              <SettingRow
+                title="TUN 后台服务"
+                desc={
+                  tunService()?.running && tunService()?.upToDate
+                    ? "已安装并运行中，切换配置、重启或开关 TUN 均无需重复输入密码"
+                    : tunService()?.installed
+                      ? "检测到新版本核心，更新一次后即可恢复免密启停"
+                      : "安装一次后，后续所有 TUN 启停与配置切换不再弹窗输密码"
+                }
+              >
+                <View class="flex-row items-center gap-2">
+                  <If
+                    when={!!(tunService()?.running && tunService()?.upToDate)}
+                    else={
+                      <Btn
+                        size="xs"
+                        disabled={tunServiceBusy()}
+                        onPress={() => installTunServiceAction(false)}
+                      >
+                        <Text class="text-xs font-medium text-primary-foreground">
+                          {tunServiceBusy() ? "授权中…" : tunService()?.installed ? "更新 TUN 服务" : "安装 TUN 服务"}
+                        </Text>
+                      </Btn>
+                    }
+                  >
+                    <Badge text="已安装 · 免密" tone="green" />
+                    <Btn
+                      kind="outline"
+                      size="xs"
+                      disabled={tunServiceBusy()}
+                      onPress={uninstallTunServiceAction}
+                    >
+                      <Text class="text-xs text-foreground">{tunServiceBusy() ? "处理中…" : "卸载"}</Text>
+                    </Btn>
+                  </If>
+                </View>
+              </SettingRow>
+            </If>
             <SettingRow title="TUN 协议栈">
               <Select
                 items={STACK_ITEMS}

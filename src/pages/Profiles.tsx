@@ -1,5 +1,5 @@
 import { Clipboard, Scroll, Text, View, signal } from "nsh";
-import { Input, Select, Switch } from "nsh/base";
+import { Editor, Input, Select, Switch } from "nsh/base";
 import { Icon } from "../icons";
 import {
   Badge,
@@ -64,8 +64,16 @@ export function Profiles() {
   const editRaw = signal("");
   const editorView = signal<"raw" | "compiled">("raw");
   const compiledText = signal("");
+  const wrapLines = signal(true);
 
   const editingProfile = () => profiles().find((p) => p.id === editingId()) ?? null;
+  const rawEditorLanguage = () => {
+    const raw = editRaw().trimStart();
+    if (editingProfile()?.format === "sing-box" || raw.startsWith("{") || raw.startsWith("[")) {
+      return "json";
+    }
+    return "yaml";
+  };
 
   const openEditor = (id: string) => {
     const p = profiles().find((x) => x.id === id);
@@ -224,13 +232,24 @@ export function Profiles() {
                 <Text class="text-xs text-foreground">粘贴</Text>
               </Btn>
             </View>
-            <View class="rounded-lg border border-input bg-surface p-2.5">
-              <Input
-                multiline
-                class="min-h-[88px] w-full font-mono text-xs text-foreground placeholder:text-muted-foreground"
+            <View class="overflow-hidden rounded-lg border border-input bg-surface">
+              <Editor
+                class="w-full"
                 value={rawBody()}
                 onChange={({ value }) => rawBody.set(value)}
+                language={rawFormat() === "sing-box" || rawBody().trimStart().startsWith("{") ? "json" : "yaml"}
+                highlighting
+                lineNumbers={false}
+                folding={false}
+                softWrap
+                minRows={5}
+                maxRows={12}
+                tabSize={2}
+                fontSize={12}
+                lineHeight={18}
+                scrollBeyondLastLine={false}
                 placeholder="粘贴 vless:// / hysteria2:// 节点链接，或完整的 Clash YAML / sing-box JSON 配置"
+                accessibilityLabel="节点 URI 或配置内容"
               />
             </View>
             <View class="flex-row justify-end">
@@ -460,7 +479,7 @@ export function Profiles() {
         onClose={() => editingId.set(null)}
         title={`编辑配置 · ${editingProfile()?.name ?? ""}`}
         subtitle={`${editingProfile()?.format ?? ""} · ${editingProfile()?.nodes ?? 0} 个节点`}
-        widthClass="w-[500px]"
+        widthClass="w-[600px]"
         footer={
           <View class="flex-row items-center justify-end gap-2">
             <Btn kind="outline" size="sm" onPress={() => editingId.set(null)}>
@@ -580,40 +599,72 @@ export function Profiles() {
                   </Text>
                 </View>
               </View>
-              <Btn
-                kind="ghost"
-                size="xs"
-                onPress={() => {
-                  Clipboard.writeText(editorView() === "compiled" ? compiledText() : editRaw());
-                  notify("已复制配置内容");
-                }}
-              >
-                <Icon name="copy" size={12} color="muted-foreground" />
-                <Text class="text-xs text-muted-foreground">复制</Text>
-              </Btn>
+              <View class="flex-row items-center gap-1.5">
+                <Badge
+                  text={(editorView() === "compiled" ? "json" : rawEditorLanguage()).toUpperCase()}
+                  tone="slate"
+                />
+                <Btn
+                  kind="ghost"
+                  size="xs"
+                  onPress={() => wrapLines.set(!wrapLines())}
+                >
+                  <Text class="text-xs text-muted-foreground">{wrapLines() ? "自动换行" : "不换行"}</Text>
+                </Btn>
+                <Btn
+                  kind="ghost"
+                  size="xs"
+                  onPress={() => {
+                    Clipboard.writeText(editorView() === "compiled" ? compiledText() : editRaw());
+                    notify("已复制配置内容");
+                  }}
+                >
+                  <Icon name="copy" size={12} color="muted-foreground" />
+                  <Text class="text-xs text-muted-foreground">复制</Text>
+                </Btn>
+              </View>
             </View>
-            <If
-              when={editorView() === "raw"}
-              else={
-                <View class="rounded-lg border border-input bg-surface p-2.5">
-                  <Input
-                    multiline
-                    readonly
-                    class="min-h-[240px] w-full font-mono text-xs text-foreground"
+            <View class="h-[380px] w-full overflow-hidden rounded-lg border border-input bg-surface">
+              <If
+                when={editorView() === "raw"}
+                else={
+                  <Editor
+                    class="h-full w-full"
                     value={compiledText()}
+                    language="json"
+                    readOnly
+                    highlighting
+                    lineNumbers
+                    folding
+                    softWrap={wrapLines()}
+                    tabSize={2}
+                    fontSize={12}
+                    lineHeight={18}
+                    scrollBeyondLastLine={false}
+                    accessibilityLabel="sing-box 配置预览"
                   />
-                </View>
-              }
-            >
-              <View class="rounded-lg border border-input bg-surface p-2.5">
-                <Input
-                  multiline
-                  class="min-h-[240px] w-full font-mono text-xs text-foreground"
+                }
+              >
+                <Editor
+                  class="h-full w-full"
                   value={editRaw()}
                   onChange={({ value }) => editRaw.set(value)}
+                  language={rawEditorLanguage()}
+                  highlighting
+                  lineNumbers
+                  folding
+                  autoClose
+                  autoIndent
+                  indentGuides
+                  softWrap={wrapLines()}
+                  tabSize={2}
+                  fontSize={12}
+                  lineHeight={18}
+                  scrollBeyondLastLine={false}
+                  accessibilityLabel="原始配置编辑器"
                 />
-              </View>
-            </If>
+              </If>
+            </View>
           </View>
         </View>
       </SideSheet>

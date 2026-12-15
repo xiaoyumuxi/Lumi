@@ -10,6 +10,7 @@ import {
   type ApiSettings,
   type ApiTailscaleConfig,
   type ApiTailscaleStatus,
+  type ApiTunServiceStatus,
 } from "./api";
 
 // ───────────────────────── navigation & core state ─────────────────────────
@@ -46,6 +47,8 @@ export const coreState = signal<CoreState>("stopped");
 export const mode = signal<Mode>("rule");
 export const engine = signal<Engine>("sing-box");
 export const tunMode = signal(false);
+export const tunService = signal<ApiTunServiceStatus | null>(null);
+export const tunServiceBusy = signal(false);
 export const systemProxy = signal(false);
 export const allowLan = signal(false);
 export const launchAtLogin = signal(false);
@@ -932,6 +935,7 @@ function applyDaemonStatus(st: ApiDaemonStatus) {
   memory.set(st.memoryBytes || 0);
   goroutines.set(st.goroutines || 0);
   if (st.tailscaleState) tsBackendState.set(st.tailscaleState);
+  tunService.set(st.tunService ?? null);
   if (st.settings) applySettings(st.settings);
   const profileId = st.activeProfileId ?? st.settings?.activeProfileId;
   if (profileId !== undefined) activeProfile.set(profileId);
@@ -1455,6 +1459,38 @@ export function toggleConnection() {
       coreState.set("error");
       notify(err?.message ?? "操作失败", "err");
     });
+}
+
+export function installTunServiceAction(enableTun = false) {
+  if (!requireLive() || tunServiceBusy()) return;
+  tunServiceBusy.set(true);
+  void api
+    .installTunService(enableTun)
+    .then(async (st) => {
+      applyDaemonStatus(st);
+      if (st.coreState === "running") await syncCoreStateAfterRestart();
+      notify("TUN 后台服务已就绪，后续启停与切换无需再次输入密码");
+    })
+    .catch((err: any) => {
+      notify(err?.message ?? "安装 TUN 后台服务失败", "err");
+    })
+    .finally(() => tunServiceBusy.set(false));
+}
+
+export function uninstallTunServiceAction() {
+  if (!requireLive() || tunServiceBusy()) return;
+  tunServiceBusy.set(true);
+  void api
+    .uninstallTunService()
+    .then(async (st) => {
+      applyDaemonStatus(st);
+      if (st.coreState === "running") await syncCoreStateAfterRestart();
+      notify("TUN 后台服务已卸载", "info");
+    })
+    .catch((err: any) => {
+      notify(err?.message ?? "卸载 TUN 后台服务失败", "err");
+    })
+    .finally(() => tunServiceBusy.set(false));
 }
 
 export function restartCore() {
