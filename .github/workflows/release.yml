@@ -1,0 +1,269 @@
+name: Release Lumi
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+  workflow_dispatch:
+    inputs:
+      notes:
+        description: Optional release notes body (defaults to annotated tag message or auto-generated notes)
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lumi-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: >-
+      github.repository == 'xiaoyumuxi/Lumi' &&
+      (startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate release version and tag
+        id: meta
+        run: |
+          set -euo pipefail
+          version=$(python3 -c 'import json; print(json.load(open("nsh.json"))["version"].strip())')
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid nsh.json version: $version" >&2; exit 1; }
+          tag="v${version}"
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            ref_tag="${GITHUB_REF#refs/tags/}"
+            if [[ "$ref_tag" != "$tag" ]]; then
+              echo "Tag $ref_tag does not match nsh.json version $version" >&2
+              exit 1
+            fi
+          fi
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+          printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
+
+  desktop:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            platform: macos-arm64
+            binary: nexa-core
+            archive: nsh-macos-arm64.tar.gz
+            sha256: eed54ce5bdcafee33fcc99d63203b5bfcae478cb805c72df35c8b65aa27a9913
+          - os: windows-2025
+            platform: windows-x64
+            binary: nexa-core.exe
+            archive: nsh-windows-x86_64.zip
+            sha256: 2fded0e8d9634a81e4d9cabba297a7e1a17786664f318eb19851c873e856a8c4
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: core/go.mod
+          cache: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install longbridge/nsh 0.9.0
+        shell: pwsh
+        env:
+          ARCHIVE: ${{ matrix.archive }}
+          SHA256: ${{ matrix.sha256 }}
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'nsh-install'
+          New-Item -ItemType Directory -Path $dir | Out-Null
+          $file = Join-Path $dir $env:ARCHIVE
+          Invoke-WebRequest "https://github.com/longbridge/nsh/releases/download/v0.9.0/$env:ARCHIVE" -OutFile $file
+          if ((Get-FileHash $file -Algorithm SHA256).Hash -ne $env:SHA256) { throw 'Invalid nsh checksum' }
+          if ($IsWindows) {
+            Expand-Archive $file -DestinationPath $dir
+          } else {
+            tar -xzf $file -C $dir
+            if ($LASTEXITCODE) { throw 'Cannot extract nsh' }
+          }
+          Join-Path $dir 'nsh/bin' >> $env:GITHUB_PATH
+      - name: Test and compile UI
+        run: |
+          nsh --version
+          nsh check .
+          nsh test .
+          nsh build . --release
+          test -s .nsh/out/bundle.nshc
+      - name: Test and build core
+        working-directory: core
+        env:
+          BINARY: ${{ matrix.binary }}
+        run: |
+          python -B ../packaging/build_core.py --test
+          test -s "bin/$BINARY"
+      - name: Build installer
+        run: python -B packaging/test_installers.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.platform }}
+          path: |
+            packaging/out/*.dmg
+            packaging/out/*.exe
+          if-no-files-found: error
+          retention-days: 3
+
+  android:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: core/go.mod
+          cache-dependency-path: core/go.sum
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;36.0.0 ndk;28.2.13676358'
+      - name: Prepare Android SDK, Kotlin and NSH
+        run: |
+          set -eu
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 https://github.com/longbridge/nsh/releases/download/v0.9.0/nsh-linux-x86_64.tar.gz -o nsh.tgz
+          echo 'd6fd87bed647299bafbe81da9b1f5d65a035e4c8af420a237c285cbd632cd200  nsh.tgz' | sha256sum -c -
+          tar xzf nsh.tgz
+          echo "$RUNNER_TEMP/nsh/bin" >> "$GITHUB_PATH"
+          if ! command -v kotlinc; then
+            curl -fsSL --retry 3 https://github.com/JetBrains/kotlin/releases/download/v2.2.21/kotlin-compiler-2.2.21.zip -o kotlin.zip
+            unzip -q kotlin.zip
+            echo "$RUNNER_TEMP/kotlinc/bin" >> "$GITHUB_PATH"
+          fi
+      - name: Bind Go core and build APK
+        run: |
+          set -eu
+          cd core
+          ver=$(go list -m -f '{{.Version}}' golang.org/x/mobile)
+          go install golang.org/x/mobile/cmd/gomobile@"$ver" golang.org/x/mobile/cmd/gobind@"$ver"
+          bash build-android.sh
+          cd ..
+          bash android/package.sh
+          apk=$(find android/out -name '*.apk' -print -quit)
+          test -s "$apk"
+          bt="$ANDROID_HOME/build-tools/36.0.0"
+          signatures=$("$bt/apksigner" verify --verbose "$apk")
+          for scheme in v2 v3; do
+            grep -E "^Verified using $scheme scheme .*: true$" <<< "$signatures"
+          done
+          for lib in libgojni libnsh; do
+            unzip -t "$apk" "lib/arm64-v8a/$lib.so"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-android-arm64
+          path: android/out/**/*.apk
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    needs: [prepare, desktop, android]
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+      INPUT_NOTES: ${{ inputs.notes }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-macos-arm64
+          path: stage/mac
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-windows-x64
+          path: stage/win
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-android-arm64
+          path: stage/android
+      - name: Stage official release assets and SHA256SUMS
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          mac=$(find stage/mac -name '*.dmg' -print -quit)
+          win=$(find stage/win -name '*.exe' -print -quit)
+          apk=$(find stage/android -name '*.apk' -print -quit)
+          test -s "$mac"
+          test -s "$win"
+          test -s "$apk"
+          cp "$apk" "dist/Lumi-${VERSION}-Android-arm64.apk"
+          cp "$win" "dist/Lumi-${VERSION}-Windows-x64.exe"
+          cp "$mac" "dist/Lumi-${VERSION}-macOS-arm64.dmg"
+          cd dist
+          LC_ALL=C sha256sum \
+            "Lumi-${VERSION}-Android-arm64.apk" \
+            "Lumi-${VERSION}-Windows-x64.exe" \
+            "Lumi-${VERSION}-macOS-arm64.dmg" > SHA256SUMS
+          cat SHA256SUMS
+      - name: Create draft release, verify uploads, and publish
+        run: |
+          set -euo pipefail
+          notes="$INPUT_NOTES"
+          if [[ -z "$notes" ]] && git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            if [[ "$(git cat-file -t "refs/tags/$TAG")" == "tag" ]]; then
+              notes=$(git tag -l --format='%(contents)' "$TAG")
+            fi
+          fi
+          notes_args=()
+          if [[ -n "$notes" ]]; then
+            printf '%s\n' "$notes" > release-notes.md
+            notes_args=(--notes-file release-notes.md)
+          else
+            notes_args=(--generate-notes)
+          fi
+          gh release create "$TAG" \
+            "dist/Lumi-${VERSION}-Android-arm64.apk" \
+            "dist/Lumi-${VERSION}-Windows-x64.exe" \
+            "dist/Lumi-${VERSION}-macOS-arm64.dmg" \
+            dist/SHA256SUMS \
+            --target "$GITHUB_SHA" \
+            --draft \
+            --title "Lumi ${TAG}" \
+            "${notes_args[@]}"
+          gh release view "$TAG" --json assets | jq -e '(.assets | length) == 4 and all(.assets[]; .size > 0 and .state == "uploaded")'
+          gh release edit "$TAG" --draft=false --latest
+
+  # GITHUB_TOKEN publishing does not trigger a separate release event workflow.
+  deltas:
+    needs: [prepare, publish]
+    permissions:
+      contents: write
+    uses: ./.github/workflows/delta.yml
+    with:
+      tag: ${{ needs.prepare.outputs.tag }}

@@ -6,6 +6,8 @@
 !/.github/workflows/
 !/.github/workflows/ci.yml
 !/.github/workflows/android.yml
+!/.github/workflows/delta.yml
+!/.github/workflows/release.yml
 !/android/
 !/android/src/
 !/android/src/*.kt
