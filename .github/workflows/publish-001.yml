@@ -1,0 +1,39 @@
+name: Publish Lumi 0.0.1
+on: workflow_dispatch
+permissions:
+  actions: read
+  contents: write
+concurrency: publish-lumi-0.0.1
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      REV: 5d6d21d87aaa7083312e44a5834f70ee25c444d7
+    steps:
+      - name: Verify successful runs and stage only the three installers
+        run: |
+          set -euo pipefail
+          for run in 49501206891 49501206273; do
+            gh api "repos/$GH_REPO/actions/runs/$run" | jq -e --arg rev "$REV" '.head_sha==$rev and .conclusion=="success" and .head_branch=="main"'
+          done
+          gh run download 49501206273 -n Lumi-windows-x64-test -D win
+          gh run download 49501206273 -n Lumi-macos-arm64-test -D mac
+          gh run download 49501206891 -n Lumi-arm64-test-only -D android
+          mkdir dist
+          cp win/Lumi-0.0.1-Windows-x64-test.exe dist/Lumi-0.0.1-Windows-x64.exe
+          cp mac/Lumi-0.0.1-macOS-arm64-test.dmg dist/Lumi-0.0.1-macOS-arm64.dmg
+          cp android/Lumi.apk dist/Lumi-0.0.1-Android-arm64.apk
+          cd dist
+          for f in Lumi-*; do test -s "$f"; done
+          sha256sum Lumi-* > SHA256SUMS
+      - name: Publish verified assets
+        run: |
+          set -euo pipefail
+          gh release create v0.0.1 dist/* --target "$REV" --draft --title 'Lumi v0.0.1' --notes '穿过雨幕，遇见晨光。
+
+          首个公开测试版本，供手动测试。Windows x64 安装程序未做 Authenticode 签名；macOS Apple Silicon 使用临时签名，未做 Developer ID 公证，系统可能拦截。Android ARM64 使用临时测试密钥，后续版本可能无法覆盖安装。尚未完成三端真机 VPN 转发验证。下载后可用 SHA256SUMS 核对完整性。'
+          gh release view v0.0.1 --json assets | jq -e '(.assets|length)==4 and all(.assets[]; .size>0 and .state=="uploaded")'
+          gh release edit v0.0.1 --draft=false --latest
