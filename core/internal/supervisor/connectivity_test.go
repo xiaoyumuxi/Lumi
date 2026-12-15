@@ -76,6 +76,78 @@ func TestHomepageClassification(t *testing.T) {
 	}
 }
 
+func TestConnectivityTUN(t *testing.T) {
+	s := testSupervisor(t)
+	cfg := s.store.Settings()
+	cfg.TunMode = true
+	if err := s.store.SaveSettings(cfg); err != nil {
+		t.Fatal(err)
+	}
+	s.httpCli.Transport = transportFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"ok":true,"pid":12}`))}, nil
+	})
+	for _, tc := range []struct {
+		proxy, direct                           int
+		proxyStatus, transparentStatus, overall string
+	}{
+		{200, 204, "reachable", "reachable", "reachable"},
+		{200, 503, "reachable", "failed", "failed"},
+		{503, 200, "failed", "reachable", "failed"},
+		{503, 503, "failed", "failed", "failed"},
+		{200, 403, "reachable", "restricted", "restricted"},
+		{302, 200, "redirect", "reachable", "redirect"},
+	} {
+		t.Run(tc.proxyStatus+"/"+tc.transparentStatus, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			started := make(chan struct{})
+			origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.IsAbs() || r.URL.Path != "/page" {
+					t.Errorf("unexpected transparent request: %s", r.URL)
+				}
+				close(started)
+				w.WriteHeader(tc.direct)
+			}))
+			defer origin.Close()
+			target := connectivityTarget{ID: "local", URL: origin.URL + "/page"}
+			proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.String() != target.URL {
+					t.Errorf("unexpected proxy target: %s", r.URL)
+				}
+				select {
+				case <-started:
+				case <-ctx.Done():
+					t.Error("missing concurrent transparent request")
+				}
+				w.WriteHeader(tc.proxy)
+			}))
+			defer proxy.Close()
+			s.coreState, s.workerPID, s.mixedPort = "running", 12, proxy.Listener.Addr().(*net.TCPAddr).Port
+			got := s.checkConnectivity(ctx, target)
+			if got.Status != tc.overall || got.HTTPStatus != tc.proxy || got.ProxyStatus != tc.proxyStatus || got.TransparentStatus != tc.transparentStatus {
+				t.Fatalf("unexpected result: %+v", got)
+			}
+		})
+	}
+}
+
+func TestConnectivityTransparentError(t *testing.T) {
+	proxy := transportFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Body: http.NoBody}, nil
+	})
+	direct := transportFunc(func(*http.Request) (*http.Response, error) {
+		return nil, io.ErrUnexpectedEOF
+	})
+	got := probeConnectivity(t.Context(), connectivityTargets[0], proxy, direct)
+	if got.Status != "failed" || !strings.Contains(got.Detail, "transparent: no HTTPS response") || strings.Contains(strings.ToLower(got.Detail), "dns") {
+		t.Fatal(got)
+	}
+	data, err := json.Marshal(got)
+	if err != nil || !strings.Contains(string(data), `"transparentStatus":"failed"`) || !strings.Contains(string(data), `"proxyStatus":"reachable"`) {
+		t.Fatalf("unexpected JSON: %s (%v)", data, err)
+	}
+}
+
 func TestConnectivityMixedOnly(t *testing.T) {
 	s := testSupervisor(t)
 	connected := make(chan struct{}, 1)
@@ -114,7 +186,7 @@ func TestConnectivityMixedOnly(t *testing.T) {
 	for range maxConnectivityChecks {
 		select {
 		case w := <-done:
-			if !strings.Contains(w.Body.String(), "cancelled") {
+			if !strings.Contains(w.Body.String(), "cancelled") || !strings.Contains(w.Body.String(), `"transparentStatus":"skipped"`) {
 				t.Fatal(w.Body.String())
 			}
 		case <-time.After(2 * time.Second):

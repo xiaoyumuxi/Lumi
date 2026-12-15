@@ -38,7 +38,23 @@ export interface ApiProfile {
   rawConfig: string;
 }
 
+export type TransportPolicy = "auto" | "direct-preferred" | "direct-only" | "relay-preferred" | "relay-only";
+
+export interface ApiTailscalePing {
+  path?: "direct" | "peer-relay" | "derp" | "unknown";
+  derpRegionId?: number;
+  derpRegionCode?: string;
+  latencyMs: number;
+  isDirect: boolean;
+  endpoint?: string;
+  error?: string;
+}
+
 export interface ApiTailscaleConfig {
+  transportPolicy?: TransportPolicy;
+  pinnedExitId?: string;
+  exitRelayId?: string;
+  customDerpUrl?: string;
   enabled: boolean;
   hostname: string;
   controlUrl: string;
@@ -70,6 +86,9 @@ export interface ApiTailscalePeer {
 }
 
 export interface ApiTailscaleStatus {
+  transportSupported?: boolean;
+  exitRelaySupported?: boolean;
+  customDerpSupported?: boolean;
   enabled: boolean;
   backendState: string;
   authUrl?: string;
@@ -226,6 +245,8 @@ export interface ConnectivityTarget {
 }
 
 export interface ConnectivityResult {
+  proxyStatus?: ConnectivityResult["status"] | "skipped";
+  transparentStatus?: ConnectivityResult["status"] | "skipped";
   id: string;
   status: "reachable" | "restricted" | "failed" | "redirect";
   httpStatus: number;
@@ -237,6 +258,9 @@ export interface ConnectivityResult {
 const connectivityPath = "/api/v1/connectivity";
 
 export const api = {
+  downloadAppDelta: (fromVersion: string, toVersion: string) =>
+    request<{ installer: string; downloadedBytes: number; fullBytes: number }>(
+      "/api/v1/app-update/delta", { method: "POST", body: JSON.stringify({ fromVersion, toVersion }) }, 300000),
   connectivityTargets: (signal: AbortSignal) => request<{ targets: ConnectivityTarget[] }>(connectivityPath, { signal }),
   checkConnectivity: (target: { id: string; url?: string }, signal: AbortSignal) =>
     request<ConnectivityResult>(connectivityPath, { method: "POST", body: JSON.stringify(target), signal }, 30000),
@@ -296,10 +320,10 @@ export const api = {
   getTailscaleStatus: () => request<ApiTailscaleStatus>("/api/v1/tailscale/status", undefined, 3000),
   patchTailscaleConfig: (patch: Partial<ApiTailscaleConfig>) =>
     request<ApiTailscaleStatus>("/api/v1/tailscale/config", { method: "PATCH", body: JSON.stringify(patch) }, 8000),
-  pingTailscale: (ipOrName: string) =>
-    request<{ latencyMs: number; isDirect: boolean; endpoint?: string; derpRegionCode?: string; error?: string }>(
+  pingTailscale: (ipOrName: string, signal?: AbortSignal) =>
+    request<ApiTailscalePing>(
       "/api/v1/tailscale/ping",
-      { method: "POST", body: JSON.stringify({ target: ipOrName, ip: ipOrName }) },
+      { method: "POST", signal, body: JSON.stringify({ target: ipOrName, ip: ipOrName }) },
       8000,
     ),
   loginTailscale: () =>

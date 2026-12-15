@@ -32,6 +32,8 @@ import (
 
 // Run executes the isolated sing-box worker process.
 func Run(args []string) error {
+	defer clearTransportEnv()
+
 	fs := flag.NewFlagSet("worker", flag.ContinueOnError)
 	configPath := fs.String("config", "", "path to compiled sing-box config JSON")
 	ipcAddr := fs.String("ipc", "127.0.0.1:9092", "loopback IPC listen address")
@@ -41,6 +43,10 @@ func Run(args []string) error {
 	}
 	if *configPath == "" {
 		return fmt.Errorf("--config is required")
+	}
+
+	if err := configureTransport(*configPath); err != nil {
+		return err
 	}
 
 	if *crashLogPath != "" {
@@ -64,6 +70,14 @@ func Run(args []string) error {
 		return fmt.Errorf("parse sing-box config: %w", err)
 	}
 
+	// The pinned identity is process-local. Never apply it to multiple
+	// Tailscale instances or a profile without a configured exit.
+	if os.Getenv(exitEnv) != "" {
+		if err := checkExitEndpoint(opts.Endpoints); err != nil {
+			return err
+		}
+	}
+
 	// Reject IPC conflicts before starting TUN or installing any routes.
 	ln, err := net.Listen("tcp", *ipcAddr)
 	if err != nil {
@@ -74,6 +88,7 @@ func Run(args []string) error {
 	boxCtx, boxCancel := context.WithCancel(baseCtx)
 	defer boxCancel()
 
+	prepareTailscaleDNS(opts)
 	instance, err := box.New(box.Options{
 		Context: boxCtx,
 		Options: opts,
@@ -82,17 +97,59 @@ func Run(args []string) error {
 		return fmt.Errorf("create sing-box instance: %w", err)
 	}
 	if err := instance.Start(); err != nil {
-		_ = instance.Close()
+		// Box.Start already closes its scope on failure.
 		return fmt.Errorf("start sing-box instance: %w", err)
 	}
-	defer func() {
-		_ = instance.Close()
-	}()
+	defer instance.Close()
 
 	mux := controlHandler(boxCtx, instance)
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
 
+	// Publish only after the stack and routes are ready, before IPC health.
+	dns, err := startDNS(opts.Inbounds, instance)
+	if err != nil {
+		return fmt.Errorf("start TUN DNS: %w", err)
+	}
+	return serveWorker(ln, mux, sigCh, dns, boxCancel)
+}
+
+func checkExitEndpoint(endpoints []option.Endpoint) error {
+	var found bool
+	for _, ep := range endpoints {
+		if ep.Type != C.TypeTailscale {
+			continue
+		}
+		ts, ok := ep.Options.(*option.TailscaleEndpointOptions)
+		if found || !ok || ts.ExitNode == "" || ts.AdvertiseExitNode {
+			return errors.New("exit relay requires a single Tailscale endpoint with an exit")
+		}
+		found = true
+	}
+	if !found {
+		return errors.New("exit relay requires a Tailscale endpoint")
+	}
+	return nil
+}
+
+type dnsSession struct {
+	stop   func()
+	failed <-chan error
+}
+
+func serveWorker(ln net.Listener, mux *http.ServeMux, sigCh chan os.Signal, dns dnsSession, cancel context.CancelFunc) error {
+	srv := &http.Server{Handler: mux}
+	defer func() {
+		// Withdraw DNS before cancellation, IPC shutdown and finally Box.Close.
+		if dns.stop != nil {
+			dns.stop()
+		}
+		cancel()
+		ctx, stop := context.WithTimeout(context.Background(), 2*time.Second)
+		defer stop()
+		_ = srv.Shutdown(ctx)
+	}()
 	mux.HandleFunc("/internal/shutdown", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
@@ -105,18 +162,54 @@ func Run(args []string) error {
 		}
 	})
 
-	srv := &http.Server{Handler: mux}
-	go func() {
-		_ = srv.Serve(ln)
-	}()
+	// macOS elevation backgrounds the worker via a short-lived shell. It can
+	// outlive the daemon, including when the startup health deadline expires.
+	// The elevated supervisor polls /internal/health every two seconds. Only
+	// require that traffic after reparenting; direct children aren't polled.
+	var ticks <-chan time.Time
+	health := make(chan struct{}, 1)
+	if dns.stop != nil {
+		ticker := time.NewTicker(15 * time.Second)
+		defer ticker.Stop()
+		ticks = ticker.C
+		srv.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet && r.URL.Path == "/internal/health" {
+				select {
+				case health <- struct{}{}:
+				default:
+				}
+			}
+			mux.ServeHTTP(w, r)
+		})
+	}
+	served := make(chan error, 1)
+	go func() { served <- srv.Serve(ln) }()
+	return waitWorker(sigCh, served, dns.failed, ticks, health, os.Getppid)
+}
 
-	<-sigCh
-
-	boxCancel()
-	shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer shutCancel()
-	_ = srv.Shutdown(shutCtx)
-	return nil
+func waitWorker(signals <-chan os.Signal, served, failed <-chan error, ticks <-chan time.Time, health <-chan struct{}, parentPID func() int) error {
+	missed := false
+	for {
+		select {
+		case <-signals:
+			return nil
+		case cause := <-served:
+			return fmt.Errorf("serve worker IPC: %w", cause)
+		case cause := <-failed:
+			return fmt.Errorf("update TUN DNS: %w", cause)
+		case <-ticks:
+			select {
+			case <-health:
+				missed = false
+			default:
+				orphan := parentPID() == 1
+				if orphan && missed {
+					return errors.New("TUN worker lost supervisor health polling")
+				}
+				missed = orphan
+			}
+		}
+	}
 }
 
 // controlHandler serves the same live health and endpoint data in both runtimes.
@@ -213,12 +306,15 @@ func controlHandler(boxCtx context.Context, instance *box.Box) *http.ServeMux {
 	})
 
 	mux.HandleFunc("/internal/tailscale/ping", func(w http.ResponseWriter, r *http.Request) {
+		fail := func(status int, msg string) {
+			writeJSON(w, status, model.TailscalePingResult{Path: "unknown", Error: msg})
+		}
 		if r.Method != http.MethodPost {
-			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			fail(http.StatusMethodNotAllowed, "method not allowed")
 			return
 		}
 		if tsEp == nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "tailscale endpoint is not active"})
+			fail(http.StatusBadRequest, "tailscale endpoint is not active")
 			return
 		}
 		var req struct {
@@ -226,7 +322,7 @@ func controlHandler(boxCtx context.Context, instance *box.Box) *http.ServeMux {
 			IP     string `json:"ip"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			fail(http.StatusBadRequest, err.Error())
 			return
 		}
 		target := strings.TrimSpace(req.IP)
@@ -258,20 +354,14 @@ func controlHandler(boxCtx context.Context, instance *box.Box) *http.ServeMux {
 			})
 		})
 		if res != nil {
-			writeJSON(w, http.StatusOK, map[string]any{
-				"latencyMs":      res.LatencyMs,
-				"isDirect":       res.IsDirect,
-				"endpoint":       res.Endpoint,
-				"derpRegionCode": res.DERPRegionCode,
-				"error":          res.Error,
-			})
+			writeJSON(w, http.StatusOK, convertPingResult(res))
 			return
 		}
-		if err != nil && !errors.Is(err, context.Canceled) {
-			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			fail(http.StatusBadGateway, err.Error())
 			return
 		}
-		writeJSON(w, http.StatusGatewayTimeout, map[string]string{"error": "ping timed out"})
+		fail(http.StatusGatewayTimeout, "ping timed out")
 	})
 
 	mux.HandleFunc("/internal/tailscale/logout", func(w http.ResponseWriter, r *http.Request) {
@@ -291,6 +381,25 @@ func controlHandler(boxCtx context.Context, instance *box.Box) *http.ServeMux {
 	})
 
 	return mux
+}
+
+func convertPingResult(res *adapter.TailscalePingResult) model.TailscalePingResult {
+	path := "unknown"
+	if res.Error == "" {
+		switch {
+		case res.PeerRelay != "": // sing-box also sets IsDirect for relay endpoints.
+			path = "peer-relay"
+		case res.Endpoint != "" || res.IsDirect:
+			path = "direct"
+		case res.DERPRegionID > 0 || res.DERPRegionCode != "":
+			path = "derp"
+		}
+	}
+	return model.TailscalePingResult{
+		LatencyMs: res.LatencyMs, IsDirect: path == "direct", Path: path,
+		Endpoint: res.Endpoint, PeerRelay: res.PeerRelay, Error: res.Error,
+		DERPRegionID: res.DERPRegionID, DERPRegionCode: res.DERPRegionCode,
+	}
 }
 
 func convertStatus(st *adapter.TailscaleEndpointStatus) model.TailscaleStatus {

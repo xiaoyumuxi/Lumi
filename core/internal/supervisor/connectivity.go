@@ -36,12 +36,14 @@ var connectivityTargets = []connectivityTarget{
 }
 
 type connectivityResult struct {
-	ID         string `json:"id"`
-	Status     string `json:"status"`
-	HTTPStatus int    `json:"httpStatus"`
-	LatencyMs  int64  `json:"latencyMs"`
-	CheckedAt  int64  `json:"checkedAt"`
-	Detail     string `json:"detail"`
+	ID                string `json:"id"`
+	TransparentStatus string `json:"transparentStatus"`
+	ProxyStatus       string `json:"proxyStatus"`
+	Status            string `json:"status"`
+	HTTPStatus        int    `json:"httpStatus"`
+	LatencyMs         int64  `json:"latencyMs"`
+	CheckedAt         int64  `json:"checkedAt"`
+	Detail            string `json:"detail"`
 }
 
 func (s *Supervisor) handleConnectivity(w http.ResponseWriter, r *http.Request) {
@@ -80,9 +82,10 @@ func (s *Supervisor) checkConnectivity(parent context.Context, target connectivi
 	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
 	defer cancel()
 	result.ID, result.Status = target.ID, "failed"
+	result.ProxyStatus, result.TransparentStatus = "skipped", "skipped"
 	defer func() {
 		result.CheckedAt = time.Now().UnixMilli()
-		if result.HTTPStatus != 0 {
+		if result.ProxyStatus != "skipped" {
 			return
 		}
 		switch ctx.Err() {
@@ -105,6 +108,7 @@ func (s *Supervisor) checkConnectivity(parent context.Context, target connectivi
 		result.Detail = "too many concurrent checks"
 		return
 	}
+	mobile := s.mobile != nil
 	s.activeChecks++
 	s.mu.Unlock()
 	defer func() {
@@ -121,13 +125,31 @@ func (s *Supervisor) checkConnectivity(parent context.Context, target connectivi
 	}
 
 	proxy := &url.URL{Scheme: "http", Host: fmt.Sprintf("127.0.0.1:%d", port)}
-	transport := &http.Transport{
-		Proxy:                  http.ProxyURL(proxy),
+	explicit := connectivityTransport(ctx, proxy.Host)
+	explicit.Proxy = http.ProxyURL(proxy)
+	var transparent http.RoundTripper
+	if mobile || s.store.Settings().TunMode {
+		// Leave Proxy nil (including environment proxies) and use the default resolver.
+		transparent = connectivityTransport(ctx, "")
+	}
+	var rt http.RoundTripper = explicit
+	if strings.HasPrefix(target.ID, "custom-") {
+		rt = customConnectivityTransport{explicit, net.DefaultResolver.LookupNetIP}
+		if tr, ok := transparent.(*http.Transport); ok {
+			transparent = customConnectivityTransport{tr, net.DefaultResolver.LookupNetIP}
+		}
+	}
+	result = probeConnectivity(ctx, target, rt, transparent)
+	return
+}
+
+func connectivityTransport(ctx context.Context, proxyAddress string) *http.Transport {
+	return &http.Transport{
 		DisableKeepAlives:      true,
 		MaxResponseHeaderBytes: 64 << 10,
 		// Bound even a stalled CONNECT handshake to this single request.
 		DialContext: func(_ context.Context, network, address string) (net.Conn, error) {
-			if address != proxy.Host {
+			if proxyAddress != "" && address != proxyAddress {
 				return nil, fmt.Errorf("expected mixed proxy address")
 			}
 			conn, err := (&net.Dialer{}).DialContext(ctx, network, address)
@@ -137,14 +159,44 @@ func (s *Supervisor) checkConnectivity(parent context.Context, target connectivi
 			return conn, err
 		},
 	}
-	var rt http.RoundTripper = transport
-	if strings.HasPrefix(target.ID, "custom-") {
-		rt = customConnectivityTransport{transport, net.DefaultResolver.LookupNetIP}
+}
+
+func probeConnectivity(ctx context.Context, target connectivityTarget, explicit, transparent http.RoundTripper) connectivityResult {
+	type outcome struct{ status, detail string }
+	var done chan outcome
+	if transparent != nil {
+		done = make(chan outcome, 1)
+		go func() {
+			_, status, detail := probeHomepage(ctx, transparent, target)
+			done <- outcome{status, detail}
+		}()
 	}
+
+	// Keep the existing HTTP code and latency tied to the explicit request.
+	result := connectivityResult{ID: target.ID, TransparentStatus: "skipped"}
 	start := time.Now()
-	result.HTTPStatus, result.Status, result.Detail = probeHomepage(ctx, rt, target)
+	result.HTTPStatus, result.ProxyStatus, result.Detail = probeHomepage(ctx, explicit, target)
 	result.LatencyMs = time.Since(start).Milliseconds()
-	return
+	result.Status = result.ProxyStatus
+	if done == nil {
+		if result.HTTPStatus == 0 {
+			result.Detail += " via Lumi mixed proxy"
+		}
+		return result
+	}
+
+	other := <-done
+	result.TransparentStatus = other.status
+	result.Detail = fmt.Sprintf("Lumi mixed proxy: %s; transparent: %s", result.Detail, other.detail)
+	switch {
+	case result.ProxyStatus == "failed" || other.status == "failed":
+		result.Status = "failed"
+	case result.ProxyStatus == "restricted" || other.status == "restricted":
+		result.Status = "restricted"
+	case result.ProxyStatus == "redirect" || other.status == "redirect":
+		result.Status = "redirect"
+	}
+	return result
 }
 
 // A single round trip measures the public page only, not account or content access.
@@ -155,7 +207,13 @@ func probeHomepage(ctx context.Context, transport http.RoundTripper, target conn
 	}
 	resp, err := transport.RoundTrip(req)
 	if err != nil {
-		return 0, "failed", "no HTTPS response via Lumi mixed proxy"
+		switch ctx.Err() {
+		case context.Canceled:
+			return 0, "failed", "check cancelled"
+		case context.DeadlineExceeded:
+			return 0, "failed", "check timed out"
+		}
+		return 0, "failed", "no HTTPS response"
 	}
 	resp.Body.Close()
 	code := resp.StatusCode

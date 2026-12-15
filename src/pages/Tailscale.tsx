@@ -1,4 +1,6 @@
-import { Clipboard, Scroll, Text, View, signal, windowSize } from "nsh";
+import { Clipboard, Scroll, Text, View, computed, effect, lifecycle, signal, windowSize } from "nsh";
+import { api, daemonUrl } from "../api";
+import { pingDetails, transportItems, validDerpUrl } from "./Transport";
 import type { JSX } from "nsh";
 import { Input, Select, Switch } from "nsh/base";
 import { Icon, type IconName } from "../icons";
@@ -32,6 +34,17 @@ import {
   refreshPeers,
   setExitNode,
   SPLIT_MODE_LABEL,
+  coreState,
+  page,
+  workerPid,
+  startedAt,
+  tsTransportPolicy,
+  tsTransportSupported,
+  tsExitRelaySupported,
+  tsPinnedExitId,
+  tsExitRelayId,
+  tsCustomDerpSupported,
+  tsCustomDerpUrl,
   tsAuthUrl,
   tsBackendState,
   tsControlUrl,
@@ -99,6 +112,202 @@ function DetailRow(props: { label: string; value: string; mono?: boolean; onCopy
           </View>
         ) : null}
       </View>
+    </View>
+  );
+}
+
+function ExitMonitor() {
+  const context = computed(() => {
+    if (page() !== "tailscale" || lifecycle() === "background" || backendMode() !== "live" ||
+        coreState() !== "running" || !tsRunning() || tsBackendState() !== "Running" || !actualExitIP()) return "";
+    return JSON.stringify([daemonUrl(), workerPid(), startedAt(), tsTailnet(), exitNode(), actualExitIP(),
+      tsTransportPolicy(), tsCustomDerpUrl()]);
+  });
+  const pending = signal(false);
+  const sample = signal("");
+  let refresh: (() => void) | undefined;
+  effect(() => {
+    const key = context();
+    sample.set("");
+    pending.set(false);
+    if (!key) return;
+    const target = actualExitIP()!;
+    let active: AbortController | undefined;
+    let timer: ReturnType<typeof setTimeout>;
+    async function probe() {
+      if (active || context() !== key) return;
+      clearTimeout(timer);
+      const request = new AbortController();
+      active = request;
+      pending.set(true);
+      let text: string;
+      try {
+        const { via, rtt } = pingDetails(await api.pingTailscale(target, request.signal));
+        text = `${via} · ${rtt} ms`;
+      } catch (err) {
+        text = `探测失败：${err instanceof Error ? err.message : "请求失败"}`;
+      } finally {
+        request.abort();
+      }
+      if (active !== request || context() !== key) return;
+      active = undefined;
+      const date = new Date();
+      const time = [date.getHours(), date.getMinutes(), date.getSeconds()].map(n => String(n).padStart(2, "0")).join(":");
+      sample.set(`${text} · 采样 ${time}`);
+      pending.set(false);
+      timer = setTimeout(probe, 30000);
+    }
+    refresh = probe;
+    timer = setTimeout(probe, 100);
+    return () => {
+      refresh = undefined;
+      clearTimeout(timer);
+      active?.abort();
+      active = undefined;
+    };
+  });
+  return (
+    <NetworkRow title="当前出口链路" stacked desc="每 30 秒探测实际出口。Ping 路径不代表业务流量的实际路径。">
+      <View class="flex-row items-center justify-between gap-2">
+        <Text class="min-w-0 flex-1 text-xs font-medium text-foreground">
+          {context() ? sample() || "等待探测" : "暂无运行中的实际出口"}
+        </Text>
+        <Btn kind="outline" size="xs" disabled={!context() || pending()} onPress={() => refresh?.()}>
+          <Text class="text-xs text-foreground">{pending() ? "探测中…" : "刷新链路"}</Text>
+        </Btn>
+      </View>
+    </NetworkRow>
+  );
+}
+
+function ExitRelayBinding() {
+  const selected = signal("");
+  const exits = () => peers().filter(p => p.exitNode && !p.self && !!p.stableId);
+  const exit = () => exits().find(p => selected() ? p.stableId === selected() : p.ip === exitNode());
+  effect(() => {
+    daemonUrl();
+    tsTailnet();
+    exitNode();
+    tsPinnedExitId();
+    selected.set("");
+  });
+  const choices = () => peers().filter(p => !p.self && p.stableId && p.stableId !== exit()?.stableId)
+    .map(p => ({ value: p.stableId!, title: `${p.name} · ${p.ip}` }));
+  const identity = (id: string) => peers().find(p => p.stableId === id)?.name ?? id;
+  const configuring = signal(false);
+  effect(() => {
+    daemonUrl(); tsTailnet(); tsPinnedExitId(); exitNode();
+    configuring.set(false);
+  });
+  return (
+    <NetworkRow title="直连失败时使用指定中继" stacked
+      desc="关闭时沿用全局策略，默认优先直连，必要时可能走官方 DERP。">
+      <View class="flex-row items-center justify-between gap-2">
+        <Text class="text-xs text-foreground">{tsPinnedExitId() ? `已绑定：${identity(tsPinnedExitId())} → ${identity(tsExitRelayId())}` : configuring() ? "待选择中继，尚未生效" : "未指定中继"}</Text>
+        <Switch accessibilityLabel="指定中继开关" checked={!!tsPinnedExitId() || configuring()}
+          onChange={({ checked }) => {
+            if (!checked && tsPinnedExitId()) updateTailscaleConfig({ pinnedExitId: "", exitRelayId: "" });
+            else { selected.set(""); configuring.set(checked); }
+          }} trackClass={SWITCH_TRACK} thumbClass={SWITCH_THUMB} />
+      </View>
+      <If when={!!tsPinnedExitId() || configuring()}>
+        <Text class="text-[11px] text-warn">此出口先直连，失败只用指定中继。两者都不可用时停止出站业务，不回退官方 DERP。绑定或解绑会重启核心。</Text>
+      </If>
+      <If when={!tsPinnedExitId() && configuring()}>
+        <Text class="text-[11px] text-warn">请选择已授权的 Peer Relay。节点在线不代表已获中继授权。</Text>
+        <Select items={exits().map(p => ({ value: p.stableId!, title: `${p.name} · ${p.ip}` }))}
+          disabled={!exits().length} value={exit()?.stableId} onChange={({ value }) => selected.set(value ?? "")}
+          offset={4}
+          popupClass="rounded-xl border border-border bg-popover p-1 shadow-lg"
+          itemClass="rounded-lg px-2.5 py-1.5 text-sm text-popover-foreground focus:bg-accent focus:text-accent-foreground"
+          trigger={
+            <View class="h-8 flex-row items-center justify-between rounded-lg border border-border bg-surface px-2.5 disabled:opacity-50">
+              <Text class="text-xs text-foreground">{exit() ? `待绑定出口：${exit()!.name} · ${exit()!.ip}` : "选择待绑定出口"}</Text>
+              <Icon name="chevronDown" size={12} color="muted-foreground" />
+            </View>
+          }
+        />
+        <Select items={choices()} disabled={!exit()?.stableId || !choices().length}
+          onChange={({ value }) => {
+            const target = exit();
+            if (target?.stableId && value && choices().some(item => item.value === value)) {
+              updateTailscaleConfig({ exitNode: target.ip, pinnedExitId: target.stableId, exitRelayId: value });
+            }
+          }}
+          offset={4}
+          popupClass="rounded-xl border border-border bg-popover p-1 shadow-lg"
+          itemClass="rounded-lg px-2.5 py-1.5 text-sm text-popover-foreground focus:bg-accent focus:text-accent-foreground"
+          trigger={
+            <View class="h-8 flex-row items-center justify-between rounded-lg border border-border bg-surface px-2.5 disabled:opacity-50">
+              <Text class="text-xs text-foreground">{!exit()?.stableId ? "请先选择出口" : choices().length ? "选择并绑定中继" : "暂无其他可见节点"}</Text>
+              <Icon name="chevronDown" size={12} color="muted-foreground" />
+            </View>
+          }
+        />
+      </If>
+    </NetworkRow>
+  );
+}
+
+function TransportSettings() {
+  const draft = signal<string | null>(null);
+  const url = () => draft() ?? tsCustomDerpUrl();
+  const canSave = () => tsCustomDerpSupported() && validDerpUrl(url()) && url() !== tsCustomDerpUrl();
+  effect(() => {
+    tsCustomDerpUrl();
+    tsCustomDerpSupported();
+    daemonUrl();
+    draft.set(null);
+  });
+  function save() {
+    if (canSave()) updateTailscaleConfig({ customDerpUrl: url() });
+  }
+  return (
+    <View class="overflow-hidden rounded-xl border border-border bg-card shadow-xs">
+      <View class="gap-1 px-4 py-3">
+        <SectionHeader icon="sliders" title="出站业务策略" />
+        <Text class="text-[11px] text-warn">更改策略或保存 URL 会重启核心。策略仅影响本机出站业务，严格模式不回退，可能断网。</Text>
+      </View>
+      <NetworkRow title="传输策略" stacked desc="优先模式允许回退，自动模式由 Tailscale 选路。">
+        <Select
+          items={transportItems}
+          disabled={!tsTransportSupported()}
+          value={tsTransportPolicy()}
+          onChange={({ value }) => {
+            const policy = transportItems.find(item => item.value === value);
+            if (policy && policy.value !== tsTransportPolicy()) updateTailscaleConfig({ transportPolicy: policy.value });
+          }}
+          offset={4}
+          popupClass="rounded-xl border border-border bg-popover p-1 shadow-lg"
+          itemClass="rounded-lg px-2.5 py-1.5 text-sm text-popover-foreground focus:bg-accent focus:text-accent-foreground"
+          trigger={
+            <View class="h-8 flex-row items-center justify-between rounded-lg border border-border bg-surface px-2.5 disabled:opacity-50">
+              <Text class="text-xs text-foreground">
+                {tsTransportSupported() ? transportItems.find(item => item.value === tsTransportPolicy())?.title ?? "未知策略" : "当前核心不支持传输策略"}
+              </Text>
+              <Icon name="chevronDown" size={12} color="muted-foreground" />
+            </View>
+          }
+        />
+      </NetworkRow>
+      <NetworkRow title="本机首选 DERP URL（可选）" stacked desc="填写当前网络已下发的 DERP 地址，优先使用其所在区域。未匹配、不可用或留空时自动选区。只影响本机，不锁定对端或具体服务器。">
+        <If when={tsCustomDerpSupported()}>
+          <View class="flex-row items-center gap-2">
+            <Input class="h-8 min-w-0 flex-1 rounded-lg border border-input bg-surface px-2 font-mono text-xs text-foreground"
+              accessibilityLabel="首选 DERP URL" placeholder="https://derp.example.org:443" value={url()}
+              onChange={({ value }) => draft.set(value)} onSubmit={save} />
+            <Btn size="xs" disabled={!canSave()} onPress={save}>
+              <Text class="text-xs text-primary-foreground">保存</Text>
+            </Btn>
+          </View>
+          <If when={!validDerpUrl(url())}>
+            <Text class="text-[11px] text-warn">仅允许 https://主机[:端口]，不可包含路径、凭据、查询或片段。</Text>
+          </If>
+        </If>
+        <If when={!tsCustomDerpSupported()}>
+          <Text class="text-xs text-muted-foreground">当前核心不支持自定义 DERP</Text>
+        </If>
+      </NetworkRow>
     </View>
   );
 }
@@ -262,6 +471,7 @@ export function Tailscale() {
             <NetworkRow title="出口配置" desc="实际出口以运行状态为准" stacked={stackSelect()}>
               <Select
                 items={exitItems()}
+                disabled={!!tsPinnedExitId()}
                 value={exitNode() ?? "none"}
                 onChange={({ value }) => {
                   const v = !value || value === "none" ? null : value;
@@ -281,6 +491,10 @@ export function Tailscale() {
                 }
               />
             </NetworkRow>
+            <If when={tsExitRelaySupported() || !!tsPinnedExitId()}>
+              <ExitRelayBinding />
+            </If>
+            <ExitMonitor />
             <NetworkRow title="分流协同" desc="Tailscale 与代理组如何配合" stacked={stackSelect()}>
               <Select
                 items={SPLIT_ITEMS}
@@ -307,6 +521,8 @@ export function Tailscale() {
               />
             </NetworkRow>
           </View>
+
+          <TransportSettings />
 
           <View class="overflow-hidden rounded-xl border border-border bg-card shadow-xs">
             <View class="px-4 py-3">
@@ -486,7 +702,7 @@ export function Tailscale() {
                         </If>
                       </View>
                       <Text class="truncate font-mono text-[11px] text-muted-foreground">
-                        {p().ip} · {p().online ? (p().path ?? "直连") : `${fmtAgo(now() - (p().lastSeen ?? now()))}在线`}
+                        {p().ip} · {p().online ? (p().path ?? "链路未知") : `${fmtAgo(now() - (p().lastSeen ?? now()))}在线`}
                       </Text>
                     </View>
                   </View>
@@ -610,7 +826,7 @@ export function Tailscale() {
                     }}
                   />
                   <DetailRow label="IPv6" value={p().ipv6} mono />
-                  <DetailRow label="链路方式" value={p().online ? `${p().path ?? "直连"}${p().endpoint ? ` (${p().endpoint})` : ""}` : "离线"} mono />
+                  <DetailRow label="链路方式" value={p().online ? `${p().path ?? "链路未知"}${p().endpoint ? ` (${p().endpoint})` : ""}` : "离线"} mono />
                   <DetailRow label="往返延迟" value={p().rtt !== undefined ? `${p().rtt} ms` : "—"} />
                   <DetailRow label="累计流量" value={`↓ ${fmtBytes(p().rxBytes)} · ↑ ${fmtBytes(p().txBytes)}`} />
                 </View>

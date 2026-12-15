@@ -2,8 +2,8 @@
   "name": "Lumi",
   "icon": { "macos": "assets/lumi-mac.png", "windows": "assets/lumi.png", "linux": "assets/lumi.png", "web": "assets/lumi.png", "android": "assets/lumi.png" },
   "id": "io.github.xiaoyumuxi.lumi",
-  "version": "0.0.1",
-  "build": 1,
+  "version": "0.0.2",
+  "build": 2,
   "android": {
     "usesCleartextTraffic": true,
     "permissions": [

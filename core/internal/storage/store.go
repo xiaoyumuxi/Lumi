@@ -3,6 +3,7 @@ package storage
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
@@ -104,8 +105,54 @@ func (s *Store) profilesPath() string {
 	return filepath.Join(s.dataDir, "profiles.json")
 }
 
-func (s *Store) tailscalePath() string {
-	return filepath.Join(s.dataDir, "tailscale.json")
+const tailscaleFile = "tailscale.json"
+const maxTailscaleSize = 1 << 20
+
+// ReadTailscale is also used by the elevated worker. Do not seed or modify
+// files there, follow links out of the data directory, or read unbounded data.
+func ReadTailscale(dataDir string) (model.TailscaleConfig, error) {
+	cfg := model.DefaultTailscaleConfig()
+	root, err := os.OpenRoot(dataDir)
+	if err != nil {
+		return cfg, err
+	}
+	defer root.Close()
+	info, err := root.Lstat(tailscaleFile)
+	if err != nil {
+		return cfg, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > maxTailscaleSize {
+		return cfg, fmt.Errorf("invalid Tailscale preferences file")
+	}
+	f, err := root.Open(tailscaleFile)
+	if err != nil {
+		return cfg, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxTailscaleSize+1))
+	// Decode into the defaults for legacy files, but reject a null document.
+	target := &cfg
+	if err != nil || len(data) > maxTailscaleSize || json.Unmarshal(data, &target) != nil || target == nil {
+		return model.TailscaleConfig{}, fmt.Errorf("cannot decode Tailscale preferences")
+	}
+	if err := cfg.ValidateTransport(); err != nil {
+		return model.TailscaleConfig{}, err
+	}
+	return cfg, nil
+}
+
+func (s *Store) writeTailscale(cfg model.TailscaleConfig) error {
+	if err := cfg.ValidateTransport(); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	if len(data) >= maxTailscaleSize {
+		return fmt.Errorf("Tailscale preferences too large")
+	}
+	return writeFileAtomic(filepath.Join(s.dataDir, tailscaleFile), append(data, '\n'), 0o600)
 }
 
 func (s *Store) loadOrSeed() error {
@@ -118,11 +165,13 @@ func (s *Store) loadOrSeed() error {
 		}
 	}
 
-	if err := readJSON(s.tailscalePath(), &s.tailscale); err != nil {
+	if cfg, err := ReadTailscale(s.dataDir); err == nil {
+		s.tailscale = cfg
+	} else {
 		if !os.IsNotExist(err) {
 			return err
 		}
-		if err := writeJSONAtomic(s.tailscalePath(), s.tailscale); err != nil {
+		if err := s.writeTailscale(s.tailscale); err != nil {
 			return err
 		}
 	}
@@ -201,7 +250,7 @@ func (s *Store) Tailscale() model.TailscaleConfig {
 func (s *Store) SaveTailscale(next model.TailscaleConfig) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := writeJSONAtomic(s.tailscalePath(), next); err != nil {
+	if err := s.writeTailscale(next); err != nil {
 		return err
 	}
 	s.tailscale = next

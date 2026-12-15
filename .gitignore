@@ -24,6 +24,7 @@
 !/assets/lumi-mac.png
 !/assets/mark.png
 !/App.test.tsx
+!/AppUpdate.test.ts
 !/nsh.json
 !/theme.json
 !/tsconfig.json
@@ -31,6 +32,7 @@
 !/start.ps1
 !/src/
 !/src/api.ts
+!/src/appUpdate.ts
 !/src/icons.tsx
 !/src/store.ts
 !/src/ui.tsx

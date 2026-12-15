@@ -65,6 +65,10 @@ type TailscaleConfig struct {
 	Enabled           bool   `json:"enabled"`
 	Hostname          string `json:"hostname"`
 	ControlURL        string `json:"controlUrl"`
+	TransportPolicy   string `json:"transportPolicy"`
+	PinnedExitID      string `json:"pinnedExitId,omitempty"`
+	ExitRelayID       string `json:"exitRelayId,omitempty"`
+	CustomDERPURL     string `json:"customDerpUrl,omitempty"`
 	AuthKey           string `json:"authKey,omitempty"`
 	ForceInteractive  bool   `json:"forceInteractive,omitempty"`
 	ExitNode          string `json:"exitNode,omitempty"`
@@ -81,6 +85,7 @@ func DefaultTailscaleConfig() TailscaleConfig {
 		Enabled:           true,
 		Hostname:          "nexa-macos",
 		ControlURL:        "https://controlplane.tailscale.com",
+		TransportPolicy:   "auto",
 		ExitNode:          "",
 		ExitNodeAllowLAN:  true,
 		MagicDNS:          true,
@@ -111,16 +116,31 @@ type TailscalePeerInfo struct {
 
 // TailscaleStatus combines live sing-box Tailscale endpoint state with persisted config.
 type TailscaleStatus struct {
-	Enabled        bool                `json:"enabled"`
-	BackendState   string              `json:"backendState"`
-	AuthURL        string              `json:"authUrl,omitempty"`
-	NetworkName    string              `json:"networkName,omitempty"`
-	MagicDNSSuffix string              `json:"magicDnsSuffix,omitempty"`
-	Self           *TailscalePeerInfo  `json:"self,omitempty"`
-	ExitNode       *TailscalePeerInfo  `json:"exitNode,omitempty"`
-	Peers          []TailscalePeerInfo `json:"peers"`
-	Config         TailscaleConfig     `json:"config"`
-	Error          string              `json:"error,omitempty"`
+	ExitRelaySupported  bool                `json:"exitRelaySupported"`
+	TransportSupported  bool                `json:"transportSupported"`
+	CustomDERPSupported bool                `json:"customDerpSupported"`
+	Enabled             bool                `json:"enabled"`
+	BackendState        string              `json:"backendState"`
+	AuthURL             string              `json:"authUrl,omitempty"`
+	NetworkName         string              `json:"networkName,omitempty"`
+	MagicDNSSuffix      string              `json:"magicDnsSuffix,omitempty"`
+	Self                *TailscalePeerInfo  `json:"self,omitempty"`
+	ExitNode            *TailscalePeerInfo  `json:"exitNode,omitempty"`
+	Peers               []TailscalePeerInfo `json:"peers"`
+	Config              TailscaleConfig     `json:"config"`
+	Error               string              `json:"error,omitempty"`
+}
+
+// TailscalePingResult retains the original ping fields and reports the actual path.
+type TailscalePingResult struct {
+	LatencyMs      float64 `json:"latencyMs"`
+	IsDirect       bool    `json:"isDirect"`
+	Endpoint       string  `json:"endpoint"`
+	PeerRelay      string  `json:"peerRelay"`
+	DERPRegionCode string  `json:"derpRegionCode"`
+	DERPRegionID   int32   `json:"derpRegionId"`
+	Path           string  `json:"path"`
+	Error          string  `json:"error"`
 }
 
 // DaemonStatus is returned by GET /api/v1/status.

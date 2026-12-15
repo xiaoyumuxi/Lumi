@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/netip"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"nexa-core/internal/model"
@@ -230,7 +231,7 @@ func buildInboundsSection(s model.Settings) []map[string]any {
 		if s.IPv6 {
 			addrs = append(addrs, "fdfe:dcba:9876::1/126")
 		}
-		inbounds = append(inbounds, map[string]any{
+		inbound := map[string]any{
 			"type":         "tun",
 			"tag":          "tun-in",
 			"address":      addrs,
@@ -238,7 +239,13 @@ func buildInboundsSection(s model.Settings) []map[string]any {
 			"auto_route":   true,
 			"strict_route": s.StrictRoute,
 			"stack":        stack,
-		})
+		}
+		if runtime.GOOS == "darwin" {
+			// Leave dns_address unset: sing-box then intercepts the next
+			// address of each family itself, before ordinary route rules.
+			inbound["dns_mode"] = "native"
+		}
+		inbounds = append(inbounds, inbound)
 	}
 	return inbounds
 }
@@ -286,9 +293,16 @@ func mergePreRulesWithTags(s model.Settings, tsActive bool, tsTag, directTag str
 	if directTag == "" {
 		directTag = "DIRECT"
 	}
+	macTun := runtime.GOOS == "darwin" && s.TunMode
+	hijack := map[string]any{"protocol": "dns", "action": "hijack-dns"}
+	if macTun {
+		// The TUN's own resolver is intercepted by sing-box before routing.
+		// Don't also redirect packets meant for more specific split resolvers.
+		hijack["inbound"] = "mixed-in"
+	}
 	rules := []map[string]any{
 		{"action": "sniff"},
-		{"protocol": "dns", "action": "hijack-dns"},
+		hijack,
 		{"clash_mode": "direct", "outbound": directTag},
 		{"clash_mode": "global", "outbound": "节点选择"},
 	}
@@ -302,12 +316,11 @@ func mergePreRulesWithTags(s model.Settings, tsActive bool, tsTag, directTag str
 		if _, hasAction := r["action"]; hasAction && r["action"] == "sniff" {
 			continue
 		}
-		if r["protocol"] == "dns" {
+		if !macTun && r["protocol"] == "dns" {
 			continue
 		}
 		rules = append(rules, r)
 	}
-	_ = s
 	return rules
 }
 

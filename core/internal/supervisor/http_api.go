@@ -18,6 +18,7 @@ import (
 
 	"nexa-core/internal/converter"
 	"nexa-core/internal/model"
+	"nexa-core/internal/worker"
 )
 
 // Handler exposes the single-origin HTTP + WebSocket Control API on :9091.
@@ -44,7 +45,10 @@ func (s *Supervisor) Handler() http.Handler {
 	mux.HandleFunc("/api/v1/rules/match", s.handleRulesMatch)
 	mux.HandleFunc("/api/v1/clash/", s.handleClashProxy)
 
-	return corsMiddleware(mux)
+	api := http.NewServeMux()
+	api.HandleFunc(deltaPath, s.handleAppDelta)
+	api.Handle("/", corsMiddleware(mux))
+	return api
 }
 
 func corsMiddleware(next http.Handler) http.Handler {
@@ -635,7 +639,29 @@ func (s *Supervisor) handleTailscaleConfig(w http.ResponseWriter, r *http.Reques
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if _, changed := patch["exitNode"]; changed && next.ExitNode != "" {
+	if err := worker.CheckTransport(next, s.mobile != nil); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if prev.PinnedExitID != "" && next.PinnedExitID != "" && (next.ExitNode != prev.ExitNode || next.ControlURL != prev.ControlURL) {
+		writeErr(w, http.StatusBadRequest, "请先解除出口中继绑定，再切换出口或控制面")
+		return
+	}
+	if next.PinnedExitID != "" && (next.PinnedExitID != prev.PinnedExitID || next.ExitRelayID != prev.ExitRelayID) {
+		status := s.fetchWorkerTailscale()
+		exit, ok := status.ResolveExitPeer(next.ExitNode)
+		relays := 0
+		for _, p := range status.Peers {
+			if p.StableID == next.ExitRelayID && !p.Self && (status.Self == nil || p.StableID != status.Self.StableID) {
+				relays++
+			}
+		}
+		if !ok || exit.StableID != next.PinnedExitID || relays != 1 || next.ControlURL != prev.ControlURL {
+			writeErr(w, http.StatusBadRequest, "请重新选择当前网络的出口和中继节点")
+			return
+		}
+		next.ExitNode = exit.IP
+	} else if _, changed := patch["exitNode"]; changed && next.ExitNode != "" && next.PinnedExitID == "" {
 		peer, ok := s.fetchWorkerTailscale().ResolveExitPeer(strings.TrimSpace(next.ExitNode))
 		if !ok {
 			writeErr(w, http.StatusBadRequest, "unknown or ambiguous Tailscale exit peer")
@@ -643,23 +669,26 @@ func (s *Supervisor) handleTailscaleConfig(w http.ResponseWriter, r *http.Reques
 		}
 		next.ExitNode = peer.IP
 	}
-	if err := s.store.SaveTailscale(next); err != nil {
+	// Do not save preferences while a worker is already reading its startup
+	// snapshot. Use lifecycle state, not a transient IPC health probe.
+	s.mu.Lock()
+	if s.starting || s.store.Tailscale() != prev {
+		s.mu.Unlock()
+		writeErr(w, http.StatusConflict, "worker or Tailscale configuration changed; retry")
+		return
+	}
+	err := s.store.SaveTailscale(next)
+	running := s.coreState == "running"
+	s.mu.Unlock()
+	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 
-	onlyExitNodeChanged := next.Enabled == prev.Enabled &&
-		next.Hostname == prev.Hostname &&
-		next.ControlURL == prev.ControlURL &&
-		next.AuthKey == prev.AuthKey &&
-		next.ExitNodeAllowLAN == prev.ExitNodeAllowLAN &&
-		next.MagicDNS == prev.MagicDNS &&
-		next.AcceptRoutes == prev.AcceptRoutes &&
-		next.AdvertiseExitNode == prev.AdvertiseExitNode &&
-		next.SplitMode == prev.SplitMode &&
-		next.ExitNode != prev.ExitNode
-
-	if onlyExitNodeChanged && prev.Enabled && s.Status().CoreState == "running" {
+	withoutExitChange := next
+	withoutExitChange.ExitNode = prev.ExitNode
+	onlyExitNodeChanged := withoutExitChange == prev && next.ExitNode != prev.ExitNode
+	if onlyExitNodeChanged && prev.Enabled && running {
 		body, _ := json.Marshal(map[string]string{"exitNode": next.ExitNode})
 		resp, err := s.httpCli.Post("http://"+s.ipcAddr+"/internal/tailscale/exit-node", "application/json", bytes.NewReader(body))
 		if err == nil {
@@ -671,7 +700,7 @@ func (s *Supervisor) handleTailscaleConfig(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
-	if s.Status().CoreState == "running" {
+	if running && next != prev {
 		if err := s.RestartWorker(); err != nil {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
@@ -681,21 +710,24 @@ func (s *Supervisor) handleTailscaleConfig(w http.ResponseWriter, r *http.Reques
 }
 
 func (s *Supervisor) handleTailscalePing(w http.ResponseWriter, r *http.Request) {
+	fail := func(status int, msg string) {
+		writeJSON(w, status, model.TailscalePingResult{Path: "unknown", Error: msg})
+	}
 	if r.Method != http.MethodPost {
-		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		fail(http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
 	body, _ := io.ReadAll(io.LimitReader(r.Body, 4096))
 	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, "http://"+s.ipcAddr+"/internal/tailscale/ping", bytes.NewReader(body))
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		fail(http.StatusInternalServerError, err.Error())
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
-	cli := &http.Client{Timeout: 8 * time.Second}
+	cli := &http.Client{Transport: s.httpCli.Transport, Timeout: 8 * time.Second}
 	resp, err := cli.Do(req)
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, err.Error())
+		fail(http.StatusBadGateway, err.Error())
 		return
 	}
 	defer resp.Body.Close()

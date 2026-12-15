@@ -1,0 +1,4 @@
+# CPython 3.12, Linux x86_64 (CI) and macOS arm64 (local tests).
+bsdiff4==1.2.6 \
+    --hash=sha256:56c2728c96d1d4eb8e089e4797c018a56be3f905f440fb507773f44c567fcd38 \
+    --hash=sha256:223ae0fc9f386dcf919a09a2029c391a0f0afaf4a5892b9a6e1b622bf42e1ae5

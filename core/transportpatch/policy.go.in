@@ -1,0 +1,305 @@
+package magicsock
+
+import (
+	"encoding/binary"
+	"errors"
+	"net/netip"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/sagernet/tailscale/derp/derphttp"
+	"github.com/sagernet/tailscale/net/netcheck"
+	"github.com/sagernet/tailscale/tailcfg"
+	"github.com/sagernet/tailscale/types/key"
+	"github.com/sagernet/tailscale/types/logger"
+	"github.com/sagernet/tailscale/util/dnsname"
+	"github.com/sagernet/wireguard-go/device"
+)
+
+var errLumiExitBlocked = errors.New("magicsock: exit blocked; no trusted direct or bound peer relay path")
+
+func (c *Conn) lumiBindExit() error {
+	exit, relay := os.Getenv("LUMI_TS_EXIT_ID"), os.Getenv("LUMI_TS_RELAY_ID")
+	if exit == "" && relay == "" {
+		return nil
+	}
+	if exit == "" || relay == "" || exit == relay || strings.TrimSpace(exit) != exit || strings.TrimSpace(relay) != relay {
+		return errors.New("magicsock: invalid exit relay binding")
+	}
+	c.lumiExitID = tailcfg.StableNodeID(exit)
+	c.relayManager.lumiRelayID = tailcfg.StableNodeID(relay)
+	return nil
+}
+
+// Only the relay run loop reads serversByNodeKey. Publish just the selected
+// authorized node key to the send path; no Conn/endpoint locking in the loop.
+func (r *relayManager) lumiPublishRelay() {
+	if r.lumiRelayID == "" {
+		return
+	}
+	var selected *key.NodePublic
+	for _, server := range r.serversByNodeKey {
+		if server.lumiID == r.lumiRelayID && server.isValid() {
+			if selected != nil {
+				selected = nil // ambiguous: fail closed
+				break
+			}
+			selected = &server.nodeKey
+		}
+	}
+	r.lumiAuthorized.Store(selected)
+}
+
+func (r *relayManager) lumiAllows(server key.NodePublic) bool {
+	k := r.lumiAuthorized.Load()
+	return k != nil && *k == server
+}
+
+// Called under endpoint.mu after upstream discovery. A VNI or a server
+// disco key alone cannot identify the node which allocated the path.
+func (de *endpoint) lumiAllowedLocked(udp epAddr) bool {
+	if !udp.ap.IsValid() || udp.ap.Port() == 0 || udp.ap.Addr() == tailcfg.DerpMagicIPAddr {
+		return false
+	}
+	return udp.isDirect() || (udp.vni.IsSet() && udp == de.bestAddr.epAddr &&
+		de.c.relayManager.lumiAllows(de.bestAddr.lumiServer))
+}
+
+// Only a homogeneous control-only batch can bypass the business guard.
+// Unknown, truncated and mixed batches never get the handshake exception.
+func lumiHandshakeBatch(buffs [][]byte, offset int) bool {
+	for _, b := range buffs {
+		if offset < 0 || offset > len(b)-4 {
+			return false
+		}
+		b = b[offset:]
+		switch binary.LittleEndian.Uint32(b) {
+		case device.MessageInitiationType:
+			if len(b) != device.MessageInitiationSize {
+				return false
+			}
+		case device.MessageResponseType:
+			if len(b) != device.MessageResponseSize {
+				return false
+			}
+		case device.MessageCookieReplyType:
+			if len(b) != device.MessageCookieReplySize {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return len(buffs) != 0
+}
+
+// Read at Conn construction, not package init: worker sets these after startup.
+func lumiPolicyFromEnv() (string, error) {
+	policy := os.Getenv("LUMI_TS_POLICY")
+	switch policy {
+	case "", "auto", "direct-only", "direct-preferred", "relay-only", "relay-preferred":
+		return policy, nil
+	default:
+		return "", errors.New("magicsock: invalid transport policy")
+	}
+}
+
+// The URL is a lookup key only. Never turn it into a dial target or log it.
+type lumiHomePreference struct {
+	host string
+	port int
+}
+
+func lumiHomeFromEnv(logf logger.Logf) lumiHomePreference {
+	raw := os.Getenv("LUMI_TS_DERP_URL")
+	if raw == "" {
+		return lumiHomePreference{}
+	}
+	invalid := func() lumiHomePreference {
+		logf("magicsock: invalid home DERP preference; using automatic selection")
+		return lumiHomePreference{}
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.User != nil || u.Hostname() == "" || u.Path != "" ||
+		strings.ContainsAny(raw, "?#%") || strings.HasSuffix(u.Host, ":") {
+		return invalid()
+	}
+	host := u.Hostname()
+	if ip, err := netip.ParseAddr(host); err == nil {
+		if ip.Is6() != strings.HasPrefix(u.Host, "[") {
+			return invalid()
+		}
+		host = ip.String()
+	} else if strings.HasPrefix(u.Host, "[") || strings.Trim(host, ".") != host || dnsname.ValidHostname(host) != nil ||
+		(strings.Contains(host, ".") && strings.Trim(host, "0123456789.") == "") {
+		return invalid()
+	}
+	port := 443
+	if u.Port() != "" {
+		n, err := strconv.ParseUint(u.Port(), 10, 16)
+		if err != nil || n == 0 {
+			return invalid()
+		}
+		port = int(n)
+	}
+	return lumiHomePreference{host, port}
+}
+
+// DERP dials the region's nodes in map order, not just the matching node.
+func lumiHomeAllowed(id int, r *tailcfg.DERPRegion, only443 bool) bool {
+	if id <= 0 || id > 65535 || r == nil || r.RegionID != id || r.Avoid || r.NoMeasureNoHome {
+		return false
+	}
+	hasDERP := false
+	for _, n := range r.Nodes {
+		if n == nil {
+			return false
+		}
+		if n.STUNOnly {
+			continue
+		}
+		if n.HostName == "" || n.InsecureForTests || n.DERPPort < 0 || n.DERPPort > 65535 ||
+			(only443 && n.DERPPort != 0 && n.DERPPort != 443) {
+			return false
+		}
+		hasDERP = true
+	}
+	return hasDERP
+}
+
+func (p lumiHomePreference) matches(r *tailcfg.DERPRegion) bool {
+	for _, n := range r.Nodes {
+		port := n.DERPPort
+		if port == 0 {
+			port = 443
+		}
+		if n.STUNOnly || port != p.port {
+			continue
+		}
+		host := n.HostName
+		if ip, err := netip.ParseAddr(host); err == nil {
+			host = ip.String()
+		}
+		if strings.EqualFold(host, p.host) {
+			return true
+		}
+	}
+	return false
+}
+
+// Called with c.mu held. Keep the report (including netcheck history) intact.
+func (c *Conn) lumiHomeLocked(report *netcheck.Report, automatic int) int {
+	if !c.wantDerpLocked() || c.homeless || c.closed || c.networkDown() || c.lumiPolicy == "direct-only" ||
+		debugUseDERPHTTP() || debugUseDERPAddr() != "" {
+		c.logf("magicsock: home DERP preference disabled; using automatic selection")
+		return automatic
+	}
+	only443 := c.onlyTCP443.Load()
+	// Upstream's no-sample fallback can pick an arbitrary map key, even
+	// one marked NoMeasureNoHome, or retain a now-removed home.
+	if !lumiHomeAllowed(automatic, c.derpMap.Regions[automatic], only443) {
+		automatic = 0
+	}
+	matched := false
+	for _, id := range c.derpMap.RegionIDs() {
+		r := c.derpMap.Regions[id]
+		if !lumiHomeAllowed(id, r, only443) {
+			continue
+		}
+		if automatic == 0 {
+			automatic = id
+		}
+		if !c.lumiHome.matches(r) {
+			continue
+		}
+		matched = true
+		// A live DERP can be absent from an incremental probe. Conversely,
+		// a STUN response must not mask a failing DERP connection.
+		ad, active := c.activeDerp[id]
+		if ad.lumiReady || (!active && report.RegionLatency[id] > 0) {
+			return id
+		}
+	}
+	if matched {
+		c.logf("magicsock: preferred home DERP unavailable; using automatic selection")
+	} else {
+		c.logf("magicsock: no eligible home DERP match; using automatic selection")
+	}
+	return automatic
+}
+
+// A write queue exists before the asynchronous DERP dial even starts. Only
+// count it as ready after ServerInfo, and ignore old connection generations.
+func (c *Conn) lumiSetReady(region int, dc *derphttp.Client, ready bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if ad, ok := c.activeDerp[region]; ok && ad.c == dc {
+		ad.lumiReady = ready
+		c.activeDerp[region] = ad
+	}
+}
+
+func (de *endpoint) lumiRelayReady(home netip.AddrPort) bool {
+	c := de.c
+	region := int(home.Port())
+	ch := c.derpWriteChanForRegion(region, de.publicKey) // also starts a cold dial
+	if ch == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	// Upstream may have selected the peer's active reverse route instead.
+	ad := c.activeDerp[region]
+	if ad.writeCh != ch {
+		ad = c.activeDerp[c.derpRoute[de.publicKey].regionID]
+	}
+	return ad.writeCh == ch && ad.lumiReady
+}
+
+// Called after discovery and after dropping endpoint.mu (Conn.mu precedes it).
+// Only the WireGuard data path is filtered; never change the peer's home.
+func (de *endpoint) lumiSend(udp epAddr, home netip.AddrPort, stale time.Duration, buffs [][]byte, offset int) error {
+	policy := de.c.lumiPolicy
+	direct := udp.isDirect()
+	peerRelay := udp.ap.IsValid() && udp.vni.IsSet()
+	if policy == "direct-only" {
+		if !direct {
+			return errNoUDPOrDERP // do not even look up a reverse DERP route
+		}
+		return de.lumiUDP(udp, buffs, offset)
+	}
+
+	triedUDP := peerRelay || (direct && policy == "direct-preferred")
+	var udpErr error
+	if triedUDP {
+		udpErr = de.lumiUDP(udp, buffs, offset)
+		// Give a recently expired direct path one extra probe interval
+		// without auto's duplicate DERP send. UDP success is not an ACK:
+		// resume mirroring if probes don't reconfirm that path in time.
+		// Peer Relay gets no grace period: mirror to DERP on expiry.
+		if udpErr == nil && (stale <= 0 || (direct && stale <= discoPingInterval)) {
+			return nil
+		}
+	}
+
+	if !home.IsValid() {
+		if rid := de.c.fallbackDERPRegionForPeer(de.publicKey); rid != 0 {
+			home = netip.AddrPortFrom(tailcfg.DerpMagicIPAddr, uint16(rid))
+		}
+	}
+	canFallback := direct && policy == "relay-preferred"
+	if home.Addr() == tailcfg.DerpMagicIPAddr && home.Port() != 0 &&
+		(!canFallback || de.lumiRelayReady(home)) && de.lumiDERP(home, buffs, offset) {
+		return nil
+	}
+	if canFallback {
+		return de.lumiUDP(udp, buffs, offset)
+	}
+	if triedUDP {
+		return udpErr
+	}
+	return errNoUDPOrDERP
+}

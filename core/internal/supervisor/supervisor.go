@@ -19,6 +19,7 @@ import (
 	"nexa-core/internal/model"
 	"nexa-core/internal/storage"
 	"nexa-core/internal/sysproxy"
+	"nexa-core/internal/worker"
 )
 
 type tailBuffer struct {
@@ -158,6 +159,9 @@ func (s *Supervisor) startWorkerLocked() (err error) {
 	}
 	settings := s.store.Settings()
 	tsCfg := s.store.Tailscale()
+	if err := worker.CheckTransport(tsCfg, s.mobile != nil); err != nil {
+		return err
+	}
 	if s.mobile != nil {
 		settings.TunMode, settings.TunMtu, settings.SystemProxy, settings.AllowLan = true, 1500, false, false
 	}
@@ -567,13 +571,24 @@ func fetchHealth(ctx context.Context, client *http.Client, addr string, pid int)
 
 func (s *Supervisor) fetchWorkerTailscale() model.TailscaleStatus {
 	tsCfg := s.store.Tailscale()
+	tsCfg.AuthKey = ""
+	policy, customDERP := worker.TransportCapabilities(s.mobile != nil)
 	fallback := model.TailscaleStatus{
-		Enabled:      tsCfg.Enabled,
-		BackendState: "Stopped",
-		Peers:        []model.TailscalePeerInfo{},
-		Config:       tsCfg,
+		ExitRelaySupported:  policy,
+		TransportSupported:  policy,
+		CustomDERPSupported: customDERP,
+		Enabled:             tsCfg.Enabled,
+		BackendState:        "Stopped",
+		Peers:               []model.TailscalePeerInfo{},
+		Config:              tsCfg,
 	}
-	resp, err := s.httpCli.Get("http://" + s.ipcAddr + "/internal/tailscale/status")
+	s.mu.Lock()
+	running, addr := s.coreState == "running", s.ipcAddr
+	s.mu.Unlock()
+	if !running {
+		return fallback
+	}
+	resp, err := s.httpCli.Get("http://" + addr + "/internal/tailscale/status")
 	if err != nil {
 		return fallback
 	}
@@ -586,6 +601,8 @@ func (s *Supervisor) fetchWorkerTailscale() model.TailscaleStatus {
 		return fallback
 	}
 	st.Config = tsCfg
+	st.ExitRelaySupported = policy
+	st.TransportSupported, st.CustomDERPSupported = policy, customDERP
 	if st.Peers == nil {
 		st.Peers = []model.TailscalePeerInfo{}
 	}

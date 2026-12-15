@@ -39,16 +39,16 @@ function Ensure-Daemon {
     Write-Host "[nexa] Reusing daemon at $Listen"
     return
   }
-  if (-not (Test-Path -LiteralPath $CoreBin -PathType Leaf)) {
-    Push-Location (Join-Path $Dir 'core')
-    try {
-      go build -ldflags="-checklinkname=0 -X 'github.com/sagernet/sing-box/constant.Version=1.14.9'" `
-        -tags 'with_gvisor,with_quic,with_dhcp,with_wireguard,with_utls,with_clash_api,with_tailscale,badlinkname,tfogo_checklinkname0' `
-        -o 'bin\nexa-core.exe' '.\cmd\nexa-core'
-      if ($LASTEXITCODE -ne 0) { throw 'Go build failed' }
-    } finally { Pop-Location }
-    if (Test-DaemonReady) { return }
+  $build = Join-Path $Dir 'packaging\build_core.py'
+  if (Get-Command py.exe -ErrorAction SilentlyContinue) {
+    py.exe -3 -B $build
+  } elseif (Get-Command python.exe -ErrorAction SilentlyContinue) {
+    python.exe -B $build
+  } else {
+    python3.exe -B $build
   }
+  if ($LASTEXITCODE -ne 0) { throw 'Core build failed' }
+  if (Test-DaemonReady) { return }
   $arguments = "daemon --listen $Listen --ipc `"$Ipc`" --data-dir `"$($DataDir.TrimEnd('\'))`""
   $script:DaemonProc = Start-Process -FilePath $CoreBin -ArgumentList $arguments -NoNewWindow -PassThru
   for ($i = 0; $i -lt 60; $i++) {

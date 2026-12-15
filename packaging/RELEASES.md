@@ -1,0 +1,34 @@
+# Lumi 正式版增量与公开镜像
+
+## 启用（需两仓库维护者分别审核，本文不执行任何发布操作）
+
+1. 把源仓的打包脚本、依赖锁、工作流一起合入 `xiaoyumuxi/Lumi` 的受保护 `main`。保护 `v*` 标签；只让受信维护者发布，限制工作流改动。两仓启用 Actions，允许指定发布 job 的 `contents: write`，不要给构建或 PR 写权限。发布后追加附件要求 release 可变；若组织强制 immutable，不要绕过，保持全量，改为另行审核的 draft 阶段生成方案。桌面 Go 缓存只在源仓 main push 生效，按系统、架构、工具链和 core/go.mod、core/go.sum 分隔，不向发布 job 传缓存。
+2. **镜像要在目标仓运行**：将本目录 `mirror.yml` 复制到 `xiaoyumuxi/Lumi-release` 的 `.github/workflows/mirror.yml`，将本目录 `mirror.py`、`release_assets.py` 复制到该仓 `packaging/`，审查后一起合入受保护的 `main`。后续更新也需审核同步，不从源 release、tag 或 main 动态加载代码。源仓必须对镜像可读（当前公开）；两边只使用各自的 `GITHUB_TOKEN`，不支持私有跨仓授权，不需要 PAT。源仓的 token 不能写镜像。部署模板会启用每小时第 17 分钟的同步，公开仓长期无活动时需检查 GitHub 是否暂停定时任务。
+3. 首次安装用目标仓 **Pull verified Lumi releases** 在 `main` 按 tag 从旧到新补齐历史，先 `v0.0.1`；客户端也会查询旧版公开附件的 digest。定时任务反复核对最高正式版（包括晚到补丁），如有补丁会先同步对应的直接基线，再同步最新版本；手动入口只操作指定 tag。其他跳过的版本、历史补丁用该入口按 tag 补跑。旧版回填不会抢占已发布的更高版本。原有 `python3 packaging/mirror.py vX.Y.Z` 入口保留，运行即会写镜像，正常使用目标仓工作流即可。不要在源仓配置跨仓写凭据。
+4. 确保未来的正式版包含三端最终安装包和仅列出它们的 `SHA256SUMS`，先上传到 draft，校验后再发布。桌面和 Android CI 仍只产出测试 artifacts，不会因推送 tag 发版。`publish-001.yml` 只针对历史固定构建，**不要重跑它来补丁或发布新版本**。普通 `release.published` 自动触发 **Stable installer deltas**；补跑在源仓该工作流选择 `main` 并填 `vX.Y.Z`。`GITHUB_TOKEN` 创建的 release 不会可靠触发另一个 release 工作流；与历史入口一样，在受信 main 的发版 workflow 里显式依赖发布成功的 job（不要用 PR、任意 run ID 或执行 tag 代码）：
+
+```yaml
+  deltas:
+    needs: publish
+    permissions:
+      contents: write
+    uses: ./.github/workflows/delta.yml
+    with:
+      tag: ${{ needs.publish.outputs.tag }}
+```
+
+## 合约与故障处理
+
+- 只认已发布、非预发布的规范 `vX.Y.Z`。分页枚举，逐平台找数值上严格小于目标的最高正式版，文件后缀只认 `macOS-arm64.dmg`、`Windows-x64.exe`、`Android-arm64.apk`。补丁针对安装包原始字节，例如 `Lumi-0.0.2-macOS-arm64.dmg.from-0.0.1.bsdiff`。无基线、任一输入超过 192 MiB 或补丁不小于全量的 90% 时该平台仅发全量。按平台串行，Linux 子进程限制 5 GiB 地址空间和 20 分钟；标准 BSDIFF40 生成后回放，比对 SHA-256 和每个字节。校验、时间或资源错误使本次任务失败，全量不动。
+- 首发 `v0.0.1` 固定公开原始 SHA256SUMS 的 SHA-256，只作全量和基线。后续继续保留三行 `SHA256SUMS`；有补丁时另附 `SHA256SUMS.bsdiff`，两者都是 `sha256sum` 的小写十六进制、两个空格、精确文件名、LF。旧读取器无需识别新清单。校验 GitHub digest、大小、URL、附件状态及清单完整集合；只通过固定仓库数字资产 ID 下载，绝不执行安装包或远程补丁。校验和防传输错误，不替代平台签名或源仓信任。
+- 先传补丁，最后传补丁清单。中断后重跑同一 tag；源仓重新生成并核对，镜像拒绝缺清单补丁。新镜像先 draft，读回核对后发布；已发布镜像只补缺，不删除、不覆盖。同名不同哈希、意外附件、非本工具草稿、缺 digest 等停止，人工核查来源，不能用 `--clobber` 强行通过。不要回填改变既有补丁基线的中间版本。检查镜像 tag 下完整安装器及补丁 digest 与源仓一致，分别运行 `sha256sum -c SHA256SUMS`、有补丁时 `sha256sum -c SHA256SUMS.bsdiff`。
+
+## 本地检查（不会发版）
+
+在 Linux x86_64 或 macOS arm64 的 Python 3.12 虚拟环境，从源仓根目录运行：
+
+```sh
+python -m pip install --only-binary=:all: --no-deps --require-hashes -r packaging/delta-requirements.txt
+python -B -m unittest discover -s packaging -p 'test_release*.py'
+actionlint .github/workflows/*.yml packaging/mirror.yml
+```

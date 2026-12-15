@@ -23,12 +23,11 @@ import subprocess
 import tempfile
 import zipfile
 
+from build_core import build_core
+
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
-TAGS = ('with_gvisor,with_quic,with_dhcp,with_wireguard,with_utls,with_clash_api,'
-        'with_tailscale,badlinkname,tfogo_checklinkname0')
-LINK = '-s -w -checklinkname=0 -X github.com/sagernet/sing-box/constant.Version=1.14.9'
 
 
 def require(ok, message):
@@ -76,9 +75,9 @@ def package_ui(work, mac):
     src.mkdir()
     inputs = ['App.tsx', 'theme.json', 'nsh.json', 'tsconfig.json', 'assets/mark.png',
               'assets/lumi.png', 'assets/lumi-mac.png', 'src/api.ts', 'src/store.ts',
-              'src/ui.tsx', 'src/icons.tsx']
+              'src/appUpdate.ts', 'src/ui.tsx', 'src/icons.tsx']
     inputs += ['src/pages/' + page + '.tsx' for page in (
-        'Connections', 'Connectivity', 'Dashboard', 'Logs', 'Profiles', 'Proxies', 'Rules', 'Settings', 'Tailscale')]
+        'Connections', 'Connectivity', 'Dashboard', 'Logs', 'Profiles', 'Proxies', 'Rules', 'Settings', 'Tailscale', 'Transport')]
     for name in inputs:
         source = ROOT / name
         require(source.resolve() == source and source.is_file(), f'Invalid UI input: {name}')
@@ -116,8 +115,7 @@ def build_go(bin_dir, mac):
     system, arch, suffix = ('darwin', 'arm64', '') if mac else ('windows', 'amd64', '.exe')
     env = dict(os.environ, GOOS=system, GOARCH=arch, GOWORK='off', GOFLAGS='')
     flags = ['go', 'build', '-mod=readonly', '-buildvcs=false', '-trimpath']
-    run(*flags, '-tags', TAGS, '-ldflags', LINK, '-o', bin_dir / ('nexa-core' + suffix),
-        './cmd/nexa-core', cwd=ROOT / 'core', env=env)
+    build_core(bin_dir / ('nexa-core' + suffix), package=True, env=env)
     launcher = HERE / 'launcher'
     run(*flags, '-ldflags', '-s -w' if mac else '-s -w -H=windowsgui',
         '-o', bin_dir / ('Lumi' + suffix), launcher / 'main.go', launcher / f'platform_{system}.go',

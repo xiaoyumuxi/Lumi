@@ -289,7 +289,7 @@ export function Connectivity() {
             <Text class="text-sm font-medium text-primary-foreground">{busy() ? "测试中…" : hasMore() && !expanded() ? "测试常用" : "测试全部"}</Text>
           </Btn>
         </View>
-        <Text class="text-xs text-muted-foreground">仅检查 HTTP 连通性，不代表服务已解锁。</Text>
+        <Text class="text-xs text-muted-foreground">HTTP 状态码和延迟仅代表显式代理。TUN 开启时另测透明访问，结果不代表服务已解锁。</Text>
       </View>
       <If when={all().length > 0}>
         <View class="flex-row flex-wrap items-center justify-between gap-2">
@@ -325,7 +325,12 @@ export function Connectivity() {
             const state = () => checks().get(target().id);
             const result = () => state()?.result;
             const status = () => statuses[result()?.status ?? "failed"];
-            const detail = () => state()?.error || result()?.detail;
+            const detail = () => {
+              const r = result();
+              if (state()?.error || !r || !r.transparentStatus || r.transparentStatus === "skipped" || !r.proxyStatus || r.proxyStatus === "skipped") return state()?.error || r?.detail;
+              const hint = r.proxyStatus === "reachable" && r.transparentStatus === "failed" ? "。请检查系统 DNS 和 TUN 路由。" : "";
+              return `显式代理：${statuses[r.proxyStatus].label} · 透明访问：${statuses[r.transparentStatus].label}${hint}`;
+            };
             return (
               <View class="min-w-0 gap-2 rounded-xl border border-border bg-card p-3 shadow-xs hover:border-primary/40">
                 <View class="flex-row items-center gap-2">

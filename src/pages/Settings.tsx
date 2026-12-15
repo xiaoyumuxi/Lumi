@@ -1,4 +1,6 @@
-import { Clipboard, Scroll, Text, View, signal } from "nsh";
+import { appInfo, Clipboard, openUrl, platform, Scroll, Text, View, signal } from "nsh";
+import { arch } from "os";
+import { checkAppUpdate, type AppUpdate } from "../appUpdate";
 import type { JSX } from "nsh";
 import { Input, Select, Switch } from "nsh/base";
 import { Icon, type IconName } from "../icons";
@@ -14,6 +16,7 @@ import {
   delayTestUrl,
   engine,
   fakeIp,
+  fmtBytes,
   ipv6,
   lastCoreError,
   launchAtLogin,
@@ -83,6 +86,124 @@ function SettingRow(props: { title: string; desc?: string; children?: JSX.Elemen
         {props.desc ? <Text class="text-[11px] text-muted-foreground">{props.desc}</Text> : null}
       </View>
       {props.children}
+    </View>
+  );
+}
+
+function LumiUpdate() {
+  const version = appInfo().version;
+  const update = signal<AppUpdate | null>(null);
+  const status = signal<"idle" | "checking" | "failed" | "current" | "available" | "opening" | "opened" | "blocked">("idle");
+  const deltaState = signal<"idle" | "working" | "failed" | "ready">("idle");
+  const busy = () => status() === "checking" || status() === "opening" || deltaState() === "working";
+  const deltaLabel = () => deltaState() === "working" ? "正在准备安装包…" : deltaState() === "failed" ? "重试增量更新" : "增量更新";
+  const checkLabel = () => status() === "checking" ? "正在检查…" : status() === "failed" ? "重试检查" : "检查 Lumi 更新";
+  const openLabel = () => status() === "opening" ? "正在打开…" : status() === "blocked" ? "重试打开"
+    : update()?.delta ? "全量下载" : update()?.installer ? "下载更新" : "查看发布页";
+
+  async function downloadDelta() {
+    const target = update();
+    if (!target?.delta || busy() || deltaState() === "ready") return;
+    status.set("available");
+    deltaState.set("working");
+    try {
+      const result = await api.downloadAppDelta(target.delta.fromVersion, target.version);
+      if (result?.installer !== target.installer || !Number.isSafeInteger(result.downloadedBytes) ||
+          result.downloadedBytes <= 0 || !Number.isSafeInteger(result.fullBytes) || result.fullBytes <= 0) {
+        throw new Error("无法确认安装包");
+      }
+      deltaState.set("ready");
+    } catch {
+      deltaState.set("failed");
+    }
+  }
+
+  async function check() {
+    if (busy()) return;
+    deltaState.set("idle");
+    status.set("checking");
+    update.set(null);
+    try {
+      const result = await checkAppUpdate(version, platform.os, arch());
+      update.set(result);
+      status.set(result ? "available" : "current");
+    } catch {
+      status.set("failed");
+    }
+  }
+
+  async function openUpdate() {
+    const target = update();
+    if (!target || busy()) return;
+    status.set("opening");
+    try {
+      const { opened } = await openUrl(target.url);
+      status.set(opened ? "opened" : "blocked");
+    } catch {
+      status.set("blocked");
+    }
+  }
+
+  return (
+    <View class="gap-2 border-t border-border px-4 py-3">
+      <View class="flex-row items-center justify-between gap-2">
+        <View class="flex-row items-center gap-2">
+          <Text class="text-xs font-medium text-foreground">当前版本</Text>
+          <Badge text={version ? `v${version}` : "未知"} tone="blue" />
+        </View>
+        <Btn kind="outline" size="xs" accessibilityLabel={checkLabel()} disabled={busy()} onPress={check}>
+          <Icon name="refresh" size={12} color="muted-foreground" />
+          <Text class="text-xs text-foreground">{checkLabel()}</Text>
+        </Btn>
+      </View>
+      <If when={status() === "failed"}>
+        <Text class="text-[11px] text-bad">检查失败，无法获取或确认 GitHub 正式版，请稍后重试。</Text>
+      </If>
+      <If when={status() === "current"}>
+        <Text class="text-[11px] text-muted-foreground">当前已是最新版本</Text>
+      </If>
+      <If when={update()}>
+        {(target) => (
+          <View class="gap-2">
+            <Text class="text-xs font-medium text-foreground">{`发现新版本 v${target().version}`}</Text>
+            <If when={target().delta}>
+              {(delta) => (
+                <View class="gap-1">
+                  <Text class="text-xs text-foreground">{`增量 ${fmtBytes(delta().patchBytes)} · 全量 ${fmtBytes(delta().fullBytes)}`}</Text>
+                  <Text class="text-[11px] text-muted-foreground">{`增量更新需要在下载文件夹保留 v${delta().fromVersion} 的旧安装包。`}</Text>
+                  <If when={deltaState() === "failed"}>
+                    <Text class="text-[11px] text-bad">增量更新失败。请确认旧安装包仍在下载文件夹，或直接选择全量下载。</Text>
+                  </If>
+                  <If when={deltaState() === "ready"}>
+                    <Text class="text-xs text-foreground">{`安装包已就绪，请在下载文件夹中打开 ${target().installer} 手动安装。`}</Text>
+                  </If>
+                </View>
+              )}
+            </If>
+            <View class="flex-row items-center gap-2">
+              <If when={target().delta && deltaState() !== "ready"}>
+                <Btn size="xs" accessibilityLabel={deltaLabel()} disabled={busy()} onPress={downloadDelta}>
+                  <Text class="text-xs text-primary-foreground">{deltaLabel()}</Text>
+                </Btn>
+              </If>
+              <Btn kind={target().delta ? "outline" : "primary"} size="xs" accessibilityLabel={openLabel()} disabled={busy()} onPress={openUpdate}>
+                <Text class={target().delta ? "text-xs text-foreground" : "text-xs text-primary-foreground"}>{openLabel()}</Text>
+              </Btn>
+            </View>
+            <Text class="text-[11px] text-muted-foreground">
+              {target().delta ? "全量下载会打开系统浏览器，下载后需手动安装。"
+                : target().installer ? `使用系统浏览器下载 ${target().installer}，下载后需手动安装。`
+                : "未找到适配此设备的正式安装包。请在 GitHub 发布页核对版本，下载后需手动安装。"}
+            </Text>
+            <If when={status() === "opened"}>
+              <Text class="text-[11px] text-muted-foreground">已打开系统浏览器</Text>
+            </If>
+            <If when={status() === "blocked"}>
+              <Text class="text-[11px] text-bad">无法打开系统浏览器，请检查默认浏览器设置后重试。</Text>
+            </If>
+          </View>
+        )}
+      </If>
     </View>
   );
 }
@@ -317,9 +438,7 @@ export function Settings() {
           </SettingCard>
 
           <SettingCard icon="shield" iconColor="muted-foreground" title="关于 Lumi" subtitle="穿过雨幕，遇见晨光。">
-            <SettingRow title="版本" desc="基于 NSH 的 macOS / Windows / Android 跨端客户端">
-              <Badge text="v0.0.1" tone="blue" />
-            </SettingRow>
+            <LumiUpdate />
             <SettingRow title="运行架构">
               <Text class="text-xs text-muted-foreground">独立核心进程 + NSH Native UI</Text>
             </SettingRow>

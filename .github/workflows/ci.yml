@@ -11,6 +11,20 @@ permissions:
   contents: read
 
 jobs:
+  release-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -m pip install --only-binary=:all: --no-deps --require-hashes -r packaging/delta-requirements.txt
+      - run: python -B -m unittest discover -s packaging -p 'test_release*.py'
+
   build:
     strategy:
       fail-fast: false
@@ -38,7 +52,14 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: core/go.mod
-          cache: false
+          # Never restore or populate the desktop release cache from PRs, tags or forks.
+          cache: ${{ github.repository == 'xiaoyumuxi/Lumi' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          cache-dependency-path: |
+            core/go.mod
+            core/go.sum
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - name: Install longbridge/nsh 0.9.0
         shell: pwsh
         env:
@@ -68,11 +89,8 @@ jobs:
         working-directory: core
         env:
           BINARY: ${{ matrix.binary }}
-          TAGS: with_gvisor,with_quic,with_dhcp,with_wireguard,with_utls,with_clash_api,with_tailscale,badlinkname,tfogo_checklinkname0
-          LDFLAGS: -checklinkname=0 -X github.com/sagernet/sing-box/constant.Version=1.14.9
         run: |
-          go test -mod=readonly -tags "$TAGS" -ldflags "$LDFLAGS" ./...
-          go build -mod=readonly -trimpath -buildvcs=false -tags "$TAGS" -ldflags "$LDFLAGS" -o "bin/$BINARY" ./cmd/nexa-core
+          python -B ../packaging/build_core.py --test
           test -s "bin/$BINARY"
       - name: Build complete test installer
         run: python -B packaging/test_installers.py

@@ -1,3 +1,5 @@
+import { pingDetails, validDerpUrl } from "./pages/Transport";
+import type { TransportPolicy } from "./api";
 import { openUrl, platform, setColorScheme, signal } from "nsh";
 import {
   api,
@@ -597,6 +599,23 @@ export interface Peer {
 }
 
 export const tsRunning = signal(false);
+export const tsTransportSupported = signal(false);
+export const tsExitRelaySupported = signal(false);
+export const tsPinnedExitId = signal("");
+export const tsExitRelayId = signal("");
+export const tsCustomDerpSupported = signal(false);
+export const tsTransportPolicy = signal<TransportPolicy>("auto");
+export const tsCustomDerpUrl = signal("");
+
+function syncTransport(st?: ApiTailscaleStatus) {
+  tsTransportSupported.set(st?.transportSupported === true);
+  tsExitRelaySupported.set(st?.exitRelaySupported === true);
+  tsPinnedExitId.set(st?.config?.pinnedExitId ?? "");
+  tsExitRelayId.set(st?.config?.exitRelayId ?? "");
+  tsCustomDerpSupported.set(st?.customDerpSupported === true);
+  tsTransportPolicy.set(st?.config?.transportPolicy ?? "auto");
+  tsCustomDerpUrl.set(st?.config?.customDerpUrl ?? "");
+}
 export const tsBackendState = signal("Stopped");
 export const tsAuthUrl = signal("");
 export const tsUser = signal("—");
@@ -626,6 +645,9 @@ export function setExitNode(ip: string | null) {
 
 export function updateTailscaleConfig(patch: Partial<ApiTailscaleConfig>, label?: string) {
   if (!requireLive()) return;
+  if (patch.transportPolicy !== undefined && !tsTransportSupported()) return;
+  if ((patch.pinnedExitId || patch.exitRelayId) && !tsExitRelaySupported()) return;
+  if (patch.customDerpUrl !== undefined && (!tsCustomDerpSupported() || !validDerpUrl(patch.customDerpUrl))) return;
   if (patch.enabled !== undefined) tsRunning.set(patch.enabled);
   if (patch.magicDns !== undefined) magicDns.set(patch.magicDns);
   if (patch.acceptRoutes !== undefined) acceptRoutes.set(patch.acceptRoutes);
@@ -690,13 +712,8 @@ export function pingPeer(name: string) {
   void api
     .pingTailscale(target)
     .then((res) => {
-      if (res.error) {
-        notify(`Ping ${name} 失败: ${res.error}`, "err");
-        return;
-      }
-      const rtt = Math.max(1, Math.round(res.latencyMs));
-      const via = res.isDirect ? "直连" : res.derpRegionCode ? `DERP ${res.derpRegionCode}` : "DERP";
-      peers.update((ps) => ps.map((p) => (p.name === name ? { ...p, rtt, path: via, endpoint: res.endpoint || p.endpoint } : p)));
+      const { via, rtt } = pingDetails(res);
+      peers.update((ps) => ps.map((p) => (p.ip === target ? { ...p, rtt, path: via, endpoint: res.endpoint } : p)));
       notify(`pong ${name} (${target}) · ${rtt} ms via ${via}`, "info");
     })
     .catch((err: any) => notify(`Ping 失败: ${err?.message ?? err}`, "err"))
@@ -922,6 +939,7 @@ function applyDaemonStatus(st: ApiDaemonStatus) {
 
 function applyTailscaleStatus(st: ApiTailscaleStatus) {
   if (disposed || backendMode() !== "live") return;
+  syncTransport(st);
   tsRunning.set(st.enabled);
   tsBackendState.set(st.backendState || (st.enabled ? "Starting" : "Stopped"));
   tsAuthUrl.set(st.authUrl || "");
@@ -951,7 +969,7 @@ function applyTailscaleStatus(st: ApiTailscaleStatus) {
         self: p.self,
         ssh: p.ssh,
         exitNode: !p.self && !!(p.ip || p.ipv6) && (p.exitNodeOption || p.exitNode),
-        path: p.self ? "本机" : p.active ? "直连" : p.online ? "在线" : "离线",
+        path: p.self ? "本机" : p.online ? "在线" : "离线",
         rxBytes: p.rxBytes || 0,
         txBytes: p.txBytes || 0,
         lastSeen: p.lastSeen || undefined,
@@ -1245,6 +1263,7 @@ function clearConnections() {
 }
 
 function clearDevices() {
+  syncTransport();
   peers.set([]);
   pinging.set({});
   tsRunning.set(false);

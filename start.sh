@@ -51,15 +51,8 @@ ensure_daemon() {
     echo "[nexa] $LISTEN 状态异常，请检查端口占用和 daemon 日志。" >&2
     return 1
   fi
-  if [[ ! -x $CORE_BIN ]]; then
-    (
-      cd "$DIR/core"
-      go build -ldflags="-checklinkname=0 -X 'github.com/sagernet/sing-box/constant.Version=1.14.9'" \
-        -tags "with_gvisor,with_quic,with_dhcp,with_wireguard,with_utls,with_clash_api,with_tailscale,badlinkname,tfogo_checklinkname0" \
-        -o bin/nexa-core ./cmd/nexa-core
-    ) || return 1
-    if probe; then return 0; elif [[ $? != 1 ]]; then return 1; fi
-  fi
+  python3 -B "$DIR/packaging/build_core.py" || return 1
+  if probe; then return 0; elif [[ $? != 1 ]]; then return 1; fi
   "$CORE_BIN" daemon --listen "$LISTEN" --ipc "$IPC" --data-dir "$DATA_DIR" &
   DAEMON_PID=$!
   for ((i=0; i<60; i++)); do

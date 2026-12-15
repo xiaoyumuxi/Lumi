@@ -1,0 +1,413 @@
+package magicsock
+
+import (
+	"errors"
+	"fmt"
+	"net/netip"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/sagernet/tailscale/derp/derphttp"
+	"github.com/sagernet/tailscale/health"
+	"github.com/sagernet/tailscale/net/netcheck"
+	"github.com/sagernet/tailscale/net/packet"
+	"github.com/sagernet/tailscale/tailcfg"
+	"github.com/sagernet/tailscale/tstime/mono"
+	"github.com/sagernet/tailscale/types/key"
+	"github.com/sagernet/tailscale/types/nettype"
+	"github.com/sagernet/tailscale/util/eventbus"
+)
+
+// No sockets, endpoints to probe, reader/writer goroutines or heartbeat timers.
+type lumiPacketConn struct {
+	nettype.PacketConn
+	writes []int
+	fail   bool
+}
+
+func (p *lumiPacketConn) WriteToUDPAddrPort(b []byte, addr netip.AddrPort) (int, error) {
+	p.writes = append(p.writes, len(b))
+	if p.fail {
+		return 0, errors.New("test write failure")
+	}
+	return len(b), nil
+}
+
+func TestLumiSend(t *testing.T) {
+	direct := epAddr{ap: netip.MustParseAddrPort("192.0.2.1:1234")}
+	peer := direct
+	peer.vni.Set(5)
+	const (
+		fresh = time.Hour
+		grace = -time.Second
+		stale = -time.Hour
+	)
+	for _, tc := range []struct {
+		name, policy string
+		udp          epAddr
+		trust        time.Duration
+		derp         string
+		failUDP      bool
+		want         string
+	}{
+		{"default", "", direct, fresh, "ready", false, "udp"},
+		{"auto mirrors", "auto", direct, grace, "ready", false, "udp+derp"},
+		{"prefer direct", "direct-preferred", direct, grace, "ready", false, "udp"},
+		{"grace expired", "direct-preferred", direct, stale, "ready", false, "udp+derp"},
+		{"direct failed", "direct-preferred", direct, fresh, "ready", true, "udp+derp"},
+		{"no direct", "direct-preferred", epAddr{}, stale, "ready", false, "derp"},
+		{"strict direct", "direct-only", direct, stale, "ready", false, "udp"},
+		{"no retry", "direct-only", direct, fresh, "ready", true, "udp+error"},
+		{"no peer relay", "direct-only", peer, fresh, "ready", false, "error"},
+		{"no home", "direct-only", epAddr{}, stale, "ready", false, "error"},
+		{"no reverse", "direct-only", epAddr{}, stale, "reverse", false, "error"},
+		{"prefer relay", "relay-preferred", direct, fresh, "ready", false, "derp"},
+		{"cold relay", "relay-preferred", direct, fresh, "cold", false, "udp"},
+		{"disabled map", "relay-preferred", direct, fresh, "disabled", false, "udp"},
+		{"missing relay", "relay-preferred", direct, fresh, "none", false, "udp"},
+		{"use reverse", "relay-preferred", direct, fresh, "reverse", false, "derp"},
+		{"strict relay", "relay-only", direct, fresh, "ready", false, "derp"},
+		{"no direct retry", "relay-only", direct, fresh, "disabled", false, "error"},
+		{"no relay", "relay-only", direct, fresh, "none", false, "error"},
+		{"allow peer relay", "relay-only", peer, fresh, "none", false, "peer"},
+		{"expired peer relay", "relay-only", peer, grace, "ready", false, "peer+derp"},
+		{"expired peer only", "relay-preferred", peer, stale, "none", false, "peer"},
+		{"relay failure", "relay-only", peer, fresh, "ready", true, "peer+derp"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("LUMI_TS_POLICY", tc.policy)
+			t.Setenv("LUMI_TS_DERP_URL", "")
+			policy, err := lumiPolicyFromEnv()
+			if err != nil || policy != tc.policy {
+				t.Fatalf("policy: %q, %v", policy, err)
+			}
+			pc := &lumiPacketConn{fail: tc.failUDP}
+			c := &Conn{lumiPolicy: policy, metrics: new(metrics), privateKey: key.NewNode()}
+			c.pconn4.pconn = pc
+			c.pconn4.pconnAtomic.Store(&c.pconn4.pconn)
+			de := &endpoint{c: c, heartbeatDisabled: true, bestAddr: addrQuality{epAddr: tc.udp},
+				trustBestAddrUntil: mono.Now().Add(tc.trust)}
+			queue := make(chan derpWriteRequest, 2)
+			dc := new(derphttp.Client)
+			c.activeDerp = map[int]activeDerp{7: {c: dc, writeCh: queue, lastWrite: new(time.Time)}}
+			c.lumiSetReady(7, dc, true)
+			c.lumiSetReady(7, new(derphttp.Client), false) // old generation
+			if tc.derp == "cold" {
+				c.lumiSetReady(7, dc, false)
+			}
+			if tc.derp != "disabled" {
+				c.derpMap = &tailcfg.DERPMap{Regions: map[int]*tailcfg.DERPRegion{7: {RegionID: 7}}}
+			}
+			switch tc.derp {
+			case "reverse":
+				c.derpRoute = map[key.NodePublic]derpRoute{de.publicKey: {regionID: 7, dc: dc}}
+			case "none":
+			default:
+				de.derpAddr = netip.AddrPortFrom(tailcfg.DerpMagicIPAddr, 7)
+			}
+			const offset = packet.GeneveFixedHeaderLength
+			buf := make([]byte, offset+4)
+			buf[offset] = 4
+			err = de.send([][]byte{buf}, offset)
+			var paths []string
+			for _, size := range pc.writes {
+				switch size {
+				case 4:
+					paths = append(paths, "udp")
+				case offset + 4:
+					paths = append(paths, "peer")
+				default:
+					t.Fatalf("unexpected packet size %d", size)
+				}
+			}
+			for len(queue) > 0 {
+				wr := <-queue
+				if wr.addr.Port() != 7 || wr.isDisco || len(wr.b) != 4 || wr.b[0] != 4 {
+					t.Fatal("invalid DERP payload or destination")
+				}
+				paths = append(paths, "derp")
+			}
+			if err != nil {
+				paths = append(paths, "error")
+			}
+			if got := strings.Join(paths, "+"); got != tc.want {
+				t.Fatalf("got %s, want %s (err=%v)", got, tc.want, err)
+			}
+			if tc.udp == peer && de.lastFullPing.IsZero() {
+				t.Fatal("discovery bypassed")
+			}
+		})
+	}
+}
+
+func TestLumiExitBinding(t *testing.T) {
+	t.Setenv("LUMI_TS_EXIT_ID", "tokyo")
+	t.Setenv("LUMI_TS_RELAY_ID", "")
+	c := &Conn{metrics: new(metrics), peerMap: newPeerMap(), privateKey: key.NewNode(), logf: t.Logf}
+	c.peerLastDerp = make(map[key.NodePublic]int)
+	if c.lumiBindExit() == nil {
+		t.Fatal("accepted incomplete binding")
+	}
+	t.Setenv("LUMI_TS_RELAY_ID", "aliyun")
+	if err := c.lumiBindExit(); err != nil {
+		t.Fatal(err)
+	}
+	pc := new(lumiPacketConn)
+	c.pconn4.pconn = pc
+	c.pconn4.pconnAtomic.Store(&c.pconn4.pconn)
+	queue := make(chan derpWriteRequest, 8)
+	dc := new(derphttp.Client)
+	c.activeDerp = map[int]activeDerp{7: {c: dc, writeCh: queue, lastWrite: new(time.Time)}}
+	c.derpMap = &tailcfg.DERPMap{Regions: map[int]*tailcfg.DERPRegion{7: {RegionID: 7}}}
+	add := func(id tailcfg.NodeID, stable tailcfg.StableNodeID) *endpoint {
+		n := &tailcfg.Node{ID: id, StableID: stable, Key: key.NewNode().Public(), HomeDERP: 7, DiscoKey: key.NewDisco().Public()}
+		c.upsertPeerLocked(n.View(), debugFlags{heartbeatDisabled: true}, 8)
+		de, ok := c.peerMap.endpointForNodeID(id)
+		if !ok {
+			t.Fatal("missing peer")
+		}
+		return de
+	}
+	exit, other := add(1, "tokyo"), add(2, "other")
+	const offset = packet.GeneveFixedHeaderLength
+	data := make([]byte, offset+64)
+	data[offset] = 4
+	handshake := make([]byte, offset+148)
+	handshake[offset] = 1
+	blocked := func(b ...[]byte) {
+		t.Helper()
+		if err := exit.send(b, offset); !errors.Is(err, errLumiExitBlocked) || len(queue) != 0 || len(pc.writes) != 0 {
+			t.Fatalf("not blocked: err=%v DERP=%d UDP=%v", err, len(queue), pc.writes)
+		}
+	}
+	blocked(data)
+	blocked(handshake, data)
+	blocked(handshake[:offset+4])
+	if exit.lastFullPing.IsZero() {
+		t.Fatal("discovery suppressed")
+	}
+	if err := exit.send([][]byte{handshake}, offset); err != nil || len(queue) != 1 || (<-queue).b[0] != 1 {
+		t.Fatalf("handshake blocked: %v", err)
+	}
+	if err := other.send([][]byte{data}, offset); err != nil || len(queue) != 1 || (<-queue).b[0] != 4 {
+		t.Fatalf("other peer lost DERP: %v", err)
+	}
+	exit.derpAddr = netip.AddrPort{}
+	c.derpRoute = map[key.NodePublic]derpRoute{exit.publicKey: {regionID: 7, dc: dc}}
+	blocked(data)
+	exit.derpAddr = other.derpAddr
+	c.lumiPolicy = "relay-only" // global policy still applies to other peers
+	direct := addrQuality{epAddr: epAddr{ap: netip.MustParseAddrPort("192.0.2.7:3210")}}
+	relay := direct
+	relay.vni.Set(8)
+	relay.relayServerDisco = key.NewDisco().Public()
+	r := &c.relayManager
+	r.serversByNodeKey = make(map[key.NodePublic]candidatePeerRelay)
+	ali := candidatePeerRelay{lumiID: "aliyun", nodeKey: key.NewNode().Public(), discoKey: key.NewDisco().Public()}
+	wrong := candidatePeerRelay{lumiID: "other-relay", nodeKey: key.NewNode().Public(), discoKey: key.NewDisco().Public()}
+	r.handleServerUpsertRunLoop(ali)
+	r.handleServerUpsertRunLoop(wrong)
+	exit.bestAddr = relay
+	exit.trustBestAddrUntil = mono.Now().Add(time.Hour)
+	blocked(data) // VNI without allocation provenance
+	exit.bestAddr.lumiServer = wrong.nodeKey
+	blocked(data)
+	relay.lumiServer = ali.nodeKey
+	exit.bestAddr = direct
+	exit.udpRelayEndpointReady(relay)
+	checkUDP := func(size int) {
+		t.Helper()
+		if err := exit.send([][]byte{data}, offset); err != nil || len(pc.writes) != 1 || pc.writes[0] != size || len(queue) != 0 {
+			t.Fatalf("err=%v UDP=%v DERP=%d", err, pc.writes, len(queue))
+		}
+		pc.writes = nil
+	}
+	checkUDP(64) // trusted direct wins
+	exit.trustBestAddrUntil = 0
+	blocked(data)
+	exit.udpRelayEndpointReady(relay)
+	checkUDP(64 + offset)
+	pc.fail = true
+	if err := exit.send([][]byte{data}, offset); err == nil || len(queue) != 0 || len(pc.writes) != 1 {
+		t.Fatal("UDP failure silently fell back")
+	}
+	pc.fail, pc.writes = false, nil
+	r.handleServerRemoveRunLoop(ali.nodeKey)
+	blocked(data) // cached relay after withdrawal
+	r.handleServerUpsertRunLoop(ali)
+	rotated := ali
+	rotated.nodeKey = key.NewNode().Public()
+	r.handleServerUpsertRunLoop(rotated)
+	blocked(data) // ambiguous until old candidate removed
+	r.handleServerRemoveRunLoop(ali.nodeKey)
+	blocked(data) // the prior allocation cannot follow a key rotation
+	relay.lumiServer = rotated.nodeKey
+	exit.udpRelayEndpointReady(relay)
+	checkUDP(64 + offset)
+	exit.trustBestAddrUntil = 0
+	blocked(data) // expired relay
+	other.bestAddr = direct
+	other.trustBestAddrUntil = mono.Now().Add(time.Hour)
+	if err := other.send([][]byte{data}, offset); err != nil || len(queue) != 1 || len(pc.writes) != 0 {
+		t.Fatalf("other peer lost global policy: %v", err)
+	}
+}
+
+func TestLumiInvalidEnvironment(t *testing.T) {
+	t.Setenv("LUMI_TS_POLICY", "invalid")
+	t.Setenv("LUMI_TS_DERP_URL", "")
+	if _, err := lumiPolicyFromEnv(); err == nil {
+		t.Fatal("accepted unknown policy")
+	}
+	t.Setenv("LUMI_TS_POLICY", "auto")
+	for _, raw := range []string{
+		"http://secret.example", "https://secret@relay", "https://secret.example/",
+		"https://secret.example?", "https://secret.example#", "https://secret.example:",
+		"https://secret.example:0", "https://secret.example:65536", "https://secret.example:bad",
+		"https://.secret", "https://secret.", "https://[secret]", "https://[fe80::1%25secret]",
+		"https://999.0.0.1", "https://:443", "https://a..b", "https://-relay",
+	} {
+		t.Setenv("LUMI_TS_DERP_URL", raw)
+		var log string
+		pref := lumiHomeFromEnv(func(f string, a ...any) { log += fmt.Sprintf(f, a...) })
+		if pref.port != 0 || log != "magicsock: invalid home DERP preference; using automatic selection" {
+			t.Errorf("invalid preference accepted or logged: %q, %q", raw, log)
+		}
+	}
+}
+
+// Exercise the real home setter and publisher without a private key: no dials.
+func lumiHomeConn(t *testing.T, raw string, logs *strings.Builder) *Conn {
+	t.Helper()
+	t.Setenv("LUMI_TS_DERP_URL", raw)
+	bus := eventbus.New()
+	t.Cleanup(bus.Close)
+	c := &Conn{
+		logf:               func(f string, a ...any) { fmt.Fprintf(logs, f, a...) },
+		health:             health.NewTracker(bus),
+		homeDERPChangedPub: eventbus.Publish[HomeDERPChanged](bus.Client("test")),
+	}
+	c.lumiHome = lumiHomeFromEnv(c.logf)
+	return c
+}
+
+func lumiRegion(id int, host string, port int) *tailcfg.DERPRegion {
+	return &tailcfg.DERPRegion{RegionID: id, Nodes: []*tailcfg.DERPNode{
+		{RegionID: id, HostName: host, DERPPort: port},
+	}}
+}
+
+func TestLumiHomeSelection(t *testing.T) {
+	const raw = "https://SECRET.example:8443"
+	for _, tc := range []struct {
+		name, url, host string
+		port, want      int
+	}{
+		{"unset", "", "secret.example", 8443, 1},
+		{"case", raw, "secret.example", 8443, 7},
+		{"implicit TLS port", "https://secret.example", "secret.example", 443, 7},
+		{"map default", "https://secret.example:443", "secret.example", 0, 7},
+		{"IPv6", "https://[2001:db8::1]", "2001:db8:0:0::1", 0, 7},
+		{"wrong port", raw, "secret.example", 0, 1},
+		{"wrong host", raw, "other.secret.example", 8443, 1},
+		{"STUN only", raw, "secret.example", 8443, 1},
+		{"avoid", raw, "secret.example", 8443, 1},
+		{"no home", raw, "secret.example", 8443, 1},
+		{"only 443", raw, "secret.example", 8443, 1},
+		{"direct only", raw, "secret.example", 8443, 1},
+		{"homeless", raw, "secret.example", 8443, 0},
+		{"disabled", raw, "secret.example", 8443, 0},
+		{"missing sample", raw, "secret.example", 8443, 1},
+		{"connected", raw, "secret.example", 8443, 7},
+		{"receive failure", raw, "secret.example", 8443, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs strings.Builder
+			c := lumiHomeConn(t, tc.url, &logs)
+			r := lumiRegion(7, tc.host, tc.port)
+			n := r.Nodes[0]
+			r.Nodes = append([]*tailcfg.DERPNode{{RegionID: 7, HostName: "first.example"}}, n)
+			dm := &tailcfg.DERPMap{Regions: map[int]*tailcfg.DERPRegion{1: lumiRegion(1, "auto.example", 0), 7: r}}
+			report := &netcheck.Report{PreferredDERP: 1, RegionLatency: map[int]time.Duration{1: time.Millisecond, 7: time.Second}}
+			switch tc.name {
+			case "STUN only":
+				n.STUNOnly = true
+			case "avoid":
+				r.Avoid = true
+			case "no home":
+				r.NoMeasureNoHome = true
+			case "only 443":
+				c.SetOnlyTCP443(true)
+			case "direct only":
+				c.lumiPolicy = "direct-only"
+			case "homeless":
+				c.SetHomeless(true)
+			case "disabled":
+				dm = nil
+			case "missing sample":
+				delete(report.RegionLatency, 7)
+			case "connected", "receive failure":
+				dc := new(derphttp.Client)
+				c.activeDerp = map[int]activeDerp{7: {c: dc}}
+				c.lumiSetReady(7, dc, true)
+				if tc.name == "connected" {
+					delete(report.RegionLatency, 7)
+				} else {
+					c.lumiSetReady(7, dc, false)
+				}
+			}
+			c.SetDERPMapWithoutReSTUN(dm)
+			if got := c.maybeSetNearestDERP(report, false); got != tc.want || c.myDerp != tc.want {
+				t.Fatalf("home = %d/%d, want %d", got, c.myDerp, tc.want)
+			}
+			if report.PreferredDERP != 1 || c.derpMap != dm || (dm != nil && (len(dm.Regions) != 2 || r.Nodes[1] != n)) {
+				t.Fatal("changed automatic report or supplied DERP map")
+			}
+			log := strings.ToLower(logs.String())
+			fallback := tc.url != "" && tc.want != 7
+			if strings.Contains(log, "automatic selection") != fallback || strings.Contains(log, "secret") ||
+				strings.Contains(log, "8443") || strings.Contains(log, "2001:db8") {
+				t.Fatalf("unexpected log: %q", log)
+			}
+		})
+	}
+}
+
+func TestLumiHomeUpdates(t *testing.T) {
+	var logs strings.Builder
+	c := lumiHomeConn(t, "https://secret.example", &logs)
+	t.Setenv("LUMI_TS_DERP_URL", "") // preference belongs to this Conn
+	auto := lumiRegion(1, "auto.example", 0)
+	dm := &tailcfg.DERPMap{Regions: map[int]*tailcfg.DERPRegion{1: auto, 7: lumiRegion(7, "secret.example", 0)}}
+	c.SetDERPMapWithoutReSTUN(dm)
+	report := &netcheck.Report{PreferredDERP: 1, RegionLatency: map[int]time.Duration{7: time.Second}}
+	check := func(want int) {
+		t.Helper()
+		if got := c.maybeSetNearestDERP(report, false); got != want || c.myDerp != want {
+			t.Fatalf("home = %d/%d, want %d", got, c.myDerp, want)
+		}
+	}
+	check(7)
+	if c.ForceSetNearestDERP(1) != 1 {
+		t.Fatal("overrode cached home")
+	}
+	checkControlHealthDuringNearestDERPInTests = true
+	defer func() { checkControlHealthDuringNearestDERPInTests = false }()
+	check(1) // no control connection
+	checkControlHealthDuringNearestDERPInTests = false
+	check(7)
+	c.SetDERPMapWithoutReSTUN(&tailcfg.DERPMap{Regions: map[int]*tailcfg.DERPRegion{1: auto}})
+	check(1)
+	c.SetDERPMapWithoutReSTUN(dm)
+	check(7)
+	delete(report.RegionLatency, 7)
+	check(1)
+	blocked := lumiRegion(7, "secret.example", 0)
+	blocked.NoMeasureNoHome = true
+	c.SetDERPMapWithoutReSTUN(&tailcfg.DERPMap{Regions: map[int]*tailcfg.DERPRegion{7: blocked}})
+	report.PreferredDERP = 0 // even upstream's random fallback has no allowed home
+	check(0)
+	c.SetDERPMapWithoutReSTUN(&tailcfg.DERPMap{})
+	check(0)
+}
