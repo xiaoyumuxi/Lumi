@@ -18,6 +18,9 @@ type connectivityTarget struct {
 }
 
 var connectivityTargets = []connectivityTarget{
+	{"youtube", "YouTube", "https://www.youtube.com/"},
+	{"cloudflare", "Cloudflare", "https://speed.cloudflare.com/"},
+	{"telegram", "Telegram Web", "https://web.telegram.org/"},
 	{"bilibili", "哔哩哔哩", "https://www.bilibili.com/"},
 	{"bahamut", "Bahamut", "https://www.gamer.com.tw/"},
 	{"chatgpt", "ChatGPT", "https://chatgpt.com/"},

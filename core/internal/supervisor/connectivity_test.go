@@ -37,7 +37,7 @@ func TestConnectivityAPI(t *testing.T) {
 		}
 		seen[item.ID] = true
 	}
-	for _, id := range strings.Fields("bilibili bahamut chatgpt claude disneyplus gemini netflix primevideo spotify tiktok youtube-premium github") {
+	for _, id := range strings.Fields("bilibili bahamut chatgpt claude disneyplus gemini netflix primevideo spotify tiktok youtube-premium github google youtube cloudflare telegram") {
 		if !seen[id] {
 			t.Errorf("missing %s", id)
 		}

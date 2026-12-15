@@ -3,6 +3,29 @@ import { expect, open, test } from "nsh/test";
 const targets = ["a", "b", "c", "d", "e", "f"].map((id) => ({ id, name: `目标 ${id}`, url: `https://${id}.invalid` }));
 const response = { status: "reachable", httpStatus: 204, latencyMs: 37, checkedAt: 1700000000000, detail: "" };
 
+test("connectivity skips hidden services and expands on demand", async () => {
+  const ids = ["bahamut", "google", "youtube", "github", "chatgpt", "claude", "gemini", "cloudflare", "telegram", "bilibili"];
+  const app = await open("./App.tsx", {width:1024, height:776, platform:"macos", clock:{}, network:{
+    "*/api/v1/status": {body:{coreState:"running"}},
+    "*/api/v1/connectivity": {body:{targets:ids.map(id => ({id,name:id,url:"https://example.org/"}))}},
+    "POST */api/v1/connectivity": ({body}) => ({body:{...response,id:JSON.parse(body!).id}}),
+  }});
+  await app.clock!.runFor(200);
+  await app.press("label:测试");
+  await app.clock!.runFor(150);
+  expect(app.texts()).not.toContain("bahamut");
+  await app.press("label:测试常用");
+  await app.clock!.runFor(500);
+  const posts = () => app.requests().filter(r => r.method === "POST" && r.url.endsWith("/connectivity")).map(r => JSON.parse(r.body!).id);
+  expect(posts()).toEqual(ids.slice(1));
+  await app.press("label:更多服务");
+  await app.clock!.runFor(100);
+  expect(app.texts()).toContain("bahamut");
+  await app.press("label:测试全部");
+  await app.clock!.runFor(500);
+  expect(posts().slice(9)).toEqual([...ids.slice(1), "bahamut"]);
+});
+
 test("connectivity batches four IDs, reports each outcome and retests one", async () => {
   const app = await open("./App.tsx", {
     width: 1024, height: 776, platform: "macos", clock: {},

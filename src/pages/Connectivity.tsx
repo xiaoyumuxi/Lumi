@@ -36,6 +36,12 @@ export function Connectivity() {
   const online = () => backendMode() === "live" && network().online && coreState() === "running";
   const retry = signal(0);
   const targets = signal<ConnectivityTarget[]>([]);
+  const expanded = signal(false);
+  const primary = ["google", "youtube", "github", "chatgpt", "claude", "gemini", "cloudflare", "telegram", "bilibili"];
+  const common = computed(() => primary.flatMap(id => targets().filter(t => t.id === id)));
+  const additional = computed(() => targets().filter(t => !primary.includes(t.id)));
+  const hasMore = () => common().length > 0 && additional().length > 0;
+  const visible = computed(() => !hasMore() ? targets() : expanded() ? [...common(), ...additional()] : common());
   const loading = signal(false);
   const loadError = signal("");
   const checks = signal(new Map<string, Check>());
@@ -108,13 +114,21 @@ export function Connectivity() {
       <View class="gap-1.5">
         <View class="flex-row items-center justify-between gap-2">
           <Text class="text-base font-semibold text-foreground">连通性测试</Text>
-          <Btn accessibilityLabel="测试全部" disabled={!online() || busy() || !targets().length} onPress={() => run(targets())}>
+          <Btn accessibilityLabel={hasMore() && !expanded() ? "测试常用" : "测试全部"} disabled={!online() || busy() || !visible().length} onPress={() => run(visible())}>
             <Icon name="refresh" size={14} color="primary-foreground" />
-            <Text class="text-sm font-medium text-primary-foreground">{busy() ? "测试中…" : "测试全部"}</Text>
+            <Text class="text-sm font-medium text-primary-foreground">{busy() ? "测试中…" : hasMore() && !expanded() ? "测试常用" : "测试全部"}</Text>
           </Btn>
         </View>
         <Text class="text-xs text-muted-foreground">仅检查 HTTP 连通性，不代表服务已解锁。</Text>
       </View>
+      <If when={hasMore()}>
+        <View class="flex-row items-center justify-between gap-2">
+          <Text class="text-sm font-medium text-foreground">{expanded() ? "全部服务" : "常用服务"} · {visible().length}</Text>
+          <Btn kind="outline" accessibilityLabel={expanded() ? "只看常用" : "更多服务"} disabled={busy()} onPress={() => expanded.update(v => !v)}>
+            <Text class="text-xs text-foreground">{expanded() ? "只看常用" : '更多服务 +' + additional().length}</Text>
+          </Btn>
+        </View>
+      </If>
       <If when={!targets().length}>
         <View class="items-center gap-3 rounded-xl border border-border bg-card px-4 py-8">
           <Text class="text-sm text-muted-foreground">
@@ -130,7 +144,7 @@ export function Connectivity() {
         "grid-cols-2": width() >= 600 && width() < 1000,
         "grid-cols-3": width() >= 1000,
       }}>
-        <Each of={targets()} key={(target) => target.id}>
+        <Each of={visible()} key={(target) => target.id}>
           {(target) => {
             const state = () => checks().get(target().id);
             const result = () => state()?.result;
