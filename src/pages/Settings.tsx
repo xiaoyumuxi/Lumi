@@ -318,7 +318,7 @@ export function Settings() {
 
           <SettingCard icon="shield" iconColor="muted-foreground" title="关于 Lumi" subtitle="穿过雨幕，遇见晨光。">
             <SettingRow title="版本" desc="基于 NSH 的 macOS / Windows / Android 跨端客户端">
-              <Badge text="v0.1.0" tone="blue" />
+              <Badge text="v0.0.1" tone="blue" />
             </SettingRow>
             <SettingRow title="运行架构">
               <Text class="text-xs text-muted-foreground">独立核心进程 + NSH Native UI</Text>

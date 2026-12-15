@@ -1,0 +1,59 @@
+name: Android ARM64 test APK
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: core/go.mod
+          cache-dependency-path: core/go.sum
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Prepare Android SDK, Kotlin and NSH
+        run: |
+          set -eu
+          sdkmanager 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358'
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 https://github.com/longbridge/nsh/releases/download/v0.9.0/nsh-linux-x86_64.tar.gz -o nsh.tgz
+          echo 'd6fd87bed647299bafbe81da9b1f5d65a035e4c8af420a237c285cbd632cd200  nsh.tgz' | sha256sum -c -
+          tar xzf nsh.tgz
+          echo "$RUNNER_TEMP/nsh/bin" >> "$GITHUB_PATH"
+          if ! command -v kotlinc; then
+            curl -fsSL --retry 3 https://github.com/JetBrains/kotlin/releases/download/v2.2.21/kotlin-compiler-2.2.21.zip -o kotlin.zip
+            unzip -q kotlin.zip
+            echo "$RUNNER_TEMP/kotlinc/bin" >> "$GITHUB_PATH"
+          fi
+      - name: Bind Go core and build test APK
+        run: |
+          set -eu
+          cd core
+          ver=$(go list -m -f '{{.Version}}' golang.org/x/mobile)
+          go install golang.org/x/mobile/cmd/gomobile@"$ver" golang.org/x/mobile/cmd/gobind@"$ver"
+          bash build-android.sh
+          cd ..
+          bash android/package.sh
+          apk=$(find android/out -name '*.apk' -print -quit)
+          test -s "$apk"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose "$apk"
+          unzip -Z1 "$apk" | grep '^lib/arm64-v8a/libgojni.so$'
+          "$ANDROID_HOME/build-tools/36.0.0/aapt" dump xmltree "$apk" AndroidManifest.xml | grep LumiVpnService
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Lumi-arm64-test-only
+          path: android/out/**/*.apk
+          if-no-files-found: error
+          retention-days: 3

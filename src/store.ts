@@ -1,4 +1,4 @@
-import { setColorScheme, signal } from "nsh";
+import { openUrl, platform, setColorScheme, signal } from "nsh";
 import {
   api,
   daemonUrl,
@@ -1401,6 +1401,13 @@ export function updateSettingsPatch(patch: Partial<ApiSettings>, okMsg?: string)
 }
 
 export function toggleConnection() {
+  if (platform.os === "android") {
+    const action = connected() ? "stop" : "start";
+    void openUrl(`lumi://vpn/${action}`).then(({opened}) => {
+      if (!opened) notify("无法打开 Android VPN 授权界面", "err");
+    }).catch(() => notify("无法调用 Android VPN 服务", "err"));
+    return;
+  }
   if (!requireLive()) return;
   if (coreState() === "restarting") return;
   const stopping = connected();

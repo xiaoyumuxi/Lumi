@@ -89,6 +89,38 @@ func Run(args []string) error {
 		_ = instance.Close()
 	}()
 
+	mux := controlHandler(boxCtx, instance)
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+
+	mux.HandleFunc("/internal/shutdown", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		select {
+		case sigCh <- syscall.SIGTERM:
+		default:
+		}
+	})
+
+	srv := &http.Server{Handler: mux}
+	go func() {
+		_ = srv.Serve(ln)
+	}()
+
+	<-sigCh
+
+	boxCancel()
+	shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer shutCancel()
+	_ = srv.Shutdown(shutCtx)
+	return nil
+}
+
+// controlHandler serves the same live health and endpoint data in both runtimes.
+func controlHandler(boxCtx context.Context, instance *box.Box) *http.ServeMux {
 	startedAt := time.Now()
 
 	var (
@@ -258,33 +290,7 @@ func Run(args []string) error {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
 
-	sigCh := make(chan os.Signal, 2)
-	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
-
-	mux.HandleFunc("/internal/shutdown", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
-		select {
-		case sigCh <- syscall.SIGTERM:
-		default:
-		}
-	})
-
-	srv := &http.Server{Handler: mux}
-	go func() {
-		_ = srv.Serve(ln)
-	}()
-
-	<-sigCh
-
-	boxCancel()
-	shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer shutCancel()
-	_ = srv.Shutdown(shutCtx)
-	return nil
+	return mux
 }
 
 func convertStatus(st *adapter.TailscaleEndpointStatus) model.TailscaleStatus {

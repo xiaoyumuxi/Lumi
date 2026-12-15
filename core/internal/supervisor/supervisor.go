@@ -50,6 +50,7 @@ func (b *tailBuffer) String() string {
 
 // Supervisor manages the isolated worker process, system proxy safety, and compiled configs.
 type Supervisor struct {
+	mobile  *mobileWorker
 	store   *storage.Store
 	ipcAddr string
 	selfExe string
@@ -145,7 +146,7 @@ func (s *Supervisor) startWorkerLocked() (err error) {
 			s.coreState, s.lastError = "error", err.Error()
 		}
 	}()
-	if (s.cmd != nil && s.cmd.Process != nil) || s.elevated {
+	if (s.cmd != nil && s.cmd.Process != nil) || s.elevated || (s.mobile != nil && s.mobile.box != nil) {
 		s.stopWorkerLocked()
 	}
 
@@ -155,6 +156,9 @@ func (s *Supervisor) startWorkerLocked() (err error) {
 	}
 	settings := s.store.Settings()
 	tsCfg := s.store.Tailscale()
+	if s.mobile != nil {
+		settings.TunMode, settings.TunMtu, settings.SystemProxy, settings.AllowLan = true, 1500, false, false
+	}
 
 	compiled, rules, err := converter.Compile(profile, settings, tsCfg, s.store.DataDir())
 	if err != nil {
@@ -168,6 +172,9 @@ func (s *Supervisor) startWorkerLocked() (err error) {
 		return err
 	}
 	s.rules = rules
+	if s.mobile != nil {
+		return s.startMobile(compiled)
+	}
 
 	if settings.TunMode && s.needsElevation() {
 		return s.startElevatedWorkerLocked()
@@ -433,6 +440,11 @@ func (s *Supervisor) requestWorkerShutdown(pid int) {
 }
 
 func (s *Supervisor) stopWorkerLocked() {
+	if s.mobile != nil {
+		s.mobile.close()
+		s.workerPID = 0
+		return
+	}
 	if s.cmd == nil || s.cmd.Process == nil {
 		if s.elevated {
 			pid := s.workerPID

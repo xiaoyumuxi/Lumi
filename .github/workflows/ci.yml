@@ -1,4 +1,4 @@
-name: Test, build and release
+name: Desktop test installers
 
 on:
   pull_request:
@@ -57,7 +57,7 @@ jobs:
             if ($LASTEXITCODE) { throw 'Cannot extract nsh' }
           }
           Join-Path $dir 'nsh/bin' >> $env:GITHUB_PATH
-      - name: Test and compile UI (not distributed)
+      - name: Test and compile UI
         run: |
           nsh --version
           nsh check .
@@ -74,41 +74,13 @@ jobs:
           go test -mod=readonly -tags "$TAGS" -ldflags "$LDFLAGS" ./...
           go build -mod=readonly -trimpath -buildvcs=false -tags "$TAGS" -ldflags "$LDFLAGS" -o "bin/$BINARY" ./cmd/nexa-core
           test -s "bin/$BINARY"
-      - name: Archive only the core executable
-        if: github.event_name == 'push' && github.ref_type == 'tag'
-        env:
-          PLATFORM: ${{ matrix.platform }}
-          BINARY: ${{ matrix.binary }}
-        run: |
-          tar -czf "nexa-core-$PLATFORM.tar.gz" -C core/bin "$BINARY"
-          test "$(tar -tzf "nexa-core-$PLATFORM.tar.gz")" = "$BINARY"
+      - name: Build complete test installer
+        run: python -B packaging/test_installers.py
       - uses: actions/upload-artifact@v4
-        if: github.event_name == 'push' && github.ref_type == 'tag'
         with:
-          name: nexa-core-${{ matrix.platform }}
-          path: nexa-core-${{ matrix.platform }}.tar.gz
+          name: Lumi-${{ matrix.platform }}-test
+          path: |
+            packaging/out/*.dmg
+            packaging/out/*.exe
           if-no-files-found: error
-          retention-days: 3
-
-  release:
-    needs: build
-    if: github.event_name == 'push' && github.ref_type == 'tag'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: nexa-core-*
-          merge-multiple: true
-      - name: Release both core archives
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          files=(nexa-core-macos-arm64.tar.gz nexa-core-windows-x64.tar.gz)
-          sha256sum "${files[@]}" > SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "Nexa Core $GITHUB_REF_NAME" \
-            --notes 'Core executables only. No desktop UI, installer, signing or notarization.' \
-            "${files[@]}" SHA256SUMS
+          retention-days: 5
