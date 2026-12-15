@@ -28,7 +28,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 TAGS = ('with_gvisor,with_quic,with_dhcp,with_wireguard,with_utls,with_clash_api,'
         'with_tailscale,badlinkname,tfogo_checklinkname0')
-LINK = '-checklinkname=0 -X github.com/sagernet/sing-box/constant.Version=1.14.9'
+LINK = '-s -w -checklinkname=0 -X github.com/sagernet/sing-box/constant.Version=1.14.9'
 
 
 def require(ok, message):

@@ -50,6 +50,7 @@ jobs:
           bash android/package.sh
           apk=$(find android/out -name '*.apk' -print -quit)
           test -s "$apk"
+          python3 -c 'import os,sys; n=os.path.getsize(sys.argv[1]); print(f"APK: {n} bytes, {(1-n/61261825)*100:.2f}% smaller than v0.0.1")' "$apk"
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose "$apk"
           unzip -Z1 "$apk" | grep '^lib/arm64-v8a/libgojni.so$'
           "$ANDROID_HOME/build-tools/36.0.0/aapt" dump xmltree "$apk" AndroidManifest.xml | grep LumiVpnService
