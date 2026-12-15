@@ -14,13 +14,13 @@ const android = asset("Lumi-10.2.3-Android-arm64.apk");
 const release = { ...stable, assets: [mac, win, android, asset("SHA256SUMS")] };
 
 const deltaUrl = "http://127.0.0.1:9091/api/v1/app-update/delta";
-const patch = (installer: typeof mac) => ({ ...asset(`${installer.name}.from-0.0.2.bsdiff`), size: 89 });
+const patch = (installer: typeof mac) => ({ ...asset(`${installer.name}.from-0.0.3.bsdiff`), size: 89 });
 
 test("Lumi only offers official desktop deltas below 90% for the exact version pair", () => {
   const full = { ...mac, size: 100 };
   const valid = patch(mac);
-  const check = (assets: unknown[]) => resolveAppUpdate({ ...stable, assets }, "v0.0.2", "macos", "aarch64");
-  expect(check([full, valid])?.delta).toEqual({ fromVersion: "0.0.2", patchBytes: 89, fullBytes: 100 });
+  const check = (assets: unknown[]) => resolveAppUpdate({ ...stable, assets }, "v0.0.3", "macos", "aarch64");
+  expect(check([full, valid])?.delta).toEqual({ fromVersion: "0.0.3", patchBytes: 89, fullBytes: 100 });
   expect(check([valid])?.delta).toBeUndefined();
   const small = (name: string) => ({ ...asset(name), size: 10 });
   for (const bad of [patch(win), patch(android), small(`${mac.name}.from-0.0.9.bsdiff`),
@@ -29,7 +29,7 @@ test("Lumi only offers official desktop deltas below 90% for the exact version p
     ...[0, -1, 1.5, 90, 91].map(size => ({ ...valid, size }))]) {
     expect(check([full, bad])?.delta).toBeUndefined();
   }
-  expect(resolveAppUpdate({ ...release, assets: [android, patch(android)] }, "0.0.2", "android", "aarch64")?.delta).toBeUndefined();
+  expect(resolveAppUpdate({ ...release, assets: [android, patch(android)] }, "0.0.3", "android", "aarch64")?.delta).toBeUndefined();
 });
 
 test("Lumi posts versions only on click and waits minutes for a local installer", async () => {
@@ -46,13 +46,13 @@ test("Lumi posts versions only on click and waits minutes for a local installer"
   const requests = () => app.requests().filter(r => r.url === deltaUrl);
   expect(requests().length).toBe(0);
   expect(app.texts()).toContain("增量 89 B · 全量 123 B");
-  expect(app.texts().join(" ")).toContain("下载文件夹保留 v0.0.2 的旧安装包");
+  expect(app.texts().join(" ")).toContain("下载文件夹保留 v0.0.3 的旧安装包");
   await app.press("label:增量更新");
   await app.press("label:正在准备安装包…");
   await app.clock!.runFor(122000);
   expect(requests().length).toBe(1);
   expect(requests()[0].method).toBe("POST");
-  expect(JSON.parse(requests()[0].body!)).toEqual({ fromVersion: "0.0.2", toVersion: "10.2.3" });
+  expect(JSON.parse(requests()[0].body!)).toEqual({ fromVersion: "0.0.3", toVersion: "10.2.3" });
   expect(app.texts().join(" ")).toContain(`下载文件夹中打开 ${mac.name} 手动安装`);
   expect(app.texts()).toContain("全量下载");
   expect(app.openedUrls()).toEqual([]);
