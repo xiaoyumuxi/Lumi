@@ -23,10 +23,11 @@ jobs:
           distribution: temurin
           java-version: '21'
       - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;36.0.0 ndk;28.2.13676358'
       - name: Prepare Android SDK, Kotlin and NSH
         run: |
           set -eu
-          sdkmanager 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358'
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
           cd "$RUNNER_TEMP"
           curl -fsSL --retry 3 https://github.com/longbridge/nsh/releases/download/v0.9.0/nsh-linux-x86_64.tar.gz -o nsh.tgz
