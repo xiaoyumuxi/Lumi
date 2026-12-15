@@ -316,7 +316,7 @@ export function Settings() {
             </SettingRow>
           </SettingCard>
 
-          <SettingCard icon="shield" iconColor="muted-foreground" title="关于 Nexa">
+          <SettingCard icon="shield" iconColor="muted-foreground" title="关于 Lumi" subtitle="穿过雨幕，遇见晨光。">
             <SettingRow title="版本" desc="基于 NSH 的 macOS / Windows / Android 跨端客户端">
               <Badge text="v0.1.0" tone="blue" />
             </SettingRow>

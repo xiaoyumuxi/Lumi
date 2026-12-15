@@ -1,6 +1,10 @@
-# Nexa
+<img src="assets/lumi.png" width="92" alt="Lumi icon" />
 
-Nexa 由 NSH/TSX 界面和 Go 编写的 `nexa-core` 组成。以下命令以本目录为仓库根目录。**Release 只分发核心程序，不是可直接安装的桌面应用。**
+# Lumi
+
+穿过雨幕，遇见晨光。
+
+Lumi 由 NSH/TSX 界面和 Go 编写的 `nexa-core` 组成。以下命令以本目录为仓库根目录。**Release 只分发核心程序，不是可直接安装的桌面应用。**
 
 ## 本地开发
 

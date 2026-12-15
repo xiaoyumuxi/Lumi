@@ -1,11 +1,12 @@
 {
-  "name": "Nexa",
+  "name": "Lumi",
+  "icon": { "macos": "assets/lumi-mac.png", "windows": "assets/lumi.png", "linux": "assets/lumi.png", "web": "assets/lumi.png" },
   "id": "com.example.nexa",
   "version": "0.1.0",
   "build": 1,
   "theme": "theme.json",
   "window": {
-    "title": "Nexa",
+    "title": "Lumi",
     "defaultSize": { "width": 1240, "height": 800 },
     "minSize": { "width": 380, "height": 560 },
     "titleBar": { "style": "hidden", "height": 52 }

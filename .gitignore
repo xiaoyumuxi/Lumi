@@ -6,6 +6,11 @@
 !/.github/workflows/
 !/.github/workflows/ci.yml
 !/App.tsx
+!/assets/
+!/assets/lumi.svg
+!/assets/lumi.png
+!/assets/lumi-mac.png
+!/assets/mark.png
 !/App.test.tsx
 !/nsh.json
 !/theme.json

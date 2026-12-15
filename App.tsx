@@ -1,4 +1,5 @@
-import { colorScheme, mount, signal, Text, View, windowSize } from "nsh";
+import mark from "./assets/mark.png";
+import { Image, colorScheme, mount, signal, Text, View, windowSize } from "nsh";
 import { Switch } from "nsh/base";
 import { isAvailable, titleBar, Window } from "nsh/desktop";
 import { Icon, type IconName } from "./src/icons";
@@ -194,10 +195,8 @@ function Sidebar() {
       >
         <If when={!collapsed()}>
           <View class="flex-row items-center gap-2">
-            <View class="size-6 items-center justify-center rounded-lg bg-primary shadow-xs">
-              <Icon name="zap" size={13} color="primary-foreground" />
-            </View>
-            <Text class="text-sm font-semibold tracking-tight text-foreground">Nexa</Text>
+            <Image src={mark} style={{ width: 24, height: 24 }} />
+            <Text class="text-sm font-semibold tracking-tight text-foreground">Lumi</Text>
           </View>
         </If>
         <View

@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+<title>Lumi</title><desc>穿过雨幕，遇见晨光。</desc>
+<defs>
+<linearGradient id="sky" x1=".12" y1="0" x2=".8" y2="1"><stop stop-color="#64eddc"/><stop offset=".44" stop-color="#169cf5"/><stop offset="1" stop-color="#2930b9"/></linearGradient>
+<linearGradient id="dew" x1=".22" y1=".22" x2=".66" y2="1"><stop stop-color="white"/><stop offset=".6" stop-color="#defdff"/><stop offset="1" stop-color="#7beafa"/></linearGradient>
+<linearGradient id="dawn" x2="0" y2="1"><stop stop-color="#ffce50"/><stop offset=".56" stop-color="#ff8343"/><stop offset="1" stop-color="#f34f61"/></linearGradient>
+<linearGradient id="tide" x1=".8" y1="0" x2=".2" y2="1"><stop stop-color="#22dfd0"/><stop offset="1" stop-color="#2374f9"/></linearGradient>
+</defs>
+<path fill="url(#sky)" d="M512 0C744 0 860 0 942 82S1024 280 1024 512 1024 860 942 942 744 1024 512 1024 164 1024 82 942 0 744 0 512 0 164 82 82 280 0 512 0Z"/>
+<path fill="#1232a9" opacity=".24" d="M512 166C478 166 218 447 218 610a294 294 0 1 0 588 0C806 447 546 166 512 166Z"/>
+<path fill="url(#dew)" d="M512 132C478 132 218 413 218 576a294 294 0 1 0 588 0C806 413 546 132 512 132Z"/>
+<circle cx="515" cy="573" r="150" fill="url(#dawn)"/>
+<path fill="url(#tide)" d="M253 592C380 692 573 655 768 519C796 659 676 820 512 820C361 820 268 709 253 592Z"/>
+<path fill="white" d="M240 559C421 695 621 561 763 497L775 537C650 648 388 746 245 601Z"/>
+<path fill="#e2ffff" d="M394 750Q588 762 743 592Q628 803 394 750Z"/>
+</svg>
