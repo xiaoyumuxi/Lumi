@@ -3,6 +3,123 @@ import { expect, open, test } from "nsh/test";
 const targets = ["a", "b", "c", "d", "e", "f"].map((id) => ({ id, name: `目标 ${id}`, url: `https://${id}.invalid` }));
 const response = { status: "reachable", httpStatus: 204, latencyMs: 37, checkedAt: 1700000000000, detail: "" };
 
+async function openFavorites(storage: Record<string, string> = {}, mobile = false) {
+  const app = await open("./App.tsx", {
+    width: mobile ? 360 : 1024, height: 844, platform: mobile ? "android" : "macos", clock: {}, storage,
+    network: {
+      "*/api/v1/status": { body: { coreState: "running" } },
+      "*/api/v1/connectivity": { body: { targets: ["other", "google", "github"].map(id => ({ id, name: id, url: "https://example.org" })) } },
+      "POST */api/v1/connectivity": ({ body }) => ({ body: { ...response, id: JSON.parse(body!).id } }),
+    },
+  });
+  await app.clock!.runFor(200);
+  if (mobile) {
+    await app.press("label:更多");
+    await app.clock!.runFor(400);
+  }
+  await app.press("label:测试");
+  await app.clock!.runFor(400);
+  const press = async (label: string) => {
+    await app.press(`label:${label}`);
+    await app.clock!.runFor(150);
+  };
+  const posts = () => app.requests().filter(r => r.method === "POST" && r.url.endsWith("/connectivity")).map(r => JSON.parse(r.body!));
+  return { app, press, posts };
+}
+
+test("favorites drag, save and reopen with stable custom requests", async () => {
+  const { app, press, posts } = await openFavorites();
+  await press("管理常用");
+  await app.drag("label:拖动 google", { y: 54 });
+  await app.clock!.runFor(100);
+  expect(app.layout("label:拖动 github")!.y < app.layout("label:拖动 google")!.y).toBe(true);
+  const url = "https://example.org:443/news/index.html";
+  await app.type("label:服务名称", "News");
+  await app.type("label:网站 URL", url);
+  await press("添加自定义");
+  await press("保存");
+  await press("测试常用");
+  const id = posts()[2]?.id;
+  expect(/^custom-[a-zA-Z0-9]+$/.test(id)).toBe(true);
+  expect(posts()).toEqual([{ id: "github" }, { id: "google" }, { id, url }]);
+  const reopened = await openFavorites(app.storage(), true);
+  await reopened.press("测试常用");
+  expect(reopened.posts()).toEqual(posts());
+  await reopened.press("管理常用");
+  const del = reopened.app.layout("label:删除 News")!;
+  expect(del.x + del.width <= 360 && !del.clipped).toBe(true);
+  await reopened.press("取消常用 News");
+  await reopened.press("保存");
+  expect(reopened.app.texts()).not.toContain("News");
+  await reopened.press("更多服务");
+  await reopened.press("重测 News");
+  expect(reopened.posts()[3]).toEqual({ id, url });
+  await reopened.press("管理常用");
+  await reopened.press("设为常用 News");
+  await reopened.press("删除 News");
+  await reopened.press("保存");
+  await reopened.press("更多服务");
+  expect(reopened.app.texts()).not.toContain("News");
+});
+
+test("favorites preserve an empty selection, cancel edits and restore defaults", async () => {
+  const { app, press, posts } = await openFavorites({}, true);
+  await press("管理常用");
+  await app.drag("label:拖动 github", { y: -52 });
+  await app.clock!.runFor(100);
+  expect(app.layout("label:拖动 github")!.y < app.layout("label:拖动 google")!.y).toBe(true);
+  await press("下移 github");
+  expect(app.layout("label:拖动 github")!.y > app.layout("label:拖动 google")!.y).toBe(true);
+  await press("取消常用 google");
+  await press("取消常用 github");
+  await press("保存");
+  await press("测试常用");
+  expect(posts()).toEqual([]);
+  expect(app.texts()).toContain("暂无常用服务");
+  const next = await openFavorites(app.storage());
+  expect(next.app.texts()).toContain("暂无常用服务");
+  await next.press("管理常用");
+  await next.press("设为常用 other");
+  await next.press("取消");
+  expect(next.app.texts()).toContain("暂无常用服务");
+  await next.press("管理常用");
+  await next.press("恢复默认");
+  await next.press("保存");
+  await next.press("测试常用");
+  expect(next.posts()).toEqual([{ id: "google" }, { id: "github" }]);
+});
+
+test("favorites reject invalid websites without adding a service", async () => {
+  const { app, press } = await openFavorites({}, true);
+  for (const url of ["http://example.org", "https://example.org:8443", "https://example.org/path?a=b",
+    "https://example.org/#part", "https://user@example.org", "https://127.0.0.1", "https://[::1]",
+    "https://localhost", "https://host.local", "https://office.internal", "https://bad..org"]) {
+    await press("管理常用");
+    await app.type("label:服务名称", "Rejected");
+    await app.type("label:网站 URL", url);
+    await press("添加自定义");
+    expect(app.texts().join(" ")).toContain("请输入公网 HTTPS");
+    expect(app.layout("label:删除 Rejected")).toBe(null);
+    await press("取消");
+  }
+});
+
+test("favorites cap custom services at twenty and allow replacing a deleted one", async () => {
+  const custom = Array.from({ length: 20 }, (_, i) => ({ id: `custom-${i}`, name: `Site${i}`, url: `https://example.org/${i}` }));
+  const { app, press } = await openFavorites({ "connectivity.favorites.v1": JSON.stringify({ ids: [], custom }) });
+  await press("管理常用");
+  await app.scroll("label:设为常用 google", 1200);
+  await app.type("label:服务名称", "New");
+  await app.type("label:网站 URL", "https://example.org/new");
+  await press("添加自定义");
+  expect(app.texts().join(" ")).toContain("20/20");
+  await press("删除 Site19");
+  await press("添加自定义");
+  await press("保存");
+  expect(app.texts()).toContain("New");
+  expect(JSON.parse(app.storage()["connectivity.favorites.v1"]).custom.length).toBe(20);
+});
+
 test("connectivity skips hidden services and expands on demand", async () => {
   const ids = ["bahamut", "google", "youtube", "github", "chatgpt", "claude", "gemini", "cloudflare", "telegram", "bilibili"];
   const app = await open("./App.tsx", {width:1024, height:776, platform:"macos", clock:{}, network:{

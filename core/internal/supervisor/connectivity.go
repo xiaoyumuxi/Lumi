@@ -2,12 +2,11 @@ package supervisor
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 )
 
@@ -50,13 +49,17 @@ func (s *Supervisor) handleConnectivity(w http.ResponseWriter, r *http.Request) 
 	case http.MethodGet:
 		writeJSON(w, http.StatusOK, map[string]any{"targets": connectivityTargets})
 	case http.MethodPost:
-		var input struct {
-			ID string `json:"id"`
+		input, ok := decodeConnectivity(http.MaxBytesReader(w, r.Body, 1024))
+		if !ok {
+			writeErr(w, http.StatusBadRequest, "invalid connectivity target")
+			return
 		}
-		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024))
-		dec.DisallowUnknownFields()
-		if dec.Decode(&input) != nil || dec.Decode(new(any)) != io.EOF {
-			writeErr(w, http.StatusBadRequest, "expected a single target id")
+		if input.URL != "" {
+			if !allowCustomConnectivity(r) {
+				writeErr(w, http.StatusForbidden, "cross-origin connectivity check denied")
+				return
+			}
+			writeJSON(w, http.StatusOK, s.checkConnectivity(r.Context(), input))
 			return
 		}
 		for _, target := range connectivityTargets {
@@ -124,6 +127,9 @@ func (s *Supervisor) checkConnectivity(parent context.Context, target connectivi
 		MaxResponseHeaderBytes: 64 << 10,
 		// Bound even a stalled CONNECT handshake to this single request.
 		DialContext: func(_ context.Context, network, address string) (net.Conn, error) {
+			if address != proxy.Host {
+				return nil, fmt.Errorf("expected mixed proxy address")
+			}
 			conn, err := (&net.Dialer{}).DialContext(ctx, network, address)
 			if err == nil {
 				context.AfterFunc(ctx, func() { conn.Close() })
@@ -131,8 +137,12 @@ func (s *Supervisor) checkConnectivity(parent context.Context, target connectivi
 			return conn, err
 		},
 	}
+	var rt http.RoundTripper = transport
+	if strings.HasPrefix(target.ID, "custom-") {
+		rt = customConnectivityTransport{transport, net.DefaultResolver.LookupNetIP}
+	}
 	start := time.Now()
-	result.HTTPStatus, result.Status, result.Detail = probeHomepage(ctx, transport, target)
+	result.HTTPStatus, result.Status, result.Detail = probeHomepage(ctx, rt, target)
 	result.LatencyMs = time.Since(start).Milliseconds()
 	return
 }

@@ -238,8 +238,8 @@ const connectivityPath = "/api/v1/connectivity";
 
 export const api = {
   connectivityTargets: (signal: AbortSignal) => request<{ targets: ConnectivityTarget[] }>(connectivityPath, { signal }),
-  checkConnectivity: (id: string, signal: AbortSignal) =>
-    request<ConnectivityResult>(connectivityPath, { method: "POST", body: JSON.stringify({ id }), signal }, 30000),
+  checkConnectivity: (target: { id: string; url?: string }, signal: AbortSignal) =>
+    request<ConnectivityResult>(connectivityPath, { method: "POST", body: JSON.stringify(target), signal }, 30000),
   status: () => request<ApiDaemonStatus>("/api/v1/status", undefined, 2000),
   coreStart: () => request<ApiDaemonStatus>("/api/v1/core/start", { method: "POST" }, 90000),
   coreStop: () => request<ApiDaemonStatus>("/api/v1/core/stop", { method: "POST" }, 8000),
