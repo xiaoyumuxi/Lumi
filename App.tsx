@@ -1,7 +1,7 @@
 import mark from "./assets/mark.png";
-import { cleanup, Image, colorScheme, mount, signal, Text, View, windowSize } from "nsh";
+import { cleanup, Image, colorScheme, mount, platform, signal, Text, View, windowSize } from "nsh";
 import { Switch } from "nsh/base";
-import { Application, isAvailable, titleBar, Window } from "nsh/desktop";
+import { Application, isAvailable, titleBar, Window, windowState } from "nsh/desktop";
 import { Icon, type IconName } from "./src/icons";
 import { Badge, Btn, Progress, SideSheet, SWITCH_THUMB, SWITCH_TRACK, isCompact } from "./src/ui";
 import { daemonUrl } from "./src/api";
@@ -347,12 +347,24 @@ function Sidebar() {
   );
 }
 
+function titleBarRightInset(): number {
+  if (!isAvailable) return 0;
+  const reported = titleBar().right;
+  if (reported > 0) return reported;
+  return platform.os === "windows" && windowState()?.mode !== "fullScreen" ? 138 : 0;
+}
+
 function DesktopTopBar() {
-  const showSub = () => windowSize().width >= 1000;
+  const tbRight = () => titleBarRightInset();
+  const showSub = () => windowSize().width - tbRight() >= 1000;
   return (
     <View
-      class="h-[50px] shrink-0 flex-row items-center gap-3 border-b border-border bg-card px-5"
+      class="h-[50px] shrink-0 flex-row items-center gap-3 border-b border-border bg-card"
       desktop={{ windowDrag: true }}
+      style={{
+        paddingLeft: 20,
+        paddingRight: tbRight() > 0 ? tbRight() + 12 : 20,
+      }}
     >
       <ServicePill />
 
@@ -414,8 +426,17 @@ function DesktopTopBar() {
 }
 
 function MobileTopBar() {
+  const tbLeft = () => (isAvailable ? titleBar().left : 0);
+  const tbRight = () => titleBarRightInset();
   return (
-    <View class="h-[48px] shrink-0 flex-row items-center justify-between gap-2 border-b border-border bg-card px-3.5">
+    <View
+      class="h-[48px] shrink-0 flex-row items-center justify-between gap-2 border-b border-border bg-card"
+      desktop={{ windowDrag: true }}
+      style={{
+        paddingLeft: tbLeft() > 0 ? tbLeft() + 12 : 14,
+        paddingRight: tbRight() > 0 ? tbRight() + 12 : 14,
+      }}
+    >
       <View class="min-w-0 flex-row items-center gap-2">
         <View class="size-6 items-center justify-center rounded-lg bg-primary">
           <Icon name="zap" size={13} color="primary-foreground" />
@@ -692,6 +713,10 @@ function MainWindow() {
   return (
     <Window
       id="main"
+      title="Lumi"
+      defaultSize={{ width: 1240, height: 800 }}
+      minSize={{ width: 380, height: 560 }}
+      titleBar={{ style: "hidden", height: 52 }}
       open={open()}
       restoreBounds
       onOpenChange={({ open: next }) => open.set(next)}

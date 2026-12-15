@@ -357,6 +357,8 @@ test("reopens main window on macOS after close while keeping windows quit behavi
 
   const win = await open("./App.tsx", { width: 1240, height: 800, platform: "windows" });
   expect(win.windowIds()).toEqual(["main"]);
+  const themeBtn = win.layout("label:切换深浅色模式")!;
+  expect(themeBtn.x + themeBtn.width).toBeLessThanOrEqual(1240 - 138);
   await win.window("main").pressClose();
   expect(win.quit()).toBe(true);
 });
