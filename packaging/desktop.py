@@ -75,7 +75,7 @@ def package_ui(work, mac):
     src.mkdir()
     inputs = ['App.tsx', 'theme.json', 'nsh.json', 'tsconfig.json', 'assets/mark.png',
               'assets/lumi.png', 'assets/lumi-mac.png', 'src/api.ts', 'src/store.ts',
-              'src/appUpdate.ts', 'src/ui.tsx', 'src/icons.tsx']
+              'src/appUpdate.ts', 'src/configEditor.ts', 'src/ui.tsx', 'src/icons.tsx']
     inputs += ['src/pages/' + page + '.tsx' for page in (
         'Connections', 'Connectivity', 'Dashboard', 'Logs', 'Profiles', 'Proxies', 'Rules', 'Settings', 'Tailscale', 'Transport')]
     for name in inputs:
