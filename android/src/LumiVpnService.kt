@@ -85,6 +85,15 @@ class LumiVpnService : VpnService() {
             @Suppress("DEPRECATION")
             Notification.Builder(this)
         }
+        val launchIntent = packageManager.getLaunchIntentForPackage(packageName)
+        if (launchIntent != null) {
+            val flags = if (Build.VERSION.SDK_INT >= 23) {
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            } else {
+                PendingIntent.FLAG_UPDATE_CURRENT
+            }
+            builder.setContentIntent(PendingIntent.getActivity(this, 0, launchIntent, flags))
+        }
         startForeground(9091, builder.setSmallIcon(android.R.drawable.stat_sys_warning)
             .setContentTitle("Lumi VPN").setContentText("VPN 服务正在运行")
             .setOngoing(true).build())

@@ -1,7 +1,7 @@
 import mark from "./assets/mark.png";
-import { Image, colorScheme, mount, signal, Text, View, windowSize } from "nsh";
+import { cleanup, Image, colorScheme, mount, signal, Text, View, windowSize } from "nsh";
 import { Switch } from "nsh/base";
-import { isAvailable, titleBar, Window } from "nsh/desktop";
+import { Application, isAvailable, titleBar, Window } from "nsh/desktop";
 import { Icon, type IconName } from "./src/icons";
 import { Badge, Btn, Progress, SideSheet, SWITCH_THUMB, SWITCH_TRACK, isCompact } from "./src/ui";
 import { daemonUrl } from "./src/api";
@@ -673,8 +673,32 @@ function App() {
   );
 }
 
-mount(() => (
-  <Window id="main">
-    <App />
-  </Window>
-));
+function MainWindow() {
+  const open = signal(true);
+
+  if (isAvailable) {
+    cleanup(
+      Application.on("reopen", () => {
+        if (!open()) {
+          open.set(true);
+        }
+        const win = Window.get("main");
+        win?.show();
+        win?.focus();
+      }),
+    );
+  }
+
+  return (
+    <Window
+      id="main"
+      open={open()}
+      restoreBounds
+      onOpenChange={({ open: next }) => open.set(next)}
+    >
+      <App />
+    </Window>
+  );
+}
+
+mount(() => <MainWindow />);

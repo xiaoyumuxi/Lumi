@@ -335,3 +335,28 @@ test("switches pages cleanly when offline", async () => {
   expect(app.texts()).toContain("严格路由 (strict_route)");
   expect(app.texts()).toContain("未连接核心");
 });
+
+test("reopens main window on macOS after close while keeping windows quit behavior", async () => {
+  const mac = await open("./App.tsx", { width: 1240, height: 800, platform: "macos" });
+  expect(mac.windowIds()).toEqual(["main"]);
+
+  await mac.window("main").pressClose();
+  expect(mac.quit()).toBe(false);
+  expect(mac.windowIds()).toEqual([]);
+
+  await mac.reopen();
+  expect(mac.windowIds()).toEqual(["main"]);
+  expect(mac.window("main").state()?.visible).toBe(true);
+  expect(mac.window("main").state()?.focused).toBe(true);
+  expect(mac.texts()).toContain("仪表");
+
+  // Reopening while already open keeps a single focused main window.
+  await mac.reopen();
+  expect(mac.windowIds()).toEqual(["main"]);
+  expect(mac.window("main").state()?.focused).toBe(true);
+
+  const win = await open("./App.tsx", { width: 1240, height: 800, platform: "windows" });
+  expect(win.windowIds()).toEqual(["main"]);
+  await win.window("main").pressClose();
+  expect(win.quit()).toBe(true);
+});

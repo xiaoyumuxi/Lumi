@@ -21,6 +21,8 @@ const (
 	ipc = "127.0.0.1:9092"
 )
 
+var errAlreadyFocused = errors.New("existing Lumi window focused")
+
 type child struct {
 	cmd  *exec.Cmd
 	done chan struct{}
@@ -93,6 +95,9 @@ func run(ctx context.Context) error {
 	}
 	unlock, err := acquire(data)
 	if err != nil {
+		if errors.Is(err, errAlreadyFocused) {
+			return nil
+		}
 		return fmt.Errorf("cannot start a second Lumi instance: %w", err)
 	}
 	defer unlock()

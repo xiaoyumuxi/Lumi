@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"syscall"
@@ -14,9 +15,43 @@ const (
 	uiName   = `ui\Lumi.exe`
 )
 
+func focusExistingWindow() bool {
+	user32 := windows.NewLazySystemDLL("user32.dll")
+	findWindow := user32.NewProc("FindWindowW")
+	isIconic := user32.NewProc("IsIconic")
+	showWindow := user32.NewProc("ShowWindow")
+	setForeground := user32.NewProc("SetForegroundWindow")
+
+	title, err := windows.UTF16PtrFromString("Lumi")
+	if err != nil {
+		return false
+	}
+	hwnd, _, _ := findWindow.Call(0, uintptr(unsafe.Pointer(title)))
+	if hwnd == 0 {
+		return false
+	}
+	const (
+		swShow    = 5
+		swRestore = 9
+	)
+	if iconic, _, _ := isIconic.Call(hwnd); iconic != 0 {
+		showWindow.Call(hwnd, swRestore)
+	} else {
+		showWindow.Call(hwnd, swShow)
+	}
+	setForeground.Call(hwnd)
+	return true
+}
+
 func acquire(_ string) (func(), error) {
 	mutex, err := windows.CreateMutex(nil, false, windows.StringToUTF16Ptr(`Local\LumiDesktop-9091`))
 	if err != nil {
+		if mutex != 0 {
+			_ = windows.CloseHandle(mutex)
+		}
+		if errors.Is(err, windows.ERROR_ALREADY_EXISTS) && focusExistingWindow() {
+			return nil, errAlreadyFocused
+		}
 		return nil, err
 	}
 	// Join before spawning anything, so even an immediately spawned worker is
