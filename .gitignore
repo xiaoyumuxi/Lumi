@@ -33,6 +33,7 @@
 !/src/
 !/src/api.ts
 !/src/appUpdate.ts
+!/src/configEditor.ts
 !/src/icons.tsx
 !/src/store.ts
 !/src/ui.tsx
