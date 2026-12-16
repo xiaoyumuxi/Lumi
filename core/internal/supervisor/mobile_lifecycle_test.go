@@ -34,17 +34,18 @@ func TestMobileVPNSessions(t *testing.T) {
 	}
 	checkClosed := func(device *os.File, count int, state string) {
 		t.Helper()
-		if _, err := device.Stat(); !errors.Is(err, os.ErrClosed) || ended != count ||
+		// A second Close reports os.ErrClosed even on Windows, where Stat on NUL returns ERROR_INVALID_HANDLE.
+		if err := device.Close(); !errors.Is(err, os.ErrClosed) || ended != count ||
 			s.mobile.device != nil || s.mobile.box != nil || s.mobile.server != nil ||
 			s.coreState != state || s.startedAt != 0 || s.workerPID != 0 || s.ipcAddr != "" {
-			t.Fatalf("after detach: state=%s ended=%d stat=%v", s.coreState, ended, err)
+			t.Fatalf("after detach: state=%s ended=%d close=%v", s.coreState, ended, err)
 		}
 	}
 	checkClosed(start(true), 1, "error")
 	fail = false
 	device := start(false)
 	duplicate := start(true)
-	if _, err := duplicate.Stat(); !errors.Is(err, os.ErrClosed) {
+	if err := duplicate.Close(); !errors.Is(err, os.ErrClosed) {
 		t.Fatal("duplicate descriptor not closed")
 	}
 	cfg := s.store.Settings()
