@@ -18,6 +18,31 @@ class LumiVpnService : VpnService() {
         private val worker = LumiCore.worker
     }
 
+    private val connectivity by lazy {
+        checkNotNull(getSystemService(android.net.ConnectivityManager::class.java))
+    }
+    private var observer: NetworkObserver? = null
+
+    private fun observeNetworks() {
+        val callback = NetworkObserver {
+            worker.execute {
+                if (session?.closed == false) try {
+                    Lumicore.updateNetworks(connectivity.networkSnapshot() ?: "[]")
+                } catch (e: Exception) {
+                    Log.w("LumiVPN", "Network refresh failed", e)
+                }
+            }
+        }
+        connectivity.registerDefaultNetworkCallback(callback)
+        observer = callback
+        Lumicore.updateNetworks(connectivity.networkSnapshot() ?: "[]")
+    }
+
+    private fun stopObserving() {
+        observer?.let { connectivity.unregisterNetworkCallback(it) }
+        observer = null
+    }
+
     private var lastStartId = 0 // guarded by the service monitor
     private var session: Session? = null // worker only
     private var sessionStartId = 0 // includes duplicate START commands
@@ -29,6 +54,7 @@ class LumiVpnService : VpnService() {
             closed = true
             worker.execute {
                 if (session === this) {
+                    stopObserving()
                     session = null
                     stopSelfResult(sessionStartId)
                 }
@@ -49,6 +75,8 @@ class LumiVpnService : VpnService() {
                         try {
                             if (notificationFailure != null) throw notificationFailure
                             check(prepare(this) == null) { "VPN permission missing" }
+                            stopObserving()
+                            observeNetworks()
                             val tun = Builder().setSession("Lumi")
                                 .setMtu(1500)
                                 .addAddress("172.19.0.1", 30)
@@ -63,6 +91,7 @@ class LumiVpnService : VpnService() {
                             }
                             session = next
                         } catch (e: Exception) {
+                            stopObserving()
                             Log.e("LumiVPN", "VPN startup failed: " + e.javaClass.simpleName)
                             Lumicore.reportVPNError(e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName)
                             Handler(Looper.getMainLooper()).post {
@@ -86,6 +115,7 @@ class LumiVpnService : VpnService() {
     }
 
     private fun shutdown() {
+        stopObserving()
         val current = session ?: return
         session = null
         if (current.closed) return

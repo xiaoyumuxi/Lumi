@@ -16,7 +16,11 @@ import (
 
 	"nexa-core/internal/storage"
 	"nexa-core/internal/supervisor"
+	"nexa-core/internal/worker"
 )
+
+// UpdateNetworks receives the default-first Android network snapshot.
+func UpdateNetworks(snapshot string) error { return worker.UpdateNetworks(snapshot) }
 
 var service struct {
 	sync.Mutex

@@ -602,7 +602,7 @@ function ToastLayer() {
               size={13}
               color={t().tone === "err" ? "bad" : t().tone === "info" ? "primary" : "good"}
             />
-            <Text class="min-w-0 shrink text-xs font-medium text-foreground">{t().text}</Text>
+            <Text class="min-w-0 shrink text-xs font-medium text-foreground">{t().text.replace(/\x1b\[[0-9;]*m/g, "")}</Text>
           </View>
         </View>
       )}

@@ -2,12 +2,13 @@
   "name": "Lumi",
   "icon": { "macos": "assets/lumi-mac.png", "windows": "assets/lumi.png", "linux": "assets/lumi.png", "web": "assets/lumi.png", "android": "assets/lumi.png" },
   "id": "io.github.xiaoyumuxi.lumi",
-  "version": "0.0.6",
-  "build": 6,
+  "version": "0.0.7",
+  "build": 7,
   "android": {
     "usesCleartextTraffic": true,
     "permissions": [
       "android.permission.INTERNET",
+      "android.permission.ACCESS_NETWORK_STATE",
       "android.permission.FOREGROUND_SERVICE",
       "android.permission.FOREGROUND_SERVICE_SYSTEM_EXEMPTED",
       "android.permission.POST_NOTIFICATIONS",

@@ -11,16 +11,20 @@ import (
 	"github.com/sagernet/sing/common/logger"
 )
 
-// vpnPlatform supplies only the VpnService device. The app is excluded by
+// The app is excluded by
 // Builder, so outbound sockets must not be rebound to the VPN or protected again.
 type vpnPlatform struct {
-	device *os.File
+	device  *os.File
+	monitor mobileMonitor
 }
 
 var _ adapter.PlatformInterface = (*vpnPlatform)(nil)
 
-func (*vpnPlatform) Initialize(adapter.NetworkManager) error { return nil }
-func (*vpnPlatform) UsePlatformInterface() bool              { return true }
+func (p *vpnPlatform) Initialize(manager adapter.NetworkManager) error {
+	p.monitor.manager = manager
+	return nil
+}
+func (*vpnPlatform) UsePlatformInterface() bool { return true }
 func (p *vpnPlatform) OpenInterface(opts *tun.Options, _ option.TunPlatformOptions) (tun.Tun, error) {
 	dev, err := openDevice(p.device, opts)
 	if err != nil {
@@ -42,14 +46,12 @@ func (*vpnPlatform) UsePlatformAutoDetectInterfaceControl() bool { return false 
 func (*vpnPlatform) AutoDetectInterfaceControl(int) error        { return os.ErrInvalid }
 func (*vpnPlatform) UsePlatformDefaultInterfaceMonitor() bool    { return true }
 
-// Skip privileged netlink monitoring entirely. A non-nil monitor without a
-// default interface would trigger NetworkPause in sing-box 1.14.
-func (*vpnPlatform) CreateDefaultInterfaceMonitor(logger.Logger) tun.DefaultInterfaceMonitor {
-	return nil
+func (p *vpnPlatform) CreateDefaultInterfaceMonitor(logger.Logger) tun.DefaultInterfaceMonitor {
+	return &p.monitor
 }
-func (*vpnPlatform) UsePlatformNetworkInterfaces() bool { return false }
+func (*vpnPlatform) UsePlatformNetworkInterfaces() bool { return true }
 func (*vpnPlatform) NetworkInterfaces() ([]adapter.NetworkInterface, error) {
-	return nil, os.ErrInvalid
+	return mobileInterfaces.Load().([]adapter.NetworkInterface), nil
 }
 func (*vpnPlatform) UnderNetworkExtension() bool                     { return false }
 func (*vpnPlatform) UnderAppStore() bool                             { return false }

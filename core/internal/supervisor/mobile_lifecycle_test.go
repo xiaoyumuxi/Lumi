@@ -1,6 +1,7 @@
 package supervisor
 
 import (
+	"bytes"
 	"errors"
 	"os"
 	"testing"
@@ -13,7 +14,15 @@ func TestMobileVPNSessions(t *testing.T) {
 	defer s.AttachDevice(nil)
 	fail := true
 	// Exercise the real embedded router and control server without a host TUN.
-	s.mobile.newBox = func(_ []byte, dir string, device *os.File) (*worker.Embedded, error) {
+	settings := s.store.Settings()
+	settings.IPv6 = true
+	if err := s.store.SaveSettings(settings); err != nil {
+		t.Fatal(err)
+	}
+	s.mobile.newBox = func(raw []byte, dir string, device *os.File) (*worker.Embedded, error) {
+		if bytes.Contains(raw, []byte("fdfe:dcba:9876::1")) || !bytes.Contains(raw, []byte("172.19.0.1/30")) || !s.store.Settings().IPv6 {
+			t.Fatal("Android TUN addresses must match VpnService without changing saved settings")
+		}
 		if fail {
 			return nil, errors.New("test reload failed")
 		}

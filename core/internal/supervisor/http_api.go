@@ -388,7 +388,11 @@ func (s *Supervisor) handleProfilesImportFile(w http.ResponseWriter, r *http.Req
 	var p model.Profile
 	id := fmt.Sprintf("p%d", time.Now().UnixMilli())
 
-	if ext == ".bpf" || converter.IsBPF(raw) {
+	// Some document providers supply a .bpf name for a plain JSON export.
+	raw = bytes.TrimPrefix(raw, []byte("\xef\xbb\xbf"))
+	trimmed := bytes.TrimSpace(raw)
+	jsonObject := len(trimmed) > 0 && trimmed[0] == '{'
+	if converter.IsBPF(raw) || (ext == ".bpf" && !jsonObject) {
 		bpf, err := converter.DecodeBPF(raw)
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, fmt.Sprintf("解析 .bpf 配置失败: %v", err))

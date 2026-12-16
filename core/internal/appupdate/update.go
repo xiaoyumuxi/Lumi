@@ -92,6 +92,9 @@ func detectAppRoot(exe, goos string) (string, error) {
 		if strings.HasPrefix(filepath.ToSlash(appDir), "/Volumes/") {
 			return "", ErrPermission
 		}
+		if strings.Contains(appDir, "/AppTranslocation/") {
+			return resolveTranslocatedApp(appDir)
+		}
 		return appDir, nil
 	case "windows":
 		// Expected layout: <appDir>\nexa-core.exe alongside Lumi.exe and ui\Lumi.exe

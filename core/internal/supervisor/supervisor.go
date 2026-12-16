@@ -182,6 +182,9 @@ func (s *Supervisor) startWorkerLocked() (err error) {
 		return err
 	}
 	if s.mobile != nil {
+		// VpnService establishes only 172.19.0.1/30. Do not bind the
+		// desktop IPv6 listener to an address absent from the Android FD.
+		settings.IPv6 = false
 		settings.TunMode, settings.TunMtu, settings.SystemProxy, settings.AllowLan = true, 1500, false, false
 	}
 
@@ -908,6 +911,12 @@ func formatWorkerExit(waitErr error, stderrTail string, crashTail string, tunMod
 			combined += "\n"
 		}
 		combined += crashTail
+	}
+	if i := strings.LastIndex(combined, "worker error: "); i >= 0 {
+		combined = strings.TrimSpace(combined[i+len("worker error: "):])
+	}
+	if strings.Contains(combined, "tailscaled.state: permission denied") {
+		return "Tailscale 状态文件权限不足，请检查文件及 profile-data 的所有者，不要删除登录状态。" + combined
 	}
 	if tunMode && (strings.Contains(strings.ToLower(combined), "operation not permitted") || strings.Contains(strings.ToLower(combined), "permission denied")) {
 		return "TUN 模式需要管理员权限或 Network Extension，请在普通用户模式下关闭 TUN 或以 sudo 运行"

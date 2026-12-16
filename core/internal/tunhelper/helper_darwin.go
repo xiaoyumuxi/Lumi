@@ -367,6 +367,10 @@ func (h *helperServer) startWorker(configBytes []byte, tsCfg any, ipcAddr string
 	var waitErr error
 	go func() {
 		waitErr = cmd.Wait()
+		// Publish completion only after the unprivileged worker can reuse tsnet state.
+		if err := restoreTailscaleOwnership(h.meta); err != nil {
+			log.Printf("restore TUN state ownership: %v", err)
+		}
 		close(doneCh)
 		h.mu.Lock()
 		if h.cmd == cmd {
@@ -462,15 +466,14 @@ func (h *helperServer) stopWorkerLocked(expectedPID int) {
 	if done == nil {
 		return
 	}
-	// Release mutex while waiting so status queries don't stall.
-	h.mu.Unlock()
+	// Serialize replacement and status with the exit handoff. The waiter
+	// closes done before acquiring h.mu.
 	select {
 	case <-done:
 	case <-time.After(2500 * time.Millisecond):
 		_ = proc.Kill()
 		<-done
 	}
-	h.mu.Lock()
 }
 
 func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
