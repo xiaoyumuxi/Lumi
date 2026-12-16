@@ -159,6 +159,13 @@ func (s *Supervisor) startWorkerLocked() (err error) {
 			s.coreState = "stopped"
 		} else if err != nil {
 			s.coreState, s.lastError = "error", err.Error()
+			if s.mobile != nil {
+				s.mobile.detach()
+				s.lastError = safeVPNError(s.lastError)
+				if s.lastError != err.Error() {
+					err = fmt.Errorf("%s", s.lastError)
+				}
+			}
 		}
 	}()
 	if (s.cmd != nil && s.cmd.Process != nil) || s.elevated || (s.mobile != nil && s.mobile.box != nil) {
@@ -365,6 +372,10 @@ func (s *Supervisor) StopWorker() error {
 	s.stopProxyGuardLocked()
 	s.stopWorkerLocked()
 	s.coreState = "stopped"
+	if s.mobile != nil {
+		s.mobile.detach()
+		return nil
+	}
 	_ = sysproxy.Clear()
 	_ = s.store.SetProxyDirty(false)
 	return nil
@@ -465,7 +476,7 @@ func (s *Supervisor) requestWorkerShutdown(pid int) {
 func (s *Supervisor) stopWorkerLocked() {
 	if s.mobile != nil {
 		s.mobile.close()
-		s.workerPID = 0
+		s.workerPID, s.startedAt, s.ipcAddr = 0, 0, ""
 		return
 	}
 	if s.cmd == nil || s.cmd.Process == nil {
@@ -695,7 +706,7 @@ func (s *Supervisor) fetchWorkerTailscale() model.TailscaleStatus {
 // Status builds the full daemon status snapshot.
 func (s *Supervisor) Status() model.DaemonStatus {
 	s.mu.Lock()
-	state := s.coreState
+	state, addr := s.coreState, s.ipcAddr
 	pid := s.workerPID
 	startedAt := s.startedAt
 	restarts := s.restartCount
@@ -709,7 +720,7 @@ func (s *Supervisor) Status() model.DaemonStatus {
 	tsState := "Stopped"
 
 	if state == "running" {
-		if h := s.fetchWorkerHealth(pid); h != nil {
+		if h := fetchHealth(context.Background(), s.httpCli, addr, pid); h != nil {
 			if h.Version != "" {
 				version = h.Version
 			}
@@ -733,7 +744,7 @@ func (s *Supervisor) Status() model.DaemonStatus {
 	}
 
 	return model.DaemonStatus{
-		Warnings:        s.warnings.get(settings, s.ipcAddr, state),
+		Warnings:        s.warnings.get(settings, addr, state),
 		CoreState:       state,
 		Engine:          settings.Engine,
 		Version:         version,

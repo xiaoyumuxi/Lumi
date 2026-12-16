@@ -4,6 +4,8 @@ import { Icon, type IconName } from "../icons";
 import { Badge, Btn, DelayPill, ProtoTag, isCompact } from "../ui";
 import {
   collapsed,
+  connected,
+  isAndroid,
   delays,
   groups,
   nodes,
@@ -40,8 +42,7 @@ function groupTypeTone(type: ProxyGroup["type"]): "blue" | "green" | "amber" {
 
 function pickNode(group: ProxyGroup, nodeName: string) {
   if (group.type === "Selector") {
-    selectNode(group.name, nodeName);
-    notify(`「${group.name}」已切换到 ${nodeName}`);
+    void selectNode(group.name, nodeName);
   } else {
     testNodes([nodeName]);
     notify(`正在测试 ${nodeName}`, "info");
@@ -88,6 +89,7 @@ export function Proxies() {
 
   return (
     <Scroll class="flex-1" contentClass={compact() ? "gap-3 px-3.5 py-3 pb-6" : "gap-3.5 px-5 py-4 pb-8"}>
+      <If when={!isAndroid || connected()}>
       <View class="flex-row flex-wrap items-center gap-2">
         <View
           class="h-8 flex-row items-center gap-2 rounded-lg border border-input bg-card px-2.5"
@@ -172,11 +174,12 @@ export function Proxies() {
         </Btn>
       </View>
 
+      </If>
       <If when={groups().length === 0}>
         <View class="items-center justify-center gap-2 rounded-xl border border-dashed border-border bg-card py-12">
           <Icon name="layers" size={24} color="muted-foreground" />
           <Text class="text-sm font-medium text-foreground">暂无策略组与节点</Text>
-          <Text class="text-xs text-muted-foreground">请确保 nexa-core 已启动，并在「订阅」页面导入 Clash / sing-box 配置</Text>
+          <Text class="text-xs text-muted-foreground">{isAndroid ? (connected() ? "请在「订阅」页面检查当前配置" : "VPN 未连接，请先在「仪表」开启 VPN") : "请确保 nexa-core 已启动，并在「订阅」页面导入 Clash / sing-box 配置"}</Text>
         </View>
       </If>
 

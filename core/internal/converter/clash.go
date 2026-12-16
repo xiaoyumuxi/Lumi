@@ -7,7 +7,9 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/sagernet/sing-box/constant"
 	"gopkg.in/yaml.v3"
 
 	"nexa-core/internal/geodata"
@@ -227,47 +229,38 @@ func ConvertClashFull(raw string, delayTestURL string, dataDir string) (
 		g := groupMap[name]
 		members := groupGraph[name]
 		gType := strings.ToLower(strings.TrimSpace(g.Type))
-		interval := "5m"
-		if g.Interval > 0 {
-			interval = fmt.Sprintf("%ds", g.Interval)
-		}
 		switch gType {
-		case "url-test":
-			testURL := firstNonEmpty(g.URL, delayTestURL, "https://www.gstatic.com/generate_204")
-			tol := g.Tolerance
-			if tol <= 0 {
-				tol = 50
+		case "url-test", "fallback", "load-balance":
+			interval := "5m"
+			if g.Interval > 0 {
+				interval = fmt.Sprintf("%ds", g.Interval)
 			}
-			outbounds = append(outbounds, map[string]any{
+			ob := map[string]any{
 				"type":      "urltest",
 				"tag":       name,
 				"outbounds": members,
-				"url":       testURL,
+				"url":       firstNonEmpty(g.URL, delayTestURL, "https://www.gstatic.com/generate_204"),
 				"interval":  interval,
-				"tolerance": tol,
-			})
-		case "fallback":
-			// Preserve ordered failover semantics: tolerance=0 and do not interrupt active connections.
-			testURL := firstNonEmpty(g.URL, delayTestURL, "https://www.gstatic.com/generate_204")
-			outbounds = append(outbounds, map[string]any{
-				"type":                        "urltest",
-				"tag":                         name,
-				"outbounds":                   members,
-				"url":                         testURL,
-				"interval":                    interval,
-				"tolerance":                   0,
-				"interrupt_exist_connections": false,
-			})
-		case "load-balance":
-			testURL := firstNonEmpty(g.URL, delayTestURL, "https://www.gstatic.com/generate_204")
-			outbounds = append(outbounds, map[string]any{
-				"type":      "urltest",
-				"tag":       name,
-				"outbounds": members,
-				"url":       testURL,
-				"interval":  interval,
-				"tolerance": 150,
-			})
+			}
+			// sing-box rejects interval > idle_timeout at Start. Keep its
+			// default for shorter intervals and preserve longer Clash intervals.
+			if g.Interval > int(constant.DefaultURLTestIdleTimeout/time.Second) {
+				ob["idle_timeout"] = interval
+			}
+			switch gType {
+			case "url-test":
+				tol := g.Tolerance
+				if tol <= 0 {
+					tol = 50
+				}
+				ob["tolerance"] = tol
+			case "fallback":
+				ob["tolerance"] = 0
+				ob["interrupt_exist_connections"] = false
+			case "load-balance":
+				ob["tolerance"] = 150
+			}
+			outbounds = append(outbounds, ob)
 		case "relay":
 			// Chain hops via detour: hop[0] -> hop[1] (detour=hop[0]) -> ... -> final (tag=name).
 			if emitted := emitRelayChain(name, members, outboundByTag); len(emitted) > 0 {

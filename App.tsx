@@ -71,7 +71,7 @@ const MORE_NAV: { id: Page; label: string; desc: string; icon: IconName }[] = [
   { id: "connections", label: "连接", desc: "实时活动连接与流量明细", icon: "globe" },
   { id: "logs", label: "日志", desc: "内核实时输出与过滤", icon: "logs" },
   { id: "connectivity", label: "测试", desc: "HTTP 连通性与响应延迟", icon: "activity" },
-  { id: "settings", label: "设置", desc: "内核切换、TUN 与外观", icon: "sliders" },
+  { id: "settings", label: "设置", desc: isAndroid ? "日志级别与外观" : "内核切换、TUN 与外观", icon: "sliders" },
 ];
 
 const MOBILE_TABS: { id: Page | "more"; label: string; icon: IconName }[] = [
@@ -532,24 +532,26 @@ function MobileMoreSheet() {
         <View class="gap-2 rounded-xl border border-border bg-surface p-3">
           <Text class="text-xs font-medium text-muted-foreground">出站模式</Text>
           <ModeSegmented />
-          <View class="flex-row items-center justify-between pt-1">
-            <Text class="text-xs font-medium text-foreground">TUN 虚拟网卡</Text>
-            <Switch
-              checked={tunMode()}
-              onChange={({ checked }) => updateSettingsPatch({ tunMode: checked })}
-              trackClass={SWITCH_TRACK}
-              thumbClass={SWITCH_THUMB}
-            />
-          </View>
-          <View class="flex-row items-center justify-between">
-            <Text class="text-xs font-medium text-foreground">系统代理</Text>
-            <Switch
-              checked={systemProxy()}
-              onChange={({ checked }) => updateSettingsPatch({ systemProxy: checked })}
-              trackClass={SWITCH_TRACK}
-              thumbClass={SWITCH_THUMB}
-            />
-          </View>
+          <If when={!isAndroid}>
+            <View class="flex-row items-center justify-between pt-1">
+              <Text class="text-xs font-medium text-foreground">TUN 虚拟网卡</Text>
+              <Switch
+                checked={tunMode()}
+                onChange={({ checked }) => updateSettingsPatch({ tunMode: checked })}
+                trackClass={SWITCH_TRACK}
+                thumbClass={SWITCH_THUMB}
+              />
+            </View>
+            <View class="flex-row items-center justify-between">
+              <Text class="text-xs font-medium text-foreground">系统代理</Text>
+              <Switch
+                checked={systemProxy()}
+                onChange={({ checked }) => updateSettingsPatch({ systemProxy: checked })}
+                trackClass={SWITCH_TRACK}
+                thumbClass={SWITCH_THUMB}
+              />
+            </View>
+          </If>
         </View>
 
         <View class="overflow-hidden rounded-xl border border-border bg-card">

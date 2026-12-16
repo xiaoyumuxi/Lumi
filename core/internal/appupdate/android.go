@@ -60,7 +60,8 @@ func stageAndroid(ctx context.Context, gh github, installedAPK, dst, from, to st
 
 	result := Result{Version: to, Mode: "full", DownloadedBytes: full.Size, FullBytes: full.Size}
 	patchName := fmt.Sprintf("Lumi-%s-%s.apk.from-%s.bsdiff", to, AndroidPlatform, from)
-	if patch, err := rel.find(patchName); err == nil && patch.Size < full.Size {
+	// Match the UI: a patch must save strictly more than 10%.
+	if patch, err := rel.find(patchName); err == nil && full.Size-patch.Size > full.Size/10 {
 		if err := patchAPK(ctx, gh, to, installedAPK, patch, full, part); err == nil {
 			result.Mode, result.DownloadedBytes = "delta", patch.Size
 		} else if ctx.Err() != nil {

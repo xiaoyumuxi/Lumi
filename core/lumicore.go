@@ -23,7 +23,6 @@ var service struct {
 	dataDir string
 	server  *http.Server
 	core    *supervisor.Supervisor
-	device  *os.File
 }
 
 // Serve starts the control API on 127.0.0.1:9091 if it is not running yet.
@@ -66,9 +65,14 @@ func serveLocked(dataDir string) error {
 	return nil
 }
 
+// VPNListener receives the end of a single VPN session, including reload failure.
+type VPNListener interface {
+	Ended()
+}
+
 // Start takes ownership of a detached VpnService descriptor, even on failure.
 // Each call must pass a fresh descriptor, not a borrowed ParcelFileDescriptor.fd.
-func Start(dataDir string, tunFD int64) error {
+func Start(dataDir string, tunFD int64, listener VPNListener) error {
 	service.Lock()
 	defer service.Unlock()
 	if tunFD < 3 || tunFD > 1<<31-1 {
@@ -78,22 +82,24 @@ func Start(dataDir string, tunFD int64) error {
 	if device == nil {
 		return errors.New("invalid TUN descriptor")
 	}
-	if service.device != nil {
-		_ = device.Close()
-		return errors.New("lumicore already running")
-	}
 	if err := serveLocked(dataDir); err != nil {
 		_ = device.Close()
 		return err
 	}
-	service.core.AttachDevice(device)
-	if err := service.core.StartWorker(); err != nil {
-		service.core.AttachDevice(nil)
-		_ = device.Close()
-		return err
+	return service.core.StartVPN(device, func() {
+		if listener != nil {
+			listener.Ended()
+		}
+	})
+}
+
+// ReportVPNError forwards service setup failures to the process-wide status API.
+func ReportVPNError(message string) {
+	service.Lock()
+	defer service.Unlock()
+	if service.core != nil {
+		service.core.ReportVPNError(message)
 	}
-	service.device = device
-	return nil
 }
 
 // Stop stops the in-process router and closes the VPN descriptor. The control
@@ -101,10 +107,7 @@ func Start(dataDir string, tunFD int64) error {
 func Stop() {
 	service.Lock()
 	defer service.Unlock()
-	if service.core == nil || service.device == nil {
-		return
+	if service.core != nil {
+		service.core.AttachDevice(nil)
 	}
-	service.core.AttachDevice(nil)
-	_ = service.device.Close()
-	service.device = nil
 }

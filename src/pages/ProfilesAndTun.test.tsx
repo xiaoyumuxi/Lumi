@@ -43,6 +43,100 @@ test("configEditor highlights JSONC comments, URI tokens, diagnostics and format
   if (fmtYaml.ok) expect(fmtYaml.value).toBe("dns:\n  enable: true\n");
 });
 
+const old = { id: "old", name: "旧配置", kind: "local", format: "Clash", nodes: 0, updated: 1, rawConfig: "old: true", injectTailscale: true };
+
+async function openProfiles(failCreate = false) {
+  let saves = 0;
+  const app = await open("../../App.tsx", {
+    width: 360, height: 844, platform: "android", clock: {},
+    network: {
+      "*/api/v1/status": { body: { coreState: "stopped" } },
+      "*/api/v1/profiles": { body: { profiles: [old], activeProfileId: "old" } },
+      "POST */api/v1/profiles/import": ({ body }) => failCreate
+        ? { status: 400, body: { error: "无效配置" } }
+        : { delay: 800, body: { ...old, ...JSON.parse(body!), id: "new", name: "服务端名称" } },
+      "PUT */api/v1/profiles/new": ({ body }) => ++saves === 1
+        ? { status: 400, body: { error: "校验失败" } }
+        : { body: { ...old, ...JSON.parse(body!), id: "new" } },
+      "POST */api/v1/profiles/import-file": { body: { ...old, id: "file", name: "文件配置" } },
+    },
+  });
+  const press = async (label: string) => {
+    await app.press(label === "订阅" || label === "自动注入 Tailscale Endpoint" ? `label:${label}` : `text:${label}`);
+    await app.clock!.runFor(200);
+  };
+  await app.clock!.runFor(200);
+  await press("订阅");
+  const writes = () => app.requests().filter(r => r.url.includes("/profiles/") && r.method !== "GET");
+  return { app, press, writes };
+}
+
+test("Android delayed creation opens only the returned profile and failed save preserves multiline edits", async () => {
+  const { app, press, writes } = await openProfiles();
+  await press("新建本地");
+  await app.type("label:新本地配置名称", "home");
+  await press("创建并编辑");
+  await press("创建并编辑");
+  expect(writes().length).toBe(1);
+  expect(app.texts()).not.toContain("保存修改");
+  await app.clock!.runFor(800);
+  expect(app.texts()).toContain("编辑配置 · 服务端名称");
+  expect(JSON.parse(writes()[0].body!).name).toBe("home");
+  const template = JSON.parse(writes()[0].body!).rawConfig;
+  expect(template).toContain("MATCH,DIRECT");
+  const change = "\n# change\n";
+  await app.type("label:原始配置编辑器", change);
+  await press("保存修改");
+  expect(app.texts()).toContain("保存修改");
+  await press("保存修改");
+  expect(writes().length).toBe(3);
+  for (const req of writes().slice(1)) {
+    expect(req.method).toBe("PUT");
+    expect(req.url.endsWith("/profiles/new")).toBe(true);
+    expect(JSON.parse(req.body!).rawConfig).toBe(template + change);
+  }
+  await app.clock!.runFor(400);
+  expect(app.texts()).not.toContain("保存修改");
+});
+
+test("Android failed raw import keeps the editable draft", async () => {
+  const { app, press, writes } = await openProfiles(true);
+  await press("节点 URI / 配置");
+  await app.type("label:节点 URI 或配置内容", "a: 1\nb: 2");
+  await press("解析并导入");
+  await app.type("label:节点 URI 或配置内容", "3");
+  await press("解析并导入");
+  expect(JSON.parse(writes()[1].body!).rawConfig).toBe("a: 1\nb: 23");
+});
+
+test("Android picker cancels silently and imports one file by bytes with injection disabled", async () => {
+  const { app, press, writes } = await openProfiles();
+  app.onPick(() => null);
+  await press("从文件导入");
+  expect(app.picks().length).toBe(1);
+  expect(writes().length).toBe(0);
+  expect(app.texts().some(t => /失败|仅支持|正在导入/.test(t))).toBe(false);
+  await press("自动注入 Tailscale Endpoint");
+  app.onPick(() => [{ name: "demo.bpf", data: new Uint8Array([0, 255, 128, 1]) }]);
+  await press("从文件导入");
+  const pick = app.picks()[1];
+  expect(pick.kind).toBe("files");
+  expect(pick.multiple).toBe(false);
+  expect(pick.maxSize).toBe(10 * 1024 * 1024);
+  expect(writes().length).toBe(1);
+  expect(writes()[0].url.endsWith("/profiles/import-file")).toBe(true);
+  expect(JSON.parse(writes()[0].body!)).toEqual({ name: "demo.bpf", dataBase64: "AP+AAQ==", injectTailscale: false, activate: true });
+  expect(app.texts()).toContain("文件配置");
+});
+
+test("Android picker rejects oversized files before upload", async () => {
+  const { app, press, writes } = await openProfiles();
+  app.onPick(() => [{ name: "large.yaml", data: new Uint8Array(10 * 1024 * 1024 + 1) }]);
+  await press("从文件导入");
+  expect(writes().length).toBe(0);
+  expect(app.texts()).toContain("配置文件不能超过 10 MiB");
+});
+
 test("profiles drawer opens highlighted YAML/JSON editor with search, format and compiled preview", async () => {
   const profile = {
     id: "p1",

@@ -71,10 +71,41 @@ test("Lumi Android stages the update in the core, then opens the system installe
   expect(app.requests().filter(r => r.url === applyUrl).length).toBe(1);
   expect(app.openedUrls()).toEqual(["lumi://update/install"]);
   expect(app.texts().join(" ")).toContain("请在系统安装界面确认安装");
+  expect(app.texts().join(" ")).toContain("首次授权后或取消安装后");
   // Retrying after cancelling the system dialog reopens it without re-downloading.
   await app.press("label:重新安装");
+  await app.clock!.runFor(100);
   expect(app.openedUrls()).toEqual(["lumi://update/install", "lumi://update/install"]);
+  await app.failOpenUrls("*");
+  await app.press("label:重新安装");
+  await app.clock!.runFor(100);
+  expect(app.texts().join(" ")).toContain("无法打开系统安装程序");
   expect(app.requests().filter(r => r.url === applyUrl).length).toBe(1);
+});
+
+test("Android keeps a staged full APK when the installer refuses to open", async () => {
+  const app = await open("./App.tsx", { width: 400, height: 860, platform: "android", clock: {},
+    modules: { os: { arch: "aarch64" } },
+    network: {
+      [latest]: { body: { ...stable, body: "release notes marker", assets: [android] } },
+      [`POST ${applyUrl}`]: { body: { version: "10.2.3", mode: "full", downloadedBytes: 123, fullBytes: 123, restarting: false } },
+    },
+  });
+  await app.press("label:更多");
+  await app.press("label:设置");
+  await app.press("label:检查 Lumi 更新");
+  await app.clock!.runFor(100);
+  expect(app.texts().join(" ")).not.toContain("release notes marker");
+  await app.failOpenUrls("*");
+  await app.press("label:立即更新");
+  await app.clock!.runFor(100);
+  expect(app.texts().join(" ")).toContain("无法打开系统安装程序");
+  // The installer remains unavailable on retry; don't stage again.
+  await app.press("label:重新安装");
+  await app.clock!.runFor(100);
+  expect(app.texts().join(" ")).toContain("无法打开系统安装程序");
+  expect(app.requests().filter(r => r.url === applyUrl).length).toBe(1);
+  expect(app.openedUrls()).toEqual(["lumi://update/install", "lumi://update/install"]);
 });
 
 test("Lumi applies in-place update on click without needing old installers", async () => {

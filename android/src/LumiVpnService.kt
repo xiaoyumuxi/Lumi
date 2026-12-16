@@ -18,15 +18,36 @@ class LumiVpnService : VpnService() {
         private val worker = LumiCore.worker
     }
 
-    private var running = false // worker only
+    private var lastStartId = 0 // guarded by the service monitor
+    private var session: Session? = null // worker only
+    private var sessionStartId = 0 // includes duplicate START commands
 
+    private inner class Session : lumicore.VPNListener {
+        @Volatile var closed = false
+
+        override fun ended() {
+            closed = true
+            worker.execute {
+                if (session === this) {
+                    session = null
+                    stopSelfResult(sessionStartId)
+                }
+            }
+        }
+    }
+
+    @Synchronized
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        lastStartId = startId
         when (intent?.action) {
             START -> {
-                showNotification()
+                val notificationFailure = runCatching { showNotification() }.exceptionOrNull()
                 worker.execute {
-                    if (!running) {
+                    sessionStartId = startId
+                    if (session?.closed != false) {
+                        session = null
                         try {
+                            if (notificationFailure != null) throw notificationFailure
                             check(prepare(this) == null) { "VPN permission missing" }
                             val tun = Builder().setSession("Lumi")
                                 .setMtu(1500)
@@ -35,16 +56,17 @@ class LumiVpnService : VpnService() {
                                 .addDnsServer("1.1.1.1")
                                 .addDisallowedApplication(packageName)
                                 .establish() ?: error("VPN permission revoked")
+                            val next = Session()
                             tun.use {
                                 // Go owns the detached FD, including on startup failure.
-                                Lumicore.start(filesDir.absolutePath, it.detachFd().toLong())
+                                Lumicore.start(filesDir.absolutePath, it.detachFd().toLong(), next)
                             }
-                            running = true
+                            session = next
                         } catch (e: Exception) {
-                            Log.e("LumiVPN", "VPN startup failed", e)
-                            val reason = e.message ?: e.javaClass.simpleName
+                            Log.e("LumiVPN", "VPN startup failed: " + e.javaClass.simpleName)
+                            Lumicore.reportVPNError(e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName)
                             Handler(Looper.getMainLooper()).post {
-                                Toast.makeText(applicationContext, "Lumi VPN 启动失败：$reason", Toast.LENGTH_LONG).show()
+                                Toast.makeText(applicationContext, "VPN 启动失败，请在仪表查看详情", Toast.LENGTH_LONG).show()
                             }
                             stopSelfResult(startId)
                         }
@@ -55,24 +77,34 @@ class LumiVpnService : VpnService() {
                 shutdown()
                 stopSelfResult(startId)
             }
-            else -> worker.execute { if (!running) stopSelfResult(startId) }
+            else -> worker.execute {
+                sessionStartId = startId
+                if (session == null) stopSelfResult(startId)
+            }
         }
         return START_NOT_STICKY
     }
 
     private fun shutdown() {
-        if (!running) return
+        val current = session ?: return
+        session = null
+        if (current.closed) return
         try {
             Lumicore.stop()
-            running = false
         } catch (e: Exception) {
             Log.e("LumiVPN", "VPN shutdown failed", e)
         }
     }
 
+    // onRevoke can run on a Binder thread. Order it with START/STOP and
+    // never let the default unconditional stopSelf() cancel a newer START.
+    @Synchronized
     override fun onRevoke() {
-        worker.execute { shutdown() }
-        super.onRevoke()
+        val revokedId = lastStartId
+        worker.execute {
+            shutdown()
+            stopSelfResult(revokedId)
+        }
     }
 
     override fun onDestroy() {

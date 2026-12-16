@@ -1,6 +1,6 @@
 import { pingDetails, validDerpUrl } from "./pages/Transport";
 import type { TransportPolicy } from "./api";
-import { openUrl, platform, setColorScheme, signal } from "nsh";
+import { openUrl, Picker, platform, setColorScheme, signal } from "nsh";
 import {
   api,
   daemonUrl,
@@ -280,7 +280,9 @@ export function testNodes(names: string[]) {
   const url = delayTestUrl() || "https://www.gstatic.com/generate_204";
   const timeout = Number(delayTestTimeout()) || 5000;
 
+  const session = proxySession;
   const finishNode = (name: string, delay: number) => {
+    if (session !== proxySession) return;
     delays.update((d) => ({ ...d, [name]: delay }));
     testing.update((t) => {
       if (!t[name]) return t;
@@ -374,13 +376,24 @@ export function testAllGroups(): number {
   return all.length;
 }
 
-export function selectNode(group: string, node: string) {
-  if (!requireLive()) return;
-  selected.update((s) => ({ ...s, [group]: node }));
-  refreshGroupDelays();
-  void api.selectClashProxy(group, node).catch((err: any) => {
-    notify(`切换失败: ${err?.message ?? err}`, "err");
-  });
+let proxySession = 0;
+const switchingGroups = new Set<string>();
+
+export async function selectNode(group: string, node: string) {
+  if (!requireLive() || (isAndroid && !connected()) || switchingGroups.has(group)) return;
+  const session = proxySession;
+  switchingGroups.add(group);
+  try {
+    await api.selectClashProxy(group, node);
+    if (disposed || session !== proxySession) return;
+    selected.update((s) => ({ ...s, [group]: node }));
+    refreshGroupDelays();
+    notify(`「${group}」已切换到 ${node}`);
+  } catch (err: any) {
+    if (!disposed && session === proxySession) notify(`切换失败: ${err?.message ?? err}`, "err");
+  } finally {
+    if (session === proxySession) switchingGroups.delete(group);
+  }
 }
 
 export function resolveGroupDelay(group: string): number | undefined {
@@ -401,6 +414,7 @@ export function currentChain(): string {
   const s = selected();
   const allNodes = nodes();
   const rootGroup = groups()[0]?.name;
+  if (isAndroid && !connected()) return backendMode() === "live" ? "VPN 未连接" : "内置核心未就绪";
   if (!rootGroup) return backendMode() === "live" ? "等待策略组加载" : "未连接到 nexa-core";
   const first = s[rootGroup] ?? "DIRECT";
   if (allNodes[first]?.proto === "Group") {
@@ -459,7 +473,7 @@ export function updateAllProfiles() {
   for (const p of remote) updateProfile(p.id);
 }
 
-export function importProfile(input: string, opts?: { injectTailscale?: boolean; activate?: boolean }): boolean {
+export async function importProfile(input: string, opts?: { injectTailscale?: boolean; activate?: boolean }): Promise<boolean> {
   if (!requireLive()) return false;
   const trimmed = input.trim();
   const isSubUrl = /^(https?|clash|sing-box):\/\//i.test(trimmed);
@@ -469,46 +483,48 @@ export function importProfile(input: string, opts?: { injectTailscale?: boolean;
     return false;
   }
   const injectTs = opts?.injectTailscale ?? true;
-  void api
-    .importProfile({
+  try {
+    const created = await api.importProfile({
       url: isSubUrl ? trimmed : undefined,
       rawConfig: isNodeUri ? trimmed : undefined,
       injectTailscale: injectTs,
       activate: !!opts?.activate,
-    })
-    .then(async (created) => {
-      profiles.update((ps) => [...ps, created]);
-      if (opts?.activate) {
-        activeProfile.set(created.id);
-        await syncCoreStateAfterRestart();
-      }
-      notify(`导入成功：${created.name} · ${created.nodes} 个节点`);
-    })
-    .catch((err: any) => notify(`导入失败: ${err?.message ?? err}`, "err"));
-  return true;
+    });
+    profiles.update((ps) => [...ps, created]);
+    if (opts?.activate) {
+      activeProfile.set(created.id);
+      await syncCoreStateAfterRestart();
+    }
+    notify(`导入成功：${created.name} · ${created.nodes} 个节点`);
+    return true;
+  } catch (err: any) {
+    notify(`导入失败: ${err?.message ?? err}`, "err");
+    return false;
+  }
 }
 
-export function importRawProfile(
+export async function importRawProfile(
   name: string,
   format: "Clash" | "sing-box",
   rawConfig: string,
   injectTailscale: boolean,
-): boolean {
-  if (!requireLive()) return false;
+): Promise<Profile | null> {
+  if (!requireLive()) return null;
   const cleanName = name.trim() || `本地配置 ${profiles().length + 1}`;
   const body = rawConfig.trim();
   if (!body) {
     notify("配置内容不能为空", "err");
-    return false;
+    return null;
   }
-  void api
-    .importProfile({ name: cleanName, format, rawConfig: body, injectTailscale })
-    .then((created) => {
-      profiles.update((ps) => [...ps, created]);
-      notify(`已保存本地配置「${created.name}」`);
-    })
-    .catch((err: any) => notify(`保存失败: ${err?.message ?? err}`, "err"));
-  return true;
+  try {
+    const created = await api.importProfile({ name: cleanName, format, rawConfig: body, injectTailscale });
+    profiles.update((ps) => [...ps, created]);
+    notify(`已保存本地配置「${created.name}」`);
+    return created;
+  } catch (err: any) {
+    notify(`保存失败: ${err?.message ?? err}`, "err");
+    return null;
+  }
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
@@ -529,10 +545,36 @@ function bytesToBase64(bytes: Uint8Array): string {
 
 const SUPPORTED_PROFILE_EXT = /\.(ya?ml|json|bpf|conf|txt)$/i;
 
-export function importDroppedFiles(e: {
+const PROFILE_FILE_LIMIT = 10 * 1024 * 1024;
+
+export async function pickProfileFile(injectTailscale: boolean) {
+  if (!requireLive()) return;
+  try {
+    const [entry] = await Picker.pickFiles({
+      multiple: false,
+      maxSize: PROFILE_FILE_LIMIT,
+      // Android providers may report YAML/BPF as generic binary. Check the
+      // filename in importDroppedFiles rather than hiding them in the picker.
+    });
+    if (!entry) return;
+    if (entry.status === "tooLarge" || entry.size > PROFILE_FILE_LIMIT) {
+      notify("配置文件不能超过 10 MiB", "err");
+      return;
+    }
+    if (!entry.file || !entry.size) {
+      notify("配置文件为空或无法读取", "err");
+      return;
+    }
+    await importDroppedFiles({ files: [entry] }, injectTailscale);
+  } catch (err: any) {
+    notify(`选择文件失败: ${err?.message ?? err}`, "err");
+  }
+}
+
+export async function importDroppedFiles(e: {
   uris?: string[];
   files?: { file: File | null; name: string; status?: string }[];
-}) {
+}, injectTailscale = true) {
   if (!requireLive()) return;
   const uris = (e.uris ?? []).filter((u) => SUPPORTED_PROFILE_EXT.test(u));
   const files = (e.files ?? []).filter((f) => f.file && SUPPORTED_PROFILE_EXT.test(f.name));
@@ -549,7 +591,7 @@ export function importDroppedFiles(e: {
         const isLast = i === uris.length - 1;
         const saved = await api.importProfileFile({
           path: uris[i],
-          injectTailscale: true,
+          injectTailscale,
           activate: isLast,
         });
         profiles.update((ps) => [...ps, saved]);
@@ -564,7 +606,7 @@ export function importDroppedFiles(e: {
         const saved = await api.importProfileFile({
           name: entry.name,
           dataBase64: bytesToBase64(buf),
-          injectTailscale: true,
+          injectTailscale,
           activate: isLast,
         });
         profiles.update((ps) => [...ps, saved]);
@@ -580,19 +622,21 @@ export function importDroppedFiles(e: {
   };
 
   notify("正在导入配置文件…", "info");
-  void run().catch((err: any) => notify(`导入文件失败: ${err?.message ?? err}`, "err"));
+  await run().catch((err: any) => notify(`导入文件失败: ${err?.message ?? err}`, "err"));
 }
 
-export function saveProfile(id: string, patch: Partial<Profile>) {
-  if (!requireLive()) return;
-  void api
-    .saveProfile(id, patch)
-    .then(async (saved) => {
-      profiles.update((ps) => ps.map((p) => (p.id === id ? saved : p)));
-      if (activeProfile() === id) await syncCoreStateAfterRestart();
-      notify(`已保存「${saved.name}」`);
-    })
-    .catch((err: any) => notify(`保存失败: ${err?.message ?? err}`, "err"));
+export async function saveProfile(id: string, patch: Partial<Profile>): Promise<boolean> {
+  if (!requireLive()) return false;
+  try {
+    const saved = await api.saveProfile(id, patch);
+    profiles.update((ps) => ps.map((p) => (p.id === id ? saved : p)));
+    if (activeProfile() === id) await syncCoreStateAfterRestart();
+    notify(`已保存「${saved.name}」`);
+    return true;
+  } catch (err: any) {
+    notify(`保存失败: ${err?.message ?? err}`, "err");
+    return false;
+  }
 }
 
 export function removeProfile(id: string) {
@@ -982,18 +1026,34 @@ function applySettings(s: ApiSettings) {
   if (s.activeProfileId) activeProfile.set(s.activeProfileId);
 }
 
+// Older embedded cores may return raw node or subscription credentials.
+function safeVPNError(message: string) {
+  return message.trim()
+    .replace(/[a-z][a-z0-9+.-]*:\/\/[^\s"'<>]+/gi, "[URL]")
+    .replace(/\b(?:[\w-]*(?:password|passwd|token|secret|uuid|auth|key)|username|authorization|cookie|psk|pwd)\b["']?\s*[:=]\s*(?:"(?:\\.|[^"\\])*"|'[^']*'|[^\r\n,;]+)/gi, "[redacted]")
+    .replace(/\b(?:bearer|basic)\s+\S+|\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b|[^\s/:@]+:[^\s@]+@/gi, "[redacted]");
+}
+
 function applyDaemonStatus(st: ApiDaemonStatus) {
   if (disposed || backendMode() !== "live") return;
   daemonWarnings.set(Array.isArray(st.warnings)
     ? [...new Set(st.warnings.filter((w) => typeof w === "string" && w.trim()).map((w) => w.trim()))]
     : []);
   coreState.set(st.coreState);
-  if (st.coreState !== "running") clearConnections();
+  if (st.coreState !== "running") {
+    clearConnections();
+    if (isAndroid && connected()) clearProxyState();
+  }
   connected.set(st.coreState === "running");
   daemonVersion.set(`${st.engine || "sing-box"} ${st.version || "1.14.9"}`);
   workerPid.set(st.workerPid || null);
   restartCount.set(st.restartCount || 0);
-  lastCoreError.set(st.lastError || null);
+  if (!isAndroid) lastCoreError.set(st.lastError || null);
+  else if (st.coreState === "running") lastCoreError.set(null);
+  else if (typeof st.lastError === "string" && st.lastError.trim()) {
+    // A stopped/restarting poll after service teardown isn't a successful retry.
+    lastCoreError.set(safeVPNError(st.lastError));
+  }
   startedAt.set(st.startedAt || 0);
   memory.set(st.memoryBytes || 0);
   goroutines.set(st.goroutines || 0);
@@ -1103,10 +1163,11 @@ function mapProxyProto(type: string, isGroup: boolean): Proto {
 export const selectedGlobal = signal("");
 
 export async function syncClashProxies() {
-  if (backendMode() !== "live") return;
+  if (backendMode() !== "live" || (isAndroid && !connected())) return;
+  const session = proxySession;
   try {
     const resp = await api.getClashProxies();
-    if (disposed || backendMode() !== "live") return;
+    if (disposed || session !== proxySession || backendMode() !== "live") return;
     const map = resp.proxies ?? {};
     const nextNodes: Record<string, ProxyNode> = {};
     const nextGroups: ProxyGroup[] = [];
@@ -1343,17 +1404,25 @@ function clearDevices() {
   setActualExitIP(null);
 }
 
+function clearProxyState() {
+  proxySession++;
+  switchingGroups.clear();
+  groups.set([]);
+  nodes.set({});
+  selected.set({});
+  selectedGlobal.set("");
+  delays.set({});
+  testing.set({});
+}
+
 function resetOfflineState() {
   clearConnections();
   clearDevices();
   daemonWarnings.set([]);
   startedAt.set(0);
   restartCount.set(0);
-  lastCoreError.set(null);
-  groups.set([]);
-  nodes.set({});
-  selected.set({});
-  delays.set({});
+  if (!isAndroid) lastCoreError.set(null);
+  clearProxyState();
   profiles.set([]);
   activeProfile.set("");
   rules.set([]);

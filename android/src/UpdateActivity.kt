@@ -35,8 +35,12 @@ class UpdateActivity : Activity() {
         if (problem != null) return explain(problem)
 
         if (Build.VERSION.SDK_INT >= 26 && !packageManager.canRequestPackageInstalls()) {
-            Toast.makeText(this, "请允许 Lumi 安装应用，然后返回再点一次「立即更新」", Toast.LENGTH_LONG).show()
-            startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
+            try {
+                startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
+                Toast.makeText(this, "请允许 Lumi 安装应用，然后返回点「重新安装」", Toast.LENGTH_LONG).show()
+            } catch (e: android.content.ActivityNotFoundException) {
+                return explain("无法打开授权页面，请在系统设置中允许 Lumi 安装未知应用，然后返回点「重新安装」。")
+            }
             return finish()
         }
         try {

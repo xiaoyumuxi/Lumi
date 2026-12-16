@@ -59,7 +59,10 @@ class VpnActivity : Activity() {
             if (start && Build.VERSION.SDK_INT >= 26) startForegroundService(service)
             else startService(service)
         } catch (e: RuntimeException) {
-            Toast.makeText(this, "无法操作 Lumi VPN：${e.message}", Toast.LENGTH_LONG).show()
+            if (start) LumiCore.worker.execute {
+                lumicore.Lumicore.reportVPNError("启动 VPN 服务失败：" + e.javaClass.simpleName)
+            }
+            Toast.makeText(this, "无法操作 Lumi VPN", Toast.LENGTH_LONG).show()
         }
         finish()
     }

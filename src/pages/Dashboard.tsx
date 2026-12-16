@@ -20,6 +20,7 @@ import {
   backendMode,
   connected,
   conns,
+  lastCoreError,
   currentChain,
   currentNode,
   daemonVersion,
@@ -89,8 +90,10 @@ function ActiveStrip() {
             classList={{ "bg-good animate-pulse": connected(), "bg-muted-foreground/40": !connected() }}
           />
           <Text class="text-base font-semibold tracking-tight text-foreground">{currentNode()}</Text>
-          <ProtoTag proto={nodes()[currentNode()]?.proto} />
-          <DelayPill name={currentNode()} onPress={() => testNodes([currentNode()])} />
+          <If when={!isAndroid || connected()}>
+            <ProtoTag proto={nodes()[currentNode()]?.proto} />
+            <DelayPill name={currentNode()} onPress={() => testNodes([currentNode()])} />
+          </If>
         </View>
         <Text class="line-clamp-1 overflow-hidden truncate text-xs text-muted-foreground">
           {currentChain()} · {MODE_LABEL[mode()]}模式 · {daemonVersion()}
@@ -144,7 +147,7 @@ function ActiveStrip() {
         </View>
         </If>
 
-        <Btn kind="outline" size="xs" onPress={() => page.set("proxies")}>
+        <Btn kind="outline" size="xs" disabled={isAndroid && !connected()} onPress={() => page.set("proxies")}>
           <Text class="text-xs text-foreground">切换节点</Text>
           <Icon name="chevronRight" size={13} color="muted-foreground" />
         </Btn>
@@ -588,8 +591,8 @@ function QuickNodesCard() {
                   <View
                     role="button"
                     onPress={() => {
-                      selectNode(rootName(), item());
-                      notify(`「${rootName()}」已切换到 ${item()}`);
+                      if (rootGroup()?.type === "Selector") void selectNode(rootName(), item());
+                      else testNodes([item()]);
                     }}
                     class="min-w-0 flex-1 flex-row items-center gap-2 py-0.5"
                   >
@@ -625,6 +628,27 @@ export function Dashboard() {
   return (
     <Scroll class="flex-1" contentClass={compact() ? "gap-3 px-3.5 py-3 pb-6" : "gap-3.5 px-5 py-4 pb-8"}>
       <ActiveStrip />
+      <If when={isAndroid && !connected() && !!lastCoreError()}>
+        <View class="gap-2 rounded-xl border border-bad/30 bg-card px-4 py-3">
+          <View class="flex-row items-center justify-between gap-2">
+            <Text class="text-sm font-medium text-bad">VPN 启动失败</Text>
+            <Btn kind="outline" size="xs" onPress={async () => {
+              const message = lastCoreError();
+              if (!message) return;
+              try {
+                const result = await Clipboard.writeText(message);
+                if (result === "failed") notify("复制失败", "err");
+                else if (result === "written") notify("已复制错误详情");
+              } catch {
+                notify("复制失败", "err");
+              }
+            }}>
+              <Text class="text-xs text-foreground">复制错误详情</Text>
+            </Btn>
+          </View>
+          <Text class="text-xs text-foreground">{lastCoreError()}</Text>
+        </View>
+      </If>
 
       <TrafficCard />
 
@@ -637,7 +661,9 @@ export function Dashboard() {
 
       <View class="grid gap-3.5" classList={{ "grid-cols-1": compact(), "grid-cols-12": !compact() }}>
         <TailscaleCard />
-        <QuickNodesCard />
+        <If when={!isAndroid || connected()}>
+          <QuickNodesCard />
+        </If>
       </View>
     </Scroll>
   );

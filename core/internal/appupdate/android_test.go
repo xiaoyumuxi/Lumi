@@ -71,6 +71,22 @@ func TestStageAndroidFallsBackToFull(t *testing.T) {
 	}
 }
 
+func TestStageAndroidPatchThreshold(t *testing.T) {
+	for _, size := range []int64{89, 90, 99} {
+		srv, apk, dst, _ := androidScenario(t, nil)
+		srv.rel.Assets = nil
+		want := bytes.Repeat([]byte("a"), 100)
+		srv.addAsset("Lumi-0.0.5-Android-arm64.apk", want)
+		// Invalid patch: even below the threshold this must fall back to full.
+		srv.addAsset("Lumi-0.0.5-Android-arm64.apk.from-0.0.4.bsdiff", make([]byte, size))
+		res, err := stageAndroid(context.Background(), github{srv}, apk, dst, "0.0.4", "0.0.5")
+		got, readErr := os.ReadFile(dst)
+		if err != nil || readErr != nil || res.Mode != "full" || !bytes.Equal(got, want) || fetchedSuffix(srv, ".bsdiff") != (size < 90) {
+			t.Errorf("patch=%d res=%+v err=%v read=%v fetched=%v", size, res, err, readErr, srv.fetched)
+		}
+	}
+}
+
 func TestStageAndroidRejects(t *testing.T) {
 	srv, apk, dst, _ := androidScenario(t, nil)
 	for _, v := range [][2]string{{"", "0.0.5"}, {"0.0.5", "0.0.5"}, {"0.0.6", "0.0.5"}, {"0.0.4", "x"}} {

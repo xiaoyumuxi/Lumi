@@ -16,9 +16,11 @@ import (
 var ErrVPNRequired = errors.New("VPN 未连接，请先在 Lumi 中连接 VPN")
 
 type mobileWorker struct {
-	device *os.File
-	box    *worker.Embedded
-	server *http.Server
+	device  *os.File
+	release func()
+	box     *worker.Embedded
+	server  *http.Server
+	newBox  func([]byte, string, *os.File) (*worker.Embedded, error)
 	// Android self-update: the installed APK and where the next one is staged.
 	installedAPK, stagedAPK string
 }
@@ -26,8 +28,37 @@ type mobileWorker struct {
 // NewEmbedded creates the in-process supervisor used on Android. The control
 // API can run before a VPN descriptor exists; AttachDevice supplies it later.
 func NewEmbedded(store *storage.Store, device *os.File) *Supervisor {
-	return &Supervisor{store: store, mobile: &mobileWorker{device: device}, coreState: "stopped",
+	return &Supervisor{store: store, mobile: &mobileWorker{device: device, newBox: worker.NewEmbedded}, coreState: "stopped",
 		httpCli: &http.Client{Timeout: 3 * time.Second}, warnings: warningCache{read: systemWarnings}}
+}
+
+// StartVPN takes ownership of device. Publish it and start the router under
+// one lock so a concurrent settings reload cannot adopt a half-started VPN.
+// ended must only enqueue work, never call back into the supervisor.
+func (s *Supervisor) StartVPN(device *os.File, ended func()) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.mobile == nil || s.mobile.device != nil {
+		_ = device.Close()
+		return errors.New("VPN already attached or unavailable")
+	}
+	s.mobile.device = device
+	s.mobile.release = func() {
+		_ = device.Close()
+		if ended != nil {
+			ended()
+		}
+	}
+	s.stopping = false
+	return s.startWorkerLocked()
+}
+
+func (m *mobileWorker) detach() {
+	m.device = nil
+	if release := m.release; release != nil {
+		m.release = nil
+		release()
+	}
 }
 
 // AttachDevice swaps the VpnService descriptor used by future worker starts.
@@ -36,14 +67,15 @@ func NewEmbedded(store *storage.Store, device *os.File) *Supervisor {
 func (s *Supervisor) AttachDevice(device *os.File) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.mobile == nil {
+	if s.mobile == nil || s.mobile.device == device {
 		return
 	}
-	if device == nil && s.mobile.box != nil {
+	if s.mobile.box != nil {
 		s.stopping = true
 		s.stopWorkerLocked()
 		s.coreState = "stopped"
 	}
+	s.mobile.detach()
 	s.mobile.device = device
 }
 
@@ -69,7 +101,7 @@ func (s *Supervisor) startMobile(raw []byte) error {
 	if err != nil {
 		return err
 	}
-	box, err := worker.NewEmbedded(raw, s.store.DataDir(), s.mobile.device)
+	box, err := s.mobile.newBox(raw, s.store.DataDir(), s.mobile.device)
 	if err != nil {
 		ln.Close()
 		return err

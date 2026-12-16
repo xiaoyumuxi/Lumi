@@ -112,23 +112,33 @@ function LumiUpdate() {
   const version = appInfo().version;
   const update = signal<AppUpdate | null>(null);
   const status = signal<"idle" | "checking" | "failed" | "current" | "available" | "opening" | "opened" | "blocked">("idle");
-  const applyState = signal<"idle" | "working" | "failed" | "restarting">("idle");
+  const applyState = signal<"idle" | "working" | "failed" | "installing" | "staged" | "restarting">("idle");
   const applyError = signal("");
-  const busy = () => status() === "checking" || status() === "opening" || applyState() === "working" || (!isAndroid && applyState() === "restarting");
-  const applyLabel = () => applyState() === "working" ? "正在下载并更新…" : applyState() === "restarting" ? (isAndroid ? "重新安装" : "正在重启…") : applyState() === "failed" ? "重试更新" : "立即更新";
+  const busy = () => status() === "checking" || status() === "opening" || applyState() === "working" || applyState() === "installing" || applyState() === "restarting";
+  const applyLabel = () => applyState() === "working" ? "正在下载并更新…" : applyState() === "installing" ? "正在打开…" : applyState() === "staged" ? "重新安装" : applyState() === "restarting" ? "正在重启…" : applyState() === "failed" ? "重试更新" : "立即更新";
   const checkLabel = () => status() === "checking" ? "正在检查…" : status() === "failed" ? "重试检查" : "检查 Lumi 更新";
   const openLabel = () => status() === "opening" ? "正在打开…" : status() === "blocked" ? "重试打开"
     : update()?.autoUpdate ? "下载安装包" : update()?.installer ? "下载更新" : "查看发布页";
 
+  async function openInstaller() {
+    applyState.set("installing");
+    applyError.set("");
+    try {
+      const { opened } = await openUrl("lumi://update/install");
+      if (!opened) throw new Error();
+    } catch {
+      applyError.set("无法打开系统安装程序，请点「重新安装」重试或下载安装包手动安装。");
+    } finally {
+      // Opening the installer does not mean the user completed installation.
+      applyState.set("staged");
+    }
+  }
+
   async function applyAutoUpdate() {
     const target = update();
     if (!target?.autoUpdate || busy()) return;
-    if (isAndroid && applyState() === "restarting") {
-      // Already staged: reopen the installer (e.g. after granting permission).
-      void openUrl("lumi://update/install");
-      return;
-    }
     status.set("available");
+    if (applyState() === "staged") return openInstaller();
     applyState.set("working");
     applyError.set("");
     try {
@@ -136,11 +146,7 @@ function LumiUpdate() {
       if (result?.version !== target.version || (!isAndroid && !result.restarting)) {
         throw new Error("无法确认更新结果");
       }
-      if (isAndroid) {
-        // The core staged a verified APK; Android's installer takes it from here.
-        const { opened } = await openUrl("lumi://update/install");
-        if (!opened) throw new Error("无法打开系统安装程序，请下载安装包手动安装。");
-      }
+      if (isAndroid) return openInstaller();
       applyState.set("restarting");
     } catch (err) {
       applyError.set(err instanceof Error && err.message ? err.message : "自动更新失败，请稍后重试或下载安装包。");
@@ -205,17 +211,17 @@ function LumiUpdate() {
                       ? `增量 ${fmtBytes(auto().deltaBytes!)} · 全量 ${fmtBytes(auto().fullBytes)}`
                       : `更新包 ${fmtBytes(auto().fullBytes)}`}
                   </Text>
-                  <If when={applyState() === "failed"}>
+                  <If when={applyError()}>
                     <Text class="text-[11px] text-bad">{applyError() || "自动更新失败，请稍后重试或下载安装包。"}</Text>
                   </If>
-                  <If when={applyState() === "restarting"}>
-                    <Text class="text-xs text-foreground">{isAndroid ? "更新已下载并校验，请在系统安装界面确认安装。" : "更新已就绪，正在重启 Lumi…"}</Text>
+                  <If when={applyState() === "restarting" || (applyState() === "staged" && !applyError())}>
+                    <Text class="text-xs text-foreground">{isAndroid ? "更新已下载并校验，请在系统安装界面确认安装。首次授权后或取消安装后，可点「重新安装」，无需重复下载。" : "更新已就绪，正在重启 Lumi…"}</Text>
                   </If>
                 </View>
               )}
             </If>
             <View class="flex-row items-center gap-2">
-              <If when={target().autoUpdate && (isAndroid || applyState() !== "restarting")}>
+              <If when={target().autoUpdate && applyState() !== "restarting"}>
                 <Btn size="xs" accessibilityLabel={applyLabel()} disabled={busy()} onPress={applyAutoUpdate}>
                   <Text class="text-xs text-primary-foreground">{applyLabel()}</Text>
                 </Btn>
@@ -225,7 +231,7 @@ function LumiUpdate() {
               </Btn>
             </View>
             <Text class="text-[11px] text-muted-foreground">
-              {target().autoUpdate && isAndroid ? "点击立即更新会优先下载增量补丁，在本机合成并校验新安装包后交给系统安装，配置会保留。"
+              {target().autoUpdate && isAndroid ? "有可用增量补丁时优先使用，合成失败则下载完整安装包。校验通过后交给系统安装，配置会保留。"
                 : target().autoUpdate ? "点击立即更新会自动下载、校验并替换应用后重启，无需手动解压或保留旧安装包。"
                 : target().installer ? `使用系统浏览器下载 ${target().installer}，下载后需手动安装。`
                 : "未找到适配此设备的正式安装包。请在 GitHub 发布页核对版本，下载后需手动安装。"}

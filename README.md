@@ -4,7 +4,7 @@
 
 穿过雨幕，遇见晨光。
 
-Lumi 由 NSH/TSX 界面和 Go 编写的 `nexa-core` 组成。以下命令以本目录为仓库根目录。**Release 只分发核心程序，不是可直接安装的桌面应用。**
+Lumi 由 NSH/TSX 界面和 Go 编写的 `nexa-core` 组成。以下命令以本目录为仓库根目录。正式版本提供 macOS、Windows 和 Android 安装包。版本变化与升级注意事项见 [更新日志](CHANGELOG.md)。
 
 ## 本地开发
 
@@ -24,9 +24,9 @@ Lumi 由 NSH/TSX 界面和 Go 编写的 `nexa-core` 组成。以下命令以本�
 ## GitHub Actions 与发布范围
 
 - 分支 push、PR、手动运行：在 macOS ARM64 和 Windows x64 上分别检查、测试和构建 UI 与 Go 核心，不上传构建产物。无头测试不等同于真实桌面交互、网络功能或系统权限验证。
-- 仅推送 `v主版本.次版本.修订号` 形式的数字标签（如 `v0.1.0`）触发发布。手动选择标签不会发布。两个平台均成功后，独立任务使用 `GITHUB_TOKEN` 创建正式 Release；仅此任务请求 `contents: write`。仓库策略须允许此权限。请限制发布标签的创建权限，且只为已审核的提交打标签。
-- 自定义附件为 `nexa-core-macos-arm64.tar.gz`、`nexa-core-windows-x64.tar.gz` 和 `SHA256SUMS`。每个归档只有对应的 `nexa-core` 或 `nexa-core.exe`。下载后先比对 SHA-256，再解压。UI 编译结果不分发；尚未验证原生打包与核心随应用启动的集成，不提供 `.app`、DMG、MSI、代码签名或公证。
-- 可在根目录执行 `actionlint .github/workflows/ci.yml` 静态检查。实际双平台运行结果以 Actions 为准。
+- 正式发版前先更新 [CHANGELOG.md](CHANGELOG.md)，将对应的「未发布」改为发布日期，写明新功能、问题修复和升级注意事项。只为已审核的提交打版本标签。
+- 通过 Release Lumi 工作流发布 macOS Apple Silicon、Windows x64、Android ARM64 安装包。发布时明确传入对应版本的中文说明或使用附注标签，不能把自动生成的提交对比链接当成更新日志。
+- 等增量任务与公开镜像完成后，分别检查源仓库与公开下载页的版本、正文、安装包和校验文件。镜像的默认说明是固定模板，须单独补写本版中文说明，保留校验指引。不要直接向公开仓库复制内部链接或未发布内容。
 
 ## 提交前的隐私检查
 

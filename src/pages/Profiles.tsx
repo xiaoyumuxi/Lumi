@@ -33,6 +33,8 @@ import {
   fmtHours,
   importProfile,
   importRawProfile,
+  isAndroid,
+  pickProfileFile,
   notify,
   now,
   profiles,
@@ -65,6 +67,8 @@ export function Profiles() {
   const rawFormat = signal<"Clash" | "sing-box">("Clash");
   const rawBody = signal("");
   const injectTs = signal(true);
+  const importing = signal(false);
+  const saving = signal(false);
 
   const editingId = signal<string | null>(null);
   const editName = signal("");
@@ -88,6 +92,7 @@ export function Profiles() {
   const rawImportLang = () => detectConfigLanguage(rawBody(), rawFormat());
   const rawImportAnalysis = () => analyzeConfigText(rawBody(), rawImportLang());
 
+  const nativeRaw = () => isAndroid && editorView() === "raw";
   const activeEditorLang = () =>
     editorView() === "compiled"
       ? "json"
@@ -110,6 +115,32 @@ export function Profiles() {
     findOpen.set(false);
     findQuery.set("");
     compiledText.set("");
+  };
+
+  const editPatch = () => ({
+    name: editName().trim() || "未命名配置",
+    url: editUrl().trim() || undefined,
+    autoUpdate: Number(editAutoUpdate()) || undefined,
+    userAgent: editUa().trim() || undefined,
+    injectTailscale: editInjectTs(),
+    rawConfig: editRaw(),
+  });
+
+  const saveEdits = async () => {
+    const id = editingId();
+    if (!id || saving()) return;
+    const patch = editPatch();
+    saving.set(true);
+    try {
+      if (!await saveProfile(id, patch) || editingId() !== id) return;
+      // Keep edits made while the request was in flight.
+      const current = editPatch();
+      if ((Object.keys(patch) as (keyof typeof patch)[]).every(key => patch[key] === current[key])) {
+        editingId.set(null);
+      }
+    } finally {
+      saving.set(false);
+    }
   };
 
   const formatEditingConfig = () => {
@@ -137,25 +168,46 @@ export function Profiles() {
       .catch((err: any) => compiledText.set(`// 编译失败: ${err?.message ?? err}`));
   };
 
-  const submitUrl = (text: string) => {
-    if (importProfile(text, { injectTailscale: injectTs(), activate: true })) {
-      url.set("");
+  const runImport = async (action: () => Promise<void>) => {
+    if (importing()) return;
+    importing.set(true);
+    try {
+      await action();
+    } finally {
+      importing.set(false);
     }
   };
 
-  const submitRaw = () => {
-    const body = rawBody().trim();
-    if (/^(https?|clash|sing-box|vless|vmess|trojan|ss|hysteria2|hy2|tuic):\/\//i.test(body)) {
-      if (importProfile(body, { injectTailscale: injectTs(), activate: true })) {
-        rawBody.set("");
-      }
-      return;
+  const submitUrl = (text: string) => runImport(async () => {
+    if (await importProfile(text, { injectTailscale: injectTs(), activate: true }) && url() === text) {
+      url.set("");
     }
-    if (importRawProfile(rawName(), rawFormat(), body, injectTs())) {
-      rawName.set("");
-      rawBody.set("");
-    }
-  };
+  });
+
+  const submitRaw = () => runImport(async () => {
+    const name = rawName();
+    const draft = rawBody();
+    const body = draft.trim();
+    const link = /^(https?|clash|sing-box|vless|vmess|trojan|ss|hysteria2|hy2|tuic):\/\//i.test(body);
+    const result = link
+      ? await importProfile(body, { injectTailscale: injectTs(), activate: true })
+      : await importRawProfile(name, rawFormat(), body, injectTs());
+    if (!result || rawBody() !== draft) return;
+    if (!link && rawName() === name) rawName.set("");
+    rawBody.set("");
+  });
+
+  const createLocal = () => runImport(async () => {
+    const name = rawName();
+    const template =
+      rawFormat() === "sing-box"
+        ? '{\n  "outbounds": [{ "type": "direct", "tag": "direct" }]\n}'
+        : "mixed-port: 7890\nmode: rule\nproxies: []\nrules:\n  - MATCH,DIRECT";
+    const created = await importRawProfile(name, rawFormat(), template, injectTs());
+    if (!created) return;
+    if (rawName() === name) rawName.set("");
+    if (!editingId()) openEditor(created.id);
+  });
 
   const paste = () => {
     Clipboard.readText().then((t) => {
@@ -172,6 +224,7 @@ export function Profiles() {
   const compact = () => isCompact();
 
   return (
+    <>
     <Scroll class="flex-1" contentClass={compact() ? "gap-3 px-3.5 py-3 pb-6" : "gap-4 px-5 py-4 pb-8"}>
       <View class="gap-3.5 rounded-xl border border-border bg-card p-4 shadow-xs">
         <View class="flex-row flex-wrap items-center justify-between gap-2">
@@ -179,7 +232,7 @@ export function Profiles() {
             icon="link"
             iconColor="primary"
             title="导入订阅或配置"
-            subtitle="支持 Clash 订阅、sing-box JSON / .bpf，或直接拖入 .yaml / .json / .bpf 文件"
+            subtitle={isAndroid ? "支持订阅链接或选择本地配置文件" : "支持 Clash 订阅、sing-box JSON / .bpf，或直接拖入 .yaml / .json / .bpf 文件"}
           />
           <View class="h-8 flex-row items-center gap-0.5 rounded-lg border border-border bg-muted p-0.5">
             {(
@@ -209,6 +262,12 @@ export function Profiles() {
           </View>
         </View>
 
+        <If when={isAndroid}>
+          <Btn kind="outline" disabled={importing()} onPress={() => runImport(() => pickProfileFile(injectTs()))}>
+            <Text class="text-xs text-foreground">从文件导入</Text>
+          </Btn>
+        </If>
+
         <If when={tab() === "url"}>
           <View class="gap-2" classList={{ "flex-col": compact(), "flex-row items-center": !compact() }}>
             <View class="h-9 flex-1 flex-row items-center gap-2 rounded-lg border border-input bg-surface px-3">
@@ -227,7 +286,7 @@ export function Profiles() {
                 <Icon name="clipboard" size={13} color="muted-foreground" />
                 <Text class="text-xs text-foreground">粘贴</Text>
               </Btn>
-              <Btn onPress={() => submitUrl(url())}>
+              <Btn disabled={importing()} onPress={() => submitUrl(url())}>
                 <Icon name="plus" size={14} color="primary-foreground" />
                 <Text class="text-xs font-medium text-primary-foreground">导入并启用</Text>
               </Btn>
@@ -266,26 +325,39 @@ export function Profiles() {
               </Btn>
             </View>
             <View class="overflow-hidden rounded-lg border border-input bg-surface">
-              <Editor
-                class="w-full"
-                value={rawBody()}
-                onChange={({ value }) => rawBody.set(value)}
-                language={toEditorSyntaxLanguage(rawImportLang())}
-                decorations={rawImportAnalysis().decorations}
-                diagnostics={rawImportAnalysis().diagnostics}
-                highlighting
-                lineNumbers={false}
-                folding={false}
-                softWrap
-                minRows={5}
-                maxRows={12}
-                tabSize={2}
-                fontSize={12}
-                lineHeight={18}
-                scrollBeyondLastLine={false}
-                placeholder="粘贴 vless:// / hysteria2:// 节点链接，或完整的 Clash YAML / sing-box JSON / TOML / INI 配置"
-                accessibilityLabel="节点 URI 或配置内容"
-              />
+              <If when={isAndroid} else={
+                <Editor
+                  class="w-full"
+                  value={rawBody()}
+                  onChange={({ value }) => rawBody.set(value)}
+                  language={toEditorSyntaxLanguage(rawImportLang())}
+                  decorations={rawImportAnalysis().decorations}
+                  diagnostics={rawImportAnalysis().diagnostics}
+                  highlighting
+                  lineNumbers={false}
+                  folding={false}
+                  softWrap
+                  minRows={5}
+                  maxRows={12}
+                  tabSize={2}
+                  fontSize={12}
+                  lineHeight={18}
+                  scrollBeyondLastLine={false}
+                  placeholder="粘贴 vless:// / hysteria2:// 节点链接，或完整的 Clash YAML / sing-box JSON / TOML / INI 配置"
+                  accessibilityLabel="节点 URI 或配置内容"
+                />
+              }>
+                <Input
+                  class="h-36 w-full p-2 font-mono text-xs text-foreground"
+                  multiline
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  placeholder="粘贴节点链接、Clash YAML 或 sing-box JSON"
+                  value={rawBody()}
+                  onChange={({ value }) => rawBody.set(value)}
+                  accessibilityLabel="节点 URI 或配置内容"
+                />
+              </If>
               <View class="flex-row items-center justify-between border-t border-border bg-muted/40 px-2.5 py-1">
                 <Text
                   class="truncate text-[11px]"
@@ -319,7 +391,7 @@ export function Profiles() {
                   <Text class="text-xs text-foreground">格式化</Text>
                 </Btn>
               </If>
-              <Btn size="sm" onPress={submitRaw}>
+              <Btn size="sm" disabled={importing()} onPress={submitRaw}>
                 <Icon name="plus" size={13} color="primary-foreground" />
                 <Text class="text-xs font-medium text-primary-foreground">解析并导入</Text>
               </Btn>
@@ -334,6 +406,7 @@ export function Profiles() {
                 class="h-9 flex-1 text-xs text-foreground placeholder:text-muted-foreground"
                 value={rawName()}
                 onChange={({ value }) => rawName.set(value)}
+                accessibilityLabel="新本地配置名称"
                 placeholder="新本地配置名称，例如：home-lab"
               />
             </View>
@@ -351,19 +424,7 @@ export function Profiles() {
                 </View>
               }
             />
-            <Btn
-              onPress={() => {
-                const template =
-                  rawFormat() === "sing-box"
-                    ? '{\n  "endpoints": [{ "type": "tailscale", "tag": "tailscale" }],\n  "outbounds": [{ "type": "direct", "tag": "direct" }]\n}'
-                    : "mixed-port: 7890\nmode: rule\nproxies: []\nrules:\n  - MATCH,DIRECT";
-                if (importRawProfile(rawName(), rawFormat(), template, injectTs())) {
-                  rawName.set("");
-                  const newest = profiles()[profiles().length - 1];
-                  if (newest) openEditor(newest.id);
-                }
-              }}
-            >
+            <Btn disabled={importing()} onPress={createLocal}>
               <Icon name="edit" size={13} color="primary-foreground" />
               <Text class="text-xs font-medium text-primary-foreground">创建并编辑</Text>
             </Btn>
@@ -404,7 +465,7 @@ export function Profiles() {
           <View class="items-center justify-center gap-2 rounded-xl border border-dashed border-border bg-card py-10">
             <Icon name="link" size={22} color="muted-foreground" />
             <Text class="text-sm font-medium text-foreground">暂无配置</Text>
-            <Text class="text-xs text-muted-foreground">连接 nexa-core 后将加载已有配置，也可在上方直接导入订阅链接</Text>
+            <Text class="text-xs text-muted-foreground">{isAndroid ? "请在上方导入订阅链接或选择本地配置文件" : "连接 nexa-core 后将加载已有配置，也可在上方直接导入订阅链接"}</Text>
           </View>
         }
       >
@@ -540,7 +601,8 @@ export function Profiles() {
       </View>
       </If>
 
-      <SideSheet
+    </Scroll>
+    <SideSheet
         open={!!editingProfile()}
         onClose={() => editingId.set(null)}
         title={`编辑配置 · ${editingProfile()?.name ?? ""}`}
@@ -551,23 +613,7 @@ export function Profiles() {
             <Btn kind="outline" size="sm" onPress={() => editingId.set(null)}>
               <Text class="text-xs text-foreground">取消</Text>
             </Btn>
-            <Btn
-              size="sm"
-              onPress={() => {
-                const id = editingId();
-                if (!id) return;
-                const hours = Number(editAutoUpdate());
-                saveProfile(id, {
-                  name: editName().trim() || "未命名配置",
-                  url: editUrl().trim() || undefined,
-                  autoUpdate: hours > 0 ? hours : undefined,
-                  userAgent: editUa().trim() || undefined,
-                  injectTailscale: editInjectTs(),
-                  rawConfig: editRaw(),
-                });
-                editingId.set(null);
-              }}
-            >
+            <Btn size="sm" disabled={saving()} onPress={saveEdits}>
               <Text class="text-xs font-medium text-primary-foreground">保存修改</Text>
             </Btn>
           </View>
@@ -696,12 +742,14 @@ export function Profiles() {
                     <Text class="text-xs text-muted-foreground">格式化</Text>
                   </Btn>
                 </If>
-                <Btn kind="ghost" size="xs" onPress={() => findOpen.set(!findOpen())}>
-                  <Text class="text-xs text-muted-foreground">查找</Text>
-                </Btn>
-                <Btn kind="ghost" size="xs" onPress={() => wrapLines.set(!wrapLines())}>
-                  <Text class="text-xs text-muted-foreground">{wrapLines() ? "自动换行" : "不换行"}</Text>
-                </Btn>
+                <If when={!nativeRaw()}>
+                  <Btn kind="ghost" size="xs" onPress={() => findOpen.set(!findOpen())}>
+                    <Text class="text-xs text-muted-foreground">查找</Text>
+                  </Btn>
+                  <Btn kind="ghost" size="xs" onPress={() => wrapLines.set(!wrapLines())}>
+                    <Text class="text-xs text-muted-foreground">{wrapLines() ? "自动换行" : "不换行"}</Text>
+                  </Btn>
+                </If>
                 <If when={!compact()}>
                   <Btn kind="ghost" size="xs" onPress={() => wideDrawer.set(!wideDrawer())}>
                     <Text class="text-xs text-muted-foreground">{wideDrawer() ? "窄屏" : "加宽"}</Text>
@@ -720,7 +768,7 @@ export function Profiles() {
                 </Btn>
               </View>
             </View>
-            <If when={findOpen()}>
+            <If when={!nativeRaw() && findOpen()}>
               <View class="flex-row items-center gap-1.5 rounded-lg border border-input bg-surface px-2.5 py-1.5">
                 <Input
                   class="h-6 flex-1 font-mono text-xs text-foreground placeholder:text-muted-foreground"
@@ -787,34 +835,46 @@ export function Profiles() {
                     />
                   }
                 >
-                  <Editor
-                    ref={(r) => {
-                      activeEditorRef = r;
-                    }}
-                    class="h-full w-full"
-                    value={editRaw()}
-                    onChange={({ value }) => editRaw.set(value)}
-                    language={toEditorSyntaxLanguage(activeEditorLang())}
-                    decorations={activeAnalysis().decorations}
-                    diagnostics={activeAnalysis().diagnostics}
-                    search={findOpen() && findQuery() ? { query: findQuery() } : null}
-                    onSearchChange={({ result }) => {
-                      findCount.set(result.count);
-                      findCurrent.set(result.current ?? null);
-                    }}
-                    highlighting
-                    lineNumbers
-                    folding
-                    autoClose
-                    autoIndent
-                    indentGuides
-                    softWrap={wrapLines()}
-                    tabSize={2}
-                    fontSize={12}
-                    lineHeight={18}
-                    scrollBeyondLastLine={false}
-                    accessibilityLabel="原始配置编辑器"
-                  />
+                  <If when={isAndroid} else={
+                    <Editor
+                      ref={(r) => {
+                        activeEditorRef = r;
+                      }}
+                      class="h-full w-full"
+                      value={editRaw()}
+                      onChange={({ value }) => editRaw.set(value)}
+                      language={toEditorSyntaxLanguage(activeEditorLang())}
+                      decorations={activeAnalysis().decorations}
+                      diagnostics={activeAnalysis().diagnostics}
+                      search={findOpen() && findQuery() ? { query: findQuery() } : null}
+                      onSearchChange={({ result }) => {
+                        findCount.set(result.count);
+                        findCurrent.set(result.current ?? null);
+                      }}
+                      highlighting
+                      lineNumbers
+                      folding
+                      autoClose
+                      autoIndent
+                      indentGuides
+                      softWrap={wrapLines()}
+                      tabSize={2}
+                      fontSize={12}
+                      lineHeight={18}
+                      scrollBeyondLastLine={false}
+                      accessibilityLabel="原始配置编辑器"
+                    />
+                  }>
+                    <Input
+                      class="h-full w-full p-2 font-mono text-xs text-foreground"
+                      multiline
+                      autoCapitalize="none"
+                      autoCorrect={false}
+                      value={editRaw()}
+                      onChange={({ value }) => editRaw.set(value)}
+                      accessibilityLabel="原始配置编辑器"
+                    />
+                  </If>
                 </If>
               </View>
               <View class="flex-row items-center justify-between gap-2 border-t border-border bg-muted/40 px-3 py-1.5">
@@ -837,7 +897,7 @@ export function Profiles() {
             </View>
           </View>
         </View>
-      </SideSheet>
-    </Scroll>
+    </SideSheet>
+    </>
   );
 }
