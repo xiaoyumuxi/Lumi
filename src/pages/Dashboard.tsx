@@ -54,6 +54,8 @@ import {
   startedAt,
   systemProxy,
   testNodes,
+  toggleConnection,
+  isAndroid,
   traffic,
   tsBackendState,
   tsRunning,
@@ -96,6 +98,19 @@ function ActiveStrip() {
       </View>
 
       <View class="shrink-0 flex-row flex-wrap items-center gap-2.5">
+        <If when={isAndroid}>
+          <View class="flex-row items-center gap-1.5 rounded-lg border border-border bg-surface px-2.5 py-1">
+            <Text class="text-xs font-medium text-foreground">VPN</Text>
+            <Switch
+              checked={connected()}
+              onChange={() => toggleConnection()}
+              accessibilityLabel="VPN 开关"
+              trackClass={SWITCH_TRACK}
+              thumbClass={SWITCH_THUMB}
+            />
+          </View>
+        </If>
+        <If when={!isAndroid}>
         <View class="flex-row items-center gap-1.5 rounded-lg border border-border bg-surface px-2.5 py-1">
           <Text class="text-xs font-medium text-foreground">TUN</Text>
           <Switch
@@ -127,6 +142,7 @@ function ActiveStrip() {
           <Icon name="terminal" size={12} color="muted-foreground" />
           <Text class="font-mono text-xs text-muted-foreground">{portText()}</Text>
         </View>
+        </If>
 
         <Btn kind="outline" size="xs" onPress={() => page.set("proxies")}>
           <Text class="text-xs text-foreground">切换节点</Text>

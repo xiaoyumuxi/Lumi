@@ -308,7 +308,7 @@ const connectivityPath = "/api/v1/connectivity";
 export const api = {
   applyAppUpdate: (fromVersion: string, toVersion: string) =>
     request<{ version: string; mode: "delta" | "full"; downloadedBytes: number; fullBytes: number; restarting: boolean }>(
-      "/api/v1/app-update/apply", { method: "POST", body: JSON.stringify({ fromVersion, toVersion }) }, 300000),
+      "/api/v1/app-update/apply", { method: "POST", body: JSON.stringify({ fromVersion, toVersion }) }, 660000),
   connectivityTargets: (signal: AbortSignal) => request<{ targets: ConnectivityTarget[] }>(connectivityPath, { signal }),
   checkConnectivity: (target: { id: string; url?: string }, signal: AbortSignal) =>
     request<ConnectivityResult>(connectivityPath, { method: "POST", body: JSON.stringify(target), signal }, 30000),

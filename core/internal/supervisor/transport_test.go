@@ -193,3 +193,21 @@ func TestPingForwarding(t *testing.T) {
 		t.Fatal(w.Body.String())
 	}
 }
+
+func TestMobileWaitsForVPNDevice(t *testing.T) {
+	s := testSupervisor(t)
+	mobile := NewEmbedded(s.store, nil)
+	if err := mobile.RestartWorker(); err != nil {
+		t.Fatalf("restart without VPN should defer to next connect: %v", err)
+	}
+	if st := mobile.Status().CoreState; st != "stopped" {
+		t.Fatalf("core state = %q, want stopped", st)
+	}
+	if err := mobile.StartWorker(); !errors.Is(err, ErrVPNRequired) {
+		t.Fatalf("start without VPN = %v, want ErrVPNRequired", err)
+	}
+	mobile.AttachDevice(nil)
+	if st := mobile.Status().CoreState; st == "running" {
+		t.Fatal("detached core still running")
+	}
+}

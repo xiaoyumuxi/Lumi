@@ -521,6 +521,10 @@ func (s *Supervisor) RestartWorker() error {
 	if s.starting {
 		return fmt.Errorf("worker start in progress")
 	}
+	// Android: settings are saved and applied when the VPN next connects.
+	if s.mobileWaitingForVPN() {
+		return nil
+	}
 	s.stopping = false
 	if err := s.startWorkerLocked(); err != nil {
 		return err

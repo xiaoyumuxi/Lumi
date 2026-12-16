@@ -290,5 +290,10 @@ class ReleaseTests(unittest.TestCase):
             self.assertIn(f'Lumi-0.0.3-{plat}.from-0.0.2.update.zip', names)
             self.assertIn(f'Lumi-0.0.3-{plat}.update.json', names)
         self.assertIn(ra.UPDATE_SUMS, names)
+        # Android keeps a plain APK patch; desktop installers get no legacy patches.
+        self.assertIn('Lumi-0.0.3-Android-arm64.apk.from-0.0.2.bsdiff', names)
+        self.assertIn(ra.PATCH_SUMS, names)
+        self.assertEqual({n for n in names if n.endswith('.bsdiff')},
+                         {'Lumi-0.0.3-Android-arm64.apk.from-0.0.2.bsdiff', ra.PATCH_SUMS})
         self.assertEqual(self.writes[-2], (ra.PUBLIC, ra.UPDATE_SUMS))
         self.assertEqual(self.writes[-1], (ra.PUBLIC, 'make_latest=true'))

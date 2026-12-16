@@ -60,7 +60,15 @@ export function resolveAppUpdate(data: unknown, current: string | null, os: stri
     if (fullBytes) {
       const result: AppUpdate = { version, installer, url: base + installer };
       const plat = desktopPlatform(os, arch);
-      if (plat) {
+      if (os === "android") {
+        // The core patches the installed APK when an official BSDIFF40 patch
+        // from this exact version exists, otherwise downloads the full APK.
+        const fromVersion = local.join(".");
+        const auto: NonNullable<AppUpdate["autoUpdate"]> = { fromVersion, fullBytes };
+        const deltaBytes = officialSize(`${installer}.from-${fromVersion}.bsdiff`);
+        if (deltaBytes && fullBytes - deltaBytes > fullBytes / 10) auto.deltaBytes = deltaBytes;
+        result.autoUpdate = auto;
+      } else if (plat) {
         const fromVersion = local.join(".");
         const manifestBytes = officialSize(`Lumi-${version}-${plat}.update.json`);
         const updateZipBytes = officialSize(`Lumi-${version}-${plat}.update.zip`);

@@ -238,9 +238,12 @@ export const delays = signal<Record<string, number>>({});
 export const testing = signal<Record<string, boolean>>({});
 export const collapsed = signal<Record<string, boolean>>({});
 
+/** Android runs nexa-core inside the app; desktop talks to a separate daemon. */
+export const isAndroid = platform.os === "android";
+
 function requireLive(): boolean {
   if (backendMode() !== "live") {
-    notify("请先通过启动脚本运行 nexa-core，再检查连接", "err");
+    notify(isAndroid ? "Lumi 内置核心尚未就绪，请稍候或重新打开应用" : "请先通过启动脚本运行 nexa-core，再检查连接", "err");
     return false;
   }
   return true;
@@ -1433,7 +1436,8 @@ export function reconnectDaemon(address?: string) {
   const target = daemonUrl();
   void connectDaemon().then((ok) => {
     if (disposed || target !== daemonUrl()) return;
-    notify(ok ? `已连接核心守护进程 (${daemonUrl()})` : `无法连接 ${daemonUrl()}，请先启动 nexa-core daemon`, ok ? "ok" : "err");
+    if (ok) notify(isAndroid ? "已连接 Lumi 内置核心" : `已连接核心守护进程 (${daemonUrl()})`, "ok");
+    else notify(isAndroid ? "Lumi 内置核心未响应，请重新打开应用" : `无法连接 ${daemonUrl()}，请先启动 nexa-core daemon`, "err");
   });
 }
 
@@ -1500,7 +1504,7 @@ export function updateSettingsPatch(patch: Partial<ApiSettings>, okMsg?: string)
 }
 
 export function toggleConnection() {
-  if (platform.os === "android") {
+  if (isAndroid) {
     const action = connected() ? "stop" : "start";
     void openUrl(`lumi://vpn/${action}`).then(({opened}) => {
       if (!opened) notify("无法打开 Android VPN 授权界面", "err");
@@ -1564,6 +1568,10 @@ export function uninstallTunServiceAction() {
 export function restartCore() {
   if (!requireLive()) return;
   if (coreState() === "restarting") return;
+  if (isAndroid && !connected()) {
+    notify("VPN 未连接，配置会在下次连接时生效", "info");
+    return;
+  }
   coreState.set("restarting");
   void api
     .coreRestart()

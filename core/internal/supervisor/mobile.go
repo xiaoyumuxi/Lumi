@@ -1,6 +1,7 @@
 package supervisor
 
 import (
+	"errors"
 	"net"
 	"net/http"
 	"os"
@@ -10,18 +11,60 @@ import (
 	"nexa-core/internal/worker"
 )
 
+// ErrVPNRequired is returned when the embedded router is asked to start
+// before Android's VpnService has handed over a TUN descriptor.
+var ErrVPNRequired = errors.New("VPN 未连接，请先在 Lumi 中连接 VPN")
+
 type mobileWorker struct {
 	device *os.File
 	box    *worker.Embedded
 	server *http.Server
+	// Android self-update: the installed APK and where the next one is staged.
+	installedAPK, stagedAPK string
 }
 
+// NewEmbedded creates the in-process supervisor used on Android. The control
+// API can run before a VPN descriptor exists; AttachDevice supplies it later.
 func NewEmbedded(store *storage.Store, device *os.File) *Supervisor {
 	return &Supervisor{store: store, mobile: &mobileWorker{device: device}, coreState: "stopped",
 		httpCli: &http.Client{Timeout: 3 * time.Second}, warnings: warningCache{read: systemWarnings}}
 }
 
+// AttachDevice swaps the VpnService descriptor used by future worker starts.
+// The caller keeps ownership of the file. Detaching (nil) stops the router,
+// because packets can no longer reach it.
+func (s *Supervisor) AttachDevice(device *os.File) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.mobile == nil {
+		return
+	}
+	if device == nil && s.mobile.box != nil {
+		s.stopping = true
+		s.stopWorkerLocked()
+		s.coreState = "stopped"
+	}
+	s.mobile.device = device
+}
+
+// SetAndroidPackage enables in-app updates on Android.
+func (s *Supervisor) SetAndroidPackage(installedAPK, stagedAPK string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.mobile != nil {
+		s.mobile.installedAPK, s.mobile.stagedAPK = installedAPK, stagedAPK
+	}
+}
+
+// mobileWaitingForVPN reports whether an embedded worker cannot start yet.
+func (s *Supervisor) mobileWaitingForVPN() bool {
+	return s.mobile != nil && s.mobile.device == nil
+}
+
 func (s *Supervisor) startMobile(raw []byte) error {
+	if s.mobile.device == nil {
+		return ErrVPNRequired
+	}
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		return err

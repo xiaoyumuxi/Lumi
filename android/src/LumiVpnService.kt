@@ -4,17 +4,18 @@ import android.app.*
 import android.content.Intent
 import android.net.VpnService
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
+import android.widget.Toast
 import lumicore.Lumicore
-import java.util.concurrent.Executors
 
 class LumiVpnService : VpnService() {
     companion object {
         const val START = "io.github.xiaoyumuxi.lumi.START"
         const val STOP = "io.github.xiaoyumuxi.lumi.STOP"
         private const val CHANNEL = "lumi_vpn"
-        // Serialize native calls even across service recreation.
-        private val worker = Executors.newSingleThreadExecutor()
+        private val worker = LumiCore.worker
     }
 
     private var running = false // worker only
@@ -41,6 +42,10 @@ class LumiVpnService : VpnService() {
                             running = true
                         } catch (e: Exception) {
                             Log.e("LumiVPN", "VPN startup failed", e)
+                            val reason = e.message ?: e.javaClass.simpleName
+                            Handler(Looper.getMainLooper()).post {
+                                Toast.makeText(applicationContext, "Lumi VPN 启动失败：$reason", Toast.LENGTH_LONG).show()
+                            }
                             stopSelfResult(startId)
                         }
                     }

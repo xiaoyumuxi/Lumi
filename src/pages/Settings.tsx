@@ -45,6 +45,7 @@ import {
   workerPid,
   type LogLevel,
   type TunStack,
+  isAndroid,
 } from "../store";
 
 const PROXY_MODE_ITEMS = [
@@ -113,8 +114,8 @@ function LumiUpdate() {
   const status = signal<"idle" | "checking" | "failed" | "current" | "available" | "opening" | "opened" | "blocked">("idle");
   const applyState = signal<"idle" | "working" | "failed" | "restarting">("idle");
   const applyError = signal("");
-  const busy = () => status() === "checking" || status() === "opening" || applyState() === "working" || applyState() === "restarting";
-  const applyLabel = () => applyState() === "working" ? "正在下载并更新…" : applyState() === "restarting" ? "正在重启…" : applyState() === "failed" ? "重试更新" : "立即更新";
+  const busy = () => status() === "checking" || status() === "opening" || applyState() === "working" || (!isAndroid && applyState() === "restarting");
+  const applyLabel = () => applyState() === "working" ? "正在下载并更新…" : applyState() === "restarting" ? (isAndroid ? "重新安装" : "正在重启…") : applyState() === "failed" ? "重试更新" : "立即更新";
   const checkLabel = () => status() === "checking" ? "正在检查…" : status() === "failed" ? "重试检查" : "检查 Lumi 更新";
   const openLabel = () => status() === "opening" ? "正在打开…" : status() === "blocked" ? "重试打开"
     : update()?.autoUpdate ? "下载安装包" : update()?.installer ? "下载更新" : "查看发布页";
@@ -122,13 +123,23 @@ function LumiUpdate() {
   async function applyAutoUpdate() {
     const target = update();
     if (!target?.autoUpdate || busy()) return;
+    if (isAndroid && applyState() === "restarting") {
+      // Already staged: reopen the installer (e.g. after granting permission).
+      void openUrl("lumi://update/install");
+      return;
+    }
     status.set("available");
     applyState.set("working");
     applyError.set("");
     try {
       const result = await api.applyAppUpdate(target.autoUpdate.fromVersion, target.version);
-      if (result?.version !== target.version || !result.restarting) {
+      if (result?.version !== target.version || (!isAndroid && !result.restarting)) {
         throw new Error("无法确认更新结果");
+      }
+      if (isAndroid) {
+        // The core staged a verified APK; Android's installer takes it from here.
+        const { opened } = await openUrl("lumi://update/install");
+        if (!opened) throw new Error("无法打开系统安装程序，请下载安装包手动安装。");
       }
       applyState.set("restarting");
     } catch (err) {
@@ -198,13 +209,13 @@ function LumiUpdate() {
                     <Text class="text-[11px] text-bad">{applyError() || "自动更新失败，请稍后重试或下载安装包。"}</Text>
                   </If>
                   <If when={applyState() === "restarting"}>
-                    <Text class="text-xs text-foreground">更新已就绪，正在重启 Lumi…</Text>
+                    <Text class="text-xs text-foreground">{isAndroid ? "更新已下载并校验，请在系统安装界面确认安装。" : "更新已就绪，正在重启 Lumi…"}</Text>
                   </If>
                 </View>
               )}
             </If>
             <View class="flex-row items-center gap-2">
-              <If when={target().autoUpdate && applyState() !== "restarting"}>
+              <If when={target().autoUpdate && (isAndroid || applyState() !== "restarting")}>
                 <Btn size="xs" accessibilityLabel={applyLabel()} disabled={busy()} onPress={applyAutoUpdate}>
                   <Text class="text-xs text-primary-foreground">{applyLabel()}</Text>
                 </Btn>
@@ -214,7 +225,8 @@ function LumiUpdate() {
               </Btn>
             </View>
             <Text class="text-[11px] text-muted-foreground">
-              {target().autoUpdate ? "点击立即更新会自动下载、校验并替换应用后重启，无需手动解压或保留旧安装包。"
+              {target().autoUpdate && isAndroid ? "点击立即更新会优先下载增量补丁，在本机合成并校验新安装包后交给系统安装，配置会保留。"
+                : target().autoUpdate ? "点击立即更新会自动下载、校验并替换应用后重启，无需手动解压或保留旧安装包。"
                 : target().installer ? `使用系统浏览器下载 ${target().installer}，下载后需手动安装。`
                 : "未找到适配此设备的正式安装包。请在 GitHub 发布页核对版本，下载后需手动安装。"}
             </Text>
@@ -403,6 +415,7 @@ export function Settings() {
     <Scroll class="flex-1" contentClass={compact() ? "gap-3 px-3.5 py-3 pb-6" : "gap-4 px-5 py-4 pb-8"}>
       <View class="grid gap-4" classList={{ "grid-cols-1": compact(), "grid-cols-2": !compact() }}>
         <View class="gap-4">
+          <If when={!isAndroid}>
           <SettingCard icon="sliders" iconColor="primary" title="常规" subtitle="启动与系统驻留">
             <SettingRow title="登录时自动启动" desc="写入系统登录项，开机自动启动 Lumi">
               <Switch
@@ -425,8 +438,10 @@ export function Settings() {
               />
             </SettingRow>
           </SettingCard>
+          </If>
 
           <SettingCard icon="cpu" iconColor="primary" title="内核与守护进程" subtitle="独立子进程隔离运行">
+            <If when={!isAndroid}>
             <View class="gap-2 border-t border-border px-4 py-3">
               <View class="flex-row items-center justify-between">
                 <Text class="text-xs font-medium text-foreground">核心守护地址</Text>
@@ -452,6 +467,7 @@ export function Settings() {
                 <Text class="text-[11px] text-bad">{lastCoreError()}</Text>
               </If>
             </View>
+            </If>
             <SettingRow title="内置代理内核" desc="sing-box 引擎（原生支持 Tailscale 与 Clash 订阅）">
               <Badge text="sing-box" tone="blue" />
             </SettingRow>
@@ -485,6 +501,7 @@ export function Settings() {
                 </Btn>
               </View>
             </SettingRow>
+            <If when={!isAndroid}>
             <View class="gap-2 border-t border-border px-4 py-3">
               <View class="flex-row flex-wrap items-center justify-between gap-2">
                 <View class="min-w-0 flex-1 gap-0.5">
@@ -567,6 +584,7 @@ export function Settings() {
                 }}
               </If>
             </View>
+            </If>
             <SettingRow title="外部控制 API" desc="Clash REST API 地址（点击复制）">
               <View
                 role="button"
@@ -605,13 +623,14 @@ export function Settings() {
           <SettingCard icon="shield" iconColor="muted-foreground" title="关于 Lumi" subtitle="穿过雨幕，遇见晨光。">
             <LumiUpdate />
             <SettingRow title="运行架构">
-              <Text class="text-xs text-muted-foreground">独立核心进程 + NSH Native UI</Text>
+              <Text class="text-xs text-muted-foreground">{isAndroid ? "内置核心 + Android VpnService" : "独立核心进程 + NSH Native UI"}</Text>
             </SettingRow>
           </SettingCard>
         </View>
 
         <View class="gap-4">
           <SettingCard icon="globe" iconColor="good" title="代理与 TUN 网络" subtitle="虚拟网卡、系统代理与 DNS">
+            <If when={!isAndroid}>
             <SettingRow
               title="TUN 虚拟网卡"
               desc={
@@ -629,6 +648,7 @@ export function Settings() {
                 thumbClass={SWITCH_THUMB}
               />
             </SettingRow>
+            </If>
             <If when={!!tunService()?.supported}>
               <SettingRow
                 title="TUN 后台服务"
@@ -696,6 +716,7 @@ export function Settings() {
                 thumbClass={SWITCH_THUMB}
               />
             </SettingRow>
+            <If when={!isAndroid}>
             <SettingRow title="系统代理" desc="自动配置系统 HTTP / SOCKS5 或 PAC 代理">
               <Switch
                 checked={systemProxy()}
@@ -754,6 +775,7 @@ export function Settings() {
                 />
               </View>
             </View>
+            </If>
             <SettingRow title="混合代理端口" desc="HTTP 与 SOCKS5 共用入站端口">
               <View class="h-8 w-24 flex-row items-center rounded-lg border border-input bg-surface px-2.5">
                 <Input
@@ -767,6 +789,7 @@ export function Settings() {
                 />
               </View>
             </SettingRow>
+            <If when={!isAndroid}>
             <SettingRow title="TUN MTU">
               <View class="h-8 w-24 flex-row items-center rounded-lg border border-input bg-surface px-2.5">
                 <Input
@@ -788,6 +811,7 @@ export function Settings() {
                 thumbClass={SWITCH_THUMB}
               />
             </SettingRow>
+            </If>
             <SettingRow title="IPv6 路由">
               <Switch
                 checked={ipv6()}

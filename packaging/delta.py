@@ -170,10 +170,20 @@ def build_updates(history, tag, files, root):
 
 def build(history, tag, files, root):
     if set(ra.update_zips(tag).values()) & files.keys():
-        return build_updates(history, tag, files, root)
+        # Desktop updates use signed .update.zip archives. Android still updates
+        # by patching the installed APK, which the package installer verifies.
+        outputs = build_updates(history, tag, files, root)
+        outputs += build_installer_patches(history, tag, files, root, ('Android-arm64.apk',))
+        return outputs
+    return build_installer_patches(history, tag, files, root, ra.PLATFORMS)
+
+
+def build_installer_patches(history, tag, files, root, suffixes):
     outputs = []
     baselines = {}
     for suffix, old_tag in ra.previous(history, tag).items():
+        if suffix not in suffixes or ra.installers(tag)[suffix] not in files:
+            continue
         name = ra.installers(tag)[suffix]
         old_name = ra.installers(old_tag)[suffix]
         folder = root / old_tag

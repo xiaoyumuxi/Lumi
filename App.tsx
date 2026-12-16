@@ -1,5 +1,5 @@
 import mark from "./assets/mark.png";
-import { cleanup, effect, Image, colorScheme, mount, platform, signal, Text, View, windowSize } from "nsh";
+import { cleanup, effect, Image, colorScheme, mount, platform, safeArea, signal, Text, View, windowSize } from "nsh";
 import { Switch } from "nsh/base";
 import { Application, GlobalShortcut, isAvailable, titleBar, Tray, Window, windowState } from "nsh/desktop";
 import { Icon, type IconName } from "./src/icons";
@@ -51,6 +51,7 @@ import {
   workerPid,
   type Mode,
   type Page,
+  isAndroid,
 } from "./src/store";
 
 const NAV: { id: Page; label: string; icon: IconName }[] = [
@@ -427,14 +428,20 @@ function DesktopTopBar() {
   );
 }
 
+// Phones draw edge-to-edge: keep bars clear of the status and gesture bars.
+// Desktop windows handle their title bar through titleBar() instead.
+const mobileInset = (edge: "top" | "bottom") => (platform.desktop ? 0 : safeArea()[edge] ?? 0);
+
 function MobileTopBar() {
   const tbLeft = () => (isAvailable ? titleBar().left : 0);
   const tbRight = () => titleBarRightInset();
   return (
     <View
-      class="h-[48px] shrink-0 flex-row items-center justify-between gap-2 border-b border-border bg-card"
+      class="shrink-0 flex-row items-center justify-between gap-2 border-b border-border bg-card"
       desktop={{ windowDrag: true }}
       style={{
+        height: 48 + mobileInset("top"),
+        paddingTop: mobileInset("top"),
         paddingLeft: tbLeft() > 0 ? tbLeft() + 12 : 14,
         paddingRight: tbRight() > 0 ? tbRight() + 12 : 14,
       }}
@@ -469,7 +476,10 @@ function MobileTabBar() {
     MORE_NAV.some((item) => item.id === page());
 
   return (
-    <View class="h-[56px] shrink-0 flex-row items-center border-t border-border bg-card px-1">
+    <View
+      class="shrink-0 flex-row items-center border-t border-border bg-card px-1"
+      style={{ height: 56 + mobileInset("bottom"), paddingBottom: mobileInset("bottom") }}
+    >
       <Each of={MOBILE_TABS} key={(t) => t.id}>
         {(item) => {
           const active = () => (item().id === "more" ? isMoreActive() : page() === item().id);
@@ -581,16 +591,16 @@ function ToastLayer() {
     <If when={toast()}>
       {(t) => (
         <View
-          class="pointer-events-none absolute left-0 right-0 flex-row justify-center"
-          classList={{ "bottom-16": isCompact(), "bottom-5": !isCompact() }}
+          class="pointer-events-none absolute left-0 right-0 flex-row justify-center px-4"
+          style={{ bottom: isCompact() ? 64 + mobileInset("bottom") : 20 }}
         >
-          <View class="h-9 flex-row items-center gap-2 rounded-full border border-border bg-card px-4 shadow-lg">
+          <View class="min-h-9 max-w-[560px] min-w-0 flex-row items-center gap-2 rounded-2xl border border-border bg-card px-4 py-2 shadow-lg">
             <Icon
               name={t().tone === "err" ? "x" : "check"}
               size={13}
               color={t().tone === "err" ? "bad" : t().tone === "info" ? "primary" : "good"}
             />
-            <Text class="text-xs font-medium text-foreground">{t().text}</Text>
+            <Text class="min-w-0 shrink text-xs font-medium text-foreground">{t().text}</Text>
           </View>
         </View>
       )}
@@ -606,7 +616,9 @@ function PageContent() {
           <View class="min-w-0 flex-1 flex-row items-center gap-2">
             <View class="size-2 shrink-0 rounded-full bg-bad" />
             <Text class="min-w-0 flex-1 text-xs text-foreground">
-              {`未连接 nexa-core（${daemonUrl()}）：${daemonError() || "正在检查"}。请核对端口，或在项目目录运行 macOS ./start.sh、Windows .\\start.ps1。检查连接不会启动进程。`}
+              {isAndroid
+                ? `Lumi 内置核心未就绪：${daemonError() || "正在启动"}。通常几秒内会自动恢复；若持续出现，请彻底关闭后重新打开 Lumi。`
+                : `未连接 nexa-core（${daemonUrl()}）：${daemonError() || "正在检查"}。请核对端口，或在项目目录运行 macOS ./start.sh、Windows .\\start.ps1。检查连接不会启动进程。`}
             </Text>
           </View>
           <Btn kind="outline" size="xs" onPress={() => reconnectDaemon()}>

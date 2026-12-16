@@ -37,8 +37,44 @@ test("Lumi offers desktop auto-update with optional delta below 90%", () => {
   expect(check([mac, macManifest, macFullZip, { ...macDeltaZip, size: 90 }])?.autoUpdate).toEqual({
     fromVersion: currentVersion, fullBytes: 100,
   });
-  // Android never gets desktop auto-update.
-  expect(resolveAppUpdate({ ...release, assets: [android, macManifest, macFullZip] }, currentVersion, "android", "aarch64")?.autoUpdate).toBeUndefined();
+  // Android ignores desktop update archives and uses its APK (plus patch, if any).
+  expect(resolveAppUpdate({ ...release, assets: [android, macManifest, macFullZip] }, currentVersion, "android", "aarch64")?.autoUpdate).toEqual({
+    fromVersion: currentVersion, fullBytes: 123,
+  });
+});
+
+test("Lumi offers Android APK patches only from the installed version and below 90%", () => {
+  const check = (assets: unknown[]) => resolveAppUpdate({ ...stable, assets }, currentVersion, "android", "aarch64")?.autoUpdate;
+  const patch = asset(`Lumi-10.2.3-Android-arm64.apk.from-${currentVersion}.bsdiff`, 30);
+  expect(check([android, patch])).toEqual({ fromVersion: currentVersion, fullBytes: 123, deltaBytes: 30 });
+  expect(check([android, asset("Lumi-10.2.3-Android-arm64.apk.from-0.0.1.bsdiff", 30)])).toEqual({ fromVersion: currentVersion, fullBytes: 123 });
+  expect(check([android, { ...patch, size: 120 }])).toEqual({ fromVersion: currentVersion, fullBytes: 123 });
+  expect(check([patch])).toBeUndefined();
+});
+
+test("Lumi Android stages the update in the core, then opens the system installer", async () => {
+  const patch = asset(`Lumi-10.2.3-Android-arm64.apk.from-${currentVersion}.bsdiff`, 30);
+  const app = await open("./App.tsx", { width: 400, height: 860, platform: "android", clock: {},
+    modules: { os: { arch: "aarch64" } },
+    network: {
+      [latest]: { body: { ...stable, assets: [android, patch] } },
+      [`POST ${applyUrl}`]: { body: { version: "10.2.3", mode: "delta", downloadedBytes: 30, fullBytes: 123, restarting: false } },
+    },
+  });
+  await app.press("label:更多");
+  await app.press("label:设置");
+  await app.press("label:检查 Lumi 更新");
+  await app.clock!.runFor(100);
+  expect(app.texts()).toContain("增量 30 B · 全量 123 B");
+  await app.press("label:立即更新");
+  await app.clock!.runFor(100);
+  expect(app.requests().filter(r => r.url === applyUrl).length).toBe(1);
+  expect(app.openedUrls()).toEqual(["lumi://update/install"]);
+  expect(app.texts().join(" ")).toContain("请在系统安装界面确认安装");
+  // Retrying after cancelling the system dialog reopens it without re-downloading.
+  await app.press("label:重新安装");
+  expect(app.openedUrls()).toEqual(["lumi://update/install", "lumi://update/install"]);
+  expect(app.requests().filter(r => r.url === applyUrl).length).toBe(1);
 });
 
 test("Lumi applies in-place update on click without needing old installers", async () => {
@@ -108,6 +144,7 @@ test("Lumi matches only the exact official installer for each OS and CPU", () =>
     ["android", "aarch64", android]] as const) {
     expect(resolveAppUpdate(release, "1.0.0", os, cpu)).toEqual({
       version: "10.2.3", installer: expected.name, url: expected.browser_download_url,
+      ...(os === "android" ? { autoUpdate: { fromVersion: "1.0.0", fullBytes: 123 } } : {}),
     });
   }
   for (const [os, cpu] of [["linux", "aarch64"], ["macos", "x86_64"], ["windows", "aarch64"], ["android", "x86_64"]]) {
@@ -202,6 +239,6 @@ test("Lumi offers the official page on Android, handles browser refusal and clea
   body = release;
   await app.press("label:检查 Lumi 更新");
   await app.clock!.runFor(100);
-  await app.press("label:下载更新");
+  await app.press("label:下载安装包");
   expect(app.openedUrls()).toEqual([page, page, android.browser_download_url]);
 });

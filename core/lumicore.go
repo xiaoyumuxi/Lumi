@@ -1,4 +1,8 @@
-// Package lumicore is the gomobile entry point for the Android VPN service.
+// Package lumicore is the gomobile entry point for the Android app.
+//
+// Serve runs the control API for the whole app process, so the UI can manage
+// profiles, nodes and settings before the VPN is connected. Start and Stop
+// only attach and detach the VpnService descriptor.
 package lumicore
 
 import (
@@ -16,9 +20,50 @@ import (
 
 var service struct {
 	sync.Mutex
-	server *http.Server
-	core   *supervisor.Supervisor
-	device *os.File
+	dataDir string
+	server  *http.Server
+	core    *supervisor.Supervisor
+	device  *os.File
+}
+
+// Serve starts the control API on 127.0.0.1:9091 if it is not running yet.
+// installedAPK (ApplicationInfo.sourceDir) enables incremental in-app updates;
+// the verified next APK is staged at <dataDir>/update/Lumi.apk.
+func Serve(dataDir, installedAPK string) error {
+	service.Lock()
+	defer service.Unlock()
+	if err := serveLocked(dataDir); err != nil {
+		return err
+	}
+	if filepath.IsAbs(installedAPK) {
+		service.core.SetAndroidPackage(installedAPK, filepath.Join(dataDir, "update", "Lumi.apk"))
+	}
+	return nil
+}
+
+func serveLocked(dataDir string) error {
+	if service.core != nil {
+		if dataDir != service.dataDir {
+			return errors.New("lumicore already serving another data directory")
+		}
+		return nil
+	}
+	if !filepath.IsAbs(dataDir) {
+		return errors.New("expected an absolute app data directory")
+	}
+	store, err := storage.New(dataDir)
+	if err != nil {
+		return err
+	}
+	listener, err := net.Listen("tcp4", "127.0.0.1:9091")
+	if err != nil {
+		return err
+	}
+	core := supervisor.NewEmbedded(store, nil)
+	server := &http.Server{Handler: core.Handler(), ReadHeaderTimeout: 10 * time.Second}
+	service.dataDir, service.server, service.core = dataDir, server, core
+	go server.Serve(listener)
+	return nil
 }
 
 // Start takes ownership of a detached VpnService descriptor, even on failure.
@@ -33,46 +78,33 @@ func Start(dataDir string, tunFD int64) error {
 	if device == nil {
 		return errors.New("invalid TUN descriptor")
 	}
-	defer func() {
-		if service.device != device {
-			_ = device.Close()
-		}
-	}()
-	if service.core != nil {
+	if service.device != nil {
+		_ = device.Close()
 		return errors.New("lumicore already running")
 	}
-	if !filepath.IsAbs(dataDir) {
-		return errors.New("expected an absolute app data directory")
-	}
-	store, err := storage.New(dataDir)
-	if err != nil {
+	if err := serveLocked(dataDir); err != nil {
+		_ = device.Close()
 		return err
 	}
-	listener, err := net.Listen("tcp4", "127.0.0.1:9091")
-	if err != nil {
+	service.core.AttachDevice(device)
+	if err := service.core.StartWorker(); err != nil {
+		service.core.AttachDevice(nil)
+		_ = device.Close()
 		return err
 	}
-	core := supervisor.NewEmbedded(store, device)
-	if err := core.StartWorker(); err != nil {
-		_ = listener.Close()
-		core.Shutdown()
-		return err
-	}
-	server := &http.Server{Handler: core.Handler(), ReadHeaderTimeout: 10 * time.Second}
-	service.server, service.core, service.device = server, core, device
-	go server.Serve(listener)
+	service.device = device
 	return nil
 }
 
-// Stop closes the control API, the in-process router and the VPN descriptor.
+// Stop stops the in-process router and closes the VPN descriptor. The control
+// API keeps running so the UI stays usable while disconnected.
 func Stop() {
 	service.Lock()
 	defer service.Unlock()
-	if service.core == nil {
+	if service.core == nil || service.device == nil {
 		return
 	}
-	_ = service.server.Close()
-	service.core.Shutdown()
+	service.core.AttachDevice(nil)
 	_ = service.device.Close()
-	service.server, service.core, service.device = nil, nil, nil
+	service.device = nil
 }

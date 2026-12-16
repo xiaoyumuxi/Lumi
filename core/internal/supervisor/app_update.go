@@ -89,8 +89,8 @@ func (s *Supervisor) handleAppUpdate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	if s.mobile != nil || !localUpdateRequest(r) {
-		writeErr(w, http.StatusForbidden, "local desktop only")
+	if !localUpdateRequest(r) {
+		writeErr(w, http.StatusForbidden, "local only")
 		return
 	}
 	media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
@@ -106,7 +106,20 @@ func (s *Supervisor) handleAppUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = controller.SetReadDeadline(time.Time{})
-	result, err := appupdate.Apply(r.Context(), from, to)
+	var result appupdate.Result
+	if s.mobile != nil {
+		// Android stages a verified APK; the UI then hands it to the system installer.
+		s.mu.Lock()
+		installed, staged := s.mobile.installedAPK, s.mobile.stagedAPK
+		s.mu.Unlock()
+		if installed == "" || staged == "" {
+			err = appupdate.ErrUnsupported
+		} else {
+			result, err = appupdate.StageAndroid(r.Context(), installed, staged, from, to)
+		}
+	} else {
+		result, err = appupdate.Apply(r.Context(), from, to)
+	}
 	switch {
 	case errors.Is(err, appupdate.ErrVersion):
 		writeErr(w, http.StatusBadRequest, "invalid update versions")
@@ -121,6 +134,9 @@ func (s *Supervisor) handleAppUpdate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnprocessableEntity, "自动更新失败，请稍后重试或下载完整安装包")
 	default:
 		writeJSON(w, http.StatusOK, result)
+		if s.mobile != nil {
+			return
+		}
 		if flusher, ok := w.(http.Flusher); ok {
 			flusher.Flush()
 		}
