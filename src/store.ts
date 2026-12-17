@@ -1589,7 +1589,8 @@ export function updateSettingsPatch(patch: Partial<ApiSettings>, okMsg?: string)
 
 export function toggleConnection() {
   if (platform.os === "android") {
-    const action = connected() ? "stop" : "start";
+    // On Android the management API lives inside the VPN service, even before a profile is active.
+    const action = backendMode() === "live" ? "stop" : "start";
     void openUrl(`lumi://vpn/${action}`).then(({opened}) => {
       if (!opened) notify("无法打开 Android VPN 授权界面", "err");
     }).catch(() => notify("无法调用 Android VPN 服务", "err"));

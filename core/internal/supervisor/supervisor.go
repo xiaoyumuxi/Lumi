@@ -199,6 +199,12 @@ func (s *Supervisor) startWorkerLocked() (err error) {
 		if err := worker.CheckTransport(tsCfg, s.mobile != nil); err != nil {
 			return err
 		}
+		if s.mobile != nil && storage.IsStarterProfile(profile) {
+			// Android owns the VPN descriptor independently. Keep the local API
+			// reachable for imports without forwarding through the Direct-only seed.
+			s.coreState, s.workerPID = "stopped", 0
+			return nil
+		}
 		if s.mobile != nil {
 			settings.TunMode, settings.TunMtu, settings.SystemProxy, settings.AllowLan = true, 1500, false, false
 		}

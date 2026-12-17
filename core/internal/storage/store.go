@@ -271,6 +271,10 @@ func (s *Store) Profile(id string) (model.Profile, bool) {
 	return s.findProfileLocked(id)
 }
 
+func IsStarterProfile(p model.Profile) bool {
+	return p.ID == "local-default" && p.RawConfig == starterClashYAML
+}
+
 func (s *Store) ActiveProfile() (model.Profile, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

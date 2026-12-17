@@ -601,7 +601,26 @@ function ToastLayer() {
 function PageContent() {
   return (
     <View class="min-w-0 flex-1 flex-col">
-      <If when={backendMode() === "offline"}>
+      <If when={platform.os === "android" && backendMode() === "offline"}>
+        <View class="gap-2 border-b border-border bg-card px-4 py-3">
+          <Text class="text-sm font-semibold text-foreground">尚未连接 Android VPN</Text>
+          <Text class="text-xs text-muted-foreground">首次使用请允许系统 VPN 请求。未配置时，接管的流量会暂停，直到你导入代理配置或断开 VPN。</Text>
+          <View class="flex-row flex-wrap gap-2">
+            <Btn kind="primary" size="sm" onPress={toggleConnection}><Text class="text-sm text-primary-foreground">启动 VPN</Text></Btn>
+            <Btn kind="outline" size="sm" onPress={() => reconnectDaemon()}><Text class="text-sm text-foreground">重新检查</Text></Btn>
+          </View>
+        </View>
+      </If>
+      <If when={platform.os === "android" && backendMode() === "live" && activeProfile() === "local-default" && coreState() === "stopped" && page() !== "profiles"}>
+        <View class="gap-2 border-b border-warn/30 bg-warn/10 px-4 py-3">
+          <Text class="text-sm text-foreground">VPN 已授权，正在等待代理配置。接管的流量暂不转发。</Text>
+            <View class="flex-row flex-wrap gap-2">
+              <Btn kind="outline" size="sm" onPress={() => page.set("profiles")}><Text class="text-sm text-foreground">去导入配置</Text></Btn>
+              <Btn kind="outline" size="sm" onPress={toggleConnection}><Text class="text-sm text-foreground">断开 VPN</Text></Btn>
+            </View>
+        </View>
+      </If>
+      <If when={platform.os !== "android" && backendMode() === "offline"}>
         <View class="flex-row flex-wrap items-center justify-between gap-2 border-b border-bad/25 bg-bad/8 px-4 py-2">
           <View class="min-w-0 flex-1 flex-row items-center gap-2">
             <View class="size-2 shrink-0 rounded-full bg-bad" />

@@ -488,8 +488,11 @@ func (s *Supervisor) handleProfilesImportFile(w http.ResponseWriter, r *http.Req
 		settings := s.store.Settings()
 		settings.ActiveProfileID = p.ID
 		_ = s.store.SaveSettings(settings)
-		if s.Status().CoreState == "running" {
-			_ = s.RestartWorker()
+		if s.mobile != nil || s.Status().CoreState == "running" {
+			if err := s.RestartWorker(); err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
 		}
 	}
 	writeJSON(w, http.StatusOK, p)
@@ -616,7 +619,7 @@ func (s *Supervisor) handleProfilesImport(w http.ResponseWriter, r *http.Request
 		settings := s.store.Settings()
 		settings.ActiveProfileID = p.ID
 		_ = s.store.SaveSettings(settings)
-		if s.Status().CoreState == "running" {
+		if s.mobile != nil || s.Status().CoreState == "running" {
 			if err := s.RestartWorker(); err != nil {
 				writeErr(w, http.StatusInternalServerError, err.Error())
 				return
@@ -664,7 +667,7 @@ func (s *Supervisor) handleProfileByID(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		if s.Status().CoreState == "running" {
+		if s.mobile != nil || s.Status().CoreState == "running" {
 			if err := s.RestartWorker(); err != nil {
 				writeErr(w, http.StatusInternalServerError, err.Error())
 				return

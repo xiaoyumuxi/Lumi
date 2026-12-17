@@ -1,5 +1,12 @@
 import { expect, open, test } from "nsh/test";
 
+test("Android offline offers system VPN instead of desktop setup commands", async () => {
+  const app = await open("./App.tsx", { width: 360, height: 800, platform: "android", clock: {} });
+  await app.clock!.runFor(500);
+  expect(app.texts()).toContain("启动 VPN");
+  expect(app.texts().join(" ")).not.toContain("start.sh");
+});
+
 const targets = ["a", "b", "c", "d", "e", "f"].map((id) => ({ id, name: `目标 ${id}`, url: `https://${id}.invalid` }));
 const response = { status: "reachable", httpStatus: 204, latencyMs: 37, checkedAt: 1700000000000, detail: "" };
 
