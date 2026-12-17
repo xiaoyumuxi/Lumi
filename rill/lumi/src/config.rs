@@ -292,6 +292,9 @@ fn select(
         return Err(PROFILE.into());
     }
     let items = root[list].as_array().ok_or(PROFILE)?;
+    if requested.is_none() && items.len() != 1 {
+        return Err("Multiple or missing nodes: set LUMI_RILL_NODE explicitly".into());
+    }
     let mut seen = HashSet::new();
     let mut duplicates = HashSet::new();
     for item in items {
@@ -575,10 +578,11 @@ mod tests {
     }
 
     #[test]
-    fn exact_or_first_supported_never_direct() {
+    fn require_explicit_choice_for_multiple_entries() {
         let s = json!({"activeProfileId":"p"});
         let profiles = [json!({"id":"other"}), profile(WS)];
-        let n = select(&s, &profiles, None, None).unwrap();
+        assert!(select(&s, &profiles, None, None).is_err());
+        let n = select(&s, &profiles, Some("demo"), None).unwrap();
         assert_eq!(n.name, "demo");
         assert!(
             n.args

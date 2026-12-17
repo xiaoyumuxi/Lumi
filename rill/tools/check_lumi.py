@@ -6,6 +6,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import select
 import socket
 import subprocess
 import tempfile
@@ -42,6 +43,25 @@ def call(port, path, method='GET', payload=None, expected=200):
         return json.loads(body) if expected == 200 else None
     finally:
         conn.close()
+
+
+def no_direct(port):
+    # The synthetic upstream has already closed. A direct fallback would reach this listener.
+    with socket.socket() as target:
+        target.bind((HOST, 0))
+        target.listen()
+        dest = target.getsockname()[1]
+        with socket.create_connection((HOST, port), timeout=4) as client:
+            client.sendall(bytes([5, 1, 0]))
+            require(exact(client, 2) == bytes([5, 0]), 'SOCKS greeting')
+            client.sendall(bytes([5, 1, 0, 1, 127, 0, 0, 1]) + dest.to_bytes(2, 'big'))
+            reply = exact(client, 2)
+            require(reply[0] == 5 and reply[1] != 0, 'SOCKS did not reject')
+        with socket.create_connection((HOST, port), timeout=4) as client:
+            client.sendall(f'CONNECT {HOST}:{dest} HTTP/1.1\r\nHost: {HOST}:{dest}\r\n\r\n'.encode())
+            require(exact(client, 12) in (b'HTTP/1.1 502', b'HTTP/1.1 504'), 'CONNECT did not reject')
+        require(not select.select([target], [], [], .5)[0], 'direct connection reached target')
+        print('PASS upstream offline: SOCKS & CONNECT rejected, zero target connections')
 
 
 def exchange(listener, port, user, http):
@@ -169,6 +189,8 @@ def check(args, folder):
             restarted = call(control, '/api/v1/core/restart', 'POST')
             require(restarted['workerPid'] != pid and restarted['coreState'] == 'running', 'restart failed')
             exchange(listener, mixed, user, True)
+            listener.close()
+            no_direct(mixed)
             require(call(control, '/api/v1/core/stop', 'POST')['coreState'] == 'stopped', 'stop failed')
             for port in (mixed, ipc, clash, dns_port):
                 with socket.socket() as sock:

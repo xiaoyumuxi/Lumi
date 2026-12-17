@@ -6,7 +6,7 @@ Rill 与 Lumi 同仓维护，可独立构建和测试。桌面开发启动器默
 
 在仓库根目录执行 `./start.sh` 或 `./start.ps1`。默认编译 `lumi-core` 和 `rill`，不调用 Go。若已存在不同后台，先自行退出原进程。需要旧功能时显式指定 `LUMI_BACKEND=go ./start.sh`（PowerShell：`$env:LUMI_BACKEND='go'; ./start.ps1`）。无自动回退。建议设置 `NEXA_DATA_DIR` 为独立开发目录。无配置时为 stopped，不创建直连出口。
 
-仅支持 global、回环 Mixed、单个 VLESS/HY2 出站。读取 settings.json、profiles.json；`LUMI_RILL_NODE` 可指定唯一节点，否则选首个兼容节点。`LUMI_RILL_MODULE_DIR` 可指定签名模块目录。支持内联 base64 本地配置导入、激活和端口变更，变更会重启 Worker。尚不支持任意路径导入、远程订阅更新、系统代理、DNS 覆写、TUN、规则和 Tailscale。HTTP 控制只用于迁移期间兼容现有 UI，非完整旧 API。验证：在 rill/ 执行 `cargo build --locked -p lumi-core -p rill` 和 `python3 -B tools/check_lumi.py --rust --daemon target/debug/lumi-core`。
+仅支持 global、回环 Mixed、单个 VLESS/HY2 出站。读取 settings.json、profiles.json；`LUMI_RILL_NODE` 可指定唯一节点，仅单项配置可以省略；多项配置未指定时拒绝启动，不按顺序改选。`LUMI_RILL_MODULE_DIR` 可指定签名模块目录。支持内联 base64 本地配置导入、激活和端口变更，变更会重启 Worker。尚不支持任意路径导入、远程订阅更新、系统代理、DNS 覆写、TUN、规则和 Tailscale。HTTP 控制只用于迁移期间兼容现有 UI，非完整旧 API。验证：在 rill/ 执行 `cargo build --locked -p lumi-core -p rill` 和 `python3 -B tools/check_lumi.py --rust --daemon target/debug/lumi-core`。
 
 | 路径 | 负责内容 |
 | --- | --- |
