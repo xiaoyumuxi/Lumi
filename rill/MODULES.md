@@ -1,8 +1,23 @@
-# 官方动态模块 · Direct TCP/UDP ABI v2
+# 官方动态模块 · Direct / VLESS / HY2 · ABI v2
 
-`rill-core` 不链接加载器。宿主通过 `native-direct` 选择已注册的适配器，只接受固定名字的 Direct TCP/UDP 模块。模块独立 Cargo workspace、独立锁文件；移走 `modules/` 后，`cargo test --locked -p rill-core` 和 `cargo build --locked -p rill --no-default-features` 仍可运行。裸核心没有网络能力；这个网络宿主仍有静态入站、VLESS、HY2。默认开发构建保留静态 `direct` 作为 TCP/UDP 对照，官方候选构建关闭它。动态模式出错不会改走静态协议。
+`rill-core` 不链接加载器。宿主只在启动装配阶段接受下列官方签名库，随后在监听前调用 `freeze()`，阻止所有后续加载。模块映射保留至进程退出。更换模块须停止宿主；这不等于阻止其他进程改写磁盘。每次仍只装配一个入站和一个出站，动态模式失败不会回退。各模块独立 Cargo workspace；宿主不需要模块源码目录就能构建。
+
+| 模式 | 动态部分 | 宿主保留 |
+| --- | --- | --- |
+| native-direct | TCP、UDP socket 建立 | 解析、转发和回收 |
+| native-vless | 请求头编码、响应头验证 | TLS、WS、UDP 帧、TCP 转发 |
+| native-hy2 | QUIC、认证、会话复用及 TCP/UDP | 回环管道、SOCKS5 封装和调度 |
+
+[SDK](sdk/src/lib.rs) 约束跨库参数和所有权。HY2 是共享运行时的例外：每节点一个线程，单线程 Tokio，使用有界队列和临时本机 TCP 管道连接模块与宿主，结束时停止并等待线程。它额外占用 socket 和内存，不代表已达到吞吐目标。
 
 ## 运行与验证
+
+开发构建默认有静态对照；发行候选用 `--no-default-features`。三个模块按各自目录分发。另两个示例（凭据同 [使用说明](README.md)）：
+
+~~~sh
+./rill native-vless --module-dir modules/vless --server node.example:443
+./rill native-hy2 --module-dir modules/hy2 --server node.example:443
+~~~
 
 在同一轮官方构建的解包目录中运行 `./rill native-direct --module-dir modules/direct`（Windows 用 `rill.exe`）。默认回环 SOCKS5；也可加 `--inbound http`。这里的目录仅指向数据包，不是任意库路径。没有更换信任根的 CLI、预设字段或运行时环境开关。
 
@@ -16,11 +31,11 @@ python -B -m unittest discover -s tools -p test_sign_module.py
 python -B tools/check_native.py
 ```
 
-最后一步生成一次性测试签名对，构建无公钥和仅认可本次测试公钥的调试宿主。覆盖缺少签名、伪签、清单被改、合法签名但错误的 ID/ABI/构建/平台、库文件被改或缺失等情况。恢复正确包后启动同一宿主，移除输入库，再经 SOCKS5 双向传输。测试构建不得发布。
+最后一步还会用签名 VLESS、HY2 运行真实合成对端的 TLS、WSS、QUIC、UDP 用例。该脚本生成一次性测试签名对，构建无公钥和仅认可本次测试公钥的调试宿主。覆盖缺少签名、伪签、清单被改、合法签名但错误的 ID/ABI/构建/平台、库文件被改或缺失等情况。恢复正确包后启动同一宿主，移除输入库，再经 SOCKS5 双向传输。测试构建不得发布。
 
 ## 信任与 ABI 边界
 
-包为 `direct.manifest`、`direct.sig`、`libdirect.dylib` / `libdirect.so` / `direct.dll`。清单为严格 ASCII，以下每行以 LF 结尾，包括末行；签名为对原始清单字节的 64 字节 Ed25519 签名。
+以 Direct 为例（其他模块同步替换文件名和清单 ID 中的 direct），包为 `direct.manifest`、`direct.sig`、`libdirect.dylib` / `libdirect.so` / `direct.dll`。清单为严格 ASCII，以下每行以 LF 结尾，包括末行；签名为对原始清单字节的 64 字节 Ed25519 签名。
 
 ```text
 rill-module-v1
@@ -31,7 +46,7 @@ target=<rustc host triple>
 sha256=<library SHA-256, 64 lowercase hex>
 ```
 
-1. 宿主编译时固定 `RILL_MODULE_PUBLIC_KEY` 和 `RILL_BUILD_ID`，缺项或格式错误拒载。Build ID 是兼容性标识而非签名：CI 将提交、构建轮次、工具链与目标、两个锁文件、配置及公钥等纳入摘要。
+1. 宿主编译时固定 `RILL_MODULE_PUBLIC_KEY` 和 `RILL_BUILD_ID`，缺项或格式错误拒载。Build ID 是兼容性标识而非签名：CI 将提交、构建轮次、工具链与目标、宿主与三个模块的锁文件、配置及公钥等纳入摘要。
 2. 限制普通文件类型和尺寸（清单 1 KiB，库 64 MiB），先验签再读库，重建整份预期清单逐字节比较。只把通过验证的内存字节写入新建的私有临时目录，从绝对路径映射；不再打开原始库。Windows 限制依赖搜索至 System32。拒载发生在调用系统动态链接器之前，而非只检查导出符号。
 3. 两个必需入口 `rill_direct_connect_v2` 和 `rill_direct_udp_v2` 用同构建 Rust ABI，参数为地址族、地址高低位、端口和 scope ID，返回负值或转移唯一所有权的非阻塞 socket。宿主等待可写并检查连接错误。跨库不传接收缓冲、堆对象、trait、Future 或 Tokio 运行时。库由驱动持有，连接建立后数据不再经过动态符号。UDP 每目标连接一个 socket，宿主负责收发和超时；不支持后台任务或运行中热卸载。旧 ABI 1 模块需随宿主重新构建和签名。
 

@@ -8,7 +8,7 @@
 
 Rill 是 Lumi 仓库内的组件，不拆仓。原生模块只在启动阶段装配，进程运行期间不增删、替换或升级模块；更新前先停止宿主。TLS 和 QUIC 的打包边界按实际性能决定，优先复用宿主运行时。
 
-[独立 rill-core](core/src/lib.rs) 只处理能力注册、依赖排序、类型化取值和生命周期，不依赖协议、I/O 库或 JSON。网络宿主提供具体驱动和监听；[预设](presets/) 由 CLI 在启动前读取，选择已编译的一入一出。已支持 SOCKS5、HTTP CONNECT 入站及 Direct、VLESS、HY2 出站。[Direct TCP/UDP 动态库实验](MODULES.md) 已实现独立构建、签名校验和按需加载。M2 仍需验证正式发行信任链、安装、回滚和开销；VLESS 与 HY2 尚未拆为动态库。
+[独立 rill-core](core/src/lib.rs) 只处理能力注册、依赖排序、类型化取值和生命周期，不依赖协议、I/O 库或 JSON。网络宿主提供具体驱动和监听；[预设](presets/) 由 CLI 在启动前读取，选择已编译的一入一出。已支持 SOCKS5、HTTP CONNECT 入站及 Direct、VLESS、HY2 出站。[三种出站的签名动态库](MODULES.md) 已实现独立构建、签名校验和按需加载。M2 仍需验证正式发行信任链、安装、回滚和开销。VLESS 采用动态编解码，HY2 采用独立会话线程。
 
 Mixed、节点选择、自动切换、路由、控制 API、测速与统计只作为外部模块或 Lumi 能力，不作为裸核心启动的前置条件。下面 M3–M5 是客户端迁移工作，不是 rill-core 的依赖清单。
 

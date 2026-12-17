@@ -83,6 +83,18 @@ curl --proxy socks5h://127.0.0.1:1080 --noproxy '' --max-time 20 https://service
 
 ## 原型边界
 
-- 当前为单线程 Tokio 原型，VLESS 编解码在 `src/outbound/vless.rs`，HY2 使用 `rsteria2`。默认保留静态 Direct 供对照。另有[签名动态模块](MODULES.md) `native-direct --module-dir DIR`（TCP 和 SOCKS5 UDP）；`--no-default-features` 可排除静态 Direct。未编入公钥和 Build ID 的宿主拒绝动态加载。目标可为域名、IPv4、IPv6。
+- 宿主使用单线程 Tokio。Direct、VLESS、HY2 可使用[签名动态模块](MODULES.md)，HY2 动态会话另用一个工作线程。`--no-default-features` 去掉静态出站实现；未内置公钥和 Build ID 拒绝动态加载。
 - `cargo test --locked` 使用本地合成请求与临时证书，无需真实节点。TCP 额外做过独立 Go 协议端的回环互通测试（非公网测试，临时对端不随包分发）。
 - 尚未接管 Lumi 的流量；没有完成内存、唤醒、吞吐和跨平台验收。后续目标见 [Rill 计划](ROADMAP.md)。
+
+## 空闲连接内存复测（macOS ARM64）
+
+Release 下运行 `cargo build --release --locked && python3 -B tools/idle_rss.py --count 500`。动态版需先构建已绑定测试公钥的 Release 宿主，脚本另加 `--module-dir DIR`。每条回环 SOCKS5 Direct TCP 连接先双向各传一字节，再保持空闲；以宿主 RSS 增量除以连接数，三次独立进程取中位数。不能外推为系统 socket 内存或 TLS、WSS、QUIC 的内存。
+
+| KiB/连接 | 500 条 | 1000 条 |
+| --- | ---: | ---: |
+| 静态 Direct，改前 | 18.464 | 未测 |
+| 静态 Direct，改后 | 2.720 | 2.528 |
+| 签名动态 Direct，改后 | 2.528 | 2.448 |
+
+[转发缓冲](relay/src/lib.rs) 每线程复用 16 KiB，读写同一轮完成时不持有私有副本；写端背压时只暂存未写完的部分。仍需单独测吞吐、慢端占用和延迟。
