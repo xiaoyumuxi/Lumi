@@ -2,7 +2,12 @@
 set -euo pipefail
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
-CORE_BIN="$DIR/core/bin/nexa-core"
+BACKEND="${LUMI_BACKEND:-rust}"
+case "$BACKEND" in
+  rust) CORE_BIN="$DIR/rill/target/debug/lumi-core" ;;
+  go) CORE_BIN="$DIR/core/bin/nexa-core" ;;
+  *) echo 'LUMI_BACKEND must be rust or go' >&2; exit 1 ;;
+esac
 DATA_DIR="${NEXA_DATA_DIR:-$DIR/.nexa-dev}"
 LISTEN="${NEXA_LISTEN:-127.0.0.1:9091}"
 IPC="${NEXA_IPC:-127.0.0.1:9092}"
@@ -21,6 +26,11 @@ probe() {
     [[ $code == 7 ]] && return 1
     return 2
   }
+  if [[ $body =~ \"supervisor\"[[:space:]]*:[[:space:]]*\"lumi-rust\" ]]; then
+    [[ $BACKEND == rust ]] || return 2
+  else
+    [[ $BACKEND == go ]] || return 2
+  fi
   [[ $body =~ \"coreState\"[[:space:]]*:[[:space:]]*\"(running|restarting|stopped|error)\" ]] || return 2
 }
 
@@ -51,7 +61,11 @@ ensure_daemon() {
     echo "[nexa] $LISTEN 状态异常，请检查端口占用和 daemon 日志。" >&2
     return 1
   fi
-  python3 -B "$DIR/packaging/build_core.py" || return 1
+  if [[ $BACKEND == rust ]]; then
+    cargo build --locked --manifest-path "$DIR/rill/Cargo.toml" --target-dir "$DIR/rill/target" -p lumi-core -p rill || return 1
+  else
+    python3 -B "$DIR/packaging/build_core.py" || return 1
+  fi
   if probe; then return 0; elif [[ $? != 1 ]]; then return 1; fi
   "$CORE_BIN" daemon --listen "$LISTEN" --ipc "$IPC" --data-dir "$DATA_DIR" &
   DAEMON_PID=$!

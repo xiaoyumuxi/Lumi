@@ -2,7 +2,9 @@ param([switch]$Web)
 
 $ErrorActionPreference = 'Stop'
 $Dir = $PSScriptRoot
-$CoreBin = Join-Path $Dir 'core\bin\nexa-core.exe'
+$Backend = if ($env:LUMI_BACKEND) { $env:LUMI_BACKEND } else { 'rust' }
+if ($Backend -notin @('rust','go')) { throw 'LUMI_BACKEND must be rust or go' }
+$CoreBin = if ($Backend -eq 'rust') { Join-Path $Dir 'rill\target\debug\lumi-core.exe' } else { Join-Path $Dir 'core\bin\nexa-core.exe' }
 $DataDir = if ($env:NEXA_DATA_DIR) { $env:NEXA_DATA_DIR } else { Join-Path $Dir '.nexa-dev' }
 $Listen = if ($env:NEXA_LISTEN) { $env:NEXA_LISTEN } else { '127.0.0.1:9091' }
 $Ipc = if ($env:NEXA_IPC) { $env:NEXA_IPC } else { '127.0.0.1:9092' }
@@ -22,6 +24,7 @@ function Test-DaemonReady {
     $response = $request.GetResponse()
     $reader = [IO.StreamReader]::new($response.GetResponseStream())
     $status = $reader.ReadToEnd() | ConvertFrom-Json
+    if (($status.supervisor -eq 'lumi-rust') -ne ($Backend -eq 'rust')) { throw "Different backend already listening at $Listen" }
     if ($response.StatusCode -ne 200 -or $status.coreState -notin @('running','stopped','restarting','error')) {
       throw "Unexpected service at $Listen"
     }
@@ -40,7 +43,9 @@ function Ensure-Daemon {
     return
   }
   $build = Join-Path $Dir 'packaging\build_core.py'
-  if (Get-Command py.exe -ErrorAction SilentlyContinue) {
+  if ($Backend -eq 'rust') {
+    cargo build --locked --manifest-path (Join-Path $Dir 'rill\Cargo.toml') --target-dir (Join-Path $Dir 'rill\target') -p lumi-core -p rill
+  } elseif (Get-Command py.exe -ErrorAction SilentlyContinue) {
     py.exe -3 -B $build
   } elseif (Get-Command python.exe -ErrorAction SilentlyContinue) {
     python.exe -B $build
@@ -61,7 +66,11 @@ function Ensure-Daemon {
 
 function Stop-OwnedProcess($Child) {
   if ($Child -and -not $Child.HasExited) {
-    Stop-Process -InputObject $Child -ErrorAction SilentlyContinue
+    if ($Backend -eq 'rust' -and $Child -eq $script:DaemonProc) {
+      & "$env:SystemRoot\System32\taskkill.exe" /PID $Child.Id /T /F | Out-Null
+    } else {
+      Stop-Process -InputObject $Child -ErrorAction SilentlyContinue
+    }
     $null = $Child.WaitForExit(5000)
   }
 }
