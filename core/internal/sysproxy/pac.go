@@ -64,7 +64,7 @@ func GeneratePAC(host string, port int, bypass []string) string {
   if (%s) {
     return "DIRECT";
   }
-  return "PROXY %s:%d; SOCKS5 %s:%d; DIRECT";
+  return "PROXY %s:%d; SOCKS5 %s:%d";
 }
 `, strings.Join(conds, " ||\n      "), host, port, host, port)
 }
