@@ -10,6 +10,7 @@ import {
   allowLan,
   apiPort,
   backendMode,
+  engine,
   coreState,
   daemonVersion,
   delayTestTimeout,
@@ -452,8 +453,8 @@ export function Settings() {
                 <Text class="text-[11px] text-bad">{lastCoreError()}</Text>
               </If>
             </View>
-            <SettingRow title="内置代理内核" desc="sing-box 引擎（原生支持 Tailscale 与 Clash 订阅）">
-              <Badge text="sing-box" tone="blue" />
+            <SettingRow title="代理内核" desc={engine() === "rill" ? "开发预览 · 指定节点全局代理，仅本机 SOCKS5 / HTTP CONNECT" : "sing-box 引擎（原生支持 Tailscale 与 Clash 订阅）"}>
+              <Badge text={engine() === "rill" ? "Rill" : "sing-box"} tone="blue" />
             </SettingRow>
             <SettingRow
               title="Geo 规则集（SRS）"

@@ -29,7 +29,7 @@ export type Page =
   | "logs"
   | "settings";
 export type Mode = "rule" | "global" | "direct";
-export type Engine = "sing-box";
+export type Engine = "sing-box" | "rill";
 export type CoreState = "running" | "restarting" | "stopped" | "error";
 export type ThemePref = "light" | "dark" | "system";
 export type TunStack = "system" | "gvisor" | "mixed";
@@ -929,7 +929,7 @@ let prevConnBytes: Record<string, { up: number; down: number }> = {};
 let closedHistory: Conn[] = [];
 
 function applySettings(s: ApiSettings) {
-  engine.set("sing-box");
+  engine.set(s.engine || "sing-box");
   mode.set(s.mode || "rule");
   tunMode.set(!!s.tunMode);
   tunStack.set(s.tunStack || "mixed");
@@ -987,7 +987,8 @@ function applyDaemonStatus(st: ApiDaemonStatus) {
   coreState.set(st.coreState);
   if (st.coreState !== "running") clearConnections();
   connected.set(st.coreState === "running");
-  daemonVersion.set(`${st.engine || "sing-box"} ${st.version || "1.14.9"}`);
+  engine.set(st.engine || "sing-box");
+  daemonVersion.set(st.engine === "rill" ? `Rill ${(st.version || "").replace(/^rill\//i, "")}`.trim() : `sing-box ${st.version || "1.14.9"}`);
   workerPid.set(st.workerPid || null);
   restartCount.set(st.restartCount || 0);
   lastCoreError.set(st.lastError || null);
@@ -1111,7 +1112,7 @@ export async function syncClashProxies() {
     const nextDelays: Record<string, number> = {};
 
     for (const [name, p] of Object.entries(map)) {
-      if (name === "GLOBAL") continue;
+      if (name === "GLOBAL" && engine() !== "rill") continue;
       const isGroup = Array.isArray(p.all) && p.all.length > 0;
       const proto = mapProxyProto(p.type, isGroup);
       const serverHint = proto === "Tailscale" ? actualExitIP() : undefined;
@@ -1172,6 +1173,7 @@ let disposed = false;
 
 function startLiveSockets() {
   closeSockets();
+  if (engine() === "rill") return; // The preview does not expose Clash telemetry streams.
   if (disposed || backendMode() !== "live" || !connected()) return;
   const generation = socketGeneration;
 

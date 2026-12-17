@@ -35,7 +35,7 @@ export interface ApiGeoItem {
 }
 
 export interface ApiSettings {
-  engine: "sing-box";
+  engine: "sing-box" | "rill";
   mode: "rule" | "global" | "direct";
   tunMode: boolean;
   tunStack: "mixed" | "system" | "gvisor";
@@ -163,7 +163,7 @@ export interface ApiTunServiceStatus {
 export interface ApiDaemonStatus {
   warnings?: string[];
   coreState: "running" | "restarting" | "stopped" | "error";
-  engine: "sing-box";
+  engine: "sing-box" | "rill";
   version: string;
   workerPid: number;
   startedAt: number;
