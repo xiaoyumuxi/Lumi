@@ -1,0 +1,4 @@
+{
+  "name": "SOCKS5 Hysteria 2",
+  "modules": ["inbound.socks5", "outbound.hy2"]
+}

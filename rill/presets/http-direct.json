@@ -1,0 +1,4 @@
+{
+  "name": "HTTP CONNECT Direct",
+  "modules": ["inbound.http", "outbound.direct"]
+}

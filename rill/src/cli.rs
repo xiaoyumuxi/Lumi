@@ -1,0 +1,109 @@
+use rill::{
+    builtin::{Outbound, Registry},
+    model::DEFAULT_TIMEOUT,
+};
+use std::{net::SocketAddr, time::Duration};
+pub const USAGE: &str = "rill [--listen IP:PORT] [--name NAME] [--timeout-ms MS] MODE
+  direct
+  vless --server HOST:PORT [--sni NAME] [--ca PEM_FILE] [--plain]
+  hy2 | hysteria2 --server HOST:PORT [--sni NAME] [--ca PEM_FILE] [--up-mbps N] [--down-mbps N]
+Loopback only (default 127.0.0.1:1080). Timeout: 1..86400000 ms (default 15000).
+Set RILL_VLESS_UUID or RILL_HY2_AUTH. Rates are positive integer Mbit/s.
+--plain requires a loopback server IP and excludes --ca and --sni.";
+
+pub fn parse(args: pico_args::Arguments) -> Result<(SocketAddr, Outbound, Duration), &'static str> {
+    parse_with(args, &Registry::builtins())
+}
+
+pub fn parse_with(
+    mut args: pico_args::Arguments,
+    registry: &Registry,
+) -> Result<(SocketAddr, Outbound, Duration), &'static str> {
+    let invalid = "invalid arguments";
+    // pico-args otherwise accepts the next flag as a missing string value.
+    for pair in args.clone().finish().windows(2) {
+        if pair[0].to_str().is_some_and(|s| s == "--name")
+            && pair[1].to_str().is_some_and(|s| s.starts_with("--"))
+        {
+            return Err(invalid);
+        }
+    }
+    let listen: SocketAddr = args
+        .opt_value_from_str("--listen")
+        .map_err(|_| invalid)?
+        .unwrap_or(([127, 0, 0, 1], 1080).into());
+    if !listen.ip().is_loopback() {
+        return Err("listen IP must be loopback");
+    }
+    let name = args.opt_value_from_str("--name").map_err(|_| invalid)?;
+    let timeout = args
+        .opt_value_from_str("--timeout-ms")
+        .map_err(|_| invalid)?
+        .map(Duration::from_millis)
+        .unwrap_or(DEFAULT_TIMEOUT);
+    let mode = args.subcommand().map_err(|_| invalid)?.ok_or(invalid)?;
+    let driver = registry.build(&mode, name, timeout, args)?;
+    Ok((listen, driver, timeout))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rill::{Target, builtin::Parameters, dispatch::Driver};
+    use tokio::{
+        io::{self, AsyncReadExt, AsyncWriteExt, DuplexStream},
+        net::{TcpListener, TcpStream},
+        time::timeout,
+    };
+
+    struct Synthetic(u8);
+    impl Driver for Synthetic {
+        type Connection = DuplexStream;
+        async fn open(&self, _: &Target) -> io::Result<DuplexStream> {
+            let (mut peer, stream) = io::duplex(1);
+            peer.write_u8(self.0).await?;
+            Ok(stream)
+        }
+        async fn relay(&self, mut local: TcpStream, mut remote: DuplexStream) -> io::Result<()> {
+            local.write_u8(remote.read_u8().await? + 1).await
+        }
+    }
+    fn factory(p: &mut Parameters) -> Result<Outbound, &'static str> {
+        assert_eq!(p.name, "synthetic");
+        let byte = p
+            .args
+            .value_from_str("--byte")
+            .map_err(|_| "invalid byte")?;
+        Ok(Outbound::new(Synthetic(byte)))
+    }
+    fn args(s: &str) -> pico_args::Arguments {
+        pico_args::Arguments::from_vec(s.split_whitespace().map(Into::into).collect())
+    }
+
+    #[tokio::test]
+    async fn registered_alias_uses_custom_open_and_relay() {
+        let mut registry = Registry::builtins();
+        assert!(
+            registry
+                .register("synthetic", &["syn", "hysteria2"], factory)
+                .is_err()
+        );
+        registry.register("synthetic", &["syn"], factory).unwrap();
+        assert!(parse_with(args("synthetic --byte 1 --extra"), &registry).is_err());
+        assert!(parse_with(args("syn --timeout-ms 0 --byte 1"), &registry).is_err());
+        let (_, driver, limit) =
+            parse_with(args("syn --timeout-ms 3000 --byte 41"), &registry).unwrap();
+        assert_eq!(limit, Duration::from_secs(3));
+        timeout(limit, async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let target = listener.local_addr().unwrap();
+            let mut peer = TcpStream::connect(target).await.unwrap();
+            let (local, _) = listener.accept().await.unwrap();
+            let remote = driver.open(&Target::from(target)).await.unwrap();
+            driver.relay(local, remote).await.unwrap();
+            assert_eq!(peer.read_u8().await.unwrap(), 42);
+        })
+        .await
+        .unwrap();
+    }
+}

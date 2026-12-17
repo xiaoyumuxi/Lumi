@@ -1,0 +1,4 @@
+{
+  "name": "HTTP CONNECT VLESS",
+  "modules": ["inbound.http", "outbound.vless"]
+}

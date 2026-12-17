@@ -1,0 +1,4 @@
+{
+  "name": "SOCKS5 Direct",
+  "modules": ["inbound.socks5", "outbound.direct"]
+}
