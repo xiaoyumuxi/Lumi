@@ -68,15 +68,15 @@ def read_library(path):
     return data
 
 
-def package(library, output, target):
-    if library.name != LIBRARIES.get(target):
+def package(library, output, target, module="direct"):
+    if module not in ("direct", "hy2", "vless") or target not in LIBRARIES or library.name != LIBRARIES[target].replace("direct", module):
         raise ValueError("invalid library name or target")
     reject_links(output)
     data = read_library(library)
     build = env_hex("RILL_BUILD_ID")
     manifest = (
         "rill-module-v1\n"
-        "id=outbound.direct\n"
+        f"id=outbound.{module}\n"
         "abi=2\n"
         f"build={build}\n"
         f"target={target}\n"
@@ -92,7 +92,7 @@ def package(library, output, target):
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
     created = []
     try:
-        for name, content in ((library.name, data), ("direct.manifest", manifest), ("direct.sig", signature)):
+        for name, content in ((library.name, data), (f"{module}.manifest", manifest), (f"{module}.sig", signature)):
             path = output / name
             with path.open("xb") as stream:
                 created.append(path)
@@ -109,9 +109,10 @@ def main(argv=None):
     parser.add_argument("--library", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--target", required=True)
+    parser.add_argument("--module", choices=("direct", "hy2", "vless"), default="direct")
     args = parser.parse_args(argv)
     try:
-        package(args.library, args.output, args.target)
+        package(args.library, args.output, args.target, args.module)
     except (OSError, ValueError):
         print("Direct signing failed. Check inputs, signing environment and output directory.", file=sys.stderr)
         return 1

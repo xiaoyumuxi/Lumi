@@ -161,6 +161,19 @@ def run():
         if os.name != 'nt':
             assert p.returncode == 0 and not list(Path(tmp).glob('rill-direct-*'))
         assert hashlib.sha256(exe.read_bytes()).digest() == identity
+        for module_id in ('vless', 'hy2'):
+            build('rill-' + module_id, '--manifest-path', f'modules/{module_id}/Cargo.toml')
+            src = output / library.name.replace('direct', module_id)
+            staged = Path(tmp) / module_id
+            subprocess.run([sys.executable, '-B', 'tools/sign_module.py', '--module', module_id,
+                            '--target', target, '--library', str(src), '--output', str(staged)],
+                           check=True, env={**env, SEED:key.private_bytes_raw().hex()})
+            for artifact in staged.iterdir():
+                artifact.rename(directory / artifact.name)
+        subprocess.run(['cargo', 'test', '--locked', '--no-default-features', '-p', 'rill',
+                        '--test', 'loopback', '--test', 'presets', '--test', 'hy2_udp',
+                        '--', '--include-ignored'], check=True, timeout=300,
+                       env={**env, 'RILL_TEST_MODULES':str(directory), 'TMPDIR':tmp, 'TMP':tmp, 'TEMP':tmp})
         print('PASS: signed Direct, same host, 3 TCP exchanges and 2 UDP loopback targets via one association')
 
 

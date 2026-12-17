@@ -51,9 +51,12 @@ jobs:
           export RILL_BUILD_ID
           RILL_BUILD_ID="$(python -B tools/build_id.py)"
           cargo build --release --locked --no-default-features -p rill
-          cargo build --manifest-path modules/direct/Cargo.toml --target-dir target --release --locked
           mkdir -p candidate
-          cp target/release/${{ matrix.library }} candidate/
+          base='${{ matrix.library }}'
+          for module in direct vless hy2; do
+            cargo build --manifest-path "modules/$module/Cargo.toml" --target-dir target --release --locked
+            cp "target/release/${base/direct/$module}" candidate/
+          done
           cp target/release/${{ matrix.host }} candidate/
           printf '%s' "$RILL_BUILD_ID" > candidate/build-id
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -104,7 +107,10 @@ jobs:
         run: |
           export RILL_BUILD_ID
           RILL_BUILD_ID="$(cat candidate/build-id)"
-          python -I -B rill/tools/sign_module.py --library candidate/${{ matrix.library }} --output official/modules/direct --target ${{ matrix.target }}
+          base='${{ matrix.library }}'
+          for module in direct vless hy2; do
+            python -I -B rill/tools/sign_module.py --module "$module" --library "candidate/${base/direct/$module}" --output "official/modules/$module" --target ${{ matrix.target }}
+          done
       - name: Preserve Unix executable bit in archive
         run: |
           install -m 755 candidate/${{ matrix.host }} official/${{ matrix.host }}

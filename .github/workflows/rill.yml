@@ -35,6 +35,12 @@ jobs:
       - run: cargo fmt --manifest-path modules/direct/Cargo.toml --check
       - run: cargo clippy --manifest-path modules/direct/Cargo.toml --all-targets --locked -- -D warnings
       - run: cargo test --manifest-path modules/direct/Cargo.toml --locked
+      - run: cargo fmt --manifest-path modules/vless/Cargo.toml --check
+      - run: cargo clippy --manifest-path modules/vless/Cargo.toml --all-targets --locked -- -D warnings
+      - run: cargo test --manifest-path modules/vless/Cargo.toml --locked
+      - run: cargo fmt --manifest-path modules/hy2/Cargo.toml --check
+      - run: cargo clippy --manifest-path modules/hy2/Cargo.toml --all-targets --locked -- -D warnings
+      - run: cargo test --manifest-path modules/hy2/Cargo.toml --locked
       - run: |
           python -m pip install --require-hashes --only-binary=:all: --no-deps -r tools/signing-requirements.txt
       - run: python -B -m unittest discover -s tools -p test_sign_module.py
