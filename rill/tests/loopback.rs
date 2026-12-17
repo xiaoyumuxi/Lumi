@@ -24,6 +24,10 @@ fn command() -> Command {
 }
 
 async fn start(args: &[&str]) -> (Child, SocketAddr) {
+    start_with_label("SOCKS5", args).await
+}
+
+async fn start_with_label(label: &str, args: &[&str]) -> (Child, SocketAddr) {
     let mut child = command()
         .args(["--listen", LOCAL])
         .args(args)
@@ -37,7 +41,7 @@ async fn start(args: &[&str]) -> (Child, SocketAddr) {
         .unwrap();
     let addr = line
         .trim()
-        .strip_prefix("SOCKS5 listening on ")
+        .strip_prefix(&format!("{label} listening on "))
         .unwrap()
         .parse()
         .unwrap();
@@ -253,8 +257,64 @@ fn certificate() -> (rustls::ServerConfig, NamedTempFile) {
     (cfg, file)
 }
 
-async fn exchange(addr: SocketAddr) {
-    let mut s = socks(addr, DOMAIN, 0).await;
+#[derive(Clone, Copy)]
+enum Inbound<'a> {
+    Socks,
+    HttpPreset(&'a str),
+}
+
+impl Inbound<'_> {
+    async fn launch(
+        self,
+        mode: &str,
+        server: &str,
+        name: &str,
+        ca: &NamedTempFile,
+    ) -> (Child, SocketAddr) {
+        let mut args = Vec::new();
+        let label = match self {
+            Self::Socks => {
+                args.push(mode);
+                "SOCKS5"
+            }
+            Self::HttpPreset(path) => {
+                args.extend(["--preset", path]);
+                "HTTP CONNECT"
+            }
+        };
+        args.extend([
+            "--server",
+            server,
+            "--sni",
+            name,
+            "--ca",
+            ca.path().to_str().unwrap(),
+        ]);
+        start_with_label(label, &args).await
+    }
+
+    async fn connect(self, addr: SocketAddr, success: bool) -> TcpStream {
+        if matches!(self, Self::Socks) {
+            return socks(addr, DOMAIN, u8::from(!success)).await;
+        }
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(b"CONNECT unit.test:443 HTTP/1.1\r\nHost: unit.test:443\r\n\r\n")
+            .await
+            .unwrap();
+        let expected: &[u8] = if success {
+            b"HTTP/1.1 200 Connection Established\r\n\r\n"
+        } else {
+            b"HTTP/1.1 502 Bad Gateway\r\n"
+        };
+        let mut reply = vec![0; expected.len()];
+        s.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply, expected);
+        s
+    }
+}
+
+async fn exchange(inbound: Inbound<'_>, addr: SocketAddr) {
+    let mut s = inbound.connect(addr, true).await;
     s.write_all(b"ping").await.unwrap();
     let mut data = [0; 4];
     s.read_exact(&mut data).await.unwrap();
@@ -263,22 +323,22 @@ async fn exchange(addr: SocketAddr) {
 
 #[tokio::test]
 async fn vless_tls_checks_name_and_strips_response_after_payload() {
+    check_vless_tls(Inbound::Socks).await;
+}
+
+#[tokio::test]
+async fn http_connect_vless_tls() {
+    check_vless_tls(Inbound::HttpPreset("presets/http-vless.json")).await;
+}
+
+async fn check_vless_tls(inbound: Inbound<'_>) {
     timeout(LIMIT, async {
         let (cfg, ca) = certificate();
         let tls = TlsAcceptor::from(Arc::new(cfg));
         let listener = TcpListener::bind(LOCAL).await.unwrap();
         let server = listener.local_addr().unwrap().to_string();
         for name in ["wrong.test", "localhost"] {
-            let (_child, addr) = start(&[
-                "vless",
-                "--server",
-                &server,
-                "--sni",
-                name,
-                "--ca",
-                ca.path().to_str().unwrap(),
-            ])
-            .await;
+            let (mut child, addr) = inbound.launch("vless", &server, name, &ca).await;
             let peer = async {
                 let conn = tls.accept(listener.accept().await.unwrap().0).await;
                 if name != "localhost" {
@@ -298,11 +358,12 @@ async fn vless_tls_checks_name_and_strips_response_after_payload() {
             };
             tokio::join!(peer, async {
                 if name == "localhost" {
-                    exchange(addr).await;
+                    exchange(inbound, addr).await;
                 } else {
-                    socks(addr, DOMAIN, 1).await;
+                    inbound.connect(addr, false).await;
                 }
             });
+            child.kill().await.unwrap();
         }
     })
     .await
@@ -333,6 +394,19 @@ async fn vless_loopback_plain_ipv6_and_server_first() {
 
 #[tokio::test]
 async fn hy2_http3_auth_and_tcp_over_quic() {
+    check_hy2(Inbound::Socks).await;
+}
+
+#[tokio::test]
+async fn http_connect_hy2_http3_auth_and_tcp_over_quic() {
+    let mut preset = NamedTempFile::new().unwrap();
+    preset
+        .write_all(br#"{"name":"HTTP HY2","modules":["inbound.http","outbound.hy2"]}"#)
+        .unwrap();
+    check_hy2(Inbound::HttpPreset(preset.path().to_str().unwrap())).await;
+}
+
+async fn check_hy2(inbound: Inbound<'_>) {
     timeout(LIMIT, async {
         let (mut cfg, ca) = certificate();
         cfg.alpn_protocols = vec![b"h3".to_vec()];
@@ -343,16 +417,7 @@ async fn hy2_http3_auth_and_tcp_over_quic() {
         )
         .unwrap();
         let server = endpoint.local_addr().unwrap().to_string();
-        let (_child, addr) = start(&[
-            "hy2",
-            "--server",
-            &server,
-            "--sni",
-            "localhost",
-            "--ca",
-            ca.path().to_str().unwrap(),
-        ])
-        .await;
+        let (mut child, addr) = inbound.launch("hy2", &server, "localhost", &ca).await;
         let peer = async {
             let conn = endpoint.accept().await.unwrap().await.unwrap();
             let mut h3 =
@@ -381,7 +446,7 @@ async fn hy2_http3_auth_and_tcp_over_quic() {
                 .await
                 .unwrap();
             stream.finish().await.unwrap();
-            // Reject the first stream. SOCKS must not report success early,
+            // Reject the first stream. Neither inbound may report success early,
             // and the second stream must reuse this authenticated connection.
             let (mut reject, _request) = conn.accept_bi().await.unwrap();
             reject.write_all(&[1, 0, 0]).await.unwrap();
@@ -406,9 +471,10 @@ async fn hy2_http3_auth_and_tcp_over_quic() {
             tx.stopped().await.unwrap();
         };
         tokio::join!(peer, async {
-            socks(addr, DOMAIN, 1).await;
-            exchange(addr).await;
+            inbound.connect(addr, false).await;
+            exchange(inbound, addr).await;
         });
+        child.kill().await.unwrap();
     })
     .await
     .unwrap();
