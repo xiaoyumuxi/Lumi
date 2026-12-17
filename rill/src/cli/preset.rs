@@ -62,3 +62,23 @@ pub fn resolve(mut args: Arguments) -> Result<(String, Arguments), &'static str>
     options.insert(0, output.into());
     Ok((format!("inbound.{input}"), Arguments::from_vec(options)))
 }
+
+#[cfg(test)]
+#[test]
+fn mixed_flag_and_preset_select_the_same_route() {
+    let preset = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(
+        preset.path(),
+        r#"{"name":"local","modules":["outbound.direct","inbound.mixed"]}"#,
+    )
+    .unwrap();
+    for options in [
+        vec!["--inbound".into(), "mixed".into(), "direct".into()],
+        vec!["--preset".into(), preset.path().into()],
+    ] {
+        let (root, mut args) = resolve(Arguments::from_vec(options)).unwrap();
+        assert_eq!(root, "inbound.mixed");
+        assert_eq!(args.subcommand().unwrap().as_deref(), Some("direct"));
+        assert!(args.finish().is_empty());
+    }
+}

@@ -1,5 +1,6 @@
 mod cli {
     mod args;
+    pub(crate) mod lumi;
     pub(super) mod preset;
     pub(super) use args::{USAGE, parse};
 }
@@ -16,10 +17,11 @@ use tokio::{
     task::JoinSet,
 };
 
-const OPTIONS: &str = "Select --inbound socks5|http (default socks5), or replace MODE and --inbound with --preset FILE.json.
+const OPTIONS: &str = "Select --inbound socks5|http|mixed (default socks5), or replace MODE and --inbound with --preset FILE.json.
 --buffer-kib N       Initial TCP read window per direction (1..256, default 16)
 --buffer-max-kib N   Maximum adaptive window (initial..256, default initial)
---max-connections N  Concurrent inbound tasks (1..65535, default 4096)";
+--max-connections N  Concurrent inbound tasks (1..65535, default 4096)
+--lumi-ipc ADDR --lumi-api ADDR  Local Lumi control (mixed only; set RILL_LUMI_NODE)";
 
 fn limits(args: &mut pico_args::Arguments) -> Result<usize, &'static str> {
     let mut number = |key: &'static str, default: usize| {
@@ -40,6 +42,7 @@ fn limits(args: &mut pico_args::Arguments) -> Result<usize, &'static str> {
 struct Route {
     listen: SocketAddr,
     driver: Outbound,
+    protocol: cli::lumi::Protocol,
     deadline: Duration,
 }
 type Task = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
@@ -55,10 +58,11 @@ fn assemble(
     let (root, args) = preset::resolve(args)?;
     let mut graph = Registry::new();
     graph.register("outbound", &[], move |_| {
-        let (listen, driver, deadline) = cli::parse(args)?;
+        let (listen, driver, deadline, protocol) = cli::parse(args)?;
         Ok(Arc::new(Route {
             listen,
             driver,
+            protocol,
             deadline,
         }))
     })?;
@@ -78,17 +82,43 @@ fn assemble(
     register("inbound.http", "HTTP CONNECT", |s, r| {
         Box::pin(async move { http::handle(s, &r.driver, r.deadline).await })
     })?;
+    register("inbound.mixed", "Mixed", |s, r| {
+        Box::pin(async move { rill::mixed::handle(s, &r.driver, r.deadline).await })
+    })?;
     Ok((graph.start(&[&root])?, root))
 }
 
-async fn serve(endpoint: &Endpoint, connections: usize) -> io::Result<()> {
+async fn serve(
+    endpoint: &Endpoint,
+    connections: usize,
+    control: Option<cli::lumi::Control>,
+) -> io::Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    if control.is_some() && endpoint.label != "Mixed" {
+        return Err(io::Error::other("Lumi requires mixed inbound"));
+    }
     let listener = TcpListener::bind(endpoint.route.listen).await?;
     eprintln!("{} listening on {}", endpoint.label, listener.local_addr()?);
+    let addr = listener.local_addr()?;
+    let active = Arc::new(AtomicUsize::new(0));
+    let control_loop = async {
+        match control {
+            Some(controller) => {
+                controller
+                    .run(addr, active.clone(), endpoint.route.protocol)
+                    .await
+            }
+            None => std::future::pending().await,
+        }
+    };
+    tokio::pin!(control_loop);
     let stop = tokio::signal::ctrl_c();
     tokio::pin!(stop);
     let mut tasks = JoinSet::new();
     let result = loop {
+        active.store(tasks.len(), Ordering::Relaxed);
         tokio::select! {
+            outcome = &mut control_loop => break outcome,
             outcome = &mut stop => break outcome,
             // Leave new arrivals in the kernel backlog while all slots are occupied.
             result = listener.accept(), if tasks.len() < connections => match result {
@@ -116,6 +146,10 @@ async fn main() -> io::Result<()> {
         eprintln!("{err}\n{OPTIONS}");
         std::process::exit(2)
     });
+    let control = cli::lumi::Control::parse(&mut args).unwrap_or_else(|err| {
+        eprintln!("{err}");
+        std::process::exit(2)
+    });
     let (runtime, root) = assemble(args).unwrap_or_else(|err| {
         eprintln!("{err}\n{}\n{OPTIONS}", cli::USAGE);
         std::process::exit(2)
@@ -126,6 +160,7 @@ async fn main() -> io::Result<()> {
             .get(&root)
             .map_err(|e| io::Error::other(e.to_string()))?,
         connections,
+        control,
     )
     .await;
     runtime.shutdown();

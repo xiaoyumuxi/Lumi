@@ -1,6 +1,7 @@
 //! Lumi's network host. Preserve the original public module paths for callers.
 mod inbound {
     pub mod http;
+    pub mod mixed;
     pub mod socks;
 }
 mod forward {
@@ -11,7 +12,7 @@ pub mod outbound;
 
 pub use forward::dispatch;
 use forward::udp;
-pub use inbound::{http, socks};
+pub use inbound::{http, mixed, socks};
 #[cfg(test)]
 use outbound::vless;
 pub use outbound::{self as builtin, build_outbound, model};

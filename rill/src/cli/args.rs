@@ -13,14 +13,16 @@ Loopback only (default 127.0.0.1:1080). Timeout: 1..86400000 ms (default 15000).
 Set RILL_VLESS_UUID or RILL_HY2_AUTH. Rates are positive integer Mbit/s.
 --plain requires a loopback server IP and excludes --ca and --sni.";
 
-pub fn parse(args: pico_args::Arguments) -> Result<(SocketAddr, Outbound, Duration), &'static str> {
+pub fn parse(
+    args: pico_args::Arguments,
+) -> Result<(SocketAddr, Outbound, Duration, super::lumi::Protocol), &'static str> {
     parse_with(args, &Registry::builtins())
 }
 
 pub fn parse_with(
     mut args: pico_args::Arguments,
     registry: &Registry,
-) -> Result<(SocketAddr, Outbound, Duration), &'static str> {
+) -> Result<(SocketAddr, Outbound, Duration, super::lumi::Protocol), &'static str> {
     let invalid = "invalid arguments";
     // pico-args otherwise accepts the next flag as a missing string value.
     for pair in args.clone().finish().windows(2) {
@@ -44,8 +46,22 @@ pub fn parse_with(
         .map(Duration::from_millis)
         .unwrap_or(DEFAULT_TIMEOUT);
     let mode = args.subcommand().map_err(|_| invalid)?.ok_or(invalid)?;
+    let protocol = match mode.as_str() {
+        "vless" | "native-vless" => super::lumi::Protocol {
+            name: "VLESS",
+            udp: !args.clone().contains("--ws-host"),
+        },
+        "hysteria2" | "hy2" | "native-hy2" => super::lumi::Protocol {
+            name: "Hysteria2",
+            udp: true,
+        },
+        _ => super::lumi::Protocol {
+            name: "Other",
+            udp: false,
+        },
+    };
     let driver = registry.build(&mode, name, timeout, args)?;
-    Ok((listen, driver, timeout))
+    Ok((listen, driver, timeout, protocol))
 }
 
 #[cfg(test)]
@@ -93,7 +109,7 @@ mod tests {
         registry.register("synthetic", &["syn"], factory).unwrap();
         assert!(parse_with(args("synthetic --byte 1 --extra"), &registry).is_err());
         assert!(parse_with(args("syn --timeout-ms 0 --byte 1"), &registry).is_err());
-        let (_, driver, limit) =
+        let (_, driver, limit, _) =
             parse_with(args("syn --timeout-ms 3000 --byte 41"), &registry).unwrap();
         assert_eq!(limit, Duration::from_secs(3));
         timeout(limit, async {
