@@ -1,9 +1,9 @@
 name: Rill verification
 on:
   pull_request:
-    paths: ['rill/**', '.github/workflows/rill*.yml', '.gitignore']
+    paths: ['rill/**', 'core/internal/supervisor/**', 'core/cmd/nexa-core/**', 'core/go.*', '.github/workflows/rill*.yml', '.gitignore']
   push:
-    paths: ['rill/**', '.github/workflows/rill*.yml', '.gitignore']
+    paths: ['rill/**', 'core/internal/supervisor/**', 'core/cmd/nexa-core/**', 'core/go.*', '.github/workflows/rill*.yml', '.gitignore']
   workflow_dispatch:
 permissions:
   contents: read
@@ -49,5 +49,16 @@ jobs:
         run: |
           cargo build --locked -p rill
           python -B tools/bench_relay.py --quick --binary target/debug/rill
+      - uses: actions/setup-go@v5
+        if: runner.os == 'macOS'
+        with:
+          go-version-file: core/go.mod
+          cache-dependency-path: core/go.sum
+      - name: Lumi desktop supervisor and Mixed data path
+        if: runner.os == 'macOS'
+        run: |
+          (cd ../core && go build -mod=readonly -ldflags='-checklinkname=0' -o ../rill/target/lumi-test ./cmd/nexa-core)
+          python -B tools/check_lumi.py --daemon target/lumi-test
+          echo "RILL_TEST_LUMI_DAEMON=$PWD/target/lumi-test" >> "$GITHUB_ENV"
       - name: Ephemeral signer, negative gates and real TCP through the dynamic library
         run: python -B tools/check_native.py

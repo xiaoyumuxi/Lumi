@@ -1,0 +1,148 @@
+"""Lumi desktop daemon -> Rill -> synthetic local VLESS server. No system proxy."""
+import argparse
+import contextlib
+import http.client
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import tempfile
+import time
+import uuid
+
+HOST = '127.0.0.1'
+NODE = 'Loopback preview'
+
+
+def require(condition, what):
+    if not condition:
+        raise RuntimeError(what)
+
+
+def exact(sock, count):
+    data = bytearray()
+    while len(data) < count:
+        chunk = sock.recv(count - len(data))
+        if not chunk:
+            raise EOFError('early disconnect')
+        data.extend(chunk)
+    return bytes(data)
+
+
+def call(port, path, method='GET', payload=None, expected=200):
+    conn = http.client.HTTPConnection(HOST, port, timeout=10)
+    try:
+        conn.request(method, path, body=None if payload is None else json.dumps(payload),
+                     headers={'Content-Type': 'application/json'})
+        response = conn.getresponse()
+        body = response.read()
+        require(response.status == expected, f'{path} returned {response.status}')
+        return json.loads(body) if expected == 200 else None
+    finally:
+        conn.close()
+
+
+def exchange(listener, port, user, http):
+    with socket.create_connection((HOST, port), timeout=5) as client:
+        if http:
+            client.sendall(b'CONNECT example.invalid:443 HTTP/1.1\r\nHost: example.invalid:443\r\n\r\n')
+        else:
+            client.sendall(bytes([5, 1, 0]))
+            require(exact(client, 2) == bytes([5, 0]), 'SOCKS greeting')
+            client.sendall(bytes([5, 1, 0, 3, 15]) + b'example.invalid\x01\xbb')
+        with listener.accept()[0] as peer:
+            peer.settimeout(5)
+            header = b'\x00' + user.bytes + bytes([0, 1, 1, 187, 2, 15]) + b'example.invalid'
+            require(exact(peer, len(header)) == header, 'VLESS outbound mismatch')
+            if http:
+                expected = b'HTTP/1.1 200 Connection Established\r\n\r\n'
+                require(exact(client, len(expected)) == expected, 'CONNECT failed')
+            else:
+                require(exact(client, 10)[:2] == bytes([5, 0]), 'SOCKS failed')
+            data = os.urandom(65537)
+            client.sendall(data)
+            require(exact(peer, len(data)) == data, 'upload mismatch')
+            peer.sendall(b'\x00\x00' + data[::-1])
+            require(exact(client, len(data)) == data[::-1], 'download mismatch')
+
+
+def check(args, folder):
+    user = uuid.uuid4()
+    with contextlib.ExitStack() as stack:
+        sockets = [stack.enter_context(socket.socket()) for _ in range(5)]
+        for sock in sockets:
+            sock.bind((HOST, 0))
+        server, control, ipc, clash, mixed = [s.getsockname()[1] for s in sockets]
+        listener = sockets[0]
+        listener.listen()
+        listener.settimeout(5)
+        profile = {'id': 'local', 'name': 'Local test', 'kind': 'local', 'format': 'Clash', 'nodes': 1,
+                   'rawConfig': json.dumps({'proxies': [{'name': NODE, 'type': 'vless', 'server': HOST,
+                                                         'port': server, 'uuid': str(user), 'tls': False, 'network': 'tcp'}]})}
+        settings = {'mode': 'global', 'mixedPort': mixed, 'apiPort': clash, 'activeProfileId': 'local',
+                    'systemProxy': False, 'systemProxyGuard': False, 'tunMode': False, 'allowLan': False}
+        for name, obj in [('settings', settings), ('profiles', [profile])]:
+            (folder / (name + '.json')).write_text(json.dumps(obj), encoding='utf-8')
+        env = {k: v for k, v in os.environ.items() if not k.startswith(('LUMI_RILL_', 'RILL_'))}
+        env.update(LUMI_RILL_BIN=str(args.rill.resolve()), LUMI_RILL_NODE=NODE, NO_PROXY=HOST, no_proxy=HOST)
+        if args.module_dir:
+            env['LUMI_RILL_MODULE_DIR'] = str(args.module_dir.resolve())
+        for sock in sockets[1:]:
+            sock.close()
+        daemon = subprocess.Popen([args.daemon.resolve(), 'daemon', '--data-dir', folder,
+                                   '--listen', f'{HOST}:{control}', '--ipc', f'{HOST}:{ipc}'], env=env,
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        try:
+            deadline = time.monotonic() + 12
+            while True:
+                require(daemon.poll() is None, 'Lumi exited before ready')
+                try:
+                    status = call(control, '/api/v1/status')
+                    if status['coreState'] == 'running':
+                        break
+                    if status['coreState'] == 'error':
+                        raise RuntimeError('synthetic boot failed: ' + status.get('lastError', '')[:150])
+                except ConnectionRefusedError:
+                    pass
+                require(time.monotonic() < deadline, 'startup timeout')
+                time.sleep(.08)
+            require(status['engine'] == status['settings']['engine'] == 'rill', 'wrong engine')
+            pid = status['workerPid']
+            require(call(ipc, '/internal/health')['pid'] == pid, 'health mismatch')
+            require(call(control, '/api/v1/settings')['engine'] == 'rill', 'settings engine mismatch')
+            proxies = call(control, '/api/v1/clash/proxies')['proxies']
+            require(proxies['GLOBAL']['now'] == NODE and proxies[NODE]['type'] == 'VLESS', 'selector mismatch')
+            call(control, '/api/v1/settings', 'PATCH', {'mode': 'rule'}, 400)
+            require(call(control, '/api/v1/settings')['mode'] == 'global', 'unsupported settings persisted')
+            exchange(listener, mixed, user, False)
+            exchange(listener, mixed, user, True)
+            restarted = call(control, '/api/v1/core/restart', 'POST')
+            require(restarted['workerPid'] != pid and restarted['coreState'] == 'running', 'restart failed')
+            exchange(listener, mixed, user, True)
+            require(call(control, '/api/v1/core/stop', 'POST')['coreState'] == 'stopped', 'stop failed')
+            for port in (mixed, ipc, clash):
+                with socket.socket() as sock:
+                    sock.settimeout(1)
+                    require(sock.connect_ex((HOST, port)) != 0, 'worker port still open')
+            print('PASS Lumi supervisor: config, health/PID, selector, settings rejection, Mixed SOCKS + CONNECT, VLESS payloads, restart, port release')
+        finally:
+            if daemon.poll() is None:
+                daemon.terminate()
+                try:
+                    daemon.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    daemon.kill()
+                    daemon.wait()
+                    raise
+            daemon.stderr.close()
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--daemon', type=Path, required=True)
+    parser.add_argument('--rill', type=Path, default=Path('target/debug/rill'))
+    parser.add_argument('--module-dir', type=Path)
+    options = parser.parse_args()
+    with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as directory:
+        check(options, Path(directory))

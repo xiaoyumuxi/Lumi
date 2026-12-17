@@ -27,7 +27,7 @@ cargo run --locked -- --listen 127.0.0.1:1080 direct
 
 ## 启动时装配
 
-默认入站是 SOCKS5。可显式选 `--inbound http`，仅处理 HTTP/1.0、HTTP/1.1 CONNECT 隧道（最多 16 KiB 请求头），不是 Mixed 端口或普通 HTTP 转发。也可以用本地预设替代入站和出站名称。在 `rill/` 下任选一行：
+默认入站是 SOCKS5。可显式选 `--inbound http`，仅处理 HTTP/1.0、HTTP/1.1 CONNECT 隧道（最多 16 KiB 请求头），不支持普通 HTTP 转发。`--inbound mixed` 或 `inbound.mixed` 允许在同一本机端口使用 SOCKS5（含 UDP ASSOCIATE）和 HTTP CONNECT。也可以用本地预设替代入站和出站名称。在 `rill/` 下任选一行：
 
 ```sh
 cargo run --locked -- --inbound http direct
@@ -85,7 +85,32 @@ curl --proxy socks5h://127.0.0.1:1080 --noproxy '' --max-time 20 https://service
 
 - 宿主使用单线程 Tokio。Direct、VLESS、HY2 可使用[签名动态模块](MODULES.md)，HY2 动态会话另用一个工作线程。`--no-default-features` 去掉静态出站实现；未内置公钥和 Build ID 拒绝动态加载。
 - `cargo test --locked` 使用本地合成请求与临时证书，无需真实节点。TCP 额外做过独立 Go 协议端的回环互通测试（非公网测试，临时对端不随包分发）。
-- 尚未接管 Lumi 的流量；没有完成内存、唤醒、吞吐和跨平台验收。后续目标见 [Rill 计划](ROADMAP.md)。
+- 桌面端可显式试接，默认发行路径未切换；没有完成内存、唤醒、吞吐和跨平台验收。后续目标见 [Rill 计划](ROADMAP.md)。
+
+## Lumi 桌面试接（开发模式）
+
+先在仓库根目录用合成配置验证，无需个人订阅或实际切换系统代理：
+
+~~~sh
+(cd rill && cargo build --locked -p rill)
+(cd core && go build -mod=readonly -ldflags='-checklinkname=0' -o ../rill/target/lumi-test ./cmd/nexa-core)
+(cd rill && python3 -B tools/check_lumi.py --daemon target/lumi-test)
+# 同步验证签名模块和关闭静态出站的宿主（会重建调试宿主）
+(cd rill && RILL_TEST_LUMI_DAEMON="$PWD/target/lumi-test" uv run --no-project --with-requirements tools/signing-requirements.txt python -B tools/check_native.py)
+~~~
+
+[黑盒测试](tools/check_lumi.py) 用独立临时目录、随机端口和一次性 UUID 启动真实 Go daemon 与 Rust worker。只在回环上使用明文测试对端，验证节点名、PID、设置拒绝、双向数据、重启与释放。不会打开 UI。
+
+手动试用需单独的开发数据目录、当前配置里唯一的受支持节点和非特权用户。先在开发设置里选 global 方式、关闭系统代理、LAN、TUN、DNS 覆盖及 FakeIP；不允许注入 Tailscale。停止已有开发后台后，在仓库根目录构建并启动：
+
+~~~sh
+(cd rill && cargo build --release --locked -p rill)
+LUMI_RILL_BIN="$PWD/rill/target/release/rill" LUMI_RILL_NODE='节点名' ./start.sh
+~~~
+
+仅对本次新启动的进程生效。静态开发版用内置驱动。需要动态模式时改用编入可信公钥与构建 ID 的宿主，另设 LUMI_RILL_MODULE_DIR 为同构建已签名的具体模块目录绝对路径。三个变量任一出现就启用严格检查，失败不回退；退出后清除这三个环境变量以返回原有开发路径。不要复用生产目录。用应用显式指向本机 Mixed 端口验证，global 只影响进入该端口的流量。
+
+[节点适配器](../core/internal/supervisor/rill_node.go) 从 Clash YAML 或 sing-box JSON 中精确选点，并非完整订阅转换。支持基础 VLESS TLS/WSS、固定端口 HY2，明文 VLESS 只允许回环 IP。节点名、扩展字段、证书和 DNS 配置均有严格限制。控制面只支持健康、关闭、版本、global 配置和单节点展示；不支持普通 HTTP 代理、动态选点、测速、规则、遥测、TUN、系统代理接管或移动端。
 
 ## 空闲连接内存复测（macOS ARM64）
 
