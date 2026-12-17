@@ -6,7 +6,7 @@ use crate::{
     udp::{self, IDLE, respond},
 };
 use std::{
-    env, io,
+    io,
     net::{IpAddr, SocketAddr},
     sync::Arc,
     time::Duration,
@@ -72,8 +72,7 @@ fn parse(p: &mut Parameters) -> Result<(Node, Option<WsEndpoint>), &'static str>
     } else {
         Some(p.tls()?)
     };
-    let uuid = env::var("RILL_VLESS_UUID")
-        .ok()
+    let uuid = super::credential("RILL_VLESS_UUID")
         .and_then(|v| Uuid::parse_str(&v).ok())
         .ok_or("missing or invalid RILL_VLESS_UUID")?;
     let ws = WsEndpoint::parse(&mut p.args)?;

@@ -6,7 +6,7 @@ use crate::{
     udp::{self, BUFFER, IDLE, accept, respond},
 };
 use std::{
-    env, io,
+    io,
     net::{Ipv4Addr, SocketAddr},
     path::Path,
     pin::Pin,
@@ -32,7 +32,7 @@ pub(super) fn factory(p: &mut Parameters) -> Result<Outbound, &'static str> {
     let server = p.server()?;
     let tls = p.tls()?;
     let auth =
-        Secret::new(env::var("RILL_HY2_AUTH").map_err(|_| "missing or invalid RILL_HY2_AUTH")?);
+        Secret::new(super::credential("RILL_HY2_AUTH").ok_or("missing or invalid RILL_HY2_AUTH")?);
     let up_mbps = p
         .args
         .opt_value_from_str("--up-mbps")

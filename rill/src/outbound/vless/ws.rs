@@ -1,6 +1,6 @@
 use futures_util::{Sink, Stream};
 use std::{
-    env, io,
+    io,
     pin::Pin,
     task::{Context, Poll, ready},
 };
@@ -26,9 +26,8 @@ impl WsEndpoint {
         let path = match (path, from_env) {
             (None, false) if host.is_none() => return Ok(None),
             (Some(path), false) => path,
-            (None, true) => {
-                env::var("RILL_WS_PATH").map_err(|_| "missing or invalid RILL_WS_PATH")?
-            }
+            (None, true) => crate::outbound::credential("RILL_WS_PATH")
+                .ok_or("missing or invalid RILL_WS_PATH")?,
             _ => return Err("provide exactly one of --ws-path or --ws-path-env"),
         };
         let host = host.ok_or("WSS requires --ws-host")?;

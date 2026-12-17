@@ -1,0 +1,420 @@
+//! Opt-in Lumi policy. Only startup sees the plan and its credentials.
+use super::lumi::valid_node;
+use pico_args::Arguments;
+use rill::{
+    Target,
+    builtin::{Outbound, Registry},
+    dispatch::{self, Driver},
+    http,
+};
+use serde::{Deserialize, Deserializer};
+use std::{
+    collections::HashMap,
+    io::{self, ErrorKind},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    net::TcpStream,
+    time::{Instant, timeout},
+};
+
+const INVALID: &str = "invalid RILL_LUMI_PLAN";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Policy {
+    auto_switch: bool,
+    direct_fallback: bool,
+    #[serde(deserialize_with = "nullable")]
+    backup: Option<Backup>,
+    #[serde(deserialize_with = "nullable")]
+    direct: Option<Vec<String>>,
+}
+
+// Both keys must be present even when their value is null.
+fn nullable<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
+    Option::deserialize(d)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Backup {
+    name: String,
+    args: Vec<String>,
+    env: Vec<(String, String)>,
+}
+
+pub(crate) struct Plan {
+    policy: Policy,
+    last: Arc<LastExit>,
+}
+
+pub(super) struct LastExit {
+    names: Vec<String>,
+    index: AtomicUsize,
+}
+
+impl LastExit {
+    pub(super) fn name(&self) -> &str {
+        &self.names[self.index.load(Ordering::Relaxed)]
+    }
+}
+
+impl Plan {
+    pub(super) fn parse(raw: &str, primary: &str) -> Result<Self, &'static str> {
+        if !raw.trim_start().starts_with('{') {
+            return Err(INVALID);
+        }
+        let policy: Policy = serde_json::from_str(raw).map_err(|_| INVALID)?;
+        if policy.auto_switch != policy.backup.is_some()
+            || policy.direct_fallback != policy.direct.is_some()
+            || !(policy.auto_switch || policy.direct_fallback)
+        {
+            return Err(INVALID);
+        }
+        let mut names = vec![String::new(), primary.to_owned()];
+        if let Some(node) = &policy.backup {
+            if !valid_node(&node.name)
+                || node.name == primary
+                || !matches!(
+                    node.args.first().map(String::as_str),
+                    Some("vless" | "native-vless" | "hy2" | "hysteria2" | "native-hy2")
+                )
+            {
+                return Err(INVALID);
+            }
+            names.push(node.name.clone());
+        }
+        if let Some(args) = &policy.direct {
+            match args.as_slice() {
+                [mode] if mode == "direct" => (),
+                [mode, flag, dir]
+                    if mode == "native-direct"
+                        && flag == "--module-dir"
+                        && !dir.trim().is_empty()
+                        && !dir.starts_with("--")
+                        && !dir.contains('\0') => {}
+                _ => return Err(INVALID),
+            }
+            names.push("DIRECT".into());
+        }
+        Ok(Self {
+            policy,
+            last: Arc::new(LastExit {
+                names,
+                index: AtomicUsize::new(0),
+            }),
+        })
+    }
+
+    pub(super) fn last(&self) -> Arc<LastExit> {
+        self.last.clone()
+    }
+
+    pub(crate) fn build(self, deadline: Duration) -> Result<Fallbacks, &'static str> {
+        let registry = Registry::builtins();
+        let mut drivers = Vec::new();
+        let mut add = |args: Vec<String>, env: Vec<(String, String)>| {
+            let mut credentials = HashMap::new();
+            for (key, value) in env {
+                if value.contains('\0') || credentials.insert(key, value).is_some() {
+                    return Err(INVALID);
+                }
+            }
+            let mut args = args.into_iter();
+            let mode = args.next().ok_or(INVALID)?;
+            let args = Arguments::from_vec(args.map(Into::into).collect());
+            drivers.push(
+                registry
+                    .build_with_credentials(&mode, deadline, args, credentials)
+                    .map_err(|_| INVALID)?,
+            );
+            Ok(())
+        };
+        if let Some(node) = self.policy.backup {
+            add(node.args, node.env)?;
+        }
+        if let Some(args) = self.policy.direct {
+            add(args, vec![])?;
+        }
+        Ok(Fallbacks {
+            drivers,
+            last: self.last,
+        })
+    }
+}
+
+pub(crate) struct Fallbacks {
+    drivers: Vec<Outbound>,
+    last: Arc<LastExit>,
+}
+
+// One instance per accepted socket. Never use global telemetry to select a relay.
+struct Attempt<'a> {
+    primary: &'a Outbound,
+    fallbacks: &'a Fallbacks,
+    deadline: Duration,
+    opened: OnceLock<&'a Outbound>,
+}
+
+fn network(error: &io::Error) -> bool {
+    // HY2 erases its typed errors into Other. Never infer permission from text.
+    #[cfg(feature = "static-hy2")]
+    let error = match error
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<rsteria2::Error>())
+    {
+        Some(rsteria2::Error::Io(inner)) => inner,
+        Some(_) => return false,
+        None => error,
+    };
+    matches!(
+        error.kind(),
+        ErrorKind::TimedOut
+            | ErrorKind::ConnectionRefused
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::NetworkUnreachable
+            | ErrorKind::HostUnreachable
+            | ErrorKind::NetworkDown
+            | ErrorKind::BrokenPipe
+            | ErrorKind::NotConnected
+    )
+}
+
+impl Driver for Attempt<'_> {
+    type Connection = <Outbound as Driver>::Connection;
+
+    async fn open(&self, target: &Target) -> io::Result<Self::Connection> {
+        let end = Instant::now() + self.deadline;
+        let extra = &self.fallbacks.drivers;
+        for (i, driver) in std::iter::once(self.primary).chain(extra).enumerate() {
+            let left = extra.len() + 1 - i;
+            let budget = end.saturating_duration_since(Instant::now()) / left as u32;
+            if budget.is_zero() {
+                return Err(ErrorKind::TimedOut.into());
+            }
+            match timeout(budget, driver.open(target))
+                .await
+                .unwrap_or_else(|_| Err(ErrorKind::TimedOut.into()))
+            {
+                Ok(stream) => {
+                    self.opened
+                        .set(driver)
+                        .map_err(|_| ErrorKind::AlreadyExists)?;
+                    self.fallbacks.last.index.store(i + 1, Ordering::Relaxed);
+                    return Ok(stream);
+                }
+                Err(e) if left == 1 || !network(&e) => return Err(e),
+                Err(_) => (),
+            }
+        }
+        unreachable!("primary is always present")
+    }
+
+    async fn relay(&self, local: TcpStream, remote: Self::Connection) -> io::Result<()> {
+        self.opened
+            .get()
+            .ok_or(ErrorKind::NotConnected)?
+            .relay(local, remote)
+            .await
+    }
+
+    async fn associate(
+        &self,
+        control: TcpStream,
+        hint: Target,
+        deadline: Duration,
+    ) -> io::Result<()> {
+        self.primary.associate(control, hint, deadline).await
+    }
+}
+
+impl Fallbacks {
+    pub(crate) async fn handle(
+        &self,
+        socket: TcpStream,
+        primary: &Outbound,
+        deadline: Duration,
+    ) -> io::Result<()> {
+        // Match mixed::handle, passing the post-peek budget to both the inbound
+        // timeout and the open attempts. Driver::open itself has no deadline arg.
+        if !socket.local_addr()?.ip().is_loopback() || !socket.peer_addr()?.ip().is_loopback() {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        let start = Instant::now();
+        let mut first = [0];
+        if timeout(deadline, socket.peek(&mut first)).await?? == 0 {
+            return Err(ErrorKind::UnexpectedEof.into());
+        }
+        let deadline = deadline
+            .checked_sub(start.elapsed())
+            .ok_or(ErrorKind::TimedOut)?;
+        let driver = Attempt {
+            primary,
+            fallbacks: self,
+            deadline,
+            opened: OnceLock::new(),
+        };
+        match first[0] {
+            5 => dispatch::handle(socket, &driver, deadline).await,
+            b'A'..=b'Z' => http::handle(socket, &driver, deadline).await,
+            _ => Err(ErrorKind::InvalidData.into()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use tokio::{io::DuplexStream, net::TcpListener};
+
+    #[test]
+    fn rejects_implicit_or_mismatched_permissions() {
+        let mut args = Arguments::from_vec(vec!["--lumi-failover".into()]);
+        assert!(super::super::lumi::Control::parse(&mut args).is_err());
+        let direct =
+            json!({"autoSwitch":false,"directFallback":true,"backup":null,"direct":["direct"]});
+        assert!(Plan::parse(&direct.to_string(), "A").is_ok());
+        for (key, value) in [
+            ("autoSwitch", json!(true)),
+            ("directFallback", json!(false)),
+            ("unknown", json!(true)),
+            ("direct", json!(["direct", "extra"])),
+            ("direct", json!(null)),
+        ] {
+            let mut plan = direct.clone();
+            plan[key] = value;
+            assert!(Plan::parse(&plan.to_string(), "A").is_err());
+        }
+        for mode in ["direct", "native-direct"] {
+            let plan = json!({"autoSwitch":true,"directFallback":false,"backup":{"name":"B","args":[mode],"env":[]},"direct":null});
+            assert!(Plan::parse(&plan.to_string(), "A").is_err());
+        }
+    }
+
+    #[cfg(feature = "static-vless")]
+    #[test]
+    fn isolated_backup_credentials() {
+        let uuid = json!(["RILL_VLESS_UUID", "11111111-2222-4333-8444-555555555555"]);
+        let build = |env| {
+            let plan = json!({"autoSwitch":true,"directFallback":false,"backup":{"name":"B","args":["vless","--server","127.0.0.1:1234","--plain"],"env":env},"direct":null});
+            Plan::parse(&plan.to_string(), "A")
+                .unwrap()
+                .build(Duration::from_secs(1))
+        };
+        assert!(build(json!([uuid])).is_ok());
+        assert!(build(json!([])).is_err());
+        assert!(build(json!([uuid, uuid])).is_err());
+        assert!(build(json!([uuid, ["OTHER", "unused"]])).is_err());
+    }
+
+    struct Probe {
+        failure: Option<ErrorKind>,
+        opens: Arc<AtomicUsize>,
+    }
+    impl Driver for Probe {
+        type Connection = DuplexStream;
+        async fn open(&self, _: &Target) -> io::Result<DuplexStream> {
+            if self.opens.fetch_add(1, Ordering::Relaxed) == 0
+                && let Some(kind) = self.failure
+            {
+                if kind == ErrorKind::TimedOut {
+                    return std::future::pending().await;
+                }
+                return Err(kind.into());
+            }
+            Ok(tokio::io::duplex(1).0)
+        }
+        async fn relay(&self, _: TcpStream, _: DuplexStream) -> io::Result<()> {
+            assert_eq!(self.failure, Some(ErrorKind::ConnectionRefused));
+            Err(ErrorKind::ConnectionReset.into())
+        }
+        async fn associate(&self, _: TcpStream, _: Target, _: Duration) -> io::Result<()> {
+            assert_eq!(self.failure, Some(ErrorKind::TimedOut));
+            Err(ErrorKind::TimedOut.into())
+        }
+    }
+
+    #[tokio::test]
+    async fn timeout_then_refusal_then_direct_and_primary_recovery() {
+        timeout(Duration::from_secs(3), async {
+            let probe = |failure| {
+                Outbound::new(Probe {
+                    failure,
+                    opens: Arc::default(),
+                })
+            };
+            let primary = probe(Some(ErrorKind::TimedOut));
+            let direct = Arc::new(AtomicUsize::new(0));
+            let fallbacks = Fallbacks {
+                drivers: vec![
+                    probe(Some(ErrorKind::ConnectionRefused)),
+                    Outbound::new(Probe {
+                        failure: None,
+                        opens: direct.clone(),
+                    }),
+                ],
+                last: Arc::new(LastExit {
+                    names: ["", "A", "B", "DIRECT"].map(String::from).into(),
+                    index: AtomicUsize::new(0),
+                }),
+            };
+            let attempt = || Attempt {
+                primary: &primary,
+                fallbacks: &fallbacks,
+                deadline: Duration::from_millis(600),
+                opened: OnceLock::new(),
+            };
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let target = Target::from(addr);
+            attempt().open(&target).await.unwrap();
+            assert_eq!(fallbacks.last.name(), "DIRECT");
+            let refused = probe(Some(ErrorKind::ConnectionRefused));
+            let backup = Attempt {
+                primary: &refused,
+                ..attempt()
+            };
+            let remote = backup.open(&target).await.unwrap();
+            assert_eq!(fallbacks.last.name(), "B");
+            attempt().open(&target).await.unwrap();
+            assert_eq!(fallbacks.last.name(), "A");
+            let peer = TcpStream::connect(addr).await.unwrap();
+            let (local, _) = listener.accept().await.unwrap();
+            assert!(backup.relay(local, remote).await.is_err());
+            assert!(
+                attempt()
+                    .associate(peer, target, Duration::from_secs(1))
+                    .await
+                    .is_err()
+            );
+            assert_eq!(direct.load(Ordering::Relaxed), 1);
+            assert_eq!(fallbacks.last.name(), "A");
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn unknown_and_security_errors_are_terminal() {
+        for kind in [
+            ErrorKind::PermissionDenied,
+            ErrorKind::InvalidData,
+            ErrorKind::InvalidInput,
+            ErrorKind::Unsupported,
+            ErrorKind::Other,
+        ] {
+            assert!(!network(&io::Error::new(kind, "connection refused")));
+        }
+        #[cfg(feature = "static-hy2")]
+        assert!(!network(&io::Error::other(rsteria2::Error::AuthFailed(
+            401
+        ))));
+    }
+}

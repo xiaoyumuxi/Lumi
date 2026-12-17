@@ -1,4 +1,5 @@
 //! Opt-in Lumi development bridge. One request per socket, no routing changes.
+use super::failover::{LastExit, Plan};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use serde_json::{Value, json};
 use std::{
@@ -32,13 +33,15 @@ pub(crate) struct Control {
     ipc: SocketAddr,
     api: SocketAddr,
     node: String,
+    pub(crate) plan: Option<Plan>,
+    last: Option<Arc<LastExit>>,
 }
 
 fn local(addr: SocketAddr) -> bool {
     addr.ip() == Ipv4Addr::LOCALHOST && addr.port() != 0
 }
 
-fn valid_node(name: &str) -> bool {
+pub(super) fn valid_node(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 128
         && name.trim() == name
@@ -72,8 +75,12 @@ impl Control {
         let api = args
             .opt_value_from_str::<_, SocketAddr>("--lumi-api")
             .map_err(|_| invalid)?;
+        let enabled = args.contains("--lumi-failover");
+        if enabled && args.contains("--lumi-failover") {
+            return Err("duplicate --lumi-failover");
+        }
         let (ipc, api) = match (ipc, api) {
-            (None, None) => return Ok(None),
+            (None, None) if !enabled => return Ok(None),
             (Some(i), Some(a))
                 if local(i)
                     && local(a)
@@ -89,7 +96,20 @@ impl Control {
             .ok()
             .filter(|n| valid_node(n))
             .ok_or("missing or unsafe RILL_LUMI_NODE")?;
-        Ok(Some(Self { ipc, api, node }))
+        let plan = if enabled {
+            let raw = std::env::var("RILL_LUMI_PLAN").map_err(|_| "missing RILL_LUMI_PLAN")?;
+            Some(Plan::parse(&raw, &node)?)
+        } else {
+            None
+        };
+        let last = plan.as_ref().map(Plan::last);
+        Ok(Some(Self {
+            ipc,
+            api,
+            node,
+            plan,
+            last,
+        }))
     }
 
     pub(crate) async fn run(
@@ -110,6 +130,7 @@ impl Control {
             mixed,
             active,
             node: self.node,
+            last: self.last,
             protocol,
             started: Instant::now(),
         }
@@ -124,6 +145,7 @@ struct State {
     active: Arc<AtomicUsize>,
     node: String,
     started: Instant,
+    last: Option<Arc<LastExit>>,
 }
 
 impl State {
@@ -181,7 +203,11 @@ impl State {
                 json!({"mode":"global","mixed-port":self.mixed.port(),"allow-lan":false})
             }
             (false, "GET", "/proxies") => {
-                json!({"proxies":{"GLOBAL":group(),(self.node.clone()):node()}})
+                let mut body = json!({"proxies":{"GLOBAL":group(),(self.node.clone()):node()}});
+                if let Some(last) = &self.last {
+                    body["lastTcpExit"] = json!(last.name());
+                }
+                body
             }
             (false, "GET", "/proxies/GLOBAL") => group(),
             (false, "GET", p) if p.strip_prefix("/proxies/") == Some(&self.node) => node(),
@@ -415,6 +441,7 @@ mod tests {
             mixed: "127.0.0.1:1080".parse().unwrap(),
             active: Arc::new(AtomicUsize::new(3)),
             node: "节点 A".into(),
+            last: None,
             protocol: Protocol {
                 name: "VLESS",
                 udp: true,
@@ -500,6 +527,8 @@ mod tests {
             ipc: "127.0.0.1:8080".parse().unwrap(),
             api: "127.0.0.1:8081".parse().unwrap(),
             node: "test".into(),
+            plan: None,
+            last: None,
         };
         let err = control
             .run(

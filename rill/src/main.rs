@@ -1,5 +1,6 @@
 mod cli {
     mod args;
+    pub(crate) mod failover;
     pub(crate) mod lumi;
     pub(super) mod preset;
     pub(super) use args::{USAGE, parse};
@@ -21,7 +22,8 @@ const OPTIONS: &str = "Select --inbound socks5|http|mixed (default socks5), or r
 --buffer-kib N       Initial TCP read window per direction (1..256, default 16)
 --buffer-max-kib N   Maximum adaptive window (initial..256, default initial)
 --max-connections N  Concurrent inbound tasks (1..65535, default 4096)
---lumi-ipc ADDR --lumi-api ADDR  Local Lumi control (mixed only; set RILL_LUMI_NODE)";
+--lumi-ipc ADDR --lumi-api ADDR  Local Lumi control (mixed only; set RILL_LUMI_NODE)
+--lumi-failover     Enable explicit TCP fallback policy from RILL_LUMI_PLAN (Lumi only)";
 
 fn limits(args: &mut pico_args::Arguments) -> Result<usize, &'static str> {
     let mut number = |key: &'static str, default: usize| {
@@ -42,6 +44,7 @@ fn limits(args: &mut pico_args::Arguments) -> Result<usize, &'static str> {
 struct Route {
     listen: SocketAddr,
     driver: Outbound,
+    fallbacks: Option<cli::failover::Fallbacks>,
     protocol: cli::lumi::Protocol,
     deadline: Duration,
 }
@@ -54,12 +57,22 @@ struct Endpoint {
 
 fn assemble(
     args: pico_args::Arguments,
+    plan: Option<cli::failover::Plan>,
 ) -> Result<(Runtime<'static>, String), Box<dyn std::error::Error>> {
     let (root, args) = preset::resolve(args)?;
+    let enabled = plan.is_some();
+    if enabled && root != "inbound.mixed" {
+        return Err("Lumi requires mixed inbound".into());
+    }
     let mut graph = Registry::new();
     graph.register("outbound", &[], move |_| {
         let (listen, driver, deadline, protocol) = cli::parse(args)?;
+        if enabled && protocol.name == "Other" {
+            return Err("invalid Lumi primary".into());
+        }
+        let fallbacks = plan.map(|p| p.build(deadline)).transpose()?;
         Ok(Arc::new(Route {
+            fallbacks,
             listen,
             driver,
             protocol,
@@ -82,9 +95,21 @@ fn assemble(
     register("inbound.http", "HTTP CONNECT", |s, r| {
         Box::pin(async move { http::handle(s, &r.driver, r.deadline).await })
     })?;
-    register("inbound.mixed", "Mixed", |s, r| {
-        Box::pin(async move { rill::mixed::handle(s, &r.driver, r.deadline).await })
-    })?;
+    if enabled {
+        register("inbound.mixed", "Mixed", |s, r| {
+            Box::pin(async move {
+                r.fallbacks
+                    .as_ref()
+                    .expect("assembled plan")
+                    .handle(s, &r.driver, r.deadline)
+                    .await
+            })
+        })?;
+    } else {
+        register("inbound.mixed", "Mixed", |s, r| {
+            Box::pin(async move { rill::mixed::handle(s, &r.driver, r.deadline).await })
+        })?;
+    }
     Ok((graph.start(&[&root])?, root))
 }
 
@@ -146,11 +171,12 @@ async fn main() -> io::Result<()> {
         eprintln!("{err}\n{OPTIONS}");
         std::process::exit(2)
     });
-    let control = cli::lumi::Control::parse(&mut args).unwrap_or_else(|err| {
+    let mut control = cli::lumi::Control::parse(&mut args).unwrap_or_else(|err| {
         eprintln!("{err}");
         std::process::exit(2)
     });
-    let (runtime, root) = assemble(args).unwrap_or_else(|err| {
+    let plan = control.as_mut().and_then(|c| c.plan.take());
+    let (runtime, root) = assemble(args, plan).unwrap_or_else(|err| {
         eprintln!("{err}\n{}\n{OPTIONS}", cli::USAGE);
         std::process::exit(2)
     });

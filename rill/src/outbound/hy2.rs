@@ -6,7 +6,7 @@ use crate::{
     udp::{self, BUFFER, IDLE, accept, respond},
 };
 use rsteria2::DuplexStream;
-use std::{env, io, net::SocketAddr, time::Duration};
+use std::{io, net::SocketAddr, time::Duration};
 use tokio::{
     net::{TcpStream, UdpSocket},
     time::{sleep, timeout},
@@ -17,7 +17,7 @@ pub(super) fn factory(p: &mut Parameters) -> Result<Outbound, &'static str> {
     let tls = Some(p.tls()?);
     let proxy = Proxy::Hy2 {
         auth: Secret::new(
-            env::var("RILL_HY2_AUTH").map_err(|_| "missing or invalid RILL_HY2_AUTH")?,
+            super::credential("RILL_HY2_AUTH").ok_or("missing or invalid RILL_HY2_AUTH")?,
         ),
         up_mbps: p
             .args

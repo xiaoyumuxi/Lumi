@@ -71,6 +71,17 @@ pub struct Parameters {
     pub timeout: Duration,
     pub args: pico_args::Arguments,
 }
+
+tokio::task_local! {
+    static CREDENTIALS: std::cell::RefCell<HashMap<String, String>>;
+}
+
+fn credential(key: &str) -> Option<String> {
+    CREDENTIALS
+        .try_with(|values| values.borrow_mut().remove(key))
+        .unwrap_or_else(|_| std::env::var(key).ok())
+}
+
 impl Parameters {
     pub fn server(&mut self) -> Result<Server, &'static str> {
         self.args
@@ -175,6 +186,24 @@ impl Registry {
             self.entries.insert(key, (name, factory));
         }
         Ok(())
+    }
+
+    /// Isolate a synchronous factory call, including on error or unwind.
+    /// Missing credentials never fall through to the primary's environment.
+    pub fn build_with_credentials(
+        &self,
+        mode: &str,
+        timeout: Duration,
+        args: pico_args::Arguments,
+        credentials: HashMap<String, String>,
+    ) -> Result<Outbound, &'static str> {
+        CREDENTIALS.sync_scope(credentials.into(), || {
+            let driver = self.build(mode, None, timeout, args)?;
+            if CREDENTIALS.with(|values| !values.borrow().is_empty()) {
+                return Err("unused credentials");
+            }
+            Ok(driver)
+        })
     }
 
     pub fn build(
