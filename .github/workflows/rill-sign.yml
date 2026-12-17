@@ -1,0 +1,116 @@
+name: Rill official module candidates
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    if: github.repository == 'xiaoyumuxi/Lumi' && github.ref == 'refs/heads/main' && github.ref_protected
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            library: libdirect.so
+            host: rill
+          - os: macos-15
+            target: aarch64-apple-darwin
+            library: libdirect.dylib
+            host: rill
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+            library: direct.dll
+            host: rill.exe
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+        working-directory: rill
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          test "$(rustc -vV | awk '/^host:/{print $2}' | tr -d '\r')" = '${{ matrix.target }}'
+          cargo test --workspace --locked
+          python -m pip install --only-binary=:all: --no-deps --require-hashes -r tools/signing-requirements.txt
+          python -B -m unittest discover -s tools -p test_sign_module.py
+          python -B tools/check_native.py
+      - name: Build host and Direct together without private material
+        env:
+          RILL_MODULE_PUBLIC_KEY: ${{ vars.RILL_MODULE_PUBLIC_KEY }}
+        run: |
+          [[ "$RILL_MODULE_PUBLIC_KEY" =~ ^[0-9a-f]{64}$ ]]
+          export RILL_BUILD_ID
+          RILL_BUILD_ID="$(python -B tools/build_id.py)"
+          cargo build --release --locked --no-default-features -p rill
+          cargo build --manifest-path modules/direct/Cargo.toml --target-dir target --release --locked
+          mkdir -p candidate
+          cp target/release/${{ matrix.library }} candidate/
+          cp target/release/${{ matrix.host }} candidate/
+          printf '%s' "$RILL_BUILD_ID" > candidate/build-id
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: unsigned-${{ matrix.target }}-${{ github.run_attempt }}
+          path: rill/candidate/
+          if-no-files-found: error
+          retention-days: 1
+  sign:
+    needs: build
+    if: github.repository == 'xiaoyumuxi/Lumi' && github.ref == 'refs/heads/main' && github.ref_protected
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: rill-signing
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            library: libdirect.so
+            host: rill
+          - target: aarch64-apple-darwin
+            library: libdirect.dylib
+            host: rill
+          - target: x86_64-pc-windows-msvc
+            library: direct.dll
+            host: rill.exe
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /rill/tools/sign_module.py
+            /rill/tools/signing-requirements.txt
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - run: |
+          python -I -m pip install --require-hashes --only-binary=:all: --no-deps -r rill/tools/signing-requirements.txt
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: unsigned-${{ matrix.target }}-${{ github.run_attempt }}
+          path: candidate
+      - name: Sign only this run's module; never execute downloaded binaries
+        env:
+          RILL_MODULE_PUBLIC_KEY: ${{ vars.RILL_MODULE_PUBLIC_KEY }}
+          RILL_MODULE_SIGNING_SEED: ${{ secrets.RILL_MODULE_SIGNING_SEED }}
+        run: |
+          export RILL_BUILD_ID
+          RILL_BUILD_ID="$(cat candidate/build-id)"
+          python -I -B rill/tools/sign_module.py --library candidate/${{ matrix.library }} --output official/modules/direct --target ${{ matrix.target }}
+      - name: Preserve Unix executable bit in archive
+        run: |
+          install -m 755 candidate/${{ matrix.host }} official/${{ matrix.host }}
+          tar -czf rill-${{ matrix.target }}.tar.gz -C official .
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: signed-${{ matrix.target }}-${{ github.run_attempt }}
+          path: rill-${{ matrix.target }}.tar.gz
+          if-no-files-found: error

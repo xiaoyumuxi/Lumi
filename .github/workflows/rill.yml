@@ -1,0 +1,41 @@
+name: Rill verification
+on:
+  pull_request:
+    paths: ['rill/**', '.github/workflows/rill*.yml', '.gitignore']
+  push:
+    paths: ['rill/**', '.github/workflows/rill*.yml', '.gitignore']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: rill
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - run: rustup update stable --no-self-update
+      - run: rustup default stable
+      - run: rustup component add rustfmt clippy
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
+      - run: cargo fmt --manifest-path modules/direct/Cargo.toml --check
+      - run: cargo clippy --manifest-path modules/direct/Cargo.toml --all-targets --locked -- -D warnings
+      - run: cargo test --manifest-path modules/direct/Cargo.toml --locked
+      - run: |
+          python -m pip install --require-hashes --only-binary=:all: --no-deps -r tools/signing-requirements.txt
+      - run: python -B -m unittest discover -s tools -p test_sign_module.py
+      - name: Ephemeral signer, negative gates and real TCP through the dynamic library
+        run: python -B tools/check_native.py
