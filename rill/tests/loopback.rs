@@ -121,6 +121,7 @@ async fn common_args_alias_and_protocol_specific_flags() {
     .unwrap();
 }
 
+#[cfg(feature = "static-direct")]
 #[tokio::test]
 async fn direct_half_close_and_socks_errors() {
     timeout(LIMIT, async {
@@ -170,6 +171,7 @@ async fn associate(addr: SocketAddr) -> (TcpStream, tokio::net::UdpSocket) {
     (s, udp)
 }
 
+#[cfg(feature = "static-direct")]
 #[tokio::test]
 async fn direct_udp_scoped_to_control_and_sender() {
     use tokio::net::UdpSocket;

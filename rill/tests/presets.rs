@@ -17,7 +17,9 @@ fn command() -> Command {
 #[tokio::test]
 async fn packaged_presets_select_real_inbounds() {
     for (file, label) in [
+        #[cfg(feature = "static-direct")]
         ("socks5-direct", "SOCKS5"),
+        #[cfg(feature = "static-direct")]
         ("http-direct", "HTTP CONNECT"),
         ("socks5-hy2", "SOCKS5"),
         ("http-vless", "HTTP CONNECT"),

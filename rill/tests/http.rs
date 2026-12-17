@@ -1,3 +1,5 @@
+#![cfg(feature = "static-direct")]
+
 use std::{net::SocketAddr, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
