@@ -22,7 +22,13 @@ class LumiVpnService : VpnService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             START -> {
-                showNotification()
+                try {
+                    showNotification()
+                } catch (e: RuntimeException) {
+                    Log.e("LumiVPN", "Cannot enter foreground", e)
+                    stopSelfResult(startId)
+                    return START_NOT_STICKY
+                }
                 worker.execute {
                     if (!running) {
                         try {
@@ -77,6 +83,8 @@ class LumiVpnService : VpnService() {
 
     private fun showNotification() {
         val builder = if (Build.VERSION.SDK_INT >= 26) {
+                                // Inherit metering from the underlying network on Android 10+.
+                                .apply { if (Build.VERSION.SDK_INT >= 29) setMetered(false) }
             getSystemService(NotificationManager::class.java).createNotificationChannel(
                 NotificationChannel(CHANNEL, "Lumi VPN", NotificationManager.IMPORTANCE_LOW)
             )
