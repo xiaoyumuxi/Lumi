@@ -1,5 +1,5 @@
 [workspace]
-members = ["core", "loader", "sdk"]
+members = ["core", "loader", "sdk", "relay"]
 exclude = ["modules/direct", "modules/vless", "modules/hy2"]
 default-members = [".", "core"]
 resolver = "3"
@@ -17,6 +17,7 @@ static-vless = []
 static-direct = []
 
 [dependencies]
+rill-relay = { path = "relay" }
 rill-loader = { path = "loader" }
 rill-core = { path = "core" }
 serde = { version = "1", features = ["derive"] }

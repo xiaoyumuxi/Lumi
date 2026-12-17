@@ -11,7 +11,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy, split};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, split};
 use tokio::{
     net::{TcpStream, UdpSocket},
     sync::mpsc,
@@ -342,19 +342,12 @@ pub async fn read_packet(rx: &mut (impl AsyncRead + Unpin)) -> io::Result<Vec<u8
 // A VLESS peer may not send its header until the target sends data.
 // Upload must proceed independently, including the client's first payload.
 async fn relay(codec: &Codec, local: impl Stream, remote: impl Stream) -> io::Result<()> {
-    let (mut src, mut dst) = split(local);
-    let (mut rx, mut tx) = split(remote);
-    tokio::try_join!(
-        async {
-            copy(&mut src, &mut tx).await?;
-            tx.shutdown().await
-        },
-        async {
-            response(codec, &mut rx).await?;
-            copy(&mut rx, &mut dst).await?;
-            dst.shutdown().await
-        }
-    )?;
+    let (src, dst) = split(local);
+    let (mut rx, tx) = split(remote);
+    tokio::try_join!(rill_relay::pump(src, tx), async {
+        response(codec, &mut rx).await?;
+        rill_relay::pump(rx, dst).await
+    })?;
     Ok(())
 }
 

@@ -755,6 +755,7 @@ dependencies = [
  "rcgen",
  "rill-core",
  "rill-loader",
+ "rill-relay",
  "rill-sdk",
  "rsteria2",
  "serde",
@@ -781,6 +782,13 @@ dependencies = [
  "ring",
  "tempfile",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "rill-relay"
+version = "0.1.0"
+dependencies = [
+ "tokio",
 ]
 
 [[package]]

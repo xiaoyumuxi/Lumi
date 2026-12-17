@@ -2,7 +2,7 @@
 use crate::socks::{self, Request, Target};
 use std::{io, time::Duration};
 use tokio::{
-    io::{AsyncRead, AsyncWrite, copy_bidirectional},
+    io::{AsyncRead, AsyncWrite},
     net::TcpStream,
     time::timeout,
 };
@@ -17,14 +17,10 @@ pub trait Driver: Sync {
 
     fn relay(
         &self,
-        mut local: TcpStream,
-        mut remote: Self::Connection,
+        local: TcpStream,
+        remote: Self::Connection,
     ) -> impl Future<Output = io::Result<()>> + Send {
-        async move {
-            copy_bidirectional(&mut local, &mut remote)
-                .await
-                .map(|_| ())
-        }
+        rill_relay::relay(local, remote)
     }
 
     fn associate(

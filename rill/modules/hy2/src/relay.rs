@@ -2,16 +2,15 @@ use super::Request;
 use rsteria2::{ReconnectableClient, UdpSession};
 use std::{io, sync::Arc};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy_bidirectional},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpStream,
 };
 
 pub(super) async fn serve(client: Arc<ReconnectableClient>, request: Request) -> io::Result<()> {
     let mut pipe = TcpStream::from_std(request.pipe)?;
     if let Some(target) = request.target {
-        let mut stream = establish(&mut pipe, client.tcp_connect(&target)).await?;
-        copy_bidirectional(&mut pipe, &mut stream).await?;
-        Ok(())
+        let stream = establish(&mut pipe, client.tcp_connect(&target)).await?;
+        rill_relay::relay(pipe, stream).await
     } else {
         let session = establish(&mut pipe, client.udp()).await?;
         udp(&mut pipe, session).await

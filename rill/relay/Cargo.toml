@@ -1,0 +1,8 @@
+[package]
+name = "rill-relay"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+tokio = { version = "1", features = ["io-util", "macros", "rt"] }

@@ -18,6 +18,10 @@
 !/rill/loader/src/
 !/rill/loader/src/*.rs
 !/rill/modules/
+!/rill/relay/
+!/rill/relay/Cargo.toml
+!/rill/relay/src/
+!/rill/relay/src/lib.rs
 !/rill/sdk/
 !/rill/sdk/Cargo.toml
 !/rill/sdk/src/

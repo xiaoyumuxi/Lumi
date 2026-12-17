@@ -504,10 +504,18 @@ dependencies = [
 name = "rill-hy2"
 version = "0.1.0"
 dependencies = [
+ "rill-relay",
  "rill-sdk",
  "rsteria2",
  "serde",
  "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "rill-relay"
+version = "0.1.0"
+dependencies = [
  "tokio",
 ]
 
