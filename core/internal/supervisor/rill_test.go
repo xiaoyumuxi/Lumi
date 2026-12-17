@@ -102,7 +102,7 @@ func TestRillRequestAndSettings(t *testing.T) {
 	}
 	for _, st := range []model.Settings{
 		{Mode: "rule"}, {Mode: "global", TunMode: true}, {Mode: "global", SystemProxy: true},
-		{Mode: "global", AllowLan: true}, {Mode: "global", Dns: model.DnsConfig{Override: true}},
+		{Mode: "global", AllowLan: true}, {Mode: "global", Dns: model.DnsConfig{Override: true, RemoteServer: "http://invalid"}},
 	} {
 		st.MixedPort, st.ApiPort = 7890, 9090
 		if validateRillSettings(st) == nil {

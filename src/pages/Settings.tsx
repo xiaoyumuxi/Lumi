@@ -453,7 +453,7 @@ export function Settings() {
                 <Text class="text-[11px] text-bad">{lastCoreError()}</Text>
               </If>
             </View>
-            <SettingRow title="代理内核" desc={engine() === "rill" ? "开发预览 · 指定节点全局代理，仅本机 SOCKS5 / HTTP CONNECT" : "sing-box 引擎（原生支持 Tailscale 与 Clash 订阅）"}>
+            <SettingRow title="代理内核" desc={engine() === "rill" ? "开发预览 · 指定节点全局代理，可选系统 SOCKS、DNS 与外部 TUN" : "sing-box 引擎（原生支持 Tailscale 与 Clash 订阅）"}>
               <Badge text={engine() === "rill" ? "Rill" : "sing-box"} tone="blue" />
             </SettingRow>
             <SettingRow
@@ -616,7 +616,7 @@ export function Settings() {
             <SettingRow
               title="TUN 虚拟网卡"
               desc={
-                tunService()?.supported
+                engine() === "rill" ? "需平台提供已配置的 macOS utun；路由由平台管理，不能自动安装" : tunService()?.supported
                   ? tunService()?.running && tunService()?.upToDate
                     ? "接管设备全部 TCP/UDP 流量（后台服务已安装，启停免密）"
                     : "首次开启时安装 TUN 后台服务（仅需一次管理员授权）"
@@ -630,7 +630,7 @@ export function Settings() {
                 thumbClass={SWITCH_THUMB}
               />
             </SettingRow>
-            <If when={!!tunService()?.supported}>
+            <If when={engine() !== "rill" && !!tunService()?.supported}>
               <SettingRow
                 title="TUN 后台服务"
                 desc={
@@ -697,7 +697,7 @@ export function Settings() {
                 thumbClass={SWITCH_THUMB}
               />
             </SettingRow>
-            <SettingRow title="系统代理" desc="自动配置系统 HTTP / SOCKS5 或 PAC 代理">
+            <SettingRow title="系统代理" desc={engine() === "rill" ? "仅 macOS 手动 SOCKS5，需启动时允许；停用时恢复原设置" : "自动配置系统 HTTP / SOCKS5 或 PAC 代理"}>
               <Switch
                 checked={systemProxy()}
                 onChange={({ checked }) => updateSettingsPatch({ systemProxy: checked }, checked ? "已开启系统代理" : "已关闭系统代理")}
@@ -808,7 +808,7 @@ export function Settings() {
           </SettingCard>
 
           <SettingCard icon="globe" iconColor="primary" title="DNS 设置与覆写" subtitle="自定义国内外 DNS、策略、嗅探与 Hosts">
-            <SettingRow title="启用 DNS 覆写" desc="接管订阅中的 DNS 配置并使用下方自定义项">
+            <SettingRow title="启用 DNS 覆写" desc={engine() === "rill" ? "本机 DNS 默认 127.0.0.1:1053，远程查询经当前节点，不自动改系统 DNS" : "接管订阅中的 DNS 配置并使用下方自定义项"}>
               <Switch
                 checked={dnsConfig().override}
                 onChange={({ checked }) => saveDns(checked)}

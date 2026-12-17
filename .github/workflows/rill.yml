@@ -1,9 +1,9 @@
 name: Rill verification
 on:
   pull_request:
-    paths: ['rill/**', 'core/internal/supervisor/**', 'core/cmd/nexa-core/**', 'core/go.*', '.github/workflows/rill*.yml', '.gitignore']
+    paths: ['rill/**', 'core/internal/supervisor/**', 'core/internal/rilldns/**', 'core/internal/rilltun/**', 'core/internal/sysproxy/**', 'core/cmd/nexa-core/**', 'core/go.*', '.github/workflows/rill*.yml', '.gitignore']
   push:
-    paths: ['rill/**', 'core/internal/supervisor/**', 'core/cmd/nexa-core/**', 'core/go.*', '.github/workflows/rill*.yml', '.gitignore']
+    paths: ['rill/**', 'core/internal/supervisor/**', 'core/internal/rilldns/**', 'core/internal/rilltun/**', 'core/internal/sysproxy/**', 'core/cmd/nexa-core/**', 'core/go.*', '.github/workflows/rill*.yml', '.gitignore']
   workflow_dispatch:
 permissions:
   contents: read
@@ -57,7 +57,9 @@ jobs:
       - name: Lumi desktop supervisor and Mixed data path
         if: runner.os == 'macOS'
         run: |
-          (cd ../core && go build -mod=readonly -ldflags='-checklinkname=0' -o ../rill/target/lumi-test ./cmd/nexa-core)
+          (cd ../core && go test -mod=readonly ./internal/rilltun ./internal/supervisor -run TestRill)
+          (cd ../core && go test -race -tags with_gvisor -mod=readonly ./internal/rilldns ./internal/rilltun ./internal/sysproxy)
+          (cd ../core && go build -tags with_gvisor -mod=readonly -ldflags='-checklinkname=0' -o ../rill/target/lumi-test ./cmd/nexa-core)
           python -B tools/check_lumi.py --daemon target/lumi-test
           echo "RILL_TEST_LUMI_DAEMON=$PWD/target/lumi-test" >> "$GITHUB_ENV"
       - name: Ephemeral signer, negative gates and real TCP through the dynamic library

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -80,6 +81,8 @@ type Supervisor struct {
 	crashTimes     []time.Time
 	stopping       bool
 	rules          []model.RuleInfo
+	rillNet        rillNetwork
+	rillPatch      sync.Mutex
 	proxyGuardStop chan struct{}
 	updateExitOnce sync.Once
 	updateExitCh   chan struct{}
@@ -115,6 +118,13 @@ func (s *Supervisor) Bootstrap() error {
 	if s.stopping || s.coreState != "stopped" {
 		return nil
 	}
+	if rillRequested() && !rillPrivileged() && s.mobile == nil && runtime.GOOS == "darwin" {
+		if err := s.rillNet.restore(s.store.DataDir()); err != nil {
+			s.lastError = err.Error()
+			s.coreState = "error"
+			return err
+		}
+	}
 	if !rillRequested() && s.store.IsProxyDirty() {
 		_ = sysproxy.Clear()
 		_ = s.store.SetProxyDirty(false)
@@ -122,7 +132,7 @@ func (s *Supervisor) Bootstrap() error {
 	if err := s.startWorkerLocked(); err != nil {
 		return err
 	}
-	if s.store.Settings().SystemProxy {
+	if !rillRequested() && s.store.Settings().SystemProxy {
 		_ = s.applySystemProxy(true)
 	}
 	return nil
@@ -161,6 +171,11 @@ func (s *Supervisor) startWorkerLocked() (err error) {
 			s.coreState, s.lastError = "error", err.Error()
 		}
 	}()
+	if rillRequested() {
+		if err := s.rillNet.close(s.store.DataDir()); err != nil {
+			return err
+		}
+	}
 	if (s.cmd != nil && s.cmd.Process != nil) || s.elevated || (s.mobile != nil && s.mobile.box != nil) {
 		s.stopWorkerLocked()
 	}
@@ -291,6 +306,12 @@ func (s *Supervisor) startWorkerLocked() (err error) {
 		return fmt.Errorf("%s", s.lastError)
 	}
 
+	if rill {
+		if err = s.rillNet.start(s.store.DataDir(), settings); err != nil {
+			s.stopWorkerLocked()
+			return err
+		}
+	}
 	s.coreState = "running"
 	s.startedAt = time.Now().UnixMilli()
 	s.lastError = ""
@@ -321,6 +342,11 @@ func (s *Supervisor) watchWorker(cmd *exec.Cmd, stderrBuf *tailBuffer, doneCh <-
 	// Unexpected worker exit: clear macOS system proxy immediately so network is never stranded.
 	settings := s.store.Settings()
 	errMsg := "Rill worker exited unexpectedly"
+	if rillRequested() {
+		if e := s.rillNet.close(s.store.DataDir()); e != nil {
+			errMsg += ": " + e.Error()
+		}
+	}
 	if !rillRequested() {
 		_ = sysproxy.Clear()
 		_ = s.store.SetProxyDirty(false)
@@ -373,7 +399,7 @@ func (s *Supervisor) watchWorker(cmd *exec.Cmd, stderrBuf *tailBuffer, doneCh <-
 	if s.starting || s.coreState != "restarting" {
 		return
 	}
-	if err := s.startWorkerLocked(); err == nil && s.store.Settings().SystemProxy {
+	if err := s.startWorkerLocked(); err == nil && !rillRequested() && s.store.Settings().SystemProxy {
 		_ = s.applySystemProxy(true)
 	}
 }
@@ -384,10 +410,14 @@ func (s *Supervisor) StopWorker() error {
 	defer s.mu.Unlock()
 	s.stopping = true
 	s.stopProxyGuardLocked()
+	var netErr error
+	if rillRequested() {
+		netErr = s.rillNet.close(s.store.DataDir())
+	}
 	s.stopWorkerLocked()
 	s.coreState = "stopped"
 	if rillRequested() {
-		return nil
+		return netErr
 	}
 	_ = sysproxy.Clear()
 	_ = s.store.SetProxyDirty(false)
@@ -553,7 +583,7 @@ func (s *Supervisor) RestartWorker() error {
 	if err := s.startWorkerLocked(); err != nil {
 		return err
 	}
-	if s.store.Settings().SystemProxy {
+	if !rillRequested() && s.store.Settings().SystemProxy {
 		_ = s.applySystemProxy(true)
 	}
 	return nil
@@ -609,7 +639,7 @@ func (s *Supervisor) startProxyGuardLocked() {
 func (s *Supervisor) applySystemProxy(enable bool) error {
 	if rillRequested() {
 		if enable {
-			return fmt.Errorf("Rill: SystemProxy must be disabled")
+			return fmt.Errorf("Rill network changes require a healthy worker restart")
 		}
 		return nil
 	}

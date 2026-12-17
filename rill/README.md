@@ -110,7 +110,15 @@ LUMI_RILL_BIN="$PWD/rill/target/release/rill" LUMI_RILL_NODE='节点名' ./start
 
 仅对本次新启动的进程生效。静态开发版用内置驱动。需要动态模式时改用编入可信公钥与构建 ID 的宿主，另设 LUMI_RILL_MODULE_DIR 为同构建已签名的具体模块目录绝对路径。三个变量任一出现就启用严格检查，失败不回退；退出后清除这三个环境变量以返回原有开发路径。不要复用生产目录。用应用显式指向本机 Mixed 端口验证，global 只影响进入该端口的流量。
 
-[节点适配器](../core/internal/supervisor/rill_node.go) 从 Clash YAML 或 sing-box JSON 中精确选点，并非完整订阅转换。支持基础 VLESS TLS/WSS、固定端口 HY2，明文 VLESS 只允许回环 IP。节点名、扩展字段、证书和 DNS 配置均有严格限制。控制面只支持健康、关闭、版本、global 配置和单节点展示；不支持普通 HTTP 代理、动态选点、测速、规则、遥测、TUN、系统代理接管或移动端。
+[节点适配器](../core/internal/supervisor/rill_node.go) 从 Clash YAML 或 sing-box JSON 中精确选点，并非完整订阅转换。支持基础 VLESS TLS/WSS、固定端口 HY2，明文 VLESS 只允许回环 IP。节点名、扩展字段、证书和 DNS 配置均有严格限制。控制面只支持健康、关闭、版本、global 配置和单节点展示；不支持普通 HTTP 代理、动态选点、测速、规则、遥测或移动端。以下网络服务由 Go Supervisor 管理，而非 Rust Core 内置依赖。
+
+### 可选基础网络服务（Rill 桌面开发模式）
+
+三项沿用设置页开关，初次测试保持关闭。配置切换会重启 Worker、关闭旧连接。Worker 通过 PID 健康检查后按 DNS → TUN → 系统代理顺序启动，停止或启动失败时逆序回收。没有开启时不分配相应服务。切忌用真实网络做 CI 测试。
+
+- **DNS**：开启 dns.override，在本机 127.0.0.1:1053 同时提供 TCP 和 UDP；可用 LUMI_RILL_DNS_LISTEN 指定 127.0.0.1 的非特权端口。hosts 格式为 domain=ip。remoteServer 为 HTTPS DoH（空值默认 Google DoH）或数字 IP[:port] 的 DNS-over-TCP，经 Mixed 交给已选节点，失败不转直连。directServer 只在节点自身为域名时引导解析，支持数字 IP[:port]，空值沿用原有解析路径。保留 TLS 名称。只支持普通 DNS 查询，不做 FakeIP 或嗅探。不开 TUN 时应用需主动指定本地解析器，不修改系统 DNS。
+- **macOS 系统代理**：须在启动开发后台前显式设置 LUMI_RILL_SYSTEM_PROXY=1，再在手动模式打开系统代理；只接管 SOCKS，不设置 HTTP、PAC 或守卫。先保存各网络服务的还原记录，拒绝冲突或认证代理。若原 SOCKS 地址为空或端口为零，networksetup 无法保证原样还原，也拒绝接管。外部变更不覆盖。异常退出后用同一数据目录启动 Rill 恢复。
+- **macOS TUN**：需 with_gvisor 构建以及由外部平台进程传入的、已配置且仅供本服务读取的 utun FD（LUMI_RILL_TUN_FD 为继承的描述符号，不是网卡编号）。开启 tunMode 后复制该 FD；MTU 1280–65535。TCP 和 UDP 通过 Mixed SOCKS5 转发，启用解析器时将 53 端口的 DNS 转入本地服务。平台须自行处理路由、节点出口和引导 DNS 的绕行；不能自动创建网卡或安装旧 helper。当前只验证了模拟网卡，不是开箱即用的全机接管。
 
 ## 空闲连接内存复测（macOS ARM64）
 

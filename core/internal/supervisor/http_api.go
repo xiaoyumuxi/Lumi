@@ -111,7 +111,7 @@ func (s *Supervisor) handleCoreStart(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if s.store.Settings().SystemProxy {
+	if !rillRequested() && s.store.Settings().SystemProxy {
 		_ = s.applySystemProxy(true)
 	}
 	writeJSON(w, http.StatusOK, s.Status())
@@ -155,6 +155,10 @@ func (s *Supervisor) handleSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if rillRequested() {
+		s.rillPatch.Lock()
+		defer s.rillPatch.Unlock()
+	}
 	prev := s.store.Settings()
 	var patch map[string]any
 	if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
@@ -193,7 +197,7 @@ func (s *Supervisor) handleSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	// On platforms with a persistent privileged TUN helper (macOS), install/update it
 	// once only when the user explicitly turns TUN on and the helper is not ready yet.
-	if next.TunMode && !prev.TunMode && s.needsElevation() {
+	if !rillRequested() && next.TunMode && !prev.TunMode && s.needsElevation() {
 		svc := s.TunServiceStatus()
 		if svc.Supported && (!svc.Running || !svc.UpToDate) {
 			if err := s.InstallTunService(); err != nil {
@@ -208,11 +212,12 @@ func (s *Supervisor) handleSettings(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Update system proxy live if changed.
-	if next.SystemProxy != prev.SystemProxy ||
+	proxyChanged := next.SystemProxy != prev.SystemProxy ||
 		(next.SystemProxy && (next.MixedPort != prev.MixedPort ||
 			next.SystemProxyMode != prev.SystemProxyMode ||
 			next.SystemProxyBypass != prev.SystemProxyBypass ||
-			next.SystemProxyGuard != prev.SystemProxyGuard)) {
+			next.SystemProxyGuard != prev.SystemProxyGuard))
+	if proxyChanged && !rillRequested() {
 		if err := s.applySystemProxy(next.SystemProxy); err != nil {
 			writeErr(w, http.StatusInternalServerError, fmt.Sprintf("system proxy error: %v", err))
 			return
@@ -221,7 +226,7 @@ func (s *Supervisor) handleSettings(w http.ResponseWriter, r *http.Request) {
 
 	prevDNS, _ := json.Marshal(prev.Dns)
 	nextDNS, _ := json.Marshal(next.Dns)
-	needReload := next.Engine != prev.Engine ||
+	needReload := (rillRequested() && (proxyChanged || next.Mode != prev.Mode)) || next.Engine != prev.Engine ||
 		next.TunMode != prev.TunMode ||
 		next.TunStack != prev.TunStack ||
 		next.StrictRoute != prev.StrictRoute ||
@@ -239,6 +244,20 @@ func (s *Supervisor) handleSettings(w http.ResponseWriter, r *http.Request) {
 	if needReload {
 		if state := s.Status().CoreState; state == "running" || state == "error" {
 			if err := s.RestartWorker(); err != nil {
+				if rillRequested() {
+					if restoreErr := s.store.SaveSettings(prev); restoreErr != nil {
+						writeErr(w, http.StatusInternalServerError, "Rill settings rollback failed")
+						return
+					}
+					if state == "running" {
+						if restoreErr := s.RestartWorker(); restoreErr != nil {
+							writeErr(w, http.StatusInternalServerError, "Rill worker rollback failed")
+							return
+						}
+					}
+					writeErr(w, http.StatusInternalServerError, err.Error())
+					return
+				}
 				// If enabling TUN failed (e.g., user canceled admin dialog), revert TUN and restore worker.
 				if next.TunMode && !prev.TunMode {
 					next.TunMode = false

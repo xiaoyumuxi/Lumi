@@ -22,18 +22,14 @@ func rillRequested() bool {
 
 func validateRillSettings(settings model.Settings) error {
 	switch {
-	case settings.SystemProxy:
-		return errors.New("Rill: SystemProxy must be disabled")
 	case settings.Mode != "global":
 		return errors.New("Rill requires global mode")
-	case settings.TunMode || settings.AllowLan:
-		return errors.New("Rill does not support TUN or AllowLan")
-	case settings.Dns.Override || settings.FakeIP || len(settings.Dns.Hosts) != 0:
-		return errors.New("Rill does not support DNS overrides or FakeIP")
+	case settings.AllowLan:
+		return errors.New("Rill requires loopback-only access")
 	case settings.MixedPort < 1 || settings.MixedPort > 65535 || settings.ApiPort < 1 || settings.ApiPort > 65535 || settings.MixedPort == settings.ApiPort:
 		return errors.New("Rill requires distinct valid mixed and API ports")
 	}
-	return nil
+	return validateNetwork(settings)
 }
 
 func (s *Supervisor) rillCommand(profile model.Profile, settings model.Settings, ts model.TailscaleConfig) (*exec.Cmd, error) {
@@ -60,6 +56,9 @@ func (s *Supervisor) rillCommand(profile model.Profile, settings model.Settings,
 	}
 	n, err := parseRillNode(profile, name)
 	if err != nil {
+		return nil, err
+	}
+	if err := resolveRillNode(&n, settings.Dns); err != nil {
 		return nil, err
 	}
 	local := func(port int) string { return "127.0.0.1:" + strconv.Itoa(port) }
