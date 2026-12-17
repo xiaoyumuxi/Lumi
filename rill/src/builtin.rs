@@ -1,7 +1,9 @@
 //! Startup-time protocol selection and typed model compatibility.
+#[cfg(feature = "static-direct")]
 mod direct;
 mod erased;
 mod hy2;
+mod native;
 use crate::{
     model::{self, BuiltinProtocol, Node, Proxy, Route, Server, Tls},
     vless,
@@ -17,7 +19,10 @@ use tokio_rustls::rustls::{
 pub fn build_outbound(node: Node) -> Result<Outbound, &'static str> {
     node.validate()?;
     let Route::Remote { server, tls, proxy } = node.route else {
+        #[cfg(feature = "static-direct")]
         return Ok(Outbound::new(direct::Direct));
+        #[cfg(not(feature = "static-direct"))]
+        return Err("static Direct not compiled");
     };
     match proxy {
         Proxy::Vless { uuid } => vless::build(server, tls, uuid.into_inner()),
@@ -107,14 +112,18 @@ pub struct Registry {
 impl Registry {
     pub fn builtins() -> Self {
         let mut registry = Self::default();
-        let factories: [(BuiltinProtocol, Factory); 3] = [
+        registry
+            .register("native-direct", &[], native::factory)
+            .expect("native Direct name");
+        let factories: &[(BuiltinProtocol, Factory)] = &[
+            #[cfg(feature = "static-direct")]
             (BuiltinProtocol::Direct, |_| {
                 Ok(Outbound::new(direct::Direct))
             }),
             (BuiltinProtocol::Vless, vless::factory),
             (BuiltinProtocol::Hy2, hy2::factory),
         ];
-        for (mode, factory) in factories {
+        for &(mode, factory) in factories {
             registry
                 .register(mode.as_str(), mode.aliases(), factory)
                 .expect("unique built-in names");

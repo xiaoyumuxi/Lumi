@@ -434,6 +434,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
+name = "libloading"
+version = "0.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
+dependencies = [
+ "cfg-if",
+ "windows-link",
+]
+
+[[package]]
 name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -731,6 +741,7 @@ dependencies = [
  "quinn",
  "rcgen",
  "rill-core",
+ "rill-loader",
  "rsteria2",
  "serde",
  "serde_json",
@@ -744,6 +755,17 @@ dependencies = [
 [[package]]
 name = "rill-core"
 version = "0.1.0"
+
+[[package]]
+name = "rill-loader"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "libloading",
+ "ring",
+ "tempfile",
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "ring"

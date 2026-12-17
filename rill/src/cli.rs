@@ -4,7 +4,8 @@ use rill::{
 };
 use std::{net::SocketAddr, time::Duration};
 pub const USAGE: &str = "rill [--listen IP:PORT] [--name NAME] [--timeout-ms MS] MODE
-  direct
+  direct (only with static-direct)
+  native-direct --module-dir DIR (signed TCP module)
   vless --server HOST:PORT [--sni NAME] [--ca PEM_FILE] [--plain]
   hy2 | hysteria2 --server HOST:PORT [--sni NAME] [--ca PEM_FILE] [--up-mbps N] [--down-mbps N]
 Loopback only (default 127.0.0.1:1080). Timeout: 1..86400000 ms (default 15000).
