@@ -12,12 +12,28 @@ mod tests;
 #[cfg(windows)]
 mod windows;
 
-#[cfg(windows)]
-const LIB_NAME: &str = "direct.dll";
-#[cfg(target_os = "macos")]
-const LIB_NAME: &str = "libdirect.dylib";
-#[cfg(target_os = "linux")]
-const LIB_NAME: &str = "libdirect.so";
+#[derive(Clone, Copy)]
+enum Kind {
+    Direct,
+    Vless,
+    Hy2,
+}
+
+impl Kind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::Vless => "vless",
+            Self::Hy2 => "hy2",
+        }
+    }
+
+    fn library(self) -> String {
+        use std::env::consts::{DLL_PREFIX, DLL_SUFFIX};
+        format!("{DLL_PREFIX}{}{DLL_SUFFIX}", self.name())
+    }
+}
+
 const MAX_LIBRARY: u64 = 64 * 1024 * 1024;
 const TARGET: &str = env!("RILL_TARGET");
 #[cfg(unix)]
@@ -25,14 +41,41 @@ use std::os::fd::OwnedFd as Handle;
 #[cfg(windows)]
 use std::os::windows::io::OwnedSocket as Handle;
 
-type Connect = unsafe fn(u8, u64, u64, u16, u32) -> i64;
+use rill_sdk::{Connect, Hy2Api, Hy2Entry, VlessHeader, VlessResponse};
+use std::sync::Mutex;
+
+struct Resident {
+    // Fields drop in declaration order: unload before removing the DLL.
+    library: Library,
+    _directory: TempDir,
+}
+
+struct Startup {
+    frozen: bool,
+    residents: Vec<Resident>,
+}
+
+static STARTUP: Mutex<Startup> = Mutex::new(Startup {
+    frozen: false,
+    residents: Vec::new(),
+});
+
+/// Wait for any in-flight load and permanently close this process's loader.
+pub fn freeze() {
+    STARTUP.lock().unwrap_or_else(|e| e.into_inner()).frozen = true;
+}
+
+extern "C" fn cleanup() {
+    let mut startup = STARTUP.lock().unwrap_or_else(|e| e.into_inner());
+    startup.frozen = true;
+    let residents = std::mem::take(&mut startup.residents);
+    drop(startup);
+    drop(residents);
+}
 
 pub struct DirectModule {
     connect: Connect,
     udp: Connect,
-    // Fields drop in declaration order: unload before removing the DLL.
-    _library: Library,
-    _directory: TempDir,
 }
 
 impl DirectModule {
@@ -49,7 +92,7 @@ impl DirectModule {
     fn call(&self, connect: Connect, addr: SocketAddr) -> io::Result<Handle> {
         let (family, hi, lo, scope) = address_parts(addr);
         // SAFETY: the signed, build-matched v2 implementation supports concurrent
-        // calls, and borrowing self keeps its code mapped for the entire call.
+        // calls, and the process registry keeps its code mapped.
         let raw = unsafe { connect(family, hi, lo, addr.port(), scope) };
         // SAFETY: v2 transfers ownership on success, never a borrowed handle.
         unsafe { adopt(raw) }
@@ -104,8 +147,134 @@ unsafe fn adopt(raw: i64) -> io::Result<Handle> {
     Ok(handle)
 }
 
-/// Loads only the official direct module matching this host build and target.
 pub fn load_direct(dir: &Path) -> io::Result<DirectModule> {
+    load(Kind::Direct, dir, |library| {
+        // SAFETY: both signatures are fixed by the authenticated Direct v2 ABI.
+        unsafe {
+            Ok(DirectModule {
+                connect: *library
+                    .get::<Connect>(b"rill_direct_connect_v2\0")
+                    .map_err(io::Error::other)?,
+                udp: *library
+                    .get::<Connect>(b"rill_direct_udp_v2\0")
+                    .map_err(io::Error::other)?,
+            })
+        }
+    })
+}
+
+pub struct VlessModule {
+    header: VlessHeader,
+    response: VlessResponse,
+}
+
+impl VlessModule {
+    pub fn header(
+        &self,
+        uuid: &[u8; 16],
+        command: u8,
+        port: u16,
+        kind: u8,
+        address: &[u8],
+    ) -> io::Result<Vec<u8>> {
+        let mut out = [0; 300];
+        // SAFETY: all buffers are live for the call; v2 respects capacity and retains no pointers.
+        let len = unsafe {
+            (self.header)(
+                uuid.as_ptr(),
+                command,
+                port,
+                kind,
+                address.as_ptr(),
+                address.len(),
+                out.as_mut_ptr(),
+                out.len(),
+            )
+        };
+        if len == 0 || len > out.len() {
+            return Err(invalid("invalid VLESS header length"));
+        }
+        Ok(out[..len].to_vec())
+    }
+
+    pub fn response(&self, prefix: [u8; 2]) -> io::Result<usize> {
+        // SAFETY: the resident v2 function accepts any two bytes.
+        usize::try_from(unsafe { (self.response)(prefix[0], prefix[1]) })
+            .map_err(|_| invalid("invalid VLESS response"))
+    }
+}
+
+pub fn load_vless(dir: &Path) -> io::Result<VlessModule> {
+    load(Kind::Vless, dir, |library| {
+        // SAFETY: both signatures are fixed by the authenticated VLESS v2 ABI.
+        unsafe {
+            Ok(VlessModule {
+                header: *library
+                    .get::<VlessHeader>(b"rill_vless_header_v2\0")
+                    .map_err(io::Error::other)?,
+                response: *library
+                    .get::<VlessResponse>(b"rill_vless_response_v2\0")
+                    .map_err(io::Error::other)?,
+            })
+        }
+    })
+}
+
+pub struct Hy2Module {
+    api: &'static Hy2Api,
+}
+
+impl Hy2Module {
+    pub fn api(&self) -> &Hy2Api {
+        self.api
+    }
+}
+
+pub fn load_hy2(dir: &Path) -> io::Result<Hy2Module> {
+    load(Kind::Hy2, dir, |library| {
+        // SAFETY: the authenticated entry returns null or an immutable table
+        // in the resident image, valid until process teardown.
+        let entry =
+            unsafe { library.get::<Hy2Entry>(b"rill_hy2_v2\0") }.map_err(io::Error::other)?;
+        hy2_module(unsafe { entry().as_ref() })
+    })
+}
+
+fn hy2_module(api: Option<&'static Hy2Api>) -> io::Result<Hy2Module> {
+    let api = api.ok_or_else(|| invalid("null Hy2 API"))?;
+    if api.abi != 2 {
+        return Err(invalid("invalid Hy2 ABI"));
+    }
+    Ok(Hy2Module { api })
+}
+
+fn during_startup<T>(f: impl FnOnce(&mut Startup) -> io::Result<T>) -> io::Result<T> {
+    let mut startup = STARTUP
+        .lock()
+        .map_err(|_| io::Error::other("loader poisoned"))?;
+    if startup.frozen {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "module loading frozen",
+        ));
+    }
+    f(&mut startup)
+}
+
+fn load<T>(
+    kind: Kind,
+    dir: &Path,
+    resolve: impl FnOnce(&Library) -> io::Result<T>,
+) -> io::Result<T> {
+    during_startup(|startup| {
+        let resident = open(kind, dir)?;
+        // Even a rejected entry point must not cause a runtime unload.
+        startup.residents.push(resident);
+        resolve(&startup.residents.last().unwrap().library)
+    })
+}
+
+fn open(kind: Kind, dir: &Path) -> io::Result<Resident> {
     let key = configured_hex(option_env!("RILL_MODULE_PUBLIC_KEY"))?;
     let build = configured_hex(option_env!("RILL_BUILD_ID"))?;
     let mut public_key = [0; 32];
@@ -113,8 +282,14 @@ pub fn load_direct(dir: &Path) -> io::Result<DirectModule> {
         *byte = u8::from_str_radix(&key[2 * i..2 * i + 2], 16)
             .map_err(|_| invalid("invalid module public key"))?;
     }
-    let image = verified_image(dir, &public_key, build)?;
-    let (directory, path) = stage(&image)?;
+    let image = verified_image(kind, dir, &public_key, build)?;
+    let (directory, path) = stage(kind, &image)?;
+    // Register only once, even if the first OS load fails and is retried.
+    static CLEANUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // SAFETY: the callback and registry live in the host executable.
+    if !CLEANUP.get_or_init(|| unsafe { libc::atexit(cleanup) == 0 }) {
+        return Err(io::Error::other("cannot register module cleanup"));
+    }
     // SAFETY: only authenticated bytes from this exact build are staged. The
     // official module contract includes safe initialization and teardown.
     #[cfg(unix)]
@@ -126,16 +301,8 @@ pub fn load_direct(dir: &Path) -> io::Result<DirectModule> {
             .map_err(io::Error::other)?
             .into()
     };
-    // SAFETY: the authenticated v2 ABI fixes the type. The copied pointer stays
-    // private and can only be called while the library is alive.
-    let connect = *unsafe { library.get::<Connect>(b"rill_direct_connect_v2\0") }
-        .map_err(io::Error::other)?;
-    let udp =
-        *unsafe { library.get::<Connect>(b"rill_direct_udp_v2\0") }.map_err(io::Error::other)?;
-    Ok(DirectModule {
-        connect,
-        udp,
-        _library: library,
+    Ok(Resident {
+        library,
         _directory: directory,
     })
 }
@@ -150,25 +317,26 @@ fn configured_hex(value: Option<&str>) -> io::Result<&str> {
         .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "missing or invalid direct module build configuration",
+                "missing or invalid module build configuration",
             )
         })
 }
 
-fn verified_image(dir: &Path, key: &[u8; 32], build: &str) -> io::Result<Vec<u8>> {
+fn verified_image(kind: Kind, dir: &Path, key: &[u8; 32], build: &str) -> io::Result<Vec<u8>> {
     let metadata = dir.symlink_metadata()?;
     if !metadata.is_dir() || is_link(&metadata) {
-        return Err(invalid("expected direct module directory"));
+        return Err(invalid("expected module directory"));
     }
-    let manifest = read_file(&dir.join("direct.manifest"), 1024)?;
-    let sig = read_file(&dir.join("direct.sig"), 64)?;
+    let name = kind.name();
+    let manifest = read_file(&dir.join(format!("{name}.manifest")), 1024)?;
+    let sig = read_file(&dir.join(format!("{name}.sig")), 64)?;
     signature::UnparsedPublicKey::new(&signature::ED25519, key)
         .verify(&manifest, &sig)
-        .map_err(|_| invalid("invalid direct module signature"))?;
-    let image = read_file(&dir.join(LIB_NAME), MAX_LIBRARY)?;
+        .map_err(|_| invalid("invalid module signature"))?;
+    let image = read_file(&dir.join(kind.library()), MAX_LIBRARY)?;
     let hash = digest::digest(&digest::SHA256, &image);
     let mut expected = format!(
-        "rill-module-v1\nid=outbound.direct\nabi=2\nbuild={build}\ntarget={TARGET}\nsha256="
+        "rill-module-v1\nid=outbound.{name}\nabi=2\nbuild={build}\ntarget={TARGET}\nsha256="
     );
     for byte in hash.as_ref() {
         use std::fmt::Write;
@@ -176,7 +344,7 @@ fn verified_image(dir: &Path, key: &[u8; 32], build: &str) -> io::Result<Vec<u8>
     }
     expected.push('\n');
     if manifest != expected.as_bytes() {
-        return Err(invalid("direct module manifest or digest mismatch"));
+        return Err(invalid("module manifest or digest mismatch"));
     }
     Ok(image)
 }
@@ -197,7 +365,7 @@ fn is_link(metadata: &fs::Metadata) -> bool {
 fn read_file(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     let check = |meta: fs::Metadata| {
         if !meta.is_file() || is_link(&meta) || meta.len() == 0 || meta.len() > limit {
-            return Err(invalid("invalid direct module file type or size"));
+            return Err(invalid("invalid module file type or size"));
         }
         Ok(())
     };
@@ -220,14 +388,15 @@ fn read_file(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     let mut data = Vec::new();
     file.take(limit + 1).read_to_end(&mut data)?;
     if data.is_empty() || data.len() as u64 > limit {
-        return Err(invalid("invalid direct module file size"));
+        return Err(invalid("invalid module file size"));
     }
     Ok(data)
 }
 
-fn stage(image: &[u8]) -> io::Result<(TempDir, std::path::PathBuf)> {
+fn stage(kind: Kind, image: &[u8]) -> io::Result<(TempDir, std::path::PathBuf)> {
     let mut builder = tempfile::Builder::new();
-    builder.prefix("rill-direct-").rand_bytes(16);
+    let prefix = format!("rill-{}-", kind.name());
+    builder.prefix(&prefix).rand_bytes(16);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -235,9 +404,9 @@ fn stage(image: &[u8]) -> io::Result<(TempDir, std::path::PathBuf)> {
     }
     let directory = builder.tempdir_in(std::env::temp_dir().canonicalize()?)?;
     #[cfg(unix)]
-    let path = directory.path().join(LIB_NAME);
+    let path = directory.path().join(kind.library());
     #[cfg(windows)]
-    let path = windows::private_child(directory.path())?.join(LIB_NAME);
+    let path = windows::private_child(directory.path())?.join(kind.library());
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)

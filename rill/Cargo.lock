@@ -755,6 +755,7 @@ dependencies = [
  "rcgen",
  "rill-core",
  "rill-loader",
+ "rill-sdk",
  "rsteria2",
  "serde",
  "serde_json",
@@ -776,10 +777,15 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "libloading",
+ "rill-sdk",
  "ring",
  "tempfile",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "rill-sdk"
+version = "0.1.0"
 
 [[package]]
 name = "ring"

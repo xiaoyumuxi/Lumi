@@ -1,9 +1,11 @@
 //! Startup-time protocol selection and typed model compatibility.
 mod direct;
 mod erased;
+#[cfg(feature = "static-hy2")]
 mod hy2;
 pub mod model;
 mod native;
+mod native_hy2;
 pub(crate) mod vless;
 use self::model::{BuiltinProtocol, Node, Proxy, Route, Server, Tls};
 pub use erased::{Outbound, Stream};
@@ -28,6 +30,9 @@ fn build_node(node: Node, ws: Option<vless::WsEndpoint>) -> Result<Outbound, &'s
     };
     match proxy {
         Proxy::Vless { uuid } => vless::build(server, tls, uuid.into_inner(), ws),
+        #[cfg(not(feature = "static-hy2"))]
+        Proxy::Hy2 { .. } => Err("static HY2 not compiled"),
+        #[cfg(feature = "static-hy2")]
         Proxy::Hy2 {
             auth,
             up_mbps,
@@ -90,6 +95,7 @@ impl Parameters {
                 .map_err(|_| "invalid arguments")?,
         })
     }
+    #[cfg(feature = "static-hy2")]
     pub(crate) fn remote(
         &self,
         server: Server,
@@ -120,13 +126,25 @@ impl Registry {
         registry
             .register("native-direct", &[], native::factory)
             .expect("native Direct name");
+        registry
+            .register("native-vless", &[], vless::native_factory)
+            .expect("VLESS module");
+        registry
+            .register("native-hy2", &[], native_hy2::factory)
+            .expect("HY2 module");
         let factories: &[(BuiltinProtocol, Factory)] = &[
             #[cfg(feature = "static-direct")]
             (BuiltinProtocol::Direct, |_| {
                 Ok(Outbound::new(direct::Direct))
             }),
+            #[cfg(feature = "static-vless")]
             (BuiltinProtocol::Vless, vless::factory),
+            #[cfg(not(feature = "static-vless"))]
+            (BuiltinProtocol::Vless, vless::native_factory),
+            #[cfg(feature = "static-hy2")]
             (BuiltinProtocol::Hy2, hy2::factory),
+            #[cfg(not(feature = "static-hy2"))]
+            (BuiltinProtocol::Hy2, native_hy2::factory),
         ];
         for &(mode, factory) in factories {
             registry

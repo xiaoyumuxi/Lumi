@@ -1,0 +1,14 @@
+[workspace]
+
+[package]
+name = "rill-vless"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "vless"
+crate-type = ["cdylib"]
+
+[dependencies]
+rill-sdk = { path = "../../sdk" }

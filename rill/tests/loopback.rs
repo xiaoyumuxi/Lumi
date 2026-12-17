@@ -35,12 +35,11 @@ async fn start_with_label(label: &str, args: &[&str]) -> (Child, SocketAddr) {
 mod vless_ws;
 
 async fn start_command(mut cmd: Command, label: &str, args: &[&str]) -> (Child, SocketAddr) {
-    let mut child = cmd
-        .args(["--listen", LOCAL])
-        .args(args)
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    cmd.args(["--listen", LOCAL]).args(args);
+    if let Some(dir) = std::env::var_os("RILL_TEST_MODULES") {
+        cmd.arg("--module-dir").arg(dir);
+    }
+    let mut child = cmd.stderr(Stdio::piped()).spawn().unwrap();
     let mut line = String::new();
     BufReader::new(child.stderr.take().unwrap())
         .read_line(&mut line)
@@ -88,6 +87,10 @@ async fn rejects_unsafe_options_and_redacts_credentials() {
     .unwrap();
 }
 
+#[cfg_attr(
+    not(all(feature = "static-hy2", feature = "static-vless")),
+    ignore = "run via tools/check_native.py with signed fixtures"
+)]
 #[tokio::test]
 async fn common_args_alias_and_protocol_specific_flags() {
     timeout(LIMIT, async {
@@ -209,6 +212,10 @@ async fn direct_udp_scoped_to_control_and_sender() {
     .unwrap();
 }
 
+#[cfg_attr(
+    not(all(feature = "static-hy2", feature = "static-vless")),
+    ignore = "run via tools/check_native.py with signed fixtures"
+)]
 #[tokio::test]
 async fn vless_udp_fixed_destination_and_packet_boundaries() {
     timeout(LIMIT, async {
@@ -330,11 +337,19 @@ async fn exchange(inbound: Inbound<'_>, addr: SocketAddr) {
     assert_eq!(&data, b"pong");
 }
 
+#[cfg_attr(
+    not(all(feature = "static-hy2", feature = "static-vless")),
+    ignore = "run via tools/check_native.py with signed fixtures"
+)]
 #[tokio::test]
 async fn vless_tls_checks_name_and_strips_response_after_payload() {
     check_vless_tls(Inbound::Socks).await;
 }
 
+#[cfg_attr(
+    not(all(feature = "static-hy2", feature = "static-vless")),
+    ignore = "run via tools/check_native.py with signed fixtures"
+)]
 #[tokio::test]
 async fn http_connect_vless_tls() {
     check_vless_tls(Inbound::HttpPreset("presets/http-vless.json")).await;
@@ -379,6 +394,10 @@ async fn check_vless_tls(inbound: Inbound<'_>) {
     .unwrap();
 }
 
+#[cfg_attr(
+    not(all(feature = "static-hy2", feature = "static-vless")),
+    ignore = "run via tools/check_native.py with signed fixtures"
+)]
 #[tokio::test]
 async fn vless_loopback_plain_ipv6_and_server_first() {
     timeout(LIMIT, async {
@@ -401,11 +420,19 @@ async fn vless_loopback_plain_ipv6_and_server_first() {
     .unwrap();
 }
 
+#[cfg_attr(
+    not(all(feature = "static-hy2", feature = "static-vless")),
+    ignore = "run via tools/check_native.py with signed fixtures"
+)]
 #[tokio::test]
 async fn hy2_http3_auth_and_tcp_over_quic() {
     check_hy2(Inbound::Socks).await;
 }
 
+#[cfg_attr(
+    not(all(feature = "static-hy2", feature = "static-vless")),
+    ignore = "run via tools/check_native.py with signed fixtures"
+)]
 #[tokio::test]
 async fn http_connect_hy2_http3_auth_and_tcp_over_quic() {
     let mut preset = NamedTempFile::new().unwrap();

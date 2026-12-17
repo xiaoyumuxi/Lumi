@@ -95,6 +95,7 @@ async fn main() -> io::Result<()> {
         eprintln!("{err}\n{}\n{OPTIONS}", cli::USAGE);
         std::process::exit(2)
     });
+    rill_loader::freeze();
     let result = serve(
         runtime
             .get(&root)

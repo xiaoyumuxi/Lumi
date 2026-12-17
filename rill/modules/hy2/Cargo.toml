@@ -1,0 +1,18 @@
+[workspace]
+
+[package]
+name = "rill-hy2"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "hy2"
+crate-type = ["cdylib"]
+
+[dependencies]
+rill-sdk = { path = "../../sdk" }
+rsteria2 = "=0.1.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }

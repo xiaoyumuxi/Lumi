@@ -1,7 +1,7 @@
 use crate::{
     builtin::{Outbound, Parameters, Stream, trust},
     dispatch::Driver,
-    model::{Proxy, Secret, Server, Tls},
+    model::{Node, Proxy, Route, Secret, Server, Tls},
     socks::{Host, Target},
     udp::{self, IDLE, respond},
 };
@@ -22,7 +22,50 @@ use tokio_rustls::{
     rustls::{ClientConfig, pki_types::ServerName},
 };
 use uuid::Uuid;
+
+#[cfg(feature = "static-vless")]
 pub(crate) fn factory(p: &mut Parameters) -> Result<Outbound, &'static str> {
+    let (node, ws) = parse(p)?;
+    super::build_node(node, ws)
+}
+
+pub(super) fn native_factory(p: &mut Parameters) -> Result<Outbound, &'static str> {
+    // Check option boundaries before pico_args removes flags out of order.
+    let args = p.args.clone().finish();
+    for pair in args.windows(2) {
+        if matches!(
+            pair[0].to_str(),
+            Some("--module-dir" | "--server" | "--sni" | "--ca" | "--ws-host" | "--ws-path")
+        ) && pair[1].as_encoded_bytes().starts_with(b"--")
+        {
+            return Err("invalid arguments");
+        }
+    }
+    let (node, ws) = parse(p)?;
+    let rest = std::mem::replace(&mut p.args, pico_args::Arguments::from_vec(Vec::new())).finish();
+    let [flag, dir] = rest.as_slice() else {
+        return Err("invalid arguments");
+    };
+    if flag != "--module-dir" || dir.is_empty() || dir.as_encoded_bytes().starts_with(b"--") {
+        return Err("invalid arguments");
+    }
+    node.validate()?;
+    let Route::Remote {
+        server,
+        tls,
+        proxy: Proxy::Vless { uuid },
+    } = node.route
+    else {
+        return Err("invalid VLESS node");
+    };
+    build_with(server, tls, uuid.into_inner(), ws, || {
+        let module = rill_loader::load_vless(std::path::Path::new(dir))
+            .map_err(|_| "cannot load vless module")?;
+        Ok(Codec::Native(Arc::new(module)))
+    })
+}
+
+fn parse(p: &mut Parameters) -> Result<(Node, Option<WsEndpoint>), &'static str> {
     let server = p.server()?;
     let tls = if p.args.contains("--plain") {
         None
@@ -37,7 +80,7 @@ pub(crate) fn factory(p: &mut Parameters) -> Result<Outbound, &'static str> {
     let proxy = Proxy::Vless {
         uuid: Secret::new(uuid),
     };
-    super::build_node(p.remote_node(server, tls, proxy), ws)
+    Ok((p.remote_node(server, tls, proxy), ws))
 }
 
 mod ws;
@@ -46,6 +89,7 @@ pub(super) use ws::WsEndpoint;
 struct Vless<C> {
     server: String,
     id: Uuid,
+    codec: Codec,
     connect: C,
     udp: bool,
 }
@@ -54,6 +98,23 @@ pub(super) fn build(
     tls: Option<Tls>,
     id: Uuid,
     ws: Option<WsEndpoint>,
+) -> Result<Outbound, &'static str> {
+    #[cfg(feature = "static-vless")]
+    return build_with(server, tls, id, ws, || Ok(Codec::Static));
+    #[cfg(not(feature = "static-vless"))]
+    {
+        let _ = (server, tls, id, ws);
+        Err("static VLESS not compiled")
+    }
+}
+
+// Loading executes module code, so defer it until transport validation succeeds.
+fn build_with(
+    server: Server,
+    tls: Option<Tls>,
+    id: Uuid,
+    ws: Option<WsEndpoint>,
+    load: impl FnOnce() -> Result<Codec, &'static str>,
 ) -> Result<Outbound, &'static str> {
     let Server { host, port } = server;
     let server = if host.contains(':') {
@@ -67,6 +128,7 @@ pub(super) fn build(
             return Err("WSS requires TLS");
         }
         return Ok(Outbound::new(Vless {
+            codec: load()?,
             udp: true,
             server,
             id,
@@ -85,11 +147,13 @@ pub(super) fn build(
     .with_root_certificates(roots)
     .with_no_client_auth();
 
+    let codec = load()?;
     let connector = TlsConnector::from(Arc::new(cfg));
     if let Some(ws) = ws {
         return Ok(Outbound::new(Vless {
             server,
             id,
+            codec,
             udp: false,
             connect: move |tcp| {
                 let tls = connector.connect(peer.clone(), tcp);
@@ -101,6 +165,7 @@ pub(super) fn build(
     Ok(Outbound::new(Vless {
         server,
         id,
+        codec,
         udp: true,
         connect: move |tcp| connector.connect(peer.clone(), tcp),
     }))
@@ -130,10 +195,11 @@ where
 {
     type Connection = S;
     async fn open(&self, target: &Target) -> io::Result<S> {
-        self.dial(request(self.id, target), false).await
+        self.dial(self.codec.header(self.id, target, 1)?, false)
+            .await
     }
     async fn relay(&self, local: TcpStream, remote: S) -> io::Result<()> {
-        relay(local, remote).await
+        relay(&self.codec, local, remote).await
     }
     async fn associate(
         &self,
@@ -149,10 +215,11 @@ where
             async move {
                 let stream = timeout(
                     deadline,
-                    driver.dial(udp_request(driver.id, &flow.dst), true),
+                    driver.dial(driver.codec.header(driver.id, &flow.dst, 2)?, true),
                 )
                 .await??;
                 framed(
+                    &driver.codec,
                     stream,
                     flow.relay,
                     flow.client,
@@ -167,6 +234,7 @@ where
     }
 }
 async fn framed(
+    codec: &Codec,
     stream: impl Stream,
     relay: Arc<UdpSocket>,
     client: SocketAddr,
@@ -181,7 +249,7 @@ async fn framed(
         // across uploads, including while waiting for the response header.
         let read = async {
             if first {
-                response(&mut rx).await?;
+                response(codec, &mut rx).await?;
                 first = false;
             }
             read_packet(&mut rx).await
@@ -201,42 +269,59 @@ async fn framed(
     }
 }
 
-pub fn request(id: Uuid, target: &Target) -> Vec<u8> {
-    header(id, target, 1)
+#[derive(Clone)]
+enum Codec {
+    #[cfg(any(feature = "static-vless", test))]
+    Static,
+    Native(Arc<rill_loader::VlessModule>),
 }
 
-pub fn udp_request(id: Uuid, target: &Target) -> Vec<u8> {
-    header(id, target, 2)
-}
-
-fn header(id: Uuid, target: &Target, command: u8) -> Vec<u8> {
-    let mut header = vec![0];
-    header.extend_from_slice(id.as_bytes());
-    header.extend_from_slice(&[0, command]); // No addons
-    header.extend_from_slice(&target.port.to_be_bytes());
-    match &target.host {
-        Host::Ip(IpAddr::V4(ip)) => {
-            header.push(1);
-            header.extend_from_slice(&ip.octets());
-        }
-        Host::Domain(name) => {
-            header.extend_from_slice(&[2, name.len() as u8]);
-            header.extend_from_slice(name.as_bytes());
-        }
-        Host::Ip(IpAddr::V6(ip)) => {
-            header.push(3);
-            header.extend_from_slice(&ip.octets());
+impl Codec {
+    fn header(&self, id: Uuid, target: &Target, command: u8) -> io::Result<Vec<u8>> {
+        let (kind, address): (u8, &[u8]) = match &target.host {
+            Host::Ip(IpAddr::V4(ip)) => (1, &ip.octets()),
+            Host::Domain(name) => (2, name.as_bytes()),
+            Host::Ip(IpAddr::V6(ip)) => (3, &ip.octets()),
+        };
+        match self {
+            Self::Native(module) => {
+                module.header(id.as_bytes(), command, target.port, kind, address)
+            }
+            #[cfg(any(feature = "static-vless", test))]
+            Self::Static => {
+                let mut header = vec![0];
+                header.extend_from_slice(id.as_bytes());
+                header.extend_from_slice(&[0, command]); // No addons
+                header.extend_from_slice(&target.port.to_be_bytes());
+                header.push(kind);
+                if kind == 2 {
+                    header.push(
+                        u8::try_from(address.len()).map_err(|_| io::ErrorKind::InvalidInput)?,
+                    );
+                }
+                header.extend_from_slice(address);
+                Ok(header)
+            }
         }
     }
-    header
 }
 
-pub async fn response(rx: &mut (impl AsyncRead + Unpin)) -> io::Result<()> {
-    if rx.read_u8().await? != 0 {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    let len = rx.read_u8().await? as usize;
-    rx.read_exact(&mut [0; 255][..len]).await?;
+async fn response(codec: &Codec, rx: &mut (impl AsyncRead + Unpin)) -> io::Result<()> {
+    let mut prefix = [0; 2];
+    rx.read_exact(&mut prefix).await?;
+    let len = match codec {
+        Codec::Native(module) => module.response(prefix)?,
+        #[cfg(any(feature = "static-vless", test))]
+        Codec::Static => {
+            if prefix[0] != 0 {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            usize::from(prefix[1])
+        }
+    };
+    let mut addons = [0; 255];
+    rx.read_exact(addons.get_mut(..len).ok_or(io::ErrorKind::InvalidData)?)
+        .await?;
     Ok(())
 }
 
@@ -256,7 +341,7 @@ pub async fn read_packet(rx: &mut (impl AsyncRead + Unpin)) -> io::Result<Vec<u8
 
 // A VLESS peer may not send its header until the target sends data.
 // Upload must proceed independently, including the client's first payload.
-pub async fn relay(local: impl Stream, remote: impl Stream) -> io::Result<()> {
+async fn relay(codec: &Codec, local: impl Stream, remote: impl Stream) -> io::Result<()> {
     let (mut src, mut dst) = split(local);
     let (mut rx, mut tx) = split(remote);
     tokio::try_join!(
@@ -265,7 +350,7 @@ pub async fn relay(local: impl Stream, remote: impl Stream) -> io::Result<()> {
             tx.shutdown().await
         },
         async {
-            response(&mut rx).await?;
+            response(codec, &mut rx).await?;
             copy(&mut rx, &mut dst).await?;
             dst.shutdown().await
         }
@@ -277,6 +362,44 @@ pub async fn relay(local: impl Stream, remote: impl Stream) -> io::Result<()> {
 mod tests {
     use super::*;
     use crate::vless;
+
+    #[cfg(not(feature = "static-vless"))]
+    #[test]
+    fn typed_build_never_falls_back_to_a_module() {
+        let server = "127.0.0.1:443".parse().unwrap();
+        assert!(matches!(
+            build(server, None, Uuid::from_u128(1), None),
+            Err("static VLESS not compiled")
+        ));
+    }
+
+    #[test]
+    fn transport_errors_precede_module_execution() {
+        let server = || "127.0.0.1:443".parse().unwrap();
+        let id = Uuid::from_u128(1);
+        let load = || panic!("module loaded before transport validation");
+        let mut args = pico_args::Arguments::from_vec(
+            ["--ws-host", "example.test", "--ws-path", "/"]
+                .into_iter()
+                .map(Into::into)
+                .collect(),
+        );
+        let ws = WsEndpoint::parse(&mut args).unwrap();
+        assert!(matches!(
+            build_with(server(), None, id, ws, load),
+            Err("WSS requires TLS")
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let tls = Tls {
+            sni: None,
+            ca: Some(dir.path().join("missing.pem")),
+        };
+        assert!(matches!(
+            build_with(server(), Some(tls), id, None, load),
+            Err("invalid CA file")
+        ));
+    }
+
     #[tokio::test]
     async fn uploads_during_partial_vless_response() {
         let limit = Duration::from_secs(3);
@@ -286,6 +409,7 @@ mod tests {
         let (stream, mut peer) = tokio::io::duplex(1);
         let (tx, rx) = mpsc::channel(1);
         let worker = framed(
+            &Codec::Static,
             stream,
             relay,
             client.local_addr().unwrap(),
@@ -321,9 +445,15 @@ mod tests {
         let target = Target::from_address("a.test:443").unwrap();
         let mut expected = vec![0; 18];
         expected.extend_from_slice(b"\x02\x01\xbb\x02\x06a.test");
-        assert_eq!(udp_request(Uuid::nil(), &target), expected);
+        assert_eq!(
+            Codec::Static.header(Uuid::nil(), &target, 2).unwrap(),
+            expected
+        );
         expected[18] = 1;
-        assert_eq!(request(Uuid::nil(), &target), expected);
+        assert_eq!(
+            Codec::Static.header(Uuid::nil(), &target, 1).unwrap(),
+            expected
+        );
     }
 
     #[tokio::test]
@@ -334,11 +464,15 @@ mod tests {
         assert_eq!(&wire[4..6], &[1, 2]);
         assert_eq!(&wire[264..], b"\x00\x03end");
         let mut rx = wire.as_slice();
-        response(&mut rx).await.unwrap();
+        response(&Codec::Static, &mut rx).await.unwrap();
         assert_eq!(read_packet(&mut rx).await.unwrap(), [7; 258]);
         assert_eq!(read_packet(&mut rx).await.unwrap(), b"end");
         assert!(rx.is_empty());
-        assert!(response(&mut &b"\x01\x00"[..]).await.is_err());
+        assert!(
+            response(&Codec::Static, &mut &b"\x01\x00"[..])
+                .await
+                .is_err()
+        );
         assert!(read_packet(&mut &b"\x00\x02a"[..]).await.is_err());
         assert!(write_packet(&mut wire, &vec![0; 65536]).await.is_err());
     }

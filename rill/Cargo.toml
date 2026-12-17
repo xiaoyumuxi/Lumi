@@ -1,6 +1,6 @@
 [workspace]
-members = ["core", "loader"]
-exclude = ["modules/direct"]
+members = ["core", "loader", "sdk"]
+exclude = ["modules/direct", "modules/vless", "modules/hy2"]
 default-members = [".", "core"]
 resolver = "3"
 
@@ -11,7 +11,9 @@ edition = "2024"
 publish = false
 
 [features]
-default = ["static-direct"]
+default = ["static-direct", "static-hy2", "static-vless"]
+static-hy2 = ["dep:rsteria2"]
+static-vless = []
 static-direct = []
 
 [dependencies]
@@ -21,7 +23,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt", "macros", "net", "io-util", "time", "sync", "signal"] }
 uuid = "1"
-rsteria2 = "0.1.1"
+rsteria2 = { version = "0.1.1", optional = true }
+rill-sdk = { path = "sdk" }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 webpki-roots = "1"
 pico-args = "0.5"

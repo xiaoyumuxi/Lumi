@@ -5,7 +5,7 @@ use rill::{
 use std::{net::SocketAddr, time::Duration};
 pub const USAGE: &str = "rill [--listen IP:PORT] [--name NAME] [--timeout-ms MS] MODE
   direct (only with static-direct)
-  native-direct --module-dir DIR (signed TCP module)
+  native-direct | native-vless | native-hy2 --module-dir DIR (signed; add protocol options below)
   vless --server HOST:PORT [--sni NAME] [--ca PEM_FILE] [--plain | --ws-host HOST (--ws-path PATH | --ws-path-env)]
     WSS requires TLS, TCP only. --ws-path-env reads RILL_WS_PATH.
   hy2 | hysteria2 --server HOST:PORT [--sni NAME] [--ca PEM_FILE] [--up-mbps N] [--down-mbps N]

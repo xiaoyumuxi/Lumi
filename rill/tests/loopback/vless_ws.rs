@@ -43,6 +43,10 @@ async fn rejects_invalid_options_without_echoing_path() {
     .unwrap();
 }
 
+#[cfg_attr(
+    not(all(feature = "static-hy2", feature = "static-vless")),
+    ignore = "run via tools/check_native.py with signed fixtures"
+)]
 #[tokio::test]
 async fn verified_upgrade_binary_relay_and_close() {
     timeout(LIMIT, async {

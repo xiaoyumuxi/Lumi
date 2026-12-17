@@ -14,6 +14,10 @@ fn command() -> Command {
     cmd
 }
 
+#[cfg_attr(
+    not(all(feature = "static-hy2", feature = "static-vless")),
+    ignore = "run via tools/check_native.py with signed fixtures"
+)]
 #[tokio::test]
 async fn packaged_presets_select_real_inbounds() {
     for (file, label) in [
@@ -30,6 +34,9 @@ async fn packaged_presets_select_real_inbounds() {
             cmd.args(["--server", "127.0.0.1:443"])
                 .env("RILL_HY2_AUTH", "synthetic")
                 .env("RILL_VLESS_UUID", uuid::Uuid::from_u128(1).to_string());
+        }
+        if let Some(dir) = std::env::var_os("RILL_TEST_MODULES") {
+            cmd.arg("--module-dir").arg(dir);
         }
         let mut child = cmd.stderr(Stdio::piped()).spawn().unwrap();
         let mut line = String::new();

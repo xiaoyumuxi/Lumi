@@ -47,6 +47,11 @@ async fn exercise(enabled: bool) {
         .arg(endpoint.local_addr().unwrap().to_string())
         .args(["--sni", "localhost", "--ca"])
         .arg(ca.path())
+        .args(
+            std::env::var_os("RILL_TEST_MODULES")
+                .into_iter()
+                .flat_map(|p| ["--module-dir".into(), p]),
+        )
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
@@ -157,11 +162,19 @@ async fn exercise(enabled: bool) {
     child.kill().await.unwrap();
 }
 
+#[cfg_attr(
+    not(all(feature = "static-hy2", feature = "static-vless")),
+    ignore = "run via tools/check_native.py with signed fixtures"
+)]
 #[tokio::test]
 async fn hy2_udp_associate_round_trip() {
     timeout(LIMIT, exercise(true)).await.unwrap();
 }
 
+#[cfg_attr(
+    not(all(feature = "static-hy2", feature = "static-vless")),
+    ignore = "run via tools/check_native.py with signed fixtures"
+)]
 #[tokio::test]
 async fn hy2_udp_disabled_does_not_forward() {
     timeout(LIMIT, exercise(false)).await.unwrap();

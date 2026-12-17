@@ -5,6 +5,8 @@ use ring::signature::{Ed25519KeyPair, KeyPair};
 fn configuration_fails_closed() {
     fn assert_shared<T: Send + Sync>() {}
     assert_shared::<DirectModule>();
+    assert_shared::<VlessModule>();
+    assert_shared::<Hy2Module>();
     assert!(configured_hex(None).is_err());
     for value in [
         "a".repeat(63),
@@ -15,11 +17,111 @@ fn configuration_fails_closed() {
         assert!(configured_hex(Some(&value)).is_err());
     }
     assert!(configured_hex(Some(&"af03".repeat(16))).is_ok());
+}
+
+#[test]
+fn freeze_serializes_with_loading_and_rejects_every_entry() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
     if option_env!("RILL_MODULE_PUBLIC_KEY").is_none() || option_env!("RILL_BUILD_ID").is_none() {
         assert!(
             matches!(load_direct(Path::new("")), Err(e) if e.kind() == io::ErrorKind::PermissionDenied)
         );
     }
+    let timeout = Duration::from_secs(5);
+    let (entered, ready) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let (finished, done) = mpsc::channel();
+    let loader = std::thread::spawn(move || {
+        during_startup(|_| {
+            entered.send(()).unwrap();
+            resume.recv_timeout(timeout).unwrap();
+            finished.send(()).unwrap();
+            Ok(())
+        })
+        .unwrap();
+    });
+    ready.recv_timeout(timeout).unwrap();
+    assert!(matches!(
+        STARTUP.try_lock(),
+        Err(std::sync::TryLockError::WouldBlock)
+    ));
+    let (started, starting) = mpsc::channel();
+    let freezer = std::thread::spawn(move || {
+        started.send(()).unwrap();
+        freeze();
+        done.try_recv().expect("freeze returned during a load");
+    });
+    starting.recv_timeout(timeout).unwrap();
+    release.send(()).unwrap();
+    loader.join().unwrap();
+    freezer.join().unwrap();
+    freeze();
+    let dir = Path::new("");
+    for err in [
+        load_direct(dir).err(),
+        load_vless(dir).err(),
+        load_hy2(dir).err(),
+    ] {
+        let err = err.unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(err.to_string(), "module loading frozen");
+    }
+}
+
+#[test]
+fn vless_checks_output_lengths_and_response() {
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn header(
+        uuid: *const u8,
+        command: u8,
+        port: u16,
+        kind: u8,
+        address: *const u8,
+        len: usize,
+        out: *mut u8,
+        capacity: usize,
+    ) -> usize {
+        assert_eq!((port, kind, len, capacity), (443, 1, 4, 300));
+        // SAFETY: the test supplies a UUID, four address bytes and a 300-byte output.
+        unsafe {
+            *out = *uuid.add(15);
+            *out.add(1) = *address.add(3);
+        }
+        match command {
+            0 => 0,
+            1 => 2,
+            2 => capacity,
+            _ => capacity + 1,
+        }
+    }
+    let module = VlessModule {
+        header,
+        response: |version, len| if version == 0 { len.into() } else { -1 },
+    };
+    let encode = |cmd| module.header(&[42; 16], cmd, 443, 1, &[192, 0, 2, 5]);
+    assert!(encode(0).is_err());
+    assert_eq!(encode(1).unwrap(), [42, 5]);
+    assert_eq!(encode(2).unwrap().len(), 300);
+    assert!(encode(3).is_err());
+    assert_eq!(module.response([0, 0]).unwrap(), 0);
+    assert_eq!(module.response([0, 255]).unwrap(), 255);
+    assert!(module.response([1, 0]).is_err());
+}
+
+#[test]
+fn hy2_requires_non_null_v2_table() {
+    static API: Hy2Api = Hy2Api {
+        abi: 2,
+        create: |_, _| 0,
+        open: |_, _, _, _, _| -1,
+        destroy: |_| {},
+    };
+    static WRONG: Hy2Api = Hy2Api { abi: 1, ..API };
+    assert!(hy2_module(None).is_err());
+    assert!(hy2_module(Some(&WRONG)).is_err());
+    assert!(std::ptr::eq(hy2_module(Some(&API)).unwrap().api(), &API));
 }
 
 #[test]
@@ -29,50 +131,61 @@ fn signed_manifest_must_match_exactly() {
     let pair = Ed25519KeyPair::from_seed_unchecked(&[42; 32]).unwrap();
     let key = pair.public_key().as_ref().try_into().unwrap();
     let build = "ab".repeat(32);
-    let manifest = format!(
-        "rill-module-v1\nid=outbound.direct\nabi=2\nbuild={build}\ntarget={TARGET}\nsha256=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n"
-    );
-    let sign = |text: &str| {
-        fs::write(dir.join("direct.manifest"), text).unwrap();
-        fs::write(dir.join("direct.sig"), pair.sign(text.as_bytes()).as_ref()).unwrap();
-    };
-    let verify = || verified_image(dir, key, &build);
-    assert!(verify().is_err());
-    fs::write(dir.join(LIB_NAME), b"abc").unwrap();
-    for wrong in [
-        manifest.replace("outbound.direct", "direct"),
-        manifest.replace("abi=2", "abi=1"),
-        manifest.replace(&build, &"cd".repeat(32)),
-        manifest.replace(TARGET, "other"),
-        manifest.replace('\n', "\r\n"),
-        manifest.trim_end().to_owned(),
-        format!("{manifest}abi=2\n"),
+    for (kind, name) in [
+        (Kind::Direct, "direct"),
+        (Kind::Vless, "vless"),
+        (Kind::Hy2, "hy2"),
     ] {
-        sign(&wrong);
-        assert!(verify().is_err());
-    }
-    sign(&manifest);
-    assert!(verified_image(dir, &[1; 32], &build).is_err());
-    let verified = verify().unwrap();
-    fs::write(dir.join(LIB_NAME), b"xyz").unwrap();
-    assert!(verify().is_err());
-    let (guard, copy) = stage(&verified).unwrap();
-    assert!(copy.is_absolute());
-    assert_eq!(fs::read(&copy).unwrap(), b"abc");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(
-            guard.path().metadata().unwrap().permissions().mode() & 0o077,
-            0
+        let manifest = format!(
+            "rill-module-v1\nid=outbound.{name}\nabi=2\nbuild={build}\ntarget={TARGET}\nsha256=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n"
         );
-    }
-    drop(guard);
-    assert!(!copy.exists());
-    fs::write(dir.join(LIB_NAME), b"abc").unwrap();
-    for size in [0, 63, 64, 65] {
-        fs::write(dir.join("direct.sig"), vec![0; size]).unwrap();
+        let sign = |text: &str| {
+            fs::write(dir.join(format!("{name}.manifest")), text).unwrap();
+            fs::write(
+                dir.join(format!("{name}.sig")),
+                pair.sign(text.as_bytes()).as_ref(),
+            )
+            .unwrap();
+        };
+        let verify = || verified_image(kind, dir, key, &build);
         assert!(verify().is_err());
+        fs::write(dir.join(kind.library()), b"abc").unwrap();
+        for wrong in [
+            manifest.replace(&format!("outbound.{name}"), name),
+            manifest.replace(name, if name == "direct" { "hy2" } else { "direct" }),
+            manifest.replace("abi=2", "abi=1"),
+            manifest.replace(&build, &"cd".repeat(32)),
+            manifest.replace(TARGET, "other"),
+            manifest.replace('\n', "\r\n"),
+            manifest.trim_end().to_owned(),
+            format!("{manifest}abi=2\n"),
+        ] {
+            sign(&wrong);
+            assert!(verify().is_err());
+        }
+        sign(&manifest);
+        assert!(verified_image(kind, dir, &[1; 32], &build).is_err());
+        let verified = verify().unwrap();
+        fs::write(dir.join(kind.library()), b"xyz").unwrap();
+        assert!(verify().is_err());
+        let (guard, copy) = stage(kind, &verified).unwrap();
+        assert!(copy.is_absolute());
+        assert_eq!(fs::read(&copy).unwrap(), b"abc");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                guard.path().metadata().unwrap().permissions().mode() & 0o077,
+                0
+            );
+        }
+        drop(guard);
+        assert!(!copy.exists());
+        fs::write(dir.join(kind.library()), b"abc").unwrap();
+        for size in [0, 63, 64, 65] {
+            fs::write(dir.join(format!("{name}.sig")), vec![0; size]).unwrap();
+            assert!(verify().is_err());
+        }
     }
 }
 
@@ -80,7 +193,7 @@ fn signed_manifest_must_match_exactly() {
 fn rejects_non_regular_and_oversized_files() {
     let dir = tempfile::tempdir().unwrap();
     assert!(read_file(dir.path(), MAX_LIBRARY).is_err());
-    let file = dir.path().join(LIB_NAME);
+    let file = dir.path().join(Kind::Direct.library());
     fs::write(&file, b"abc").unwrap();
     assert!(read_file(&file, 2).is_err());
     #[cfg(unix)]
