@@ -6,7 +6,7 @@
 
 ## 装配边界
 
-[独立 rill-core](rill/core/src/lib.rs) 只处理能力注册、依赖排序、类型化取值和生命周期，不依赖协议、I/O 库或 JSON。网络宿主提供具体驱动和监听；[预设](rill/presets/) 由 CLI 在启动前读取，选择已编译的一入一出。已支持 SOCKS5、HTTP CONNECT 入站及 Direct、VLESS、HY2 出站。按需实例化不等于动态链接，动态安装、签名和版本回滚仍属 M2。
+[独立 rill-core](rill/core/src/lib.rs) 只处理能力注册、依赖排序、类型化取值和生命周期，不依赖协议、I/O 库或 JSON。网络宿主提供具体驱动和监听；[预设](rill/presets/) 由 CLI 在启动前读取，选择已编译的一入一出。已支持 SOCKS5、HTTP CONNECT 入站及 Direct、VLESS、HY2 出站。[Direct TCP 动态库实验](rill/MODULES.md) 已实现独立构建、签名校验和按需加载。M2 仍需验证正式发行信任链、安装、回滚和开销；VLESS 与 HY2 尚未拆为动态库。
 
 Mixed、节点选择、自动切换、路由、控制 API、测速与统计只作为外部模块或 Lumi 能力，不作为裸核心启动的前置条件。下面 M3–M5 是客户端迁移工作，不是 rill-core 的依赖清单。
 
