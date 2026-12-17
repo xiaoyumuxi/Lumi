@@ -1,7 +1,7 @@
 use super::{Outbound, Parameters};
 use crate::{dispatch::Driver, socks::Target};
-use std::{io, net, path::Path};
-use tokio::net::{TcpStream, lookup_host};
+use std::{io, net, path::Path, sync::Arc, time::Duration};
+use tokio::net::{TcpStream, UdpSocket, lookup_host};
 
 pub(super) fn factory(params: &mut Parameters) -> Result<Outbound, &'static str> {
     // Validate the entire argument list before executing any module code.
@@ -15,10 +15,10 @@ pub(super) fn factory(params: &mut Parameters) -> Result<Outbound, &'static str>
     }
     let module =
         rill_loader::load_direct(Path::new(dir)).map_err(|_| "cannot load direct module")?;
-    Ok(Outbound::new(Native(module)))
+    Ok(Outbound::new(Native(Arc::new(module))))
 }
 
-struct Native(rill_loader::DirectModule);
+struct Native(Arc<rill_loader::DirectModule>);
 
 impl Driver for Native {
     type Connection = TcpStream;
@@ -26,6 +26,19 @@ impl Driver for Native {
     async fn open(&self, target: &Target) -> io::Result<TcpStream> {
         let addresses = lookup_host(target.address()).await?;
         first_connected(addresses.map(|addr| self.0.connect(addr))).await
+    }
+
+    async fn associate(
+        &self,
+        control: TcpStream,
+        hint: Target,
+        deadline: Duration,
+    ) -> io::Result<()> {
+        let module = Arc::clone(&self.0);
+        super::direct::associate(control, hint, deadline, move |peer| {
+            std::future::ready(module.udp(peer).and_then(UdpSocket::from_std))
+        })
+        .await
     }
 }
 
@@ -55,7 +68,6 @@ async fn complete(attempt: io::Result<net::TcpStream>) -> io::Result<TcpStream> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     #[test]
     fn validates_before_loading_and_never_falls_back() {

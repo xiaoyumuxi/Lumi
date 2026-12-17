@@ -1,6 +1,6 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpStream, UdpSocket};
 use std::path::Path;
 
 use libloading::Library;
@@ -20,10 +20,16 @@ const LIB_NAME: &str = "libdirect.dylib";
 const LIB_NAME: &str = "libdirect.so";
 const MAX_LIBRARY: u64 = 64 * 1024 * 1024;
 const TARGET: &str = env!("RILL_TARGET");
+#[cfg(unix)]
+use std::os::fd::OwnedFd as Handle;
+#[cfg(windows)]
+use std::os::windows::io::OwnedSocket as Handle;
+
 type Connect = unsafe fn(u8, u64, u64, u16, u32) -> i64;
 
 pub struct DirectModule {
     connect: Connect,
+    udp: Connect,
     // Fields drop in declaration order: unload before removing the DLL.
     _library: Library,
     _directory: TempDir,
@@ -32,13 +38,35 @@ pub struct DirectModule {
 impl DirectModule {
     /// Returns an owned nonblocking stream. Connection completion may still be pending.
     pub fn connect(&self, addr: SocketAddr) -> io::Result<TcpStream> {
+        tcp_stream(self.call(self.connect, addr)?)
+    }
+
+    /// Returns an owned, connected nonblocking datagram socket.
+    pub fn udp(&self, addr: SocketAddr) -> io::Result<UdpSocket> {
+        udp_socket(self.call(self.udp, addr)?)
+    }
+
+    fn call(&self, connect: Connect, addr: SocketAddr) -> io::Result<Handle> {
         let (family, hi, lo, scope) = address_parts(addr);
-        // SAFETY: the signed, build-matched v1 implementation supports concurrent
+        // SAFETY: the signed, build-matched v2 implementation supports concurrent
         // calls, and borrowing self keeps its code mapped for the entire call.
-        let raw = unsafe { (self.connect)(family, hi, lo, addr.port(), scope) };
-        // SAFETY: v1 transfers ownership on success, never a borrowed handle.
+        let raw = unsafe { connect(family, hi, lo, addr.port(), scope) };
+        // SAFETY: v2 transfers ownership on success, never a borrowed handle.
         unsafe { adopt(raw) }
     }
+}
+
+fn tcp_stream(handle: Handle) -> io::Result<TcpStream> {
+    let stream = TcpStream::from(handle);
+    stream.set_nonblocking(true)?;
+    Ok(stream)
+}
+
+fn udp_socket(handle: Handle) -> io::Result<UdpSocket> {
+    let socket = UdpSocket::from(handle);
+    socket.set_nonblocking(true)?;
+    socket.peer_addr()?;
+    Ok(socket)
 }
 
 fn address_parts(addr: SocketAddr) -> (u8, u64, u64, u32) {
@@ -51,30 +79,29 @@ fn address_parts(addr: SocketAddr) -> (u8, u64, u64, u32) {
     }
 }
 
-// SAFETY: any representable nonnegative handle must be an owned TCP socket.
-unsafe fn adopt(raw: i64) -> io::Result<TcpStream> {
+// SAFETY: any representable nonnegative handle must be an owned socket.
+unsafe fn adopt(raw: i64) -> io::Result<Handle> {
     if raw < 0 {
         return Err(io::Error::other("direct connect failed"));
     }
     #[cfg(unix)]
-    let stream = {
+    let handle = {
         use std::os::fd::FromRawFd;
         let fd = i32::try_from(raw).map_err(|_| invalid("invalid direct fd"))?;
-        // SAFETY: v1 transfers sole ownership of a live TCP descriptor on success.
-        unsafe { TcpStream::from_raw_fd(fd) }
+        // SAFETY: v2 transfers sole ownership of a live descriptor on success.
+        unsafe { Handle::from_raw_fd(fd) }
     };
     #[cfg(windows)]
-    let stream = {
+    let handle = {
         use std::os::windows::io::{FromRawSocket, RawSocket};
         let socket = RawSocket::try_from(raw).map_err(|_| invalid("invalid direct socket"))?;
         if socket == RawSocket::MAX {
             return Err(invalid("invalid direct socket"));
         }
-        // SAFETY: v1 transfers sole ownership of a live Winsock TCP socket.
-        unsafe { TcpStream::from_raw_socket(socket) }
+        // SAFETY: v2 transfers sole ownership of a live Winsock socket.
+        unsafe { Handle::from_raw_socket(socket) }
     };
-    stream.set_nonblocking(true)?;
-    Ok(stream)
+    Ok(handle)
 }
 
 /// Loads only the official direct module matching this host build and target.
@@ -99,12 +126,15 @@ pub fn load_direct(dir: &Path) -> io::Result<DirectModule> {
             .map_err(io::Error::other)?
             .into()
     };
-    // SAFETY: the authenticated v1 ABI fixes the type. The copied pointer stays
+    // SAFETY: the authenticated v2 ABI fixes the type. The copied pointer stays
     // private and can only be called while the library is alive.
-    let connect = *unsafe { library.get::<Connect>(b"rill_direct_connect_v1\0") }
+    let connect = *unsafe { library.get::<Connect>(b"rill_direct_connect_v2\0") }
         .map_err(io::Error::other)?;
+    let udp =
+        *unsafe { library.get::<Connect>(b"rill_direct_udp_v2\0") }.map_err(io::Error::other)?;
     Ok(DirectModule {
         connect,
+        udp,
         _library: library,
         _directory: directory,
     })
@@ -138,7 +168,7 @@ fn verified_image(dir: &Path, key: &[u8; 32], build: &str) -> io::Result<Vec<u8>
     let image = read_file(&dir.join(LIB_NAME), MAX_LIBRARY)?;
     let hash = digest::digest(&digest::SHA256, &image);
     let mut expected = format!(
-        "rill-module-v1\nid=outbound.direct\nabi=1\nbuild={build}\ntarget={TARGET}\nsha256="
+        "rill-module-v1\nid=outbound.direct\nabi=2\nbuild={build}\ntarget={TARGET}\nsha256="
     );
     for byte in hash.as_ref() {
         use std::fmt::Write;

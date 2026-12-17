@@ -30,7 +30,7 @@ fn signed_manifest_must_match_exactly() {
     let key = pair.public_key().as_ref().try_into().unwrap();
     let build = "ab".repeat(32);
     let manifest = format!(
-        "rill-module-v1\nid=outbound.direct\nabi=1\nbuild={build}\ntarget={TARGET}\nsha256=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n"
+        "rill-module-v1\nid=outbound.direct\nabi=2\nbuild={build}\ntarget={TARGET}\nsha256=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n"
     );
     let sign = |text: &str| {
         fs::write(dir.join("direct.manifest"), text).unwrap();
@@ -41,12 +41,12 @@ fn signed_manifest_must_match_exactly() {
     fs::write(dir.join(LIB_NAME), b"abc").unwrap();
     for wrong in [
         manifest.replace("outbound.direct", "direct"),
-        manifest.replace("abi=1", "abi=2"),
+        manifest.replace("abi=2", "abi=1"),
         manifest.replace(&build, &"cd".repeat(32)),
         manifest.replace(TARGET, "other"),
         manifest.replace('\n', "\r\n"),
         manifest.trim_end().to_owned(),
-        format!("{manifest}abi=1\n"),
+        format!("{manifest}abi=2\n"),
     ] {
         sign(&wrong);
         assert!(verify().is_err());
@@ -108,6 +108,24 @@ fn scalar_abi_and_failures() {
 }
 
 #[test]
+fn adopted_udp_requires_a_peer_and_is_nonblocking() {
+    let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = peer.local_addr().unwrap();
+    let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+    assert!(udp_socket(client.try_clone().unwrap().into()).is_err());
+    client.connect(addr).unwrap();
+    let socket = udp_socket(client.into()).unwrap();
+    assert_eq!(socket.peer_addr().unwrap(), addr);
+    socket
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .unwrap();
+    assert_eq!(
+        socket.recv(&mut [0]).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
 fn adopted_stream_is_nonblocking() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let client = TcpStream::connect_timeout(
@@ -120,7 +138,7 @@ fn adopted_stream_is_nonblocking() {
     #[cfg(windows)]
     let raw = std::os::windows::io::IntoRawSocket::into_raw_socket(client) as i64;
     // SAFETY: the stream just transferred sole ownership to the raw handle.
-    let stream = unsafe { adopt(raw) }.unwrap();
+    let stream = tcp_stream(unsafe { adopt(raw) }.unwrap()).unwrap();
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;

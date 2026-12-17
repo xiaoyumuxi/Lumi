@@ -1,6 +1,6 @@
-# 官方动态模块 · Direct TCP v1
+# 官方动态模块 · Direct TCP/UDP ABI v2
 
-`rill-core` 不链接加载器。宿主通过 `native-direct` 选择已注册的适配器，只接受固定名字的 Direct TCP 模块。模块独立 Cargo workspace、独立锁文件；移走 `modules/` 后，`cargo test --locked -p rill-core` 和 `cargo build --locked -p rill --no-default-features` 仍可运行。裸核心没有网络能力；这个网络宿主仍有静态入站、VLESS、HY2。默认开发构建保留静态 `direct` 作为 TCP/UDP 对照，官方候选构建关闭它。动态模式出错不会改走静态协议。
+`rill-core` 不链接加载器。宿主通过 `native-direct` 选择已注册的适配器，只接受固定名字的 Direct TCP/UDP 模块。模块独立 Cargo workspace、独立锁文件；移走 `modules/` 后，`cargo test --locked -p rill-core` 和 `cargo build --locked -p rill --no-default-features` 仍可运行。裸核心没有网络能力；这个网络宿主仍有静态入站、VLESS、HY2。默认开发构建保留静态 `direct` 作为 TCP/UDP 对照，官方候选构建关闭它。动态模式出错不会改走静态协议。
 
 ## 运行与验证
 
@@ -25,7 +25,7 @@ python -B tools/check_native.py
 ```text
 rill-module-v1
 id=outbound.direct
-abi=1
+abi=2
 build=<64 lowercase hex>
 target=<rustc host triple>
 sha256=<library SHA-256, 64 lowercase hex>
@@ -33,7 +33,7 @@ sha256=<library SHA-256, 64 lowercase hex>
 
 1. 宿主编译时固定 `RILL_MODULE_PUBLIC_KEY` 和 `RILL_BUILD_ID`，缺项或格式错误拒载。Build ID 是兼容性标识而非签名：CI 将提交、构建轮次、工具链与目标、两个锁文件、配置及公钥等纳入摘要。
 2. 限制普通文件类型和尺寸（清单 1 KiB，库 64 MiB），先验签再读库，重建整份预期清单逐字节比较。只把通过验证的内存字节写入新建的私有临时目录，从绝对路径映射；不再打开原始库。Windows 限制依赖搜索至 System32。拒载发生在调用系统动态链接器之前，而非只检查导出符号。
-3. 唯一入口 `rill_direct_connect_v1` 用同构建 Rust ABI，参数为地址族、地址高低位、端口和 scope ID，返回负值或转移唯一所有权的非阻塞 socket。宿主等待可写并检查连接错误。跨库不传接收缓冲、堆对象、trait、Future 或 Tokio 运行时。库由驱动持有，连接建立后数据不再经过动态符号。当前不支持动态 UDP、后台任务或运行中热卸载。
+3. 两个必需入口 `rill_direct_connect_v2` 和 `rill_direct_udp_v2` 用同构建 Rust ABI，参数为地址族、地址高低位、端口和 scope ID，返回负值或转移唯一所有权的非阻塞 socket。宿主等待可写并检查连接错误。跨库不传接收缓冲、堆对象、trait、Future 或 Tokio 运行时。库由驱动持有，连接建立后数据不再经过动态符号。UDP 每目标连接一个 socket，宿主负责收发和超时；不支持后台任务或运行中热卸载。旧 ABI 1 模块需随宿主重新构建和签名。
 
 Ed25519 只证明模块来自对应签名者，不是沙箱，也不保证 Rust ABI 稳定。必须信任宿主本身、运行账户、平台动态链接环境、编译与签名链；不能防同权限进程修改宿主。不要把清单当作宿主或整个压缩包的签名。macOS hardened runtime 的平台签名和公证需另行完成；若签名会修改库字节，必须在生成模块清单之前做。
 

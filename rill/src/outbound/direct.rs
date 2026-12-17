@@ -1,5 +1,6 @@
+#[cfg(feature = "static-direct")]
+use crate::dispatch::Driver;
 use crate::{
-    dispatch::Driver,
     socks::Target,
     udp::{self, BUFFER, IDLE, respond},
 };
@@ -10,7 +11,9 @@ use tokio::{
     time::{sleep, timeout},
 };
 
+#[cfg(feature = "static-direct")]
 pub(super) struct Direct;
+#[cfg(feature = "static-direct")]
 impl Driver for Direct {
     type Connection = TcpStream;
     async fn open(&self, target: &Target) -> io::Result<TcpStream> {
@@ -22,18 +25,38 @@ impl Driver for Direct {
         hint: Target,
         deadline: Duration,
     ) -> io::Result<()> {
-        udp::serve_fixed(control, hint, deadline, move |flow| async move {
-            let socket = timeout(deadline, connect_direct(&flow.dst)).await??;
-            direct(socket, flow.relay, flow.client, flow.queue).await
-        })
-        .await
+        associate(control, hint, deadline, connect_direct).await
     }
 }
-async fn connect_direct(dst: &Target) -> io::Result<UdpSocket> {
-    let peer = lookup_host(dst.address())
-        .await?
-        .next()
-        .ok_or(io::ErrorKind::AddrNotAvailable)?;
+
+pub(super) async fn associate<F>(
+    control: TcpStream,
+    hint: Target,
+    deadline: Duration,
+    connect: impl Fn(SocketAddr) -> F + Clone + Send + 'static,
+) -> io::Result<()>
+where
+    F: Future<Output = io::Result<UdpSocket>> + Send + 'static,
+{
+    udp::serve_fixed(control, hint, deadline, move |flow| {
+        let connect = connect.clone();
+        async move {
+            let socket = timeout(deadline, async move {
+                let peer = lookup_host(flow.dst.address())
+                    .await?
+                    .next()
+                    .ok_or(io::ErrorKind::AddrNotAvailable)?;
+                connect(peer).await
+            })
+            .await??;
+            direct(socket, flow.relay, flow.client, flow.queue).await
+        }
+    })
+    .await
+}
+
+#[cfg(feature = "static-direct")]
+async fn connect_direct(peer: SocketAddr) -> io::Result<UdpSocket> {
     let bind = if peer.is_ipv4() {
         "0.0.0.0:0"
     } else {

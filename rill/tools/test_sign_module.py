@@ -68,7 +68,7 @@ class SignModuleTests(unittest.TestCase):
                 self.assertEqual({p.name for p in self.output.iterdir()}, {name, "direct.manifest", "direct.sig"})
                 self.assertEqual((self.output / name).read_bytes(), DATA)
                 manifest = (self.output / "direct.manifest").read_bytes()
-                expected = (b"rill-module-v1\nid=outbound.direct\nabi=1\nbuild=" + b"ab" * 32
+                expected = (b"rill-module-v1\nid=outbound.direct\nabi=2\nbuild=" + b"ab" * 32
                             + b"\ntarget=" + target.encode() + b"\nsha256="
                             + hashlib.sha256(DATA).hexdigest().encode() + b"\n")
                 self.assertEqual(manifest, expected)

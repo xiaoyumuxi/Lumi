@@ -6,7 +6,7 @@ import subprocess
 
 
 def build_id():
-    fields = [b'rill-native-v1/release/no-default-features',
+    fields = [b'rill-native-v2/release/no-default-features',
               subprocess.check_output(['rustc', '-vV']),
               Path(__file__).resolve().parents[1].joinpath('Cargo.lock').read_bytes(),
               Path(__file__).resolve().parents[1].joinpath('modules/direct/Cargo.lock').read_bytes()]

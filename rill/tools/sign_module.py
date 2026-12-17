@@ -77,7 +77,7 @@ def package(library, output, target):
     manifest = (
         "rill-module-v1\n"
         "id=outbound.direct\n"
-        "abi=1\n"
+        "abi=2\n"
         f"build={build}\n"
         f"target={target}\n"
         f"sha256={hashlib.sha256(data).hexdigest()}\n"

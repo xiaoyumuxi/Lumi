@@ -83,6 +83,6 @@ curl --proxy socks5h://127.0.0.1:1080 --noproxy '' --max-time 20 https://service
 
 ## 原型边界
 
-- 当前为单线程 Tokio 原型，VLESS 编解码在 `src/outbound/vless.rs`，HY2 使用 `rsteria2`。默认保留静态 Direct 供对照。另有[签名动态模块](MODULES.md) `native-direct --module-dir DIR`（仅 TCP）；`--no-default-features` 可排除静态 Direct。未编入公钥和 Build ID 的宿主拒绝动态加载。目标可为域名、IPv4、IPv6。
+- 当前为单线程 Tokio 原型，VLESS 编解码在 `src/outbound/vless.rs`，HY2 使用 `rsteria2`。默认保留静态 Direct 供对照。另有[签名动态模块](MODULES.md) `native-direct --module-dir DIR`（TCP 和 SOCKS5 UDP）；`--no-default-features` 可排除静态 Direct。未编入公钥和 Build ID 的宿主拒绝动态加载。目标可为域名、IPv4、IPv6。
 - `cargo test --locked` 使用本地合成请求与临时证书，无需真实节点。TCP 额外做过独立 Go 协议端的回环互通测试（非公网测试，临时对端不随包分发）。
 - 尚未接管 Lumi 的流量；没有完成内存、唤醒、吞吐和跨平台验收。后续目标见 [Rill 计划](ROADMAP.md)。

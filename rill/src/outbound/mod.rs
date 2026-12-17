@@ -1,5 +1,4 @@
 //! Startup-time protocol selection and typed model compatibility.
-#[cfg(feature = "static-direct")]
 mod direct;
 mod erased;
 mod hy2;

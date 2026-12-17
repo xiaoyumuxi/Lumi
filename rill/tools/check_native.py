@@ -18,6 +18,41 @@ PUBLIC = 'RILL_MODULE_PUBLIC_KEY'
 BUILD = 'RILL_BUILD_ID'
 
 
+def check_udp(port):
+    local = '127.0.0.1'
+    with socket.create_connection((local, port), timeout=5) as control, control.makefile('rb') as reader:
+        control.sendall(bytes([5, 1, 0]))
+        assert reader.read(2) == bytes([5, 0])
+        # UDP ASSOCIATE with an unspecified client endpoint.
+        control.sendall(bytes([5, 3, 0, 1, 0, 0, 0, 0, 0, 0]))
+        reply = reader.read(10)
+        assert len(reply) == 10 and reply[:4] == bytes([5, 0, 0, 1]), reply
+        relay = (socket.inet_ntoa(reply[4:8]), int.from_bytes(reply[8:], 'big'))
+        assert relay[0] == local and relay[1] != 0, relay
+
+        with socket.socket(type=socket.SOCK_DGRAM) as client, \
+                socket.socket(type=socket.SOCK_DGRAM) as first, \
+                socket.socket(type=socket.SOCK_DGRAM) as second:
+            for sock in (client, first, second):
+                sock.settimeout(5)
+                sock.bind((local, 0))
+            client.connect(relay)
+            pending = []
+            for peer, size in ((first, 1200), (second, 7)):
+                header = bytes([0, 0, 0, 1]) + socket.inet_aton(local) + peer.getsockname()[1].to_bytes(2, 'big')
+                request = os.urandom(size)
+                client.send(header + request)
+                received, source = peer.recvfrom(65535)
+                assert received == request and source[0] == local
+                pending.append((peer, source, header))
+
+            # Reply only after both sends: the first source must not be mistaken for the last target.
+            for (peer, source, header), size in zip(pending, (19, 997)):
+                response = os.urandom(size)
+                peer.sendto(response, source)
+                assert client.recv(65535) == header + response
+
+
 def run():
     os.chdir(BASE)
     if SEED in os.environ:
@@ -68,7 +103,7 @@ def run():
         sig.write_bytes(signature)
         manifest.write_bytes(original + b'\n')
         reject('modified manifest')
-        for label, field, replacement in [('build',env[BUILD],'0'*64),('target',target,'other-platform'),('ABI','abi=1','abi=2'),('module ID','outbound.direct','outbound.other')]:
+        for label, field, replacement in [('build',env[BUILD],'0'*64),('target',target,'other-platform'),('ABI','abi=2','abi=1'),('module ID','outbound.direct','outbound.other')]:
             data = original.replace(field.encode(),replacement.encode())
             assert data != original
             manifest.write_bytes(data)
@@ -109,16 +144,24 @@ def run():
                                 assert stream.read(len(data)) == data
                             conn.sendall(data)
                             assert reader.read(len(data)) == data
+            check_udp(port)
         finally:
             if os.name == 'nt':
                 p.terminate()
             else:
                 p.send_signal(signal.SIGINT)
-            p.wait(timeout=5)
+            try:
+                p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait(timeout=5)
+                raise
+            finally:
+                p.stderr.close()
         if os.name != 'nt':
             assert p.returncode == 0 and not list(Path(tmp).glob('rill-direct-*'))
         assert hashlib.sha256(exe.read_bytes()).digest() == identity
-        print('PASS: signed Direct, same host, 3 TCP loopback exchanges')
+        print('PASS: signed Direct, same host, 3 TCP exchanges and 2 UDP loopback targets via one association')
 
 
 if __name__ == '__main__':

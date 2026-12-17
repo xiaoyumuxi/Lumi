@@ -35,13 +35,41 @@ fn connect(addr: SocketAddr) -> io::Result<Socket> {
 /// Rust ABI. A nonnegative result transfers ownership to the caller, who must
 /// wait for writability and check SO_ERROR before using the stream.
 #[unsafe(no_mangle)]
-pub fn rill_direct_connect_v1(family: u8, hi: u64, lo: u64, port: u16, scope: u32) -> i64 {
+pub fn rill_direct_connect_v2(family: u8, hi: u64, lo: u64, port: u16, scope: u32) -> i64 {
     let Some(addr) = address(family, hi, lo, port, scope) else {
         return -1;
     };
     let Ok(socket) = connect(addr) else {
         return -1;
     };
+    transfer(socket)
+}
+
+/// Rust ABI. Success transfers a connected, nonblocking datagram socket.
+#[unsafe(no_mangle)]
+pub fn rill_direct_udp_v2(family: u8, hi: u64, lo: u64, port: u16, scope: u32) -> i64 {
+    let Some(addr) = address(family, hi, lo, port, scope) else {
+        return -1;
+    };
+    let Ok(socket) = udp(addr) else {
+        return -1;
+    };
+    transfer(socket)
+}
+
+fn udp(addr: SocketAddr) -> io::Result<Socket> {
+    let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
+    socket.set_nonblocking(true)?;
+    let local = match addr {
+        SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+        SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
+    };
+    socket.bind(&local.into())?;
+    socket.connect(&addr.into())?;
+    Ok(socket)
+}
+
+fn transfer(socket: Socket) -> i64 {
     #[cfg(unix)]
     {
         use std::os::fd::IntoRawFd;
@@ -68,7 +96,8 @@ mod tests {
         for (family, hi, lo, scope) in
             [(5, 0, 0, 0), (4, 1, 0, 0), (4, 0, 1 << 32, 0), (4, 0, 0, 1)]
         {
-            assert!(rill_direct_connect_v1(family, hi, lo, 80, scope) < 0);
+            assert!(rill_direct_connect_v2(family, hi, lo, 80, scope) < 0);
+            assert!(rill_direct_udp_v2(family, hi, lo, 80, scope) < 0);
         }
     }
 
@@ -85,11 +114,8 @@ mod tests {
         assert!(!pending(&io::ErrorKind::ConnectionRefused.into()));
     }
 
-    #[test]
-    fn transfers_nonblocking_loopback_socket() {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let addr = listener.local_addr().unwrap();
-        let raw = rill_direct_connect_v1(4, 0, 0x7f00_0001, addr.port(), 0);
+    // SAFETY: raw must be a fresh result of a module call.
+    unsafe fn take_socket(raw: i64) -> Socket {
         assert!(raw >= 0);
         // SAFETY: the successful call transferred this socket exactly once.
         #[cfg(unix)]
@@ -99,6 +125,39 @@ mod tests {
             unsafe { <Socket as std::os::windows::io::FromRawSocket>::from_raw_socket(raw as _) };
         #[cfg(unix)]
         assert!(socket.nonblocking().unwrap());
+        socket
+    }
+
+    #[test]
+    fn transfers_connected_udp_socket() {
+        use std::net::UdpSocket;
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let limit = Some(std::time::Duration::from_secs(2));
+        peer.set_read_timeout(limit).unwrap();
+        let addr = peer.local_addr().unwrap();
+        let raw = rill_direct_udp_v2(4, 0, 0x7f00_0001, addr.port(), 0);
+        // SAFETY: the module just transferred sole ownership.
+        let socket = UdpSocket::from(unsafe { take_socket(raw) });
+        assert_eq!(socket.peer_addr().unwrap(), addr);
+        socket.set_read_timeout(limit).unwrap();
+        let mut buf = [0; 4];
+        assert_eq!(
+            socket.recv(&mut buf).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(socket.send(b"ping").unwrap(), 4);
+        let (n, src) = peer.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"ping");
+        assert_eq!(src, socket.local_addr().unwrap());
+    }
+
+    #[test]
+    fn transfers_nonblocking_loopback_socket() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let raw = rill_direct_connect_v2(4, 0, 0x7f00_0001, addr.port(), 0);
+        // SAFETY: the module just transferred sole ownership.
+        let socket = unsafe { take_socket(raw) };
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         while socket.peer_addr().is_err() {
             assert!(socket.take_error().unwrap().is_none());
