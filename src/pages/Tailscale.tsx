@@ -312,7 +312,17 @@ function TransportSettings() {
   );
 }
 
+import { SystemTailnet } from "./SystemTailnet";
+import { rustSupervisor } from "../store";
+
 export function Tailscale() {
+  return <View class="flex-1">
+    <If when={rustSupervisor()}><SystemTailnet /></If>
+    <If when={!rustSupervisor()}><EmbeddedTailnet /></If>
+  </View>;
+}
+
+function EmbeddedTailnet() {
   const q = signal("");
   const filter = signal<PeerFilter>("all");
   const selectedPeerIP = signal<string | null>(null);

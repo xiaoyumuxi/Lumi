@@ -549,12 +549,16 @@ export function importDroppedFiles(e: {
 
   const run = async () => {
     let lastImported: Profile | null = null;
-    if (uris.length > 0) {
+    if (rustSupervisor() && files.length === 0) {
+      notify("Rust 后台需要文件内容，暂不支持仅路径导入", "err");
+      return;
+    }
+    if (uris.length > 0 && !rustSupervisor()) {
       for (let i = 0; i < uris.length; i++) {
         const isLast = i === uris.length - 1;
         const saved = await api.importProfileFile({
           path: uris[i],
-          injectTailscale: true,
+          injectTailscale: !rustSupervisor(),
           activate: isLast,
         });
         profiles.update((ps) => [...ps, saved]);
@@ -569,7 +573,7 @@ export function importDroppedFiles(e: {
         const saved = await api.importProfileFile({
           name: entry.name,
           dataBase64: bytesToBase64(buf),
-          injectTailscale: true,
+          injectTailscale: !rustSupervisor(),
           activate: isLast,
         });
         profiles.update((ps) => [...ps, saved]);
@@ -656,6 +660,22 @@ function syncTransport(st?: ApiTailscaleStatus) {
   tsCustomDerpUrl.set(st?.config?.customDerpUrl ?? "");
 }
 export const tsBackendState = signal("Stopped");
+export const tsSystem = signal<ApiTailscaleStatus | null>(null);
+export const tsLinkPending = signal(false);
+let tsRevision = 0;
+export async function setSystemLink(enabled: boolean) {
+  if (!rustSupervisor() || tsLinkPending() || !requireLive()) return;
+  tsLinkPending.set(true);
+  const revision = ++tsRevision;
+  try {
+    const st = await api.patchTailscaleConfig({enabled});
+    if (revision === tsRevision && rustSupervisor()) applyTailscaleStatus(st);
+  } catch {
+    notify("无法更新联动，请检查 Lumi 后台后重试", "err");
+  } finally {
+    if (revision === tsRevision) { tsRevision++; tsLinkPending.set(false); }
+  }
+}
 export const tsAuthUrl = signal("");
 export const tsUser = signal("—");
 export const tsTailnet = signal("未加入 Tailnet");
@@ -746,7 +766,7 @@ export function logoutTailscale() {
 export function pingPeer(name: string) {
   if (!requireLive()) return;
   pinging.update((p) => ({ ...p, [name]: true }));
-  const peer = peers().find((x) => x.name === name);
+  const peer = peers().find((x) => x.ip === name) ?? peers().find((x) => x.name === name);
   const target = peer?.ip || name;
   void api
     .pingTailscale(target)
@@ -1044,7 +1064,7 @@ function applyDaemonStatus(st: ApiDaemonStatus) {
   startedAt.set(st.startedAt || 0);
   memory.set(st.memoryBytes || 0);
   goroutines.set(st.goroutines || 0);
-  if (st.tailscaleState) tsBackendState.set(st.tailscaleState);
+  if (!rustSupervisor() && st.tailscaleState) tsBackendState.set(st.tailscaleState);
   tunService.set(st.tunService ?? null);
   if (st.settings) applySettings(st.settings);
   const profileId = st.activeProfileId ?? st.settings?.activeProfileId;
@@ -1053,8 +1073,9 @@ function applyDaemonStatus(st: ApiDaemonStatus) {
 
 function applyTailscaleStatus(st: ApiTailscaleStatus) {
   if (disposed || backendMode() !== "live") return;
+  tsSystem.set(st.provider === "system" ? st : null);
   syncTransport(st);
-  tsRunning.set(st.enabled);
+  tsRunning.set(st.provider === "system" ? st.enabled && st.backendState === "Running" : st.enabled);
   tsBackendState.set(st.backendState || (st.enabled ? "Starting" : "Stopped"));
   tsAuthUrl.set(st.authUrl || "");
   tsUser.set(st.networkName || "未登录");
@@ -1397,6 +1418,9 @@ function clearDevices() {
 
 function resetOfflineState() {
   resetFallback();
+  tsSystem.set(null);
+  tsRevision++;
+  tsLinkPending.set(false);
   clearConnections();
   clearDevices();
   daemonWarnings.set([]);
@@ -1451,10 +1475,11 @@ async function checkDaemon(): Promise<boolean> {
   }
   applyDaemonStatus(st);
   if (connected() && (!wasRunning || !trafficWs)) startLiveSockets();
+  const deviceRevision = tsRevision;
   const devices = api.getTailscaleStatus().then((ts) => {
-    if (current()) applyTailscaleStatus(ts);
+    if (current() && deviceRevision === tsRevision && !tsLinkPending()) applyTailscaleStatus(ts);
   }).catch(() => {
-    if (current()) clearDevices();
+    if (current() && deviceRevision === tsRevision && !tsLinkPending() && !tsSystem()) clearDevices();
   });
   if (initial || (!wasRunning && connected())) {
     await Promise.all([

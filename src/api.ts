@@ -129,6 +129,9 @@ export interface ApiTailscalePeer {
 }
 
 export interface ApiTailscaleStatus {
+  provider?: "system";
+  available?: boolean;
+  message?: string;
   transportSupported?: boolean;
   exitRelaySupported?: boolean;
   customDerpSupported?: boolean;

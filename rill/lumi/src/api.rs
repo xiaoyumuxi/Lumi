@@ -164,7 +164,8 @@ pub(crate) fn app(s: Shared, addr: SocketAddr) -> Router {
  .route("/clash/proxies",get(|State(s):State<Shared>|async move{let d=s.lock().await;d.worker.as_ref().ok_or_else(||bad("worker stopped"))?.proxies().await.map(Json).map_err(bad)}))
  .route("/rules",get(||async{Json(json!({"rules":[]}))}))
  .route("/tun/service",get(||async{Json(json!({"supported":false}))}))
- .route("/tailscale/status",get(||async{Json(json!({"enabled":false,"backendState":"Stopped","peers":[]}))}));
+ .with_state(s)
+ .nest("/tailscale", crate::tailscale::routes());
     Router::new()
         .nest("/api/v1", api)
         .fallback(|| async {
@@ -175,5 +176,4 @@ pub(crate) fn app(s: Shared, addr: SocketAddr) -> Router {
         })
         .layer(DefaultBodyLimit::max(8 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(addr, access))
-        .with_state(s)
 }

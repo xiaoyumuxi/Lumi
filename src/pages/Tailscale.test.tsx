@@ -1,6 +1,31 @@
 import { expect, open, test } from "nsh/test";
 import { pingDetails, transportItems, validDerpUrl } from "./Transport";
 
+test("Rust system link is explicit, works with stopped proxy and never exposes embedded controls", async () => {
+  const sent: unknown[] = [];
+  const st = { provider: "system", available: true, enabled: false, backendState: "Stopped", peers: [{name: "Laptop", ip: "100.64.0.8", online: true, stableId: "demo"}] };
+  const app = await open("../../App.tsx", {width: 1060, height: 880, platform: "macos", clock: {}, network: {
+    "*/api/v1/status": { body: {coreState: "stopped", supervisor: "lumi-rust"} },
+    "*/api/v1/tailscale/status": {body: st},
+    "PATCH */api/v1/tailscale/config": ({body}) => {
+      const patch = JSON.parse(body!); sent.push(patch);
+      st.enabled = patch.enabled; st.backendState = st.enabled ? "Running" : "Stopped";
+      return {body: st};
+    },
+  }});
+  await app.clock!.runFor(300);
+  await app.press("label:Tailscale");
+  expect(app.texts()).toContain("开启联动");
+  expect(app.texts()).not.toContain("传输策略");
+  await app.press("开启联动");
+  await app.clock!.runFor(250);
+  expect(app.texts()).toContain("Laptop");
+  await app.press("关闭联动");
+  await app.clock!.runFor(250);
+  expect(app.texts()).not.toContain("Laptop");
+  expect(sent).toEqual([{enabled:true},{enabled:false}]);
+});
+
 test("Tailscale distinguishes explicit and legacy ping paths", () => {
   const ping = { latencyMs: 3, isDirect: false };
   expect(pingDetails(ping).via).toBe("链路未知");

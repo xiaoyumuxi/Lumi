@@ -1,6 +1,7 @@
 mod api;
 mod config;
 mod engine;
+mod tailscale;
 mod worker;
 use api::app;
 use engine::Daemon;
