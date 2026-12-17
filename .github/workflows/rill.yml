@@ -44,5 +44,10 @@ jobs:
       - run: |
           python -m pip install --require-hashes --only-binary=:all: --no-deps -r tools/signing-requirements.txt
       - run: python -B -m unittest discover -s tools -p test_sign_module.py
+      - name: Smoke-test relay integrity and slow-reader recovery (no timing thresholds)
+        if: runner.os != 'Windows'
+        run: |
+          cargo build --locked -p rill
+          python -B tools/bench_relay.py --quick --binary target/debug/rill
       - name: Ephemeral signer, negative gates and real TCP through the dynamic library
         run: python -B tools/check_native.py
