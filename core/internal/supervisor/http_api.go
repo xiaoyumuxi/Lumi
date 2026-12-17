@@ -143,7 +143,11 @@ func (s *Supervisor) handleCoreRestart(w http.ResponseWriter, r *http.Request) {
 
 func (s *Supervisor) handleSettings(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
-		writeJSON(w, http.StatusOK, s.store.Settings())
+		st := s.store.Settings()
+		if rillRequested() {
+			st.Engine = "rill"
+		}
+		writeJSON(w, http.StatusOK, st)
 		return
 	}
 	if r.Method != http.MethodPatch {
@@ -170,7 +174,14 @@ func (s *Supervisor) handleSettings(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	// A development worker is process-local, never persisted as the default.
 	next.Engine = "sing-box"
+	if rillRequested() {
+		if err := validateRillSettings(next); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
 	if next.SystemProxyMode != "pac" {
 		next.SystemProxyMode = "manual"
 	}
@@ -242,6 +253,9 @@ func (s *Supervisor) handleSettings(w http.ResponseWriter, r *http.Request) {
 		_ = s.patchClashMode(next.ApiPort, next.Mode)
 	}
 
+	if rillRequested() {
+		next.Engine = "rill"
+	}
 	writeJSON(w, http.StatusOK, next)
 }
 

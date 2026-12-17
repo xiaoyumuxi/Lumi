@@ -115,7 +115,7 @@ func (s *Supervisor) Bootstrap() error {
 	if s.stopping || s.coreState != "stopped" {
 		return nil
 	}
-	if s.store.IsProxyDirty() {
+	if !rillRequested() && s.store.IsProxyDirty() {
 		_ = sysproxy.Clear()
 		_ = s.store.SetProxyDirty(false)
 	}
@@ -171,54 +171,70 @@ func (s *Supervisor) startWorkerLocked() (err error) {
 	}
 	settings := s.store.Settings()
 	tsCfg := s.store.Tailscale()
-	if err := worker.CheckTransport(tsCfg, s.mobile != nil); err != nil {
-		return err
-	}
-	if s.mobile != nil {
-		settings.TunMode, settings.TunMtu, settings.SystemProxy, settings.AllowLan = true, 1500, false, false
-	}
-
-	compiled, rules, err := converter.Compile(profile, settings, tsCfg, s.store.DataDir())
-	if err != nil {
-		s.coreState = "error"
-		s.lastError = err.Error()
-		return err
-	}
-	if err := s.store.WriteActiveConfig(compiled); err != nil {
-		s.coreState = "error"
-		s.lastError = err.Error()
-		return err
-	}
-	s.rules = rules
-	s.mixedPort = settings.MixedPort
-	if s.mixedPort <= 0 {
-		s.mixedPort = 7890 // Match converter.buildInboundsSection.
-	}
-	if s.mobile != nil {
-		return s.startMobile(compiled)
-	}
-
-	if settings.TunMode && s.needsElevation() {
-		return s.startElevatedWorkerLocked()
-	}
-
-	cmd := exec.Command(
-		s.selfExe,
-		"worker",
-		"--config", s.store.ActiveConfigPath(),
-		"--ipc", s.ipcAddr,
-		"--crash-log", s.store.CrashLogPath(),
-	)
+	var cmd *exec.Cmd
 	stderrBuf := &tailBuffer{}
-	cmd.Stdout = stderrBuf
-	cmd.Stderr = stderrBuf
+	rill := rillRequested()
+	if rill {
+		cmd, err = s.rillCommand(profile, settings, tsCfg)
+		if err != nil {
+			return err
+		}
+		s.rules, s.mixedPort = nil, settings.MixedPort
+	} else {
+		if err := worker.CheckTransport(tsCfg, s.mobile != nil); err != nil {
+			return err
+		}
+		if s.mobile != nil {
+			settings.TunMode, settings.TunMtu, settings.SystemProxy, settings.AllowLan = true, 1500, false, false
+		}
+
+		compiled, rules, err := converter.Compile(profile, settings, tsCfg, s.store.DataDir())
+		if err != nil {
+			s.coreState = "error"
+			s.lastError = err.Error()
+			return err
+		}
+		if err := s.store.WriteActiveConfig(compiled); err != nil {
+			s.coreState = "error"
+			s.lastError = err.Error()
+			return err
+		}
+		s.rules = rules
+		s.mixedPort = settings.MixedPort
+		if s.mixedPort <= 0 {
+			s.mixedPort = 7890 // Match converter.buildInboundsSection.
+		}
+		if s.mobile != nil {
+			return s.startMobile(compiled)
+		}
+
+		if settings.TunMode && s.needsElevation() {
+			return s.startElevatedWorkerLocked()
+		}
+
+		cmd = exec.Command(
+			s.selfExe,
+			"worker",
+			"--config", s.store.ActiveConfigPath(),
+			"--ipc", s.ipcAddr,
+			"--crash-log", s.store.CrashLogPath(),
+		)
+		cmd.Stdout = stderrBuf
+		cmd.Stderr = stderrBuf
+	}
 
 	if err := cmd.Start(); err != nil {
+		if rill {
+			return fmt.Errorf("spawn Rill worker failed")
+		}
 		s.coreState = "error"
 		s.lastError = err.Error()
 		return fmt.Errorf("spawn worker: %w", err)
 	}
 
+	if rill {
+		cmd.Env = nil // Do not retain credentials in Supervisor.
+	}
 	s.cmd = cmd
 	s.workerPID = cmd.Process.Pid
 	s.coreState = "restarting"
@@ -242,6 +258,9 @@ func (s *Supervisor) startWorkerLocked() (err error) {
 			s.waitDone = nil
 			s.workerPID = 0
 			s.coreState = "error"
+			if rill {
+				return fmt.Errorf("Rill worker exited before health check")
+			}
 			s.lastError = formatWorkerExit(waitErr, stderrBuf.String(), s.store.ReadCrashTail(), settings.TunMode)
 			return fmt.Errorf("%s", s.lastError)
 		default:
@@ -300,11 +319,13 @@ func (s *Supervisor) watchWorker(cmd *exec.Cmd, stderrBuf *tailBuffer, doneCh <-
 	}
 
 	// Unexpected worker exit: clear macOS system proxy immediately so network is never stranded.
-	_ = sysproxy.Clear()
-	_ = s.store.SetProxyDirty(false)
-
 	settings := s.store.Settings()
-	errMsg := formatWorkerExit(waitErr, stderrBuf.String(), s.store.ReadCrashTail(), settings.TunMode)
+	errMsg := "Rill worker exited unexpectedly"
+	if !rillRequested() {
+		_ = sysproxy.Clear()
+		_ = s.store.SetProxyDirty(false)
+		errMsg = formatWorkerExit(waitErr, stderrBuf.String(), s.store.ReadCrashTail(), settings.TunMode)
+	}
 	s.lastError = errMsg
 
 	// Do not crash-loop on TUN permission errors.
@@ -365,6 +386,9 @@ func (s *Supervisor) StopWorker() error {
 	s.stopProxyGuardLocked()
 	s.stopWorkerLocked()
 	s.coreState = "stopped"
+	if rillRequested() {
+		return nil
+	}
 	_ = sysproxy.Clear()
 	_ = s.store.SetProxyDirty(false)
 	return nil
@@ -502,7 +526,11 @@ func (s *Supervisor) stopWorkerLocked() {
 	s.elevated = false
 	s.workerPID = 0
 
-	_ = proc.Signal(syscall.SIGTERM)
+	if rillRequested() {
+		s.requestWorkerShutdown(proc.Pid)
+	} else {
+		_ = proc.Signal(syscall.SIGTERM)
+	}
 	if done == nil {
 		return
 	}
@@ -579,6 +607,12 @@ func (s *Supervisor) startProxyGuardLocked() {
 }
 
 func (s *Supervisor) applySystemProxy(enable bool) error {
+	if rillRequested() {
+		if enable {
+			return fmt.Errorf("Rill: SystemProxy must be disabled")
+		}
+		return nil
+	}
 	if !enable {
 		s.mu.Lock()
 		s.stopProxyGuardLocked()
@@ -699,7 +733,11 @@ func (s *Supervisor) Status() model.DaemonStatus {
 	s.mu.Unlock()
 
 	settings := s.store.Settings()
-	version := "1.14.9"
+	engine, version := settings.Engine, "1.14.9"
+	if rillRequested() {
+		engine, version = "rill", "dev"
+		settings.Engine = engine
+	}
 	var mem uint64
 	var goroutines int
 	tsState := "Stopped"
@@ -711,9 +749,11 @@ func (s *Supervisor) Status() model.DaemonStatus {
 			}
 			mem = h.MemoryBytes
 			goroutines = h.Goroutines
-			ts := s.fetchWorkerTailscale()
-			if ts.BackendState != "" {
-				tsState = ts.BackendState
+			if !rillRequested() {
+				ts := s.fetchWorkerTailscale()
+				if ts.BackendState != "" {
+					tsState = ts.BackendState
+				}
 			}
 		} else {
 			state, lastErr = "error", fmt.Sprintf("worker health unavailable or PID mismatch (expected %d)", pid)
@@ -731,7 +771,7 @@ func (s *Supervisor) Status() model.DaemonStatus {
 	return model.DaemonStatus{
 		Warnings:        s.warnings.get(settings, s.ipcAddr, state),
 		CoreState:       state,
-		Engine:          settings.Engine,
+		Engine:          engine,
 		Version:         version,
 		WorkerPID:       pid,
 		StartedAt:       startedAt,
@@ -795,6 +835,9 @@ func (s *Supervisor) UninstallTunService() error {
 func (s *Supervisor) Rules() []model.RuleInfo {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if rillRequested() {
+		return nil
+	}
 	if len(s.rules) > 0 {
 		out := make([]model.RuleInfo, len(s.rules))
 		copy(out, s.rules)
