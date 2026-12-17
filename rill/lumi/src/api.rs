@@ -83,6 +83,9 @@ async fn patch(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
             k.as_str(),
             "mode"
                 | "activeProfileId"
+                | "autoSwitch"
+                | "directFallback"
+                | "backupNode"
                 | "mixedPort"
                 | "apiPort"
                 | "logLevel"

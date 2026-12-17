@@ -175,6 +175,9 @@ def run():
                         '--', '--include-ignored'], check=True, timeout=300,
                        env={**env, 'RILL_TEST_MODULES':str(directory), 'TMPDIR':tmp, 'TMP':tmp, 'TEMP':tmp})
         if rust := os.environ.get('RILL_TEST_RUST_DAEMON'):
+            # The pathname-independence test removed Direct. Restore its original
+            # signed bytes only after the first host has exited, before the policy matrix.
+            module.write_bytes(library.read_bytes())
             subprocess.run([sys.executable, '-B', 'tools/check_lumi.py', '--rust', '--daemon', rust,
                             '--rill', str(exe), '--module-dir', str(directory)], check=True, timeout=65)
         if daemon := os.environ.get('RILL_TEST_LUMI_DAEMON'):

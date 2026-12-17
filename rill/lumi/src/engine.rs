@@ -36,6 +36,9 @@ impl Daemon {
         let mut st = self.settings.clone();
         st["engine"] = json!("rill");
         if let Some(m) = st.as_object_mut() {
+            m.entry("autoSwitch").or_insert(json!(false));
+            m.entry("directFallback").or_insert(json!(false));
+            m.entry("backupNode").or_insert(json!(""));
             m.remove("webdav");
             m.remove("webDav");
         }
@@ -93,14 +96,25 @@ impl Daemon {
         }
         Ok(())
     }
-    pub(crate) async fn apply(&mut self, next: V, activate: bool) -> Result<(), String> {
+    pub(crate) async fn apply(&mut self, mut next: V, activate: bool) -> Result<(), String> {
+        if next["activeProfileId"] != self.settings["activeProfileId"] {
+            next["autoSwitch"] = json!(false);
+            next["directFallback"] = json!(false);
+            next["backupNode"] = json!("");
+        }
         config::validate(&next)?;
         self.check();
         let running = self.worker.is_some();
-        if running || activate {
+        if running || activate || next["autoSwitch"] == true || next["directFallback"] == true {
             config::selected(&next, &self.profiles)?;
+        }
+        if running || activate {
             self.stop().await?;
         }
+        // A revoked permission must not come back if the replacement worker cannot start.
+        let revoked = ["autoSwitch", "directFallback"]
+            .iter()
+            .any(|key| self.settings[*key] == true && next[*key] != true);
         let prev = std::mem::replace(&mut self.settings, next);
         let result = async {
             if running || activate {
@@ -110,8 +124,15 @@ impl Daemon {
         }
         .await;
         if let Err(e) = result {
-            self.settings = prev;
             self.stop().await?;
+            self.settings = prev;
+            if revoked {
+                self.settings["autoSwitch"] = json!(false);
+                self.settings["directFallback"] = json!(false);
+                self.error = "Worker stopped; fallback permissions revoked".into();
+                save(&self.dir.join("settings.json"), &self.settings)?;
+                return Err(self.error.clone());
+            }
             if running {
                 self.start().await?;
             }

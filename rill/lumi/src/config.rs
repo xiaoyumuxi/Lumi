@@ -111,6 +111,9 @@ pub fn validate(settings: &Value) -> Result<(), String> {
             "dns",
             "shortcuts",
             "webdav",
+            "autoSwitch",
+            "directFallback",
+            "backupNode",
         ],
     ) || settings["mode"] != "global"
         || !["systemProxy", "tunMode", "allowLan", "fakeIp"]
@@ -121,6 +124,7 @@ pub fn validate(settings: &Value) -> Result<(), String> {
             "Rill requires global loopback mode without system proxy, TUN or FakeIP".into(),
         );
     }
+    policy(settings)?;
     if settings.get("dns").is_some_and(|dns| {
         !only(
             dns,
@@ -211,10 +215,55 @@ fn environment(key: &str) -> Result<Option<String>, String> {
         .transpose()
 }
 
+/// Omitted fields mean strict, malformed fields never grant permission.
+fn policy(settings: &Value) -> Result<(bool, bool, &str), String> {
+    let flag = |key: &str| match settings.get(key) {
+        None => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        _ => Err("invalid network policy".to_owned()),
+    };
+    let switch = flag("autoSwitch")?;
+    let backup = match settings.get("backupNode") {
+        None => "",
+        Some(Value::String(name)) if name.is_empty() || valid_name(name) => name,
+        _ => return Err("invalid backup name".into()),
+    };
+    if switch && backup.is_empty() {
+        return Err("select a backup node before enabling automatic switching".into());
+    }
+    Ok((switch, flag("directFallback")?, backup))
+}
+
 pub fn selected(settings: &Value, profiles: &[Value]) -> Result<Node, String> {
     let name = environment("LUMI_RILL_NODE")?;
     let dir = environment("LUMI_RILL_MODULE_DIR")?;
-    select(settings, profiles, name.as_deref(), dir.as_deref())
+    let mut primary = select(settings, profiles, name.as_deref(), dir.as_deref())?;
+    let (switch, direct, backup) = policy(settings)?;
+    if !switch && !direct {
+        return Ok(primary);
+    }
+    let alternate = if switch {
+        if primary.name == backup {
+            return Err("backup must differ from primary".into());
+        }
+        let n = select(settings, profiles, Some(backup), dir.as_deref())?;
+        Some(json!({"name":n.name,"args":n.args,"env":n.env}))
+    } else {
+        None
+    };
+    let fallback = direct.then(|| match dir {
+        Some(path) => json!(["native-direct", "--module-dir", path]),
+        None => json!(["direct"]),
+    });
+    let plan =
+        json!({"autoSwitch":switch,"directFallback":direct,"backup":alternate,"direct":fallback})
+            .to_string();
+    if plan.len() > 16384 {
+        return Err("failover configuration too large".into());
+    }
+    primary.args.push("--lumi-failover".into());
+    primary.env.push(("RILL_LUMI_PLAN".into(), plan));
+    Ok(primary)
 }
 
 fn clash(raw: &str) -> Option<Value> {
@@ -495,6 +544,27 @@ fn parse_node(m: &Value, name: &str, sing: bool, dir: Option<&str>) -> Option<No
 mod tests {
     use super::*;
 
+    #[test]
+    fn policy_defaults_and_permissions() {
+        assert_eq!(policy(&json!({})).unwrap(), (false, false, ""));
+        for v in [
+            json!({"autoSwitch":true}),
+            json!({"autoSwitch":1}),
+            json!({"directFallback":"true"}),
+            json!({"backupNode":"DIRECT"}),
+            json!({"directFallback":null}),
+        ] {
+            assert!(policy(&v).is_err())
+        }
+        for a in [true, false] {
+            for b in [true, false] {
+                assert_eq!(
+                    policy(&json!({"autoSwitch":a,"directFallback":b,"backupNode":"B"})).unwrap(),
+                    (a, b, "B")
+                )
+            }
+        }
+    }
     const PLAIN: &str = "proxies: [{name: demo, type: vless, server: 127.0.0.1, port: 443, uuid: 11111111-2222-4333-8444-555555555555}]";
     const WS: &str = "proxies:
   - {name: ignored, type: direct}

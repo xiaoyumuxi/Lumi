@@ -19,6 +19,19 @@ Rill 与 Lumi 同仓维护，可独立构建和测试。桌面开发启动器默
 
 本机程序 → SOCKS5（TCP / UDP）或 HTTP CONNECT（TCP）→ Direct / VLESS / Hysteria 2。无需 sing-box、Lumi UI 或订阅文件。一次启动选择一个出站，默认监听 `127.0.0.1:1080`。入口无认证，仅允许回环地址；本机其他进程也可以使用它。
 
+## Rust 桌面故障策略
+
+设置页两个选项分别保存，旧配置未设置时均为 false。仅在 TCP 建连遇到可重试的网络故障时生效，按连接从主节点开始，不重放已发送的数据，也不切换 UDP。不是系统级 Kill Switch。切换授权会重启 Worker，现有连接会断开；换配置文件会清空授权。
+
+| autoSwitch | directFallback | 新 TCP 连接尝试顺序 |
+|---|---|---|
+| 关 | 关 | 只试主节点，失败断开（严格） |
+| 开 | 关 | 主节点 → backupNode 指定的唯一备用代理 → 断开 |
+| 关 | 开 | 主节点 → 直连（暴露本机网络出口 IP） |
+| 开 | 开 | 主节点 → 备用代理 → 直连 |
+
+备用节点必须与主节点不同，取自同一配置，不能是 Direct。多节点需 LUMI_RILL_NODE 指定主节点。签名模式需事先提供所需签名模块，加载失败不会降级。GET /api/v1/clash/proxies 的 GLOBAL.now 表示主节点，lastTcpExit 表示启用回退时最近成功打开的 TCP 出站，不代表隧道完成认证或所有应用正在使用该出口。
+
 ## 先跑起来
 
 使用支持 Rust 2024 edition 的近期 stable 工具链，在 Lumi 根目录执行：

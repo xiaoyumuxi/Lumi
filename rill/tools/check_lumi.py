@@ -64,6 +64,62 @@ def no_direct(port):
         print('PASS upstream offline: SOCKS & CONNECT rejected, zero target connections')
 
 
+def check_policy(control, mixed, backup, backup_user, folder, imported):
+    def patch(payload, expected=200):
+        return call(control, '/api/v1/settings', 'PATCH', payload, expected)
+
+    def active(name):
+        info = call(control, '/api/v1/clash/proxies')
+        require(info['proxies']['GLOBAL']['now'] == NODE, 'primary unexpectedly replaced')
+        require(info.get('lastTcpExit') == name, 'wrong TCP exit')
+
+    def direct():
+        with socket.socket() as target:
+            target.bind((HOST, 0))
+            target.listen()
+            target.settimeout(4)
+            dest = target.getsockname()[1]
+            with socket.create_connection((HOST, mixed), timeout=4) as client:
+                client.sendall(f'CONNECT {HOST}:{dest} HTTP/1.1\r\nHost: {HOST}:{dest}\r\n\r\n'.encode())
+                with target.accept()[0] as peer:
+                    peer.settimeout(4)
+                    success = b'HTTP/1.1 200 Connection Established\r\n\r\n'
+                    require(exact(client, len(success)) == success, 'direct fallback failed')
+                    client.sendall(b'ping')
+                    require(exact(peer, 4) == b'ping', 'direct upstream mismatch')
+                    peer.sendall(b'pong')
+                    require(exact(client, 4) == b'pong', 'direct downstream mismatch')
+        active('DIRECT')
+
+    initial = call(control, '/api/v1/settings')
+    require(initial['autoSwitch'] is False and initial['directFallback'] is False, 'default policy not strict')
+    require(not select.select([backup], [], [], .1)[0], 'strict mode tried backup')
+    for bad in [{'directFallback': 'true'}, {'autoSwitch': True}, {'autoSwitch': True, 'backupNode': NODE},
+                {'autoSwitch': True, 'backupNode': 'DIRECT'}, {'autoSwitch': True, 'backupNode': 'missing'}]:
+        patch(bad, 400)
+    patch({'directFallback': True})
+    direct()
+    require(not select.select([backup], [], [], .1)[0], 'direct-only mode tried backup')
+    patch({'directFallback': False, 'autoSwitch': True, 'backupNode': 'Backup'})
+    exchange(backup, mixed, backup_user, False)
+    active('Backup')
+    patch({'directFallback': True})
+    exchange(backup, mixed, backup_user, True)
+    active('Backup')
+    backup.close()
+    direct()
+    patch({'directFallback': False})
+    no_direct(mixed)
+    patch({'autoSwitch': False})
+    no_direct(mixed)
+    patch({'directFallback': True})
+    call(control, f"/api/v1/profiles/{imported['id']}/activate", 'POST')
+    stored = json.loads((folder / 'settings.json').read_text())
+    require(not stored['directFallback'] and not stored['autoSwitch'], 'policy transferred across profiles')
+    no_direct(mixed)
+    print('PASS strict / direct-only / backup-only / backup-before-direct / profile reset')
+
+
 def exchange(listener, port, user, http):
     with socket.create_connection((HOST, port), timeout=5) as client:
         if http:
@@ -123,6 +179,15 @@ def check(args, folder):
         profile = {'id': 'local', 'name': 'Local test', 'kind': 'local', 'format': 'Clash', 'nodes': 1,
                    'rawConfig': json.dumps({'proxies': [{'name': NODE, 'type': 'vless', 'server': HOST,
                                                          'port': server, 'uuid': str(user), 'tls': False, 'network': 'tcp'}]})}
+        if args.rust:
+            backup = stack.enter_context(socket.socket())
+            backup.bind((HOST, 0))
+            backup.listen()
+            backup.settimeout(5)
+            backup_user = uuid.uuid4()
+            raw = json.loads(profile['rawConfig'])
+            raw['proxies'].append(dict(raw['proxies'][0], name='Backup', port=backup.getsockname()[1], uuid=str(backup_user)))
+            profile.update(rawConfig=json.dumps(raw), nodes=2)
         settings = {'mode': 'global', 'mixedPort': mixed, 'apiPort': clash, 'activeProfileId': 'local',
                     'systemProxy': False, 'systemProxyGuard': False, 'tunMode': False, 'allowLan': False}
         for name, obj in [('settings', settings), ('profiles', [profile])]:
@@ -189,8 +254,15 @@ def check(args, folder):
             restarted = call(control, '/api/v1/core/restart', 'POST')
             require(restarted['workerPid'] != pid and restarted['coreState'] == 'running', 'restart failed')
             exchange(listener, mixed, user, True)
+            if args.rust:
+                call(control, '/api/v1/settings', 'PATCH', {'autoSwitch': True, 'backupNode': 'Backup', 'directFallback': True})
+                exchange(listener, mixed, user, True)
+                require(call(control, '/api/v1/clash/proxies')['lastTcpExit'] == NODE, 'healthy primary not used')
+                call(control, '/api/v1/settings', 'PATCH', {'autoSwitch': False, 'directFallback': False, 'backupNode': ''})
             listener.close()
             no_direct(mixed)
+            if args.rust:
+                check_policy(control, mixed, backup, backup_user, folder, imported)
             require(call(control, '/api/v1/core/stop', 'POST')['coreState'] == 'stopped', 'stop failed')
             for port in (mixed, ipc, clash, dns_port):
                 with socket.socket() as sock:
