@@ -6,7 +6,8 @@ use std::{net::SocketAddr, time::Duration};
 pub const USAGE: &str = "rill [--listen IP:PORT] [--name NAME] [--timeout-ms MS] MODE
   direct (only with static-direct)
   native-direct --module-dir DIR (signed TCP module)
-  vless --server HOST:PORT [--sni NAME] [--ca PEM_FILE] [--plain]
+  vless --server HOST:PORT [--sni NAME] [--ca PEM_FILE] [--plain | --ws-host HOST (--ws-path PATH | --ws-path-env)]
+    WSS requires TLS, TCP only. --ws-path-env reads RILL_WS_PATH.
   hy2 | hysteria2 --server HOST:PORT [--sni NAME] [--ca PEM_FILE] [--up-mbps N] [--down-mbps N]
 Loopback only (default 127.0.0.1:1080). Timeout: 1..86400000 ms (default 15000).
 Set RILL_VLESS_UUID or RILL_HY2_AUTH. Rates are positive integer Mbit/s.

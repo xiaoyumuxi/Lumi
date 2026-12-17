@@ -16,6 +16,10 @@ use tokio_rustls::rustls::{
 
 /// Validate and construct a built-in driver without using the CLI.
 pub fn build_outbound(node: Node) -> Result<Outbound, &'static str> {
+    build_node(node, None)
+}
+
+fn build_node(node: Node, ws: Option<vless::WsEndpoint>) -> Result<Outbound, &'static str> {
     node.validate()?;
     let Route::Remote { server, tls, proxy } = node.route else {
         #[cfg(feature = "static-direct")]
@@ -24,7 +28,7 @@ pub fn build_outbound(node: Node) -> Result<Outbound, &'static str> {
         return Err("static Direct not compiled");
     };
     match proxy {
-        Proxy::Vless { uuid } => vless::build(server, tls, uuid.into_inner()),
+        Proxy::Vless { uuid } => vless::build(server, tls, uuid.into_inner(), ws),
         Proxy::Hy2 {
             auth,
             up_mbps,
@@ -93,11 +97,14 @@ impl Parameters {
         tls: Option<Tls>,
         proxy: Proxy,
     ) -> Result<Outbound, &'static str> {
-        build_outbound(Node {
+        build_outbound(self.remote_node(server, tls, proxy))
+    }
+    fn remote_node(&self, server: Server, tls: Option<Tls>, proxy: Proxy) -> Node {
+        Node {
             name: self.name.clone(),
             timeout: self.timeout,
             route: Route::Remote { server, tls, proxy },
-        })
+        }
     }
 }
 

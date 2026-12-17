@@ -48,7 +48,7 @@ cargo run --locked -- --preset presets/socks5-hy2.json --server node.example:443
 
 | 出站 | 环境变量 | 范围 |
 | --- | --- | --- |
-| `vless` | `RILL_VLESS_UUID` | TCP 原生传输，默认 TLS，无 flow；不支持 REALITY、Vision、WS、gRPC |
+| `vless` | `RILL_VLESS_UUID` | 原生 TCP（默认 TLS）或 WSS（仅 TCP），无 flow；不支持 REALITY、Vision、gRPC |
 | `hy2` | `RILL_HY2_AUTH` | 标准 Hysteria 2，固定 UDP 端口，QUIC 上承载 TCP 流；不支持混淆和端口跳跃 |
 
 ```sh
@@ -56,6 +56,8 @@ cargo run --locked -- --preset presets/socks5-hy2.json --server node.example:443
 cargo run --locked -- vless --server node.example:443
 cargo run --locked -- hy2 --server node.example:443
 ```
+
+对 Clash 的 `network: ws` + `tls: true` 节点，使用 `vless --server node.example:443 --sni node.example --ws-host node.example --ws-path-env`，把 `ws-opts.path` 通过 `RILL_WS_PATH` 传入；`--ws-host` 对应 WebSocket Host，独立于 TLS 的 `servername`。公开路径也可用 `--ws-path /example`。WSS 不支持明文、UDP 或跳过证书校验。
 
 两种模式默认按服务端主机名校验证书。若用 IP 连接，使用 `--sni` 指定证书对应的域名；私有 CA 可用 `--ca /path/to/ca.pem`。没有跳过证书验证的开关。VLESS 的 `--plain` 仅允许回环 IP 测试端，不可与 `--sni` 或 `--ca` 同用。
 

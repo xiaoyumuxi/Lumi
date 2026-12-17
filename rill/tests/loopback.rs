@@ -28,7 +28,14 @@ async fn start(args: &[&str]) -> (Child, SocketAddr) {
 }
 
 async fn start_with_label(label: &str, args: &[&str]) -> (Child, SocketAddr) {
-    let mut child = command()
+    start_command(command(), label, args).await
+}
+
+#[path = "loopback/vless_ws.rs"]
+mod vless_ws;
+
+async fn start_command(mut cmd: Command, label: &str, args: &[&str]) -> (Child, SocketAddr) {
+    let mut child = cmd
         .args(["--listen", LOCAL])
         .args(args)
         .stderr(Stdio::piped())

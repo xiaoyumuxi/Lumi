@@ -33,21 +33,28 @@ pub(crate) fn factory(p: &mut Parameters) -> Result<Outbound, &'static str> {
         .ok()
         .and_then(|v| Uuid::parse_str(&v).ok())
         .ok_or("missing or invalid RILL_VLESS_UUID")?;
-    p.remote(
-        server,
-        tls,
-        Proxy::Vless {
-            uuid: Secret::new(uuid),
-        },
-    )
+    let ws = WsEndpoint::parse(&mut p.args)?;
+    let proxy = Proxy::Vless {
+        uuid: Secret::new(uuid),
+    };
+    super::build_node(p.remote_node(server, tls, proxy), ws)
 }
+
+mod ws;
+pub(super) use ws::WsEndpoint;
 #[derive(Clone)]
 struct Vless<C> {
     server: String,
     id: Uuid,
     connect: C,
+    udp: bool,
 }
-pub(crate) fn build(server: Server, tls: Option<Tls>, id: Uuid) -> Result<Outbound, &'static str> {
+pub(super) fn build(
+    server: Server,
+    tls: Option<Tls>,
+    id: Uuid,
+    ws: Option<WsEndpoint>,
+) -> Result<Outbound, &'static str> {
     let Server { host, port } = server;
     let server = if host.contains(':') {
         format!("[{host}]:{port}")
@@ -56,7 +63,11 @@ pub(crate) fn build(server: Server, tls: Option<Tls>, id: Uuid) -> Result<Outbou
     };
 
     let Some(tls) = tls else {
+        if ws.is_some() {
+            return Err("WSS requires TLS");
+        }
         return Ok(Outbound::new(Vless {
+            udp: true,
             server,
             id,
             connect: |tcp| std::future::ready(Ok(tcp)),
@@ -75,9 +86,22 @@ pub(crate) fn build(server: Server, tls: Option<Tls>, id: Uuid) -> Result<Outbou
     .with_no_client_auth();
 
     let connector = TlsConnector::from(Arc::new(cfg));
+    if let Some(ws) = ws {
+        return Ok(Outbound::new(Vless {
+            server,
+            id,
+            udp: false,
+            connect: move |tcp| {
+                let tls = connector.connect(peer.clone(), tcp);
+                let ws = ws.clone();
+                async move { ws.upgrade(tls.await?).await }
+            },
+        }));
+    }
     Ok(Outbound::new(Vless {
         server,
         id,
+        udp: true,
         connect: move |tcp| connector.connect(peer.clone(), tcp),
     }))
 }
@@ -113,10 +137,13 @@ where
     }
     async fn associate(
         &self,
-        control: TcpStream,
+        mut control: TcpStream,
         hint: Target,
         deadline: Duration,
     ) -> io::Result<()> {
+        if !self.udp {
+            return crate::socks::reply(&mut control, 7).await;
+        }
         udp::serve_fixed(control, hint, deadline, |flow| {
             let driver = self.clone();
             async move {
