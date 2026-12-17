@@ -6,6 +6,10 @@
 !/rill/ROADMAP.md
 !/rill/Cargo.toml
 !/rill/Cargo.lock
+!/rill/lumi/
+!/rill/lumi/Cargo.toml
+!/rill/lumi/src/
+!/rill/lumi/src/*.rs
 !/rill/README.md
 !/rill/presets/
 !/rill/presets/socks5-direct.json

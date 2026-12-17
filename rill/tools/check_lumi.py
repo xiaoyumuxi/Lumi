@@ -142,14 +142,23 @@ def check(args, folder):
             config = {'override': True, 'hosts': ['local.invalid=192.0.2.10'], 'remoteServer': '192.0.2.53'}
             call(control, '/api/v1/settings', 'PATCH', {'tunMode': True}, 400)
             call(control, '/api/v1/settings', 'PATCH', {'systemProxy': True}, 400)
-            with socket.socket() as blocker:
-                blocker.bind((HOST, dns_port))
-                blocker.listen()
-                call(control, '/api/v1/settings', 'PATCH', {'dns': config}, 500)
-                require(not call(control, '/api/v1/settings')['dns']['override'], 'failed DNS did not roll back')
+            if args.rust:
+                require(status.get('supervisor') == 'lumi-rust', 'not a Rust supervisor')
+                public = call(control, '/api/v1/profiles')
+                require(str(user) not in str(public) and public['profiles'][0]['id'] == 'local', 'profile leak')
+                call(control, '/api/v1/settings', 'PATCH', {'dns': config}, 400)
+                call(control, '/api/v1/settings', 'PATCH', {'mixedPort': server}, 400)
+                require(call(control, '/api/v1/settings')['mixedPort'] == mixed, 'port rollback')
                 exchange(listener, mixed, user, True)
-            call(control, '/api/v1/settings', 'PATCH', {'dns': config})
-            dns_exchange(listener, dns_port, user)
+            else:
+                with socket.socket() as blocker:
+                    blocker.bind((HOST, dns_port))
+                    blocker.listen()
+                    call(control, '/api/v1/settings', 'PATCH', {'dns': config}, 500)
+                    require(not call(control, '/api/v1/settings')['dns']['override'], 'failed DNS did not roll back')
+                    exchange(listener, mixed, user, True)
+                call(control, '/api/v1/settings', 'PATCH', {'dns': config})
+                dns_exchange(listener, dns_port, user)
             pid = call(control, '/api/v1/status')['workerPid']
             restarted = call(control, '/api/v1/core/restart', 'POST')
             require(restarted['workerPid'] != pid and restarted['coreState'] == 'running', 'restart failed')
@@ -159,7 +168,7 @@ def check(args, folder):
                 with socket.socket() as sock:
                     sock.settimeout(1)
                     require(sock.connect_ex((HOST, port)) != 0, 'worker port still open')
-            print('PASS Lumi supervisor: config, health/PID, selector, settings rejection, Mixed SOCKS + CONNECT, VLESS payloads, DNS hosts/remote/rollback, restart, port release')
+            print('Rust' if args.rust else 'Go + DNS', 'PASS Lumi supervisor: config, health/PID, selector, settings rejection, Mixed SOCKS + CONNECT, VLESS payloads, settings rollback, restart, port release')
         finally:
             if daemon.poll() is None:
                 daemon.terminate()
@@ -174,6 +183,7 @@ def check(args, folder):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--rust', action='store_true')
     parser.add_argument('--daemon', type=Path, required=True)
     parser.add_argument('--rill', type=Path, default=Path('target/debug/rill'))
     parser.add_argument('--module-dir', type=Path)
