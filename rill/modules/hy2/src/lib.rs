@@ -25,6 +25,8 @@ pub fn rill_hy2_v2() -> *const Hy2Api {
 
 #[derive(serde::Deserialize)]
 struct Settings {
+    buffer_kib: usize,
+    buffer_max_kib: usize,
     server_addr: String,
     server_name: String,
     auth: String,
@@ -44,6 +46,7 @@ struct Request {
 }
 
 fn start(settings: Settings) -> std::io::Result<Node> {
+    rill_relay::configure(settings.buffer_kib, settings.buffer_max_kib)?;
     let runtime = Builder::new_current_thread().enable_all().build()?;
     let (queue, mut requests) = mpsc::channel(128);
     let worker = thread::Builder::new()

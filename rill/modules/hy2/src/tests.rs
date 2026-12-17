@@ -56,6 +56,7 @@ fn destroy_interrupts_handshake_and_waiters() {
     sink.set_read_timeout(Some(LIMIT)).unwrap();
     let json = serde_json::json!({
         "server_addr": sink.local_addr().unwrap().to_string(), "server_name": "localhost",
+        "buffer_kib": 16, "buffer_max_kib": 64,
         "auth": "test", "ca_pem": "", "tx_bps": 0, "rx_bps": 0,
     })
     .to_string();

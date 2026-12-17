@@ -57,7 +57,9 @@ pub(super) fn factory(p: &mut Parameters) -> Result<Outbound, &'static str> {
         .validate()?;
     let (_, ca_pem) = trust(tls.ca)?;
     let rate = |mbps: Option<u32>| u64::from(mbps.unwrap_or_default()) * 125_000;
+    let (initial, maximum) = rill_relay::limits_kib();
     let config = serde_json::json!({
+        "buffer_kib": initial, "buffer_max_kib": maximum,
         "server_addr": format!("{}:{}", server.host, server.port),
         "server_name": tls.sni.unwrap_or(server.host),
         "auth": auth.expose(),
