@@ -1,9 +1,9 @@
 name: Rill verification
 on:
   pull_request:
-    paths: ['rill/**', 'core/internal/supervisor/**', 'core/internal/rilldns/**', 'core/internal/rilltun/**', 'core/internal/sysproxy/**', 'core/cmd/nexa-core/**', 'core/go.*', '.github/workflows/rill*.yml', '.gitignore']
+    paths: ['start.sh', 'start.ps1', 'rill/**', 'core/internal/supervisor/**', 'core/internal/rilldns/**', 'core/internal/rilltun/**', 'core/internal/sysproxy/**', 'core/cmd/nexa-core/**', 'core/go.*', '.github/workflows/rill*.yml', '.gitignore']
   push:
-    paths: ['rill/**', 'core/internal/supervisor/**', 'core/internal/rilldns/**', 'core/internal/rilltun/**', 'core/internal/sysproxy/**', 'core/cmd/nexa-core/**', 'core/go.*', '.github/workflows/rill*.yml', '.gitignore']
+    paths: ['start.sh', 'start.ps1', 'rill/**', 'core/internal/supervisor/**', 'core/internal/rilldns/**', 'core/internal/rilltun/**', 'core/internal/sysproxy/**', 'core/cmd/nexa-core/**', 'core/go.*', '.github/workflows/rill*.yml', '.gitignore']
   workflow_dispatch:
 permissions:
   contents: read
@@ -49,6 +49,13 @@ jobs:
         run: |
           cargo build --locked -p rill
           python -B tools/bench_relay.py --quick --binary target/debug/rill
+      - name: Rust desktop supervisor without Go
+        if: runner.os != 'Windows'
+        run: |
+          bash -n ../start.sh
+          cargo build --locked -p lumi-core -p rill
+          python -B tools/check_lumi.py --rust --daemon target/debug/lumi-core
+          echo "RILL_TEST_RUST_DAEMON=$PWD/target/debug/lumi-core" >> "$GITHUB_ENV"
       - uses: actions/setup-go@v5
         if: runner.os == 'macOS'
         with:

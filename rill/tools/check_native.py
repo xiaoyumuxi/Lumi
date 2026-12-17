@@ -174,6 +174,9 @@ def run():
                         '--test', 'loopback', '--test', 'presets', '--test', 'hy2_udp',
                         '--', '--include-ignored'], check=True, timeout=300,
                        env={**env, 'RILL_TEST_MODULES':str(directory), 'TMPDIR':tmp, 'TMP':tmp, 'TEMP':tmp})
+        if rust := os.environ.get('RILL_TEST_RUST_DAEMON'):
+            subprocess.run([sys.executable, '-B', 'tools/check_lumi.py', '--rust', '--daemon', rust,
+                            '--rill', str(exe), '--module-dir', str(directory)], check=True, timeout=65)
         if daemon := os.environ.get('RILL_TEST_LUMI_DAEMON'):
             subprocess.run([sys.executable, '-B', 'tools/check_lumi.py', '--daemon', daemon,
                             '--rill', str(exe), '--module-dir', str(directory)],

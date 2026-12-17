@@ -1,5 +1,6 @@
 """Lumi desktop daemon -> Rill -> synthetic local VLESS server. No system proxy."""
 import argparse
+import base64
 import contextlib
 import http.client
 import json
@@ -149,6 +150,11 @@ def check(args, folder):
                 call(control, '/api/v1/settings', 'PATCH', {'dns': config}, 400)
                 call(control, '/api/v1/settings', 'PATCH', {'mixedPort': server}, 400)
                 require(call(control, '/api/v1/settings')['mixedPort'] == mixed, 'port rollback')
+                imported = call(control, '/api/v1/profiles/import-file', 'POST', {
+                    'dataBase64': base64.b64encode(profile['rawConfig'].encode()).decode(), 'name': 'Second', 'activate': True})
+                require(imported['id'] == call(control, '/api/v1/status')['activeProfileId'], 'activation failed')
+                require(json.loads((folder / 'settings.json').read_text())['activeProfileId'] == imported['id'], 'settings not persisted')
+                call(control, '/api/v1/profiles/local/activate', 'POST')
                 exchange(listener, mixed, user, True)
             else:
                 with socket.socket() as blocker:
