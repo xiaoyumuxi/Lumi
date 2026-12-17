@@ -40,6 +40,9 @@ export interface ApiSettings {
   tunMode: boolean;
   tunStack: "mixed" | "system" | "gvisor";
   strictRoute: boolean;
+  autoSwitch?: boolean;
+  backupNode?: string;
+  directFallback?: boolean;
   systemProxy: boolean;
   systemProxyMode: "manual" | "pac";
   systemProxyBypass: string;
@@ -161,6 +164,7 @@ export interface ApiTunServiceStatus {
 }
 
 export interface ApiDaemonStatus {
+  supervisor?: string;
   warnings?: string[];
   coreState: "running" | "restarting" | "stopped" | "error";
   engine: "sing-box" | "rill";
@@ -202,6 +206,7 @@ export interface ApiClashProxy {
 }
 
 export interface ApiClashProxiesResp {
+  lastTcpExit?: string;
   proxies: Record<string, ApiClashProxy>;
 }
 

@@ -83,6 +83,14 @@ export const webdavConfig = signal<ApiWebDAVConfig>({
 export const ipv6 = signal(true);
 export const fakeIp = signal(false);
 export const strictRoute = signal(true);
+export const rustSupervisor = signal(false);
+export const autoSwitch = signal(false);
+export const backupNode = signal("");
+export const directFallback = signal(false);
+export const fallbackSaving = signal(false);
+export const lastTcpExit = signal("");
+let fallbackRevision = 0;
+let exitRequest = 0;
 export const tunStack = signal<TunStack>("mixed");
 export const mixedPort = signal("7890");
 export const apiPort = signal("9090");
@@ -928,6 +936,47 @@ let logsWs: WebSocket | null = null;
 let prevConnBytes: Record<string, { up: number; down: number }> = {};
 let closedHistory: Conn[] = [];
 
+type FallbackPatch = Pick<ApiSettings, "autoSwitch" | "backupNode" | "directFallback">;
+
+// Only the serialized status poll and our own PATCH may update this policy.
+// Other settings responses can contain an older snapshot.
+function applyFallback(s: FallbackPatch) {
+  backupNode.set(s.backupNode?.trim() ?? "");
+  autoSwitch.set(s.autoSwitch === true);
+  directFallback.set(s.directFallback === true);
+}
+
+function resetFallback() {
+  fallbackRevision++;
+  exitRequest++;
+  rustSupervisor.set(false);
+  fallbackSaving.set(false);
+  lastTcpExit.set("");
+  applyFallback({});
+}
+
+export async function saveFallback(patch: FallbackPatch) {
+  if (!rustSupervisor() || fallbackSaving() || disposed) return;
+  const name = (patch.backupNode ?? backupNode()).trim();
+  if ((patch.autoSwitch ?? autoSwitch()) && !name) {
+    notify("请先填写备用节点名称", "err");
+    return;
+  }
+  const revision = ++fallbackRevision;
+  fallbackSaving.set(true);
+  try {
+    const saved = await api.patchSettings(patch.backupNode === undefined ? patch : { ...patch, backupNode: name });
+    if (!disposed && revision === fallbackRevision) applyFallback(saved);
+  } catch (err) {
+    if (!disposed && revision === fallbackRevision) notify(err instanceof Error ? err.message : "保存失败", "err");
+  } finally {
+    if (revision === fallbackRevision) {
+      fallbackRevision++;
+      fallbackSaving.set(false);
+    }
+  }
+}
+
 function applySettings(s: ApiSettings) {
   engine.set(s.engine || "sing-box");
   mode.set(s.mode || "rule");
@@ -1103,8 +1152,12 @@ export const selectedGlobal = signal("");
 export async function syncClashProxies() {
   if (backendMode() !== "live") return;
   try {
+    const request = ++exitRequest;
     const resp = await api.getClashProxies();
     if (disposed || backendMode() !== "live") return;
+    if (rustSupervisor() && request === exitRequest) {
+      lastTcpExit.set(typeof resp.lastTcpExit === "string" ? resp.lastTcpExit.trim() : "");
+    }
     const map = resp.proxies ?? {};
     const nextNodes: Record<string, ProxyNode> = {};
     const nextGroups: ProxyGroup[] = [];
@@ -1343,6 +1396,7 @@ function clearDevices() {
 }
 
 function resetOfflineState() {
+  resetFallback();
   clearConnections();
   clearDevices();
   daemonWarnings.set([]);
@@ -1368,6 +1422,7 @@ function resetOfflineState() {
 // Only /status determines daemon availability. Worker endpoints may not be
 // available until later, or at all while the worker is stopped.
 async function checkDaemon(): Promise<boolean> {
+  const revision = fallbackRevision;
   const url = daemonUrl();
   const current = () => !disposed && url === daemonUrl();
   let st: ApiDaemonStatus;
@@ -1388,6 +1443,12 @@ async function checkDaemon(): Promise<boolean> {
   const wasRunning = connected();
   daemonError.set("");
   backendMode.set("live");
+  if (st.supervisor === "lumi-rust") {
+    if (!fallbackSaving() && revision === fallbackRevision) applyFallback(st.settings ?? {});
+    rustSupervisor.set(true);
+  } else if (rustSupervisor()) {
+    resetFallback();
+  }
   applyDaemonStatus(st);
   if (connected() && (!wasRunning || !trafficWs)) startLiveSockets();
   const devices = api.getTailscaleStatus().then((ts) => {
@@ -1407,7 +1468,7 @@ async function checkDaemon(): Promise<boolean> {
       }).catch(() => {}),
     ]);
   }
-  if (current() && connected() && (initial || !wasRunning || page() === "connectivity")) {
+  if (current() && connected() && (initial || !wasRunning || page() === "connectivity" || (rustSupervisor() && page() === "settings"))) {
     await syncClashProxies();
   }
   await devices;

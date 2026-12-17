@@ -9,6 +9,13 @@ import { api, daemonUrl, type ApiCoreReleaseInfo, type ApiGeoItem } from "../api
 import {
   allowLan,
   apiPort,
+  autoSwitch,
+  backupNode,
+  directFallback,
+  fallbackSaving,
+  lastTcpExit,
+  rustSupervisor,
+  saveFallback,
   backendMode,
   engine,
   coreState,
@@ -229,6 +236,84 @@ function LumiUpdate() {
         )}
       </If>
     </View>
+  );
+}
+
+function TcpFallbackSettings() {
+  const draft = signal<string | null>(null);
+  const name = () => (draft() ?? backupNode()).trim();
+  const confirming = signal(false);
+  const strict = () => !autoSwitch() && !directFallback();
+  const saveName = async (enable: boolean) => {
+    if (fallbackSaving() || (enable && !name())) return;
+    confirming.set(false);
+    await saveFallback(enable ? { backupNode: name(), autoSwitch: true } : { backupNode: name() });
+    draft.set(null);
+  };
+
+  return (
+    <SettingCard icon="shield" title="TCP 代理失败策略" subtitle="仅在 TCP 建连失败时生效。UDP 始终使用主节点。">
+      <SettingRow title={strict() ? "严格模式（默认）" : "已允许回退"} desc="严格模式下不换节点、不直连。此策略与 TUN 严格路由无关。">
+        <Btn kind="outline" size="xs" disabled={fallbackSaving() || strict()} onPress={() => {
+          confirming.set(false);
+          void saveFallback({ autoSwitch: false, directFallback: false });
+        }}>
+          <Text class="text-xs text-foreground">恢复严格模式</Text>
+        </Btn>
+      </SettingRow>
+      <View class="gap-2 border-t border-border px-4 py-3">
+        <Text class="text-xs font-medium text-foreground">备用节点名称（仅一个）</Text>
+        <View class="flex-row items-center gap-2">
+          <Input class="h-8 min-w-0 flex-1 rounded-lg border border-input bg-surface px-2 text-xs text-foreground"
+            value={draft() ?? backupNode()} disabled={fallbackSaving()} placeholder="输入完整节点名称"
+            onChange={({ value }) => draft.set(value)} />
+          <Btn kind="outline" size="xs" disabled={fallbackSaving() || name() === backupNode() || (autoSwitch() && !name())}
+            onPress={() => saveName(false)}>
+            <Text class="text-xs text-foreground">保存名称</Text>
+          </Btn>
+        </View>
+      </View>
+      <SettingRow title="自动切换到备用代理" desc={autoSwitch() ? `已开启 · 仅尝试 ${backupNode()}` : "已关闭 · 填写名称后可开启"}>
+        <Btn kind="outline" size="xs" disabled={fallbackSaving() || (!autoSwitch() && !name())} onPress={() => {
+          confirming.set(false);
+          if (autoSwitch()) void saveFallback({ autoSwitch: false });
+          else void saveName(true);
+        }}>
+          <Text class="text-xs text-foreground">{autoSwitch() ? "关闭" : "保存并开启"}</Text>
+        </Btn>
+      </SettingRow>
+      <SettingRow title="代理均失败时允许直连" desc="同时开启两项时，先尝试备用代理，仍失败才直连。">
+        <Btn kind="outline" size="xs" disabled={fallbackSaving() || (confirming() && !directFallback())} onPress={() => {
+          if (directFallback()) {
+            confirming.set(false);
+            void saveFallback({ directFallback: false });
+          } else confirming.set(true);
+        }}>
+          <Text class="text-xs text-foreground">{directFallback() ? "关闭直连" : "开启直连"}</Text>
+        </Btn>
+      </SettingRow>
+      <View class="gap-2 px-4 pb-3">
+        <Text class="text-xs font-medium text-bad">{`${directFallback() ? "直连回退已开启" : "直连回退已关闭"} · 警告：直连会向目标服务器暴露你的真实 IP。`}</Text>
+        <If when={confirming() && !directFallback()}>
+          <View class="flex-row items-center gap-2">
+            <Btn kind="outline" size="xs" onPress={() => confirming.set(false)}>
+              <Text class="text-xs text-foreground">取消</Text>
+            </Btn>
+            <Btn kind="outline" size="xs" disabled={fallbackSaving()} onPress={() => {
+              if (!confirming()) return;
+              confirming.set(false);
+              void saveFallback({ directFallback: true });
+            }}>
+              <Text class="text-xs font-medium text-bad">我接受真实 IP 暴露风险，确认开启</Text>
+            </Btn>
+          </View>
+        </If>
+        <If when={fallbackSaving()}><Text class="text-xs text-muted-foreground">正在保存…</Text></If>
+      </View>
+      <SettingRow title="最近一次成功的 TCP 出口" desc="仅记录该次连接，不代表已永久切换主节点。">
+        <Text class="text-xs text-foreground">{lastTcpExit() || "暂无记录"}</Text>
+      </SettingRow>
+    </SettingCard>
   );
 }
 
@@ -806,6 +891,10 @@ export function Settings() {
               />
             </SettingRow>
           </SettingCard>
+
+          <If when={rustSupervisor()}>
+            <TcpFallbackSettings />
+          </If>
 
           <SettingCard icon="globe" iconColor="primary" title="DNS 设置与覆写" subtitle="自定义国内外 DNS、策略、嗅探与 Hosts">
             <SettingRow title="启用 DNS 覆写" desc={engine() === "rill" ? "本机 DNS 默认 127.0.0.1:1053，远程查询经当前节点，不自动改系统 DNS" : "接管订阅中的 DNS 配置并使用下方自定义项"}>
