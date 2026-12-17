@@ -1,4 +1,15 @@
-# Rill · 独立 Rust 协议原型
+# Rill · Lumi 的 Rust 网络内核
+
+Rill 与 Lumi 同仓维护，可独立构建和测试。Lumi 的现有 Go 控制面在 [../core](../core/)，这里的 [core](core/) 只负责 Rust 能力注册和生命周期。
+
+| 路径 | 负责内容 |
+| --- | --- |
+| [src/cli](src/cli/) · [presets](presets/) | 参数、预设和启动装配 |
+| [src/inbound](src/inbound/) | SOCKS5 与 HTTP CONNECT |
+| [src/forward](src/forward/) | 转发接口和 UDP 会话管理 |
+| [src/outbound](src/outbound/) | 通用模型、协议驱动、工厂和动态模块适配 |
+| [loader](loader/) · [modules](modules/) · [tools](tools/) | 验签加载、独立动态库和构建验证工具 |
+| [tests](tests/) | 回环、协议互通与扩展测试 |
 
 本机程序 → SOCKS5（TCP / UDP）或 HTTP CONNECT（TCP）→ Direct / VLESS / Hysteria 2。无需 sing-box、Lumi UI 或订阅文件。一次启动选择一个出站，默认监听 `127.0.0.1:1080`。入口无认证，仅允许回环地址；本机其他进程也可以使用它。
 
@@ -58,9 +69,9 @@ curl --proxy socks5h://127.0.0.1:1080 --noproxy '' --max-time 20 https://service
 
 ## 通用模型和扩展
 
-- [Node<E>](src/model.rs) 包含节点名、握手/建连超时和路由。协议标识由 `Protocol::name()` 返回，不重复存一份可能与实际类型矛盾的字符串。Direct 不需要远端；Remote 共用主机、端口、可选 TLS（SNI、CA），以及协议自己的强类型扩展 E。具体协议负责额外校验。凭据用 `Secret` 包装，Debug 默认脱敏。
+- [Node<E>](src/outbound/model.rs) 包含节点名、握手/建连超时和路由。协议标识由 `Protocol::name()` 返回，不重复存一份可能与实际类型矛盾的字符串。Direct 不需要远端；Remote 共用主机、端口、可选 TLS（SNI、CA），以及协议自己的强类型扩展 E。具体协议负责额外校验。凭据用 `Secret` 包装，Debug 默认脱敏。
 - CLI 可用 `--name` 和 `--timeout-ms`（默认 15000，范围 1–86400000）。`hysteria2` 与 `hy2` 等价；仅 HY2 接受 `--up-mbps` 和 `--down-mbps`（正整数，十进制 Mbit/s），不填则使用库默认策略。这是带宽协商参数，不是实测速率保证。
-- Rust 调用方可用 `rill::build_outbound(node)` 构造内置驱动，或自行实现 `Protocol` 和 [Driver](src/dispatch.rs)，把驱动传给 `dispatch::handle`。普通 TCP 流只实现 `open` 即可；有额外帧处理则覆写 `relay`。未实现 `associate` 的驱动拒绝 UDP。见[独立扩展示例](tests/extension.rs)。示例无需改内置枚举；要随官方 CLI 发布新模式，仍须注册命令行和工厂。
+- Rust 调用方可用 `rill::build_outbound(node)` 构造内置驱动，或自行实现 `Protocol` 和 [Driver](src/forward/dispatch.rs)，把驱动传给 `dispatch::handle`。普通 TCP 流只实现 `open` 即可；有额外帧处理则覆写 `relay`。未实现 `associate` 的驱动拒绝 UDP。见[独立扩展示例](tests/extension.rs)。示例无需改内置枚举；要随官方 CLI 发布新模式，仍须注册命令行和工厂。
 
 ## UDP 行为
 
@@ -70,6 +81,6 @@ curl --proxy socks5h://127.0.0.1:1080 --noproxy '' --max-time 20 https://service
 
 ## 原型边界
 
-- 当前为单线程 Tokio 原型，VLESS 编解码在 `src/vless.rs`，HY2 使用 `rsteria2`。默认保留静态 Direct 供对照。另有[签名动态模块](MODULES.md) `native-direct --module-dir DIR`（仅 TCP）；`--no-default-features` 可排除静态 Direct。未编入公钥和 Build ID 的宿主拒绝动态加载。目标可为域名、IPv4、IPv6。
+- 当前为单线程 Tokio 原型，VLESS 编解码在 `src/outbound/vless.rs`，HY2 使用 `rsteria2`。默认保留静态 Direct 供对照。另有[签名动态模块](MODULES.md) `native-direct --module-dir DIR`（仅 TCP）；`--no-default-features` 可排除静态 Direct。未编入公钥和 Build ID 的宿主拒绝动态加载。目标可为域名、IPv4、IPv6。
 - `cargo test --locked` 使用本地合成请求与临时证书，无需真实节点。TCP 额外做过独立 Go 协议端的回环互通测试（非公网测试，临时对端不随包分发）。
-- 尚未接管 Lumi 的流量；没有完成内存、唤醒、吞吐和跨平台验收。后续目标见 [Rill 计划](../RILL.md)。
+- 尚未接管 Lumi 的流量；没有完成内存、唤醒、吞吐和跨平台验收。后续目标见 [Rill 计划](ROADMAP.md)。

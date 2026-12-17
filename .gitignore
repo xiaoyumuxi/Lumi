@@ -2,8 +2,8 @@
 *
 !/.gitignore
 !/README.md
-!/RILL.md
 !/rill/
+!/rill/ROADMAP.md
 !/rill/Cargo.toml
 !/rill/Cargo.lock
 !/rill/README.md

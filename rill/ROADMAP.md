@@ -2,11 +2,13 @@
 
 > Rill，细流。空闲时安静，来数据时及时响应。
 
-**状态：[独立 TCP / UDP 原型已可运行](rill/README.md)，尚未接入 Lumi。** 目标是用 Rust 编写的 Rill 完全替换 Lumi 的 sing-box 运行时。最终每个平台只发一个引擎，不做长期双核，也不把 sing-box 藏进兼容模块。当前发布版继续如实标注现有引擎，直到对应平台通过切换验收。
+**状态：[独立 TCP / UDP 原型已可运行](README.md)，尚未接入 Lumi。** 目标是用 Rust 编写的 Rill 完全替换 Lumi 的 sing-box 运行时。最终每个平台只发一个引擎，不做长期双核，也不把 sing-box 藏进兼容模块。当前发布版继续如实标注现有引擎，直到对应平台通过切换验收。
 
 ## 装配边界
 
-[独立 rill-core](rill/core/src/lib.rs) 只处理能力注册、依赖排序、类型化取值和生命周期，不依赖协议、I/O 库或 JSON。网络宿主提供具体驱动和监听；[预设](rill/presets/) 由 CLI 在启动前读取，选择已编译的一入一出。已支持 SOCKS5、HTTP CONNECT 入站及 Direct、VLESS、HY2 出站。[Direct TCP 动态库实验](rill/MODULES.md) 已实现独立构建、签名校验和按需加载。M2 仍需验证正式发行信任链、安装、回滚和开销；VLESS 与 HY2 尚未拆为动态库。
+Rill 是 Lumi 仓库内的组件，不拆仓。原生模块只在启动阶段装配，进程运行期间不增删、替换或升级模块；更新前先停止宿主。TLS 和 QUIC 的打包边界按实际性能决定，优先复用宿主运行时。
+
+[独立 rill-core](core/src/lib.rs) 只处理能力注册、依赖排序、类型化取值和生命周期，不依赖协议、I/O 库或 JSON。网络宿主提供具体驱动和监听；[预设](presets/) 由 CLI 在启动前读取，选择已编译的一入一出。已支持 SOCKS5、HTTP CONNECT 入站及 Direct、VLESS、HY2 出站。[Direct TCP 动态库实验](MODULES.md) 已实现独立构建、签名校验和按需加载。M2 仍需验证正式发行信任链、安装、回滚和开销；VLESS 与 HY2 尚未拆为动态库。
 
 Mixed、节点选择、自动切换、路由、控制 API、测速与统计只作为外部模块或 Lumi 能力，不作为裸核心启动的前置条件。下面 M3–M5 是客户端迁移工作，不是 rill-core 的依赖清单。
 
@@ -57,11 +59,11 @@ Mixed、节点选择、自动切换、路由、控制 API、测速与统计只�
 
 ## 退出 sing-box 的检查清单
 
-- [ ] **配置**：[现有编译器](core/internal/converter/compiler.go) 不再生成 sing-box 运行配置。Clash、节点 URI、旧 JSON 只作为导入格式，归一到 Rill 配置；逐项报告不支持字段，迁移失败不覆盖原件。
-- [ ] **控制面**：[API 类型](src/api.ts) 和 [前端状态](src/store.ts) 移除旧引擎与版本硬编码；版本和能力由 Rill 报告。保留必要的更新、备份、系统代理和权限管理功能，不要求为换引擎重写无关服务。
-- [ ] **桌面**：替换 [独立 worker](core/internal/worker/worker.go) 及其控制接口，验证现有 TUN 权限助手、异常退出恢复、系统代理和 DNS 清理。新发行包没有旧引擎开关或隐式回退。
-- [ ] **Android**：替换 [嵌入式 worker](core/internal/worker/embedded.go) 和 [移动端入口](core/lumicore.go) 的引擎依赖。明确 VPN 服务主 FD 与每代实例的所有权，验证保护出站 Socket、切网、重载及停止后无句柄泄漏。
+- [ ] **配置**：[现有编译器](../core/internal/converter/compiler.go) 不再生成 sing-box 运行配置。Clash、节点 URI、旧 JSON 只作为导入格式，归一到 Rill 配置；逐项报告不支持字段，迁移失败不覆盖原件。
+- [ ] **控制面**：[API 类型](../src/api.ts) 和 [前端状态](../src/store.ts) 移除旧引擎与版本硬编码；版本和能力由 Rill 报告。保留必要的更新、备份、系统代理和权限管理功能，不要求为换引擎重写无关服务。
+- [ ] **桌面**：替换 [独立 worker](../core/internal/worker/worker.go) 及其控制接口，验证现有 TUN 权限助手、异常退出恢复、系统代理和 DNS 清理。新发行包没有旧引擎开关或隐式回退。
+- [ ] **Android**：替换 [嵌入式 worker](../core/internal/worker/embedded.go) 和 [移动端入口](../core/lumicore.go) 的引擎依赖。明确 VPN 服务主 FD 与每代实例的所有权，验证保护出站 Socket、切网、重载及停止后无句柄泄漏。
 - [ ] **可选组网**：逐项验收现有出口选择、Peer Relay、DERP、传输策略和文件传输能力。差异必须明确列出并确认，不静默丢功能。移除旧构建期补丁链。
-- [ ] **发行**：检查 [桌面构建](packaging/build_core.py)、[Android 构建](core/build-android.sh)、CI、锁文件、传递依赖树、实际安装包和运行进程；确认不再编译、链接、打包、下载或启动 sing-box。更新中英文 README、版本展示与许可证清单。历史格式名不等于运行依赖。
+- [ ] **发行**：检查 [桌面构建](../packaging/build_core.py)、[Android 构建](../core/build-android.sh)、CI、锁文件、传递依赖树、实际安装包和运行进程；确认不再编译、链接、打包、下载或启动 sing-box。更新中英文 README、版本展示与许可证清单。历史格式名不等于运行依赖。
 
 **完成定义：** macOS、Windows、Android 均可从干净环境构建，只靠 Rill 和所选模块完成日常联网；旧配置能迁移或给出具体错误，禁用扩展不产生后台工作，性能结论附可复测的数据。

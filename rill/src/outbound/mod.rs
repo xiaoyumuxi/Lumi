@@ -3,11 +3,10 @@
 mod direct;
 mod erased;
 mod hy2;
+pub mod model;
 mod native;
-use crate::{
-    model::{self, BuiltinProtocol, Node, Proxy, Route, Server, Tls},
-    vless,
-};
+pub(crate) mod vless;
+use self::model::{BuiltinProtocol, Node, Proxy, Route, Server, Tls};
 pub use erased::{Outbound, Stream};
 use std::{collections::HashMap, fs, path::PathBuf, time::Duration};
 use tokio_rustls::rustls::{

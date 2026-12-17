@@ -4,7 +4,7 @@
 
 穿过雨幕，遇见晨光。
 
-[Rill 自研内核计划](RILL.md) 记录了用 Rust 内核替换 sing-box 的路线和性能验收标准。Rill 尚未发布。
+[Rill 自研内核计划](rill/ROADMAP.md) 记录了用 Rust 内核替换 sing-box 的路线和性能验收标准。Rill 尚未发布。
 
 Lumi 由 NSH/TSX 界面和 Go 编写的 `nexa-core` 组成。以下命令以本目录为仓库根目录。**Release 只分发核心程序，不是可直接安装的桌面应用。**
 

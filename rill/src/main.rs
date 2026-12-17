@@ -1,5 +1,9 @@
-mod cli;
-mod preset;
+mod cli {
+    mod args;
+    pub(super) mod preset;
+    pub(super) use args::{USAGE, parse};
+}
+use cli::preset;
 
 use rill::{
     builtin::Outbound,
