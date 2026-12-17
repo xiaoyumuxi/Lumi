@@ -1,0 +1,72 @@
+//! Shared SOCKS entry point. The caller selects a driver once, not per packet.
+use crate::socks::{self, Request, Target};
+use std::{io, time::Duration};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, copy_bidirectional},
+    net::TcpStream,
+    time::timeout,
+};
+
+/// Runtime capability separate from a protocol's configuration and secrets.
+/// Implement `open` for ordinary byte streams. Framed protocols can also
+/// override `relay`. Datagram support is opt-in, never a direct fallback.
+pub trait Driver: Sync {
+    type Connection: AsyncRead + AsyncWrite + Unpin + Send;
+
+    fn open(&self, target: &Target) -> impl Future<Output = io::Result<Self::Connection>> + Send;
+
+    fn relay(
+        &self,
+        mut local: TcpStream,
+        mut remote: Self::Connection,
+    ) -> impl Future<Output = io::Result<()>> + Send {
+        async move {
+            copy_bidirectional(&mut local, &mut remote)
+                .await
+                .map(|_| ())
+        }
+    }
+
+    fn associate(
+        &self,
+        mut control: TcpStream,
+        _hint: Target,
+        _deadline: Duration,
+    ) -> impl Future<Output = io::Result<()>> + Send {
+        async move { socks::reply(&mut control, 7).await }
+    }
+}
+
+/// Serve one accepted connection. `deadline` bounds negotiation and opening,
+/// not the lifetime of established, possibly idle streams.
+pub async fn handle(
+    mut socket: TcpStream,
+    driver: &impl Driver,
+    deadline: Duration,
+) -> io::Result<()> {
+    if !socket.local_addr()?.ip().is_loopback() || !socket.peer_addr()?.ip().is_loopback() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let target = match timeout(deadline, socks::handshake(&mut socket)).await?? {
+        Request::Connect(target) => target,
+        Request::Associate(hint) => return driver.associate(socket, hint, deadline).await,
+    };
+    let remote = match timeout(deadline, driver.open(&target)).await {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(err)) => {
+            let code = match err.kind() {
+                io::ErrorKind::PermissionDenied => 2,
+                io::ErrorKind::NetworkUnreachable => 3,
+                io::ErrorKind::HostUnreachable => 4,
+                io::ErrorKind::ConnectionRefused => 5,
+                io::ErrorKind::TimedOut => 6,
+                io::ErrorKind::Unsupported => 7,
+                _ => 1,
+            };
+            return socks::reply(&mut socket, code).await;
+        }
+        Err(_) => return socks::reply(&mut socket, 6).await,
+    };
+    socks::reply(&mut socket, 0).await?;
+    driver.relay(socket, remote).await
+}

@@ -1,0 +1,70 @@
+use crate::{dispatch::Driver, socks::Target};
+use std::{any::Any, io, pin::Pin, time::Duration};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::TcpStream,
+};
+
+pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send + Any {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send + Any> Stream for T {}
+
+type Operation<'a, T> = Pin<Box<dyn Future<Output = io::Result<T>> + Send + 'a>>;
+
+// Erase only the connection-level operations. Recover the concrete stream
+// before entering the driver's own relay loop (including custom framing).
+trait Erased: Send + Sync {
+    fn open<'a>(&'a self, target: &'a Target) -> Operation<'a, Box<dyn Stream>>;
+    fn relay(&self, local: TcpStream, remote: Box<dyn Stream>) -> Operation<'_, ()>;
+    fn associate(&self, control: TcpStream, hint: Target, deadline: Duration) -> Operation<'_, ()>;
+}
+
+impl<D: Driver + Send> Erased for D
+where
+    D::Connection: 'static,
+{
+    fn open<'a>(&'a self, target: &'a Target) -> Operation<'a, Box<dyn Stream>> {
+        Box::pin(async move { Ok(Box::new(Driver::open(self, target).await?) as Box<dyn Stream>) })
+    }
+    fn relay(&self, local: TcpStream, remote: Box<dyn Stream>) -> Operation<'_, ()> {
+        Box::pin(async move {
+            let remote: Box<dyn Any> = remote;
+            let remote = remote
+                .downcast::<D::Connection>()
+                .map_err(|_| io::ErrorKind::InvalidInput)?;
+            Driver::relay(self, local, *remote).await
+        })
+    }
+    fn associate(&self, control: TcpStream, hint: Target, deadline: Duration) -> Operation<'_, ()> {
+        Box::pin(Driver::associate(self, control, hint, deadline))
+    }
+}
+
+/// A runtime-selected driver. Relay each stream with the driver that opened it.
+pub struct Outbound(Box<dyn Erased>);
+
+impl Outbound {
+    pub fn new<D: Driver + Send + 'static>(driver: D) -> Self
+    where
+        D::Connection: 'static,
+    {
+        Self(Box::new(driver))
+    }
+}
+
+impl Driver for Outbound {
+    type Connection = Box<dyn Stream>;
+    async fn open(&self, target: &Target) -> io::Result<Self::Connection> {
+        self.0.open(target).await
+    }
+    async fn relay(&self, local: TcpStream, remote: Self::Connection) -> io::Result<()> {
+        self.0.relay(local, remote).await
+    }
+    async fn associate(
+        &self,
+        control: TcpStream,
+        hint: Target,
+        deadline: Duration,
+    ) -> io::Result<()> {
+        self.0.associate(control, hint, deadline).await
+    }
+}

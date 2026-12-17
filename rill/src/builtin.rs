@@ -1,0 +1,169 @@
+//! Startup-time protocol selection and typed model compatibility.
+mod direct;
+mod erased;
+mod hy2;
+use crate::{
+    model::{self, BuiltinProtocol, Node, Proxy, Route, Server, Tls},
+    vless,
+};
+pub use erased::{Outbound, Stream};
+use std::{collections::HashMap, fs, path::PathBuf, time::Duration};
+use tokio_rustls::rustls::{
+    RootCertStore,
+    pki_types::{CertificateDer, pem::PemObject},
+};
+
+/// Validate and construct a built-in driver without using the CLI.
+pub fn build_outbound(node: Node) -> Result<Outbound, &'static str> {
+    node.validate()?;
+    let Route::Remote { server, tls, proxy } = node.route else {
+        return Ok(Outbound::new(direct::Direct));
+    };
+    match proxy {
+        Proxy::Vless { uuid } => vless::build(server, tls, uuid.into_inner()),
+        Proxy::Hy2 {
+            auth,
+            up_mbps,
+            down_mbps,
+        } => hy2::build(
+            server,
+            tls.ok_or("HY2 requires TLS")?,
+            auth.into_inner(),
+            up_mbps,
+            down_mbps,
+        ),
+    }
+}
+
+pub(crate) fn trust(ca: Option<PathBuf>) -> Result<(RootCertStore, String), &'static str> {
+    let mut roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let mut ca_pem = String::new();
+    if let Some(path) = ca {
+        let bad = "invalid CA file";
+        ca_pem = fs::read_to_string(path).map_err(|_| bad)?;
+        let mut certs = CertificateDer::pem_slice_iter(ca_pem.as_bytes()).peekable();
+        if certs.peek().is_none() {
+            return Err(bad);
+        }
+        for cert in certs {
+            roots.add(cert.map_err(|_| bad)?).map_err(|_| bad)?;
+        }
+    }
+    Ok((roots, ca_pem))
+}
+
+/// Common fields are validated before calling a factory. Consume protocol
+/// options from args; the registry rejects any unconsumed arguments.
+pub struct Parameters {
+    pub name: String,
+    pub timeout: Duration,
+    pub args: pico_args::Arguments,
+}
+impl Parameters {
+    pub fn server(&mut self) -> Result<Server, &'static str> {
+        self.args
+            .value_from_str("--server")
+            .map_err(|_| "invalid arguments")
+    }
+    pub fn tls(&mut self) -> Result<Tls, &'static str> {
+        if self.args.clone().finish().windows(2).any(|pair| {
+            matches!(pair[0].to_str(), Some("--ca" | "--sni"))
+                && pair[1].to_str().is_some_and(|s| s.starts_with("--"))
+        }) {
+            return Err("invalid arguments");
+        }
+        Ok(Tls {
+            sni: self
+                .args
+                .opt_value_from_str("--sni")
+                .map_err(|_| "invalid arguments")?,
+            ca: self
+                .args
+                .opt_value_from_str("--ca")
+                .map_err(|_| "invalid arguments")?,
+        })
+    }
+    pub(crate) fn remote(
+        &self,
+        server: Server,
+        tls: Option<Tls>,
+        proxy: Proxy,
+    ) -> Result<Outbound, &'static str> {
+        build_outbound(Node {
+            name: self.name.clone(),
+            timeout: self.timeout,
+            route: Route::Remote { server, tls, proxy },
+        })
+    }
+}
+
+pub type Factory = fn(&mut Parameters) -> Result<Outbound, &'static str>;
+
+/// Local to startup, with no global state or lookup on the traffic path.
+#[derive(Default)]
+pub struct Registry {
+    entries: HashMap<&'static str, (&'static str, Factory)>,
+}
+impl Registry {
+    pub fn builtins() -> Self {
+        let mut registry = Self::default();
+        let factories: [(BuiltinProtocol, Factory); 3] = [
+            (BuiltinProtocol::Direct, |_| {
+                Ok(Outbound::new(direct::Direct))
+            }),
+            (BuiltinProtocol::Vless, vless::factory),
+            (BuiltinProtocol::Hy2, hy2::factory),
+        ];
+        for (mode, factory) in factories {
+            registry
+                .register(mode.as_str(), mode.aliases(), factory)
+                .expect("unique built-in names");
+        }
+        registry
+    }
+
+    /// Reject the whole registration on any invalid or conflicting spelling.
+    pub fn register(
+        &mut self,
+        name: &'static str,
+        aliases: &[&'static str],
+        factory: Factory,
+    ) -> Result<(), &'static str> {
+        let keys = std::iter::once(name).chain(aliases.iter().copied());
+        let mut seen = std::collections::HashSet::new();
+        for key in keys {
+            if !model::valid_protocol_name(key)
+                || self.entries.contains_key(key)
+                || !seen.insert(key)
+            {
+                return Err("invalid or duplicate protocol name");
+            }
+        }
+        for key in seen {
+            self.entries.insert(key, (name, factory));
+        }
+        Ok(())
+    }
+
+    pub fn build(
+        &self,
+        mode: &str,
+        name: Option<String>,
+        timeout: Duration,
+        args: pico_args::Arguments,
+    ) -> Result<Outbound, &'static str> {
+        let &(canonical, factory) = self.entries.get(mode).ok_or("unsupported protocol")?;
+        let name = name.unwrap_or_else(|| canonical.into());
+        model::validate_common(&name, timeout)?;
+        let mut params = Parameters {
+            name,
+            timeout,
+            args,
+        };
+        let driver = factory(&mut params)?;
+        if !params.args.finish().is_empty() {
+            return Err("invalid arguments");
+        }
+        Ok(driver)
+    }
+}
