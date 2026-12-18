@@ -325,7 +325,7 @@ fn dashboard(ui: Ui) -> View {
                 .gap_4()
                 .col_span(span(4, 12))
                 .child(status_row_card(ui, &status))
-                .child(conn_row_card(ui)),
+                .child(conn_row_card(ui, &status)),
         )
         .child(tailscale_card(ui, &tail, span(7, 12)))
         .child(quick_nodes_card(ui, &status, span(5, 12)))
@@ -657,7 +657,14 @@ fn status_row_card(ui: Ui, status: &Value) -> View {
         .or_else(|| status["goroutines"].as_u64())
         .map(|n| n.to_string())
         .unwrap_or_else(|| "—".into());
+    let shards = status["shards"].as_u64();
     let pid = status["workerPid"].as_u64().unwrap_or(0);
+    let task_detail = match (shards, pid > 0) {
+        (Some(s), true) => format!("{tasks} · {s} 分片 · #{pid}"),
+        (Some(s), false) => format!("{tasks} · {s} 分片"),
+        (None, true) => format!("{tasks} · #{pid}"),
+        (None, false) => tasks.clone(),
+    };
     let restarts = status["restartCount"].as_u64().unwrap_or(0);
     let mixed = status["settings"]["mixedPort"]
         .as_u64()
@@ -776,14 +783,7 @@ fn status_row_card(ui: Ui, status: &Value) -> View {
                             ),
                     ),
                 )
-                .child(detail_row(
-                    "活动任务 / PID",
-                    if pid > 0 {
-                        format!("{tasks} · #{pid}")
-                    } else {
-                        tasks
-                    },
-                ))
+                .child(detail_row("活动任务 / 分片 / PID", task_detail))
                 .child(detail_row(
                     if restarts > 0 {
                         format!("运行时长（守护重启 {restarts}）")
@@ -798,7 +798,29 @@ fn status_row_card(ui: Ui, status: &Value) -> View {
     c
 }
 
-fn conn_row_card(ui: Ui) -> View {
+fn conn_row_card(ui: Ui, status: &Value) -> View {
+    let running = status["coreState"] == "running";
+    let active = status["activeConnections"].as_u64().unwrap_or(0);
+    let up_speed = status["uploadSpeed"].as_u64().unwrap_or(0);
+    let down_speed = status["downloadSpeed"].as_u64().unwrap_or(0);
+    let up_total = status["uploadTotal"].as_u64().unwrap_or(0);
+    let down_total = status["downloadTotal"].as_u64().unwrap_or(0);
+    let (badge_label, badge_tone) = if running {
+        (format!("{active} 活跃"), Tone::Green)
+    } else {
+        ("未运行".to_owned(), Tone::Slate)
+    };
+    let subtitle = if running {
+        format!(
+            "↑ {}/s · ↓ {}/s · 累计 ↑{} ↓{}",
+            fmt_bytes(up_speed),
+            fmt_bytes(down_speed),
+            fmt_bytes(up_total),
+            fmt_bytes(down_total)
+        )
+    } else {
+        "启动核心后实时统计活跃连接与流量".to_owned()
+    };
     view()
         .overflow_hidden()
         .rounded(px(16.))
@@ -850,10 +872,10 @@ fn conn_row_card(ui: Ui) -> View {
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(|| theme().foreground),
                                         )
-                                        .child(badge("不可用", Tone::Slate, false)),
+                                        .child(badge(badge_label, badge_tone, false)),
                                 )
                                 .child(
-                                    text("当前核心未提供活动连接统计与明细接口")
+                                    text(subtitle)
                                         .text_size(px(11.))
                                         .text_color(|| theme().muted_foreground)
                                         .truncate(),
@@ -1059,8 +1081,8 @@ fn conn_result_summary(result: &Value) -> String {
     }
 }
 
-fn delay_badge(delay: &Value, node: &str) -> Option<View> {
-    if node.is_empty() || !delay.is_object() || string(delay, "node") != node {
+fn delay_result_badge(delay: &Value) -> Option<View> {
+    if !delay.is_object() {
         return None;
     }
     if delay["ok"] == true {
@@ -1078,6 +1100,24 @@ fn delay_badge(delay: &Value, node: &str) -> Option<View> {
     }
 }
 
+fn delay_badge(delay: &Value, node: &str) -> Option<View> {
+    if node.is_empty() || !delay.is_object() || string(delay, "node") != node {
+        return None;
+    }
+    delay_result_badge(delay)
+}
+
+fn node_delay_result<'a>(node_delays: &'a Value, node: &str) -> Option<&'a Value> {
+    if node.is_empty() {
+        return None;
+    }
+    node_delays.get(node).filter(|v| v.is_object())
+}
+
+fn node_delay_badge(node_delays: &Value, node: &str) -> Option<View> {
+    node_delay_result(node_delays, node).and_then(delay_result_badge)
+}
+
 fn quick_nodes_card(ui: Ui, status: &Value, span: u16) -> View {
     let data = ui.nodes.get();
     let nodes: Vec<Value> = data["nodes"].as_array().cloned().unwrap_or_default();
@@ -1089,8 +1129,9 @@ fn quick_nodes_card(ui: Ui, status: &Value, span: u16) -> View {
             from_status.to_owned()
         }
     };
-    let delay_busy = ui.node_delay_busy.get();
+    let delay_busy = ui.node_delays_busy.get() || ui.node_delay_busy.get();
     let delay = ui.node_delay.get();
+    let delays = ui.node_delays.get();
     let mut c = card().col_span(span).child(section_header(
         Icon::Gauge,
         Tone::Amber,
@@ -1103,7 +1144,7 @@ fn quick_nodes_card(ui: Ui, status: &Value, span: u16) -> View {
         Some(button(
             if delay_busy { "测速中…" } else { "测速" },
             false,
-            move || ui.test_current_node_delay(),
+            move || ui.test_all_node_delays(),
         )),
     ));
     if nodes.is_empty() {
@@ -1161,16 +1202,23 @@ fn quick_nodes_card(ui: Ui, status: &Value, span: u16) -> View {
                     .items_center()
                     .gap_1p5()
                     .child(badge("当前", Tone::Blue, false));
-                if let Some(delay_badge) = delay_badge(&delay, &selected) {
+                if let Some(delay_badge) = node_delay_badge(&delays, &name)
+                    .or_else(|| delay_badge(&delay, &selected))
+                {
                     flags = flags.child(delay_badge);
                 }
                 item = item.child(flags);
             } else {
                 let target = name.clone();
+                let mut actions = view().flex_row().items_center().gap_1p5();
+                if let Some(delay_badge) = node_delay_badge(&delays, &name) {
+                    actions = actions.child(delay_badge);
+                }
+                actions = actions.child(badge("切换", Tone::Sky, false));
                 item = item
                     .active(|s| s.opacity(0.7))
                     .on_press(move || ui.select_node(target.clone()))
-                    .child(badge("切换", Tone::Sky, false));
+                    .child(actions);
             }
             list = list.child(item);
         }
@@ -1252,7 +1300,9 @@ fn configured_nodes_card(ui: Ui) -> View {
     let backup = string(&data, "backupNode").to_owned();
     let auto_switch = data["autoSwitch"] == true;
     let q = ui.node_query.get().trim().to_lowercase();
-    let sort_asc = ui.node_sort_asc.get();
+    let sort_mode = ui.node_sort_mode.get();
+    let delays = ui.node_delays.get();
+    let delays_busy = ui.node_delays_busy.get();
     let mut rows: Vec<Value> = nodes
         .iter()
         .filter(|n| {
@@ -1262,12 +1312,32 @@ fn configured_nodes_card(ui: Ui) -> View {
         })
         .cloned()
         .collect();
-    if sort_asc {
-        rows.sort_by(|a, b| {
+    match sort_mode {
+        1 => rows.sort_by(|a, b| {
             string(a, "name")
                 .to_lowercase()
                 .cmp(&string(b, "name").to_lowercase())
-        });
+        }),
+        2 => {
+            let rank = |node: &Value| -> (u8, u64) {
+                let name = string(node, "name");
+                match node_delay_result(&delays, name) {
+                    Some(result) if result["ok"] == true => {
+                        (0, result["delayMs"].as_u64().unwrap_or(u64::MAX))
+                    }
+                    Some(_) => (1, 0),
+                    None => (2, 0),
+                }
+            };
+            rows.sort_by(|a, b| {
+                rank(a).cmp(&rank(b)).then_with(|| {
+                    string(a, "name")
+                        .to_lowercase()
+                        .cmp(&string(b, "name").to_lowercase())
+                })
+            });
+        }
+        _ => {}
     }
     let c = card()
         .child(section_header(
@@ -1275,19 +1345,27 @@ fn configured_nodes_card(ui: Ui) -> View {
             Tone::Blue,
             "当前配置节点",
             format!("{} 个节点", nodes.len()),
-            Some(button("刷新", false, move || ui.refresh())),
+            Some(
+                row()
+                    .child(button(
+                        if delays_busy { "测速中…" } else { "全部测速" },
+                        false,
+                        move || ui.test_all_node_delays(),
+                    ))
+                    .child(button("刷新", false, move || ui.refresh())),
+            ),
         ))
         .child(field(ui.node_query, "搜索节点名称或协议", false))
         .child(
             row()
                 .child(button(
-                    if sort_asc {
-                        "名称排序：A→Z"
-                    } else {
-                        "默认顺序"
+                    match sort_mode {
+                        1 => "名称排序：A→Z",
+                        2 => "延迟排序：低→高",
+                        _ => "默认顺序",
                     },
-                    sort_asc,
-                    move || ui.node_sort_asc.update(|v| *v = !*v),
+                    sort_mode != 0,
+                    move || ui.node_sort_mode.update(|v| *v = (*v + 1) % 3),
                 ))
                 .child(button("清除搜索", false, move || {
                     ui.node_query.set(String::new())
@@ -1353,6 +1431,9 @@ fn configured_nodes_card(ui: Ui) -> View {
         } else if is_backup {
             statuses = statuses.child(badge("备用", Tone::Amber, false));
         }
+        if let Some(delay_badge) = node_delay_badge(&delays, &name) {
+            statuses = statuses.child(delay_badge);
+        }
         let mut actions = view().flex_row().items_center().gap_2();
         if !is_current {
             let target = name.clone();
@@ -1374,6 +1455,10 @@ fn configured_nodes_card(ui: Ui) -> View {
                 );
             }));
         }
+        let delay_target = name.clone();
+        actions = actions.child(button("测速", false, move || {
+            ui.test_node_delay(delay_target.clone())
+        }));
         list = list.child(
             view()
                 .flex_row()
@@ -3069,62 +3154,255 @@ fn tailnet(ui: Ui) -> View {
         }))
 }
 
-fn unavailable_page(
-    icon_name: Icon,
-    tone: Tone,
-    title: &'static str,
-    desc: &'static str,
-    points: &[&'static str],
-) -> View {
-    let mut c = card()
-        .child(section_header(
-            icon_name,
-            tone,
-            title,
-            "接口不可用",
-            Some(badge("不可用", Tone::Slate, false)),
-        ))
-        .child(
-            view()
-                .items_center()
-                .justify_center()
-                .gap_2()
-                .rounded(px(14.))
-                .border(px(1.))
-                .border_color(|| theme().border.opacity(0.8))
-                .bg(|| token_color("surface").opacity(0.6))
-                .p_5()
-                .child(icon(Icon::Shield, 22., || theme().muted_foreground))
-                .child(
-                    text("当前核心未提供此接口")
-                        .text_size(px(13.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(|| theme().foreground),
-                )
-                .child(
-                    text(desc)
-                        .text_size(px(12.))
-                        .text_color(|| theme().muted_foreground),
-                ),
-        );
-    for point in points {
-        c = c.child(note(*point));
-    }
-    c.child(note("页面入口保留，不展示估算或模拟数据。"))
-}
-
 fn connections(ui: Ui) -> View {
-    unavailable_page(
-        Icon::Globe,
-        Tone::Sky,
-        "连接",
-        "当前核心未提供活动连接、入站/出站、进程与流量明细接口。",
-        &[
-            "不显示估算连接数、伪造进程信息或流量拆分。",
-            "Tailscale 设备的延迟测试仍可在 Tailscale 页使用。",
-        ],
-    )
-    .child(button("打开 Tailscale", false, move || ui.navigate(3)))
+    view()
+        .gap_4()
+        .child(
+            card()
+                .child(section_header(
+                    Icon::Globe,
+                    Tone::Sky,
+                    "连接概览与控制",
+                    "每 6 秒刷新",
+                    Some(view().child(dynamic(move || {
+                        let status = ui.status.get();
+                        if status.is_null() {
+                            badge("读取中", Tone::Slate, false)
+                        } else if status["coreState"] == "running" {
+                            badge("运行中", Tone::Green, false)
+                        } else {
+                            badge("未运行", Tone::Slate, false)
+                        }
+                    }))),
+                ))
+                .child(dynamic(move || {
+                    let status = ui.status.get();
+                    let conns = ui.connections.get();
+                    let up_speed = status["uploadSpeed"].as_u64().unwrap_or(0);
+                    let down_speed = status["downloadSpeed"].as_u64().unwrap_or(0);
+                    let up_total = conns["uploadTotal"]
+                        .as_u64()
+                        .or_else(|| status["uploadTotal"].as_u64())
+                        .unwrap_or(0);
+                    let down_total = conns["downloadTotal"]
+                        .as_u64()
+                        .or_else(|| status["downloadTotal"].as_u64())
+                        .unwrap_or(0);
+                    let active = conns["activeCount"]
+                        .as_u64()
+                        .or_else(|| status["activeConnections"].as_u64())
+                        .unwrap_or(0);
+                    let shards = conns["shards"]
+                        .as_u64()
+                        .or_else(|| status["shards"].as_u64())
+                        .unwrap_or(0);
+                    view()
+                        .gap_2p5()
+                        .rounded(px(12.))
+                        .border(px(1.))
+                        .border_color(|| theme().border.opacity(0.7))
+                        .bg(|| token_color("surface").opacity(0.7))
+                        .px_3()
+                        .py_2p5()
+                        .child(detail_row("活跃连接", active.to_string()))
+                        .child(detail_row("分片", format!("{shards} 分片")))
+                        .child(detail_row(
+                            "实时速率",
+                            format!(
+                                "↑ {}/s · ↓ {}/s",
+                                fmt_bytes(up_speed),
+                                fmt_bytes(down_speed)
+                            ),
+                        ))
+                        .child(detail_row(
+                            "累计流量",
+                            format!(
+                                "↑ {} · ↓ {}",
+                                fmt_bytes(up_total),
+                                fmt_bytes(down_total)
+                            ),
+                        ))
+                }))
+                .child(field(
+                    ui.conn_filter,
+                    "按目标地址、出站或协议筛选连接",
+                    false,
+                ))
+                .child(
+                    row()
+                        .child(button("刷新", false, move || ui.refresh_connections()))
+                        .child(button("全部断开", false, move || {
+                            ui.confirm_close_conns.set(true)
+                        })),
+                )
+                .child(dynamic(move || {
+                    if !ui.confirm_close_conns.get() {
+                        return view();
+                    }
+                    view()
+                        .gap_2()
+                        .rounded(px(12.))
+                        .border(px(1.))
+                        .border_color(|| token_color("bad").opacity(0.35))
+                        .bg(|| token_color("bad").opacity(0.08))
+                        .px_3()
+                        .py_2p5()
+                        .child(
+                            text("确认断开当前全部活跃连接？此操作会立即中断正在进行的连接。")
+                                .text_size(px(12.))
+                                .text_color(|| theme().foreground),
+                        )
+                        .child(
+                            row()
+                                .child(button("取消", false, move || {
+                                    ui.confirm_close_conns.set(false)
+                                }))
+                                .child(button("确认断开全部", true, move || {
+                                    ui.close_all_connections()
+                                })),
+                        )
+                })),
+        )
+        .child(
+            card()
+                .child(section_header(
+                    Icon::Activity,
+                    Tone::Green,
+                    "活跃连接列表",
+                    "实时快照",
+                    None,
+                ))
+                .child(dynamic(move || {
+                    let status = ui.status.get();
+                    if status["coreState"] != "running" {
+                        return dashed_note("核心未运行，启动核心后可在此查看活跃连接。");
+                    }
+                    let data = ui.connections.get();
+                    let all: Vec<Value> = data["connections"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default();
+                    if all.is_empty() {
+                        return dashed_note("当前没有活跃连接");
+                    }
+                    let filter = ui.conn_filter.get().trim().to_lowercase();
+                    let filtered: Vec<Value> = all
+                        .into_iter()
+                        .filter(|conn| {
+                            filter.is_empty()
+                                || string(conn, "target").to_lowercase().contains(&filter)
+                                || string(conn, "outbound").to_lowercase().contains(&filter)
+                                || string(conn, "network").to_lowercase().contains(&filter)
+                                || string(conn, "rule").to_lowercase().contains(&filter)
+                                || string(conn, "source").to_lowercase().contains(&filter)
+                        })
+                        .collect();
+                    if filtered.is_empty() {
+                        return dashed_note("没有匹配的连接");
+                    }
+                    let mut list = view().gap_2();
+                    for conn in filtered {
+                        let id = conn["id"].as_u64().unwrap_or(0);
+                        let shard = conn["shard"].as_u64().unwrap_or(0);
+                        let network = string(&conn, "network").to_owned();
+                        let source = string(&conn, "source").to_owned();
+                        let target = string(&conn, "target").to_owned();
+                        let outbound = string(&conn, "outbound").to_owned();
+                        let rule = string(&conn, "rule").to_owned();
+                        let upload = conn["upload"].as_u64().unwrap_or(0);
+                        let download = conn["download"].as_u64().unwrap_or(0);
+                        let net_badge = match network.to_lowercase().as_str() {
+                            "tcp" => badge("TCP", Tone::Blue, false),
+                            "udp" => badge("UDP", Tone::Violet, false),
+                            _ if network.is_empty() => badge("未知", Tone::Slate, false),
+                            _ => badge(network.to_uppercase(), Tone::Slate, false),
+                        };
+                        let out_label = if outbound.is_empty() {
+                            "—".to_owned()
+                        } else {
+                            outbound
+                        };
+                        let rule_label = if rule.is_empty() {
+                            "—".to_owned()
+                        } else {
+                            rule
+                        };
+                        let mut meta = format!("出站 {out_label} · 规则 {rule_label}");
+                        if !source.is_empty() {
+                            meta.push_str(&format!(" · 来源 {source}"));
+                        }
+                        list = list.child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .rounded(px(12.))
+                                .border(px(1.))
+                                .border_color(|| theme().border.opacity(0.7))
+                                .bg(|| token_color("surface").opacity(0.7))
+                                .px_3()
+                                .py_2p5()
+                                .child(
+                                    view()
+                                        .min_w(px(0.))
+                                        .flex_1()
+                                        .gap_1p5()
+                                        .child(
+                                            view()
+                                                .flex_row()
+                                                .items_center()
+                                                .flex_wrap()
+                                                .gap_2()
+                                                .child(net_badge)
+                                                .child(
+                                                    text(if target.is_empty() {
+                                                        "—".to_owned()
+                                                    } else {
+                                                        target
+                                                    })
+                                                    .text_size(px(13.))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(|| theme().foreground)
+                                                    .truncate(),
+                                                )
+                                                .child(
+                                                    text(format!("#{id} · 分片 {shard}"))
+                                                        .text_size(px(11.))
+                                                        .text_color(|| theme().muted_foreground),
+                                                ),
+                                        )
+                                        .child(
+                                            text(meta)
+                                                .text_size(px(11.))
+                                                .text_color(|| theme().muted_foreground)
+                                                .truncate(),
+                                        ),
+                                )
+                                .child(
+                                    view()
+                                        .flex_shrink_0()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            text(format!(
+                                                "↑ {} · ↓ {}",
+                                                fmt_bytes(upload),
+                                                fmt_bytes(download)
+                                            ))
+                                            .text_size(px(11.))
+                                            .text_color(|| theme().muted_foreground),
+                                        )
+                                        .child(button("断开", false, move || {
+                                            ui.close_connection(id)
+                                        })),
+                                ),
+                        );
+                    }
+                    list
+                })),
+        )
 }
 
 fn log_level_tone(level: &str) -> Tone {

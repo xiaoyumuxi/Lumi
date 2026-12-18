@@ -42,7 +42,7 @@ pub(super) struct Ui {
     pub nodes: Signal<Value>,
     pub rules: Signal<Value>,
     pub node_query: Signal<String>,
-    pub node_sort_asc: Signal<bool>,
+    pub node_sort_mode: Signal<u8>,
     pub rule_query: Signal<String>,
     pub rule_match: Signal<Value>,
     pub edit_profile_id: Signal<Option<String>>,
@@ -76,7 +76,12 @@ pub(super) struct Ui {
     pub shortcut_toggle_core: Signal<String>,
     pub shortcut_show_window: Signal<String>,
     pub node_delay: Signal<Value>,
+    pub node_delays: Signal<Value>,
     pub node_delay_busy: Signal<bool>,
+    pub node_delays_busy: Signal<bool>,
+    pub connections: Signal<Value>,
+    pub conn_filter: Signal<String>,
+    pub confirm_close_conns: Signal<bool>,
     pub conn_targets: Signal<Value>,
     pub conn_results: Signal<Value>,
     pub conn_custom_url: Signal<String>,
@@ -103,7 +108,7 @@ impl Ui {
             nodes: signal(Value::Null),
             rules: signal(Value::Null),
             node_query: signal(String::new()),
-            node_sort_asc: signal(false),
+            node_sort_mode: signal(0),
             rule_query: signal(String::new()),
             rule_match: signal(Value::Null),
             edit_profile_id: signal(None),
@@ -137,7 +142,12 @@ impl Ui {
             shortcut_toggle_core: signal(String::new()),
             shortcut_show_window: signal(String::new()),
             node_delay: signal(Value::Null),
+            node_delays: signal(json!({})),
             node_delay_busy: signal(false),
+            node_delays_busy: signal(false),
+            connections: signal(Value::Null),
+            conn_filter: signal(String::new()),
+            confirm_close_conns: signal(false),
             conn_targets: signal(Value::Null),
             conn_results: signal(json!({})),
             conn_custom_url: signal(String::new()),
@@ -157,6 +167,7 @@ impl Ui {
 
     pub fn navigate(self, tab: usize) {
         self.confirm_ts_logout.set(false);
+        self.confirm_close_conns.set(false);
         self.confirm_direct.set(false);
         self.confirm_clear.set(None);
         self.confirm_delete_profile.set(None);
@@ -180,6 +191,7 @@ impl Ui {
         let want_rules = tab == 4;
         let want_logs = tab == 6 && !self.logs_paused.get_untracked();
         let want_connectivity = tab == 7 && self.conn_targets.get_untracked().is_null();
+        let want_connections = tab == 5;
         if tail && self.status.get_untracked().is_null() {
             self.status.set(json!({}));
         }
@@ -191,6 +203,7 @@ impl Ui {
                     (
                         Value,
                         Option<Result<Value, String>>,
+                        Option<Value>,
                         Option<Value>,
                         Option<Value>,
                         Option<Value>,
@@ -226,7 +239,21 @@ impl Ui {
                     } else {
                         None
                     };
-                    Ok((status, peers, profiles, nodes, rules, logs, connectivity))
+                    let connections = if want_connections {
+                        backend::get("/api/v1/connections").await.ok()
+                    } else {
+                        None
+                    };
+                    Ok((
+                        status,
+                        peers,
+                        profiles,
+                        nodes,
+                        rules,
+                        logs,
+                        connectivity,
+                        connections,
+                    ))
                 }
                 .await;
                 self.polling.set(false);
@@ -238,11 +265,12 @@ impl Ui {
                     self.refresh();
                     return;
                 }
-                let (data, peers, profiles, nodes, rules, logs, connectivity) =
+                let (data, peers, profiles, nodes, rules, logs, connectivity, connections) =
                     result.unwrap_or_else(|e| {
                         (
                             json!({"readError": e.clone()}),
                             Some(Err(e)),
+                            None,
                             None,
                             None,
                             None,
@@ -285,6 +313,11 @@ impl Ui {
                         self.conn_targets.set(connectivity);
                     }
                 }
+                if let Some(connections) = connections {
+                    if connections != self.connections.get() {
+                        self.connections.set(connections);
+                    }
+                }
             });
         });
     }
@@ -308,7 +341,7 @@ impl Ui {
         let target = name.clone();
         self.request("/api/v1/nodes/select", json!({"name": target}), move |status| {
             self.status.set(status);
-            self.message.set(format!("已切换节点 · {name}"));
+            self.message.set(format!("已热切换节点 · {name}"));
         });
     }
 
@@ -500,6 +533,10 @@ impl Ui {
                     Ok(data) => {
                         let ok = data["ok"] == true;
                         let error = data["error"].as_str().unwrap_or("").to_owned();
+                        let node = data["node"].as_str().unwrap_or("").to_owned();
+                        if !node.is_empty() {
+                            self.store_node_delay(node, data.clone());
+                        }
                         self.node_delay.set(data);
                         if !ok {
                             self.message.set(if error.is_empty() {
@@ -513,6 +550,154 @@ impl Ui {
                         self.node_delay.set(json!({"ok": false, "error": e}));
                         self.message.set(format!("测速失败 · {e}"));
                     }
+                }
+            });
+        });
+    }
+
+    fn store_node_delay(self, name: String, result: Value) {
+        self.node_delays.update(|map| {
+            if !map.is_object() {
+                *map = json!({});
+            }
+            map[name.as_str()] = result;
+        });
+    }
+
+    pub fn test_node_delay(self, name: String) {
+        if !is_desktop() || name.is_empty() {
+            return;
+        }
+        self.owner.run(|| {
+            spawn(async move {
+                let result = match backend::post(
+                    "/api/v1/nodes/delay",
+                    json!({ "name": name.clone() }),
+                )
+                .await
+                {
+                    Ok(mut data) => {
+                        if data["node"].as_str().unwrap_or("").is_empty() {
+                            data["node"] = json!(name);
+                        }
+                        data
+                    }
+                    Err(e) => json!({
+                        "node": name.clone(),
+                        "ok": false,
+                        "delayMs": 0,
+                        "httpStatus": 0,
+                        "checkedAt": 0,
+                        "error": e,
+                    }),
+                };
+                let key = result["node"].as_str().unwrap_or(&name).to_owned();
+                let current = self.status.get_untracked()["selectedNode"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_owned();
+                if !current.is_empty() && key == current {
+                    self.node_delay.set(result.clone());
+                }
+                self.store_node_delay(key, result);
+            });
+        });
+    }
+
+    pub fn test_all_node_delays(self) {
+        if !is_desktop() || self.node_delays_busy.get_untracked() {
+            return;
+        }
+        self.node_delays_busy.set(true);
+        self.owner.run(|| {
+            spawn(async move {
+                let result = backend::post("/api/v1/nodes/delays", json!({})).await;
+                self.node_delays_busy.set(false);
+                let current = self.status.get_untracked()["selectedNode"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_owned();
+                match result {
+                    Ok(data) => {
+                        let results = data["results"].as_array().cloned().unwrap_or_default();
+                        let mut count = 0usize;
+                        let mut ok_count = 0usize;
+                        for item in results {
+                            let key = item["node"].as_str().unwrap_or("").to_owned();
+                            if key.is_empty() {
+                                continue;
+                            }
+                            count += 1;
+                            if item["ok"] == true {
+                                ok_count += 1;
+                            }
+                            if !current.is_empty() && key == current {
+                                self.node_delay.set(item.clone());
+                            }
+                            self.store_node_delay(key, item);
+                        }
+                        self.message
+                            .set(format!("已完成 {count} 个节点测速 · {ok_count} 个可用"));
+                    }
+                    Err(e) => self.message.set(format!("批量测速失败 · {e}")),
+                }
+            });
+        });
+    }
+
+    pub fn refresh_connections(self) {
+        if !is_desktop() {
+            return;
+        }
+        self.owner.run(|| {
+            spawn(async move {
+                match backend::get("/api/v1/connections").await {
+                    Ok(data) => {
+                        if data != self.connections.get() {
+                            self.connections.set(data);
+                        }
+                    }
+                    Err(e) => self.message.set(format!("读取连接失败 · {e}")),
+                }
+            });
+        });
+    }
+
+    pub fn close_connection(self, id: u64) {
+        if !is_desktop() {
+            return;
+        }
+        self.owner.run(|| {
+            spawn(async move {
+                match backend::delete(&format!("/api/v1/connections/{id}")).await {
+                    Ok(data) => {
+                        if data["closed"] == true {
+                            self.message.set(format!("已断开连接 #{id}"));
+                        } else {
+                            self.message.set(format!("连接 #{id} 已不存在"));
+                        }
+                        self.refresh_connections();
+                    }
+                    Err(e) => self.message.set(format!("断开连接失败 · {e}")),
+                }
+            });
+        });
+    }
+
+    pub fn close_all_connections(self) {
+        if !is_desktop() {
+            return;
+        }
+        self.owner.run(|| {
+            spawn(async move {
+                match backend::delete("/api/v1/connections").await {
+                    Ok(data) => {
+                        let n = data["closed"].as_u64().unwrap_or(0);
+                        self.confirm_close_conns.set(false);
+                        self.message.set(format!("已断开 {n} 条连接"));
+                        self.refresh_connections();
+                    }
+                    Err(e) => self.message.set(format!("断开全部连接失败 · {e}")),
                 }
             });
         });
