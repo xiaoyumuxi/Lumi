@@ -76,24 +76,35 @@ const MOBILE_TABS: [(usize, &str, Icon); 5] = [
 
 #[component]
 pub fn App() -> impl IntoElement {
-    app_window().id("main").content(|| {
-        let ui = Ui::new();
-        if is_desktop() {
-            desktop_shell::install(ui);
-            desktop_shell::load_launch_at_login(ui);
-        }
-        view()
-            .flex_1()
-            .pt(|| nsh_core::element::desktop::title_bar().top)
-            .bg(|| theme().background)
-            .text_color(|| theme().foreground)
-            .child(
-                view()
-                    .flex_1()
-                    .p_safe_area()
-                    .child(dynamic(move || shell(ui))),
-            )
-    })
+    // A user close takes the window out of the tree; the app keeps running
+    // (explicit quit mode), so the dock icon, tray and shortcut reopen it by
+    // setting this back to open.
+    let window_open = signal(true);
+    if is_desktop() {
+        desktop_shell::bind_main_window(window_open);
+    }
+    app_window()
+        .id("main")
+        .open(window_open)
+        .on_open_change(move |change| window_open.set(change.open))
+        .content(|| {
+            let ui = Ui::new();
+            if is_desktop() {
+                desktop_shell::install(ui);
+                desktop_shell::load_launch_at_login(ui);
+            }
+            view()
+                .flex_1()
+                .pt(|| nsh_core::element::desktop::title_bar().top)
+                .bg(|| theme().background)
+                .text_color(|| theme().foreground)
+                .child(
+                    view()
+                        .flex_1()
+                        .p_safe_area()
+                        .child(dynamic(move || shell(ui))),
+                )
+        })
 }
 
 fn compact() -> bool {

@@ -11,8 +11,8 @@ mod native {
     use super::*;
     use nsh_core::desktop::QuitMode;
     use nsh_core::element::desktop::{
-        MenuItem, current_window, quit, register_global_shortcut, set_quit_mode, set_tray, tray,
-        unregister_all_global_shortcuts,
+        MenuItem, current_window, on_reopen, quit, register_global_shortcut, set_quit_mode,
+        set_tray, tray, unregister_all_global_shortcuts,
     };
     use nsh_core::element::{effect, signal, spawn};
     use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
@@ -25,6 +25,11 @@ mod native {
         /// handlers (which run outside any window context) can show or hide it.
         static MAIN_WINDOW: RefCell<Option<nsh_core::element::desktop::WindowRef>> =
             const { RefCell::new(None) };
+        /// The main window's `open` state, set by `App`. A window the user
+        /// closed is gone (its handle reaches nothing), so reopening it means
+        /// setting this again.
+        static MAIN_WINDOW_OPEN: RefCell<Option<nsh_core::element::Signal<bool>>> =
+            const { RefCell::new(None) };
         /// Last `(running, selectedNode)` the tray was built for, so frequent
         /// status refreshes (memory, counters, ...) do not rebuild it.
         static LAST_TRAY: RefCell<Option<(bool, String)>> = const { RefCell::new(None) };
@@ -35,7 +40,34 @@ mod native {
         window.focus();
     }
 
+    /// Reopens the main window when the user closed it. Whether it did.
+    fn reopen_main_window() -> bool {
+        MAIN_WINDOW_OPEN.with(|cell| match cell.borrow().as_ref() {
+            Some(open) if !open.get_untracked() => {
+                open.set(true);
+                true
+            }
+            _ => false,
+        })
+    }
+
+    /// Reopens the main window when the user closed it, else shows and
+    /// focuses the one still open (hidden or minimized).
+    fn show_main_window() {
+        if reopen_main_window() {
+            return;
+        }
+        MAIN_WINDOW.with(|cell| {
+            if let Some(window) = cell.borrow().as_ref() {
+                show_and_focus(window);
+            }
+        });
+    }
+
     fn toggle_main_window() {
+        if reopen_main_window() {
+            return;
+        }
         MAIN_WINDOW.with(|cell| {
             if let Some(window) = cell.borrow().as_ref() {
                 let visible = window.state().is_some_and(|s| s.visible);
@@ -48,15 +80,28 @@ mod native {
         });
     }
 
+    /// Binds the main window's `open` state and answers the OS asking the
+    /// app to show itself (Dock icon click, Finder, a later launch).
+    pub(super) fn bind_main_window_impl(open: nsh_core::element::Signal<bool>) {
+        MAIN_WINDOW_OPEN.with(|cell| {
+            *cell.borrow_mut() = Some(open);
+        });
+        on_reopen(show_main_window);
+    }
+
     pub(super) fn install_impl(ui: Ui) {
         // Closing the window keeps the app alive in the tray.
         set_quit_mode(QuitMode::Explicit);
+        // A reopened window brings a new `Ui`: rebuild the tray for it
+        // instead of keeping the old callbacks.
+        LAST_TRAY.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
         let main_window = current_window();
         MAIN_WINDOW.with(|cell| {
             *cell.borrow_mut() = Some(main_window.clone());
         });
 
-        let status_window = main_window.clone();
         effect(move || {
             let status = ui.status.get();
             let running = status["coreState"] == "running";
@@ -91,12 +136,10 @@ mod native {
             } else {
                 "状态：未运行".to_owned()
             };
-            let show_window = status_window.clone();
-            let click_window = status_window.clone();
             let items = vec![
                 MenuItem::new(summary).disabled(true),
                 MenuItem::separator(),
-                MenuItem::new("显示 Lumi").on_select(move || show_and_focus(&show_window)),
+                MenuItem::new("显示 Lumi").on_select(show_main_window),
                 MenuItem::new(if running { "断开" } else { "连接" })
                     .on_select(move || ui.toggle_core()),
                 MenuItem::separator(),
@@ -106,7 +149,7 @@ mod native {
                 tray()
                     .tooltip(tooltip)
                     .menu(items)
-                    .on_click(move |_| show_and_focus(&click_window)),
+                    .on_click(move |_| show_main_window()),
             ));
         });
 
@@ -411,6 +454,14 @@ mod native {
 pub fn install(ui: Ui) {
     native::install_impl(ui);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn bind_main_window(open: nsh_core::element::Signal<bool>) {
+    native::bind_main_window_impl(open);
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn bind_main_window(_open: nsh_core::element::Signal<bool>) {}
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn apply_shortcuts(ui: Ui, toggle_window: &str, toggle_core: &str) {
