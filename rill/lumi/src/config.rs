@@ -115,14 +115,30 @@ pub fn validate(settings: &Value) -> Result<(), String> {
             "directFallback",
             "backupNode",
             "exitRoute",
+            "rules",
         ],
-    ) || settings["mode"] != "global"
-        || !["systemProxy", "tunMode", "allowLan", "fakeIp"]
-            .iter()
-            .all(|key| off(settings, key))
+    ) {
+        return Err(
+            "Rill requires loopback mode without system proxy, TUN or FakeIP".into(),
+        );
+    }
+    if !matches!(
+        settings["mode"].as_str(),
+        Some("global" | "rule" | "direct")
+    ) {
+        return Err("Rill requires a valid routing mode (global, rule or direct)".into());
+    }
+    if let Some(rules) = settings.get("rules")
+        && !rules.is_null()
+    {
+        rill::router::parse_rules_value(rules)?;
+    }
+    if !["systemProxy", "tunMode", "allowLan", "fakeIp"]
+        .iter()
+        .all(|key| off(settings, key))
     {
         return Err(
-            "Rill requires global loopback mode without system proxy, TUN or FakeIP".into(),
+            "Rill requires loopback mode without system proxy, TUN or FakeIP".into(),
         );
     }
     policy(settings)?;
@@ -383,6 +399,42 @@ pub fn pool_nodes(settings: &Value, profiles: &[Value], primary: &Node) -> Resul
     }
     debug_assert!(present);
     let pool = json!({"primary": primary.name, "nodes": nodes});
+    if pool.to_string().len() > POOL_LIMIT {
+        return Err("Rill pool configuration too large".into());
+    }
+    Ok(pool)
+}
+
+/// Build the pool document including the compiled routing configuration and
+/// only the referenced `.rrs` rule sets. Global mode with no rules omits
+/// `routing` entirely so existing startup documents stay unchanged.
+pub fn pool_document(
+    settings: &Value,
+    profiles: &[Value],
+    primary: &Node,
+    data_dir: &Path,
+) -> Result<Value, String> {
+    const POOL_LIMIT: usize = 2 * 1024 * 1024;
+    let mut pool = pool_nodes(settings, profiles, primary)?;
+    let mode = rill::router::RoutingMode::parse(
+        settings["mode"].as_str().unwrap_or("global"),
+    )
+    .map_err(str::to_string)?;
+    let rules = match settings.get("rules") {
+        Some(value) if !value.is_null() => value.clone(),
+        _ => json!([]),
+    };
+    let specs = rill::router::parse_rules_value(&rules)?;
+    if mode == rill::router::RoutingMode::Global && specs.is_empty() {
+        return Ok(pool);
+    }
+    let (sets, encoded) = crate::rulesets::load_referenced(data_dir, &specs)?;
+    rill::router::RulePlan::compile(mode, &specs, &sets)?;
+    pool["routing"] = json!({
+        "mode": mode.as_str(),
+        "rules": rules,
+        "ruleSets": encoded,
+    });
     if pool.to_string().len() > POOL_LIMIT {
         return Err("Rill pool configuration too large".into());
     }
@@ -1033,8 +1085,17 @@ mod tests {
     fn global_loopback_only() {
         let base = json!({"mode":"global", "mixedPort":1, "apiPort":65535});
         validate(&base).unwrap();
+        for mode in ["global", "rule", "direct"] {
+            let mut s = base.clone();
+            s["mode"] = json!(mode);
+            validate(&s).unwrap();
+        }
         for patch in [
-            json!({"mode":"rule"}),
+            json!({"mode":"invalid"}),
+            json!({"mode":1}),
+            json!({"mode":null}),
+            json!({"rules":{}}),
+            json!({"rules":[{"type":"DOMAIN","payload":"a.com","target":"DIRECT","extra":1}]}),
             json!({"mixedPort":65535}),
             json!({"apiPort":0}),
             json!({"mixedPort":65536}),

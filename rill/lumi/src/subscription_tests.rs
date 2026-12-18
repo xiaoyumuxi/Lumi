@@ -461,7 +461,7 @@ async fn remote_profile_summary_and_update_guards() {
 }
 
 #[tokio::test]
-async fn rules_list_and_match_cover_priority_and_fallback() {
+async fn rules_list_separates_compiled_rules_and_legacy_tailscale_routes() {
     let dir = tempfile::tempdir().unwrap();
     let s = fixture(dir.path());
     {
@@ -475,32 +475,43 @@ async fn rules_list_and_match_cover_priority_and_fallback() {
             {"node":"B","rules":["example.org","192.0.2.0/24","203.0.113.7"]},
             {"port":1055,"rules":["exact.example.net","2001:db8::/32"]}
         ]);
+        d.settings["rules"] = json!([
+            {"type":"DOMAIN-SUFFIX","payload":"blocked.invalid","target":"REJECT"},
+            {"type":"DOMAIN","payload":"direct.invalid","target":"DIRECT"},
+            {"type":"DOMAIN-KEYWORD","payload":"ads","target":"A"}
+        ]);
+        d.settings["mode"] = json!("rule");
         d.settings["autoSwitch"] = json!(false);
         d.settings["directFallback"] = json!(true);
     }
     let Json(rules) = rules_list(State(s.clone())).await.unwrap();
+    assert_eq!(rules["mode"], "rule");
     let list = rules["rules"].as_array().unwrap();
-    assert_eq!(list.len(), 6);
+    assert_eq!(list.len(), 3);
+    assert_eq!(list[0]["index"], 0);
+    assert_eq!(list[0]["type"], "DOMAIN-SUFFIX");
+    assert_eq!(list[0]["payload"], "blocked.invalid");
+    assert_eq!(list[0]["target"], "REJECT");
+    assert_eq!(list[0]["action"], "REJECT");
+    assert_eq!(list[0]["label"], "DOMAIN-SUFFIX,blocked.invalid");
+    assert_eq!(list[2]["target"], "A");
+    assert_eq!(rules["ruleSets"], json!([]));
+    let routes = rules["tailscaleRoutes"].as_array().unwrap();
+    assert_eq!(routes.len(), 6);
     assert_eq!(
-        list[0],
+        routes[0],
         json!({
             "index":1,"group":1,"type":"DOMAIN-SUFFIX","payload":"example.org",
             "target":"B","targetKind":"node"
         })
     );
-    assert_eq!(list[1]["type"], "IP-CIDR");
-    assert_eq!(list[2]["type"], "IP");
-    assert_eq!(list[3]["payload"], "exact.example.net");
-    assert_eq!(list[3]["targetKind"], "tailscale");
-    assert_eq!(list[3]["type"], "DOMAIN-SUFFIX");
-    assert_eq!(list[4]["payload"], "2001:db8::/32");
-    assert_eq!(list[4]["target"], "Tailscale 127.0.0.1:1055");
-    assert_eq!(list[4]["targetKind"], "tailscale");
-    assert_eq!(list[4]["type"], "IP-CIDR");
-    assert_eq!(list[5]["type"], "MATCH");
-    assert_eq!(list[5]["payload"], "*");
-    assert_eq!(list[5]["target"], "B");
-    assert_eq!(list[5]["targetKind"], "default");
+    assert_eq!(routes[1]["type"], "IP-CIDR");
+    assert_eq!(routes[2]["type"], "IP");
+    assert_eq!(routes[3]["payload"], "exact.example.net");
+    assert_eq!(routes[3]["targetKind"], "tailscale");
+    assert_eq!(routes[4]["target"], "Tailscale 127.0.0.1:1055");
+    assert_eq!(routes[5]["type"], "MATCH");
+    assert_eq!(routes[5]["targetKind"], "default");
 
     let matched = |query: &'static str| {
         let s = s.clone();
@@ -511,77 +522,76 @@ async fn rules_list_and_match_cover_priority_and_fallback() {
                 .0
         }
     };
-    let suffix = matched("api.example.org:8443").await;
-    assert_eq!(suffix["matched"], true);
-    assert_eq!(suffix["ruleIndex"], 1);
-    assert_eq!(suffix["target"], "B");
-    assert_eq!(suffix["targetKind"], "node");
-    assert_eq!(suffix["policy"], "仅走指定出口，失败即断开");
-    let exact = matched("exact.example.net").await;
-    assert_eq!(exact["matched"], true);
-    assert_eq!(exact["ruleIndex"], 4);
-    assert_eq!(exact["targetKind"], "tailscale");
-    let cidr = matched("192.0.2.9:80").await;
-    assert_eq!(cidr["matched"], true);
-    assert_eq!(cidr["ruleIndex"], 2);
-    let ip = matched("203.0.113.7").await;
-    assert_eq!(ip["matched"], true);
-    assert_eq!(ip["ruleIndex"], 3);
-    let cidr6 = matched("[2001:db8::1]:443").await;
-    assert_eq!(cidr6["matched"], true);
-    assert_eq!(cidr6["ruleIndex"], 5);
-    assert_eq!(cidr6["target"], "Tailscale 127.0.0.1:1055");
-    assert_eq!(cidr6["targetKind"], "tailscale");
-    let v6 = matched("2001:db8::99").await;
-    assert_eq!(v6["matched"], true);
-    assert_eq!(v6["ruleIndex"], 5);
-    let miss = matched("198.51.100.1").await;
-    assert_eq!(miss["query"], "198.51.100.1");
+    let reject = matched("api.blocked.invalid:8443").await;
+    assert_eq!(reject["mode"], "rule");
+    assert_eq!(reject["network"], "tcp");
+    assert_eq!(reject["matched"], true);
+    assert_eq!(reject["ruleIndex"], 0);
+    assert_eq!(reject["rule"], "DOMAIN-SUFFIX,blocked.invalid");
+    assert_eq!(reject["target"], "REJECT");
+    assert_eq!(reject["targetKind"], "reject");
+    assert_eq!(reject["policy"], "拒绝连接");
+    let direct = matched("direct.invalid").await;
+    assert_eq!(direct["matched"], true);
+    assert_eq!(direct["ruleIndex"], 1);
+    assert_eq!(direct["rule"], "DOMAIN,direct.invalid");
+    assert_eq!(direct["target"], "DIRECT");
+    assert_eq!(direct["targetKind"], "direct");
+    let node = matched("www.ads.example:443").await;
+    assert_eq!(node["matched"], true);
+    assert_eq!(node["ruleIndex"], 2);
+    assert_eq!(node["target"], "A");
+    assert_eq!(node["targetKind"], "node");
+    // Legacy exitRoute rows are reported separately and never decide matches.
+    let miss = matched("example.org:443").await;
     assert_eq!(miss["matched"], false);
+    assert_eq!(miss["rule"], "MATCH");
     assert_eq!(miss["ruleIndex"], V::Null);
     assert_eq!(miss["target"], "B");
     assert_eq!(miss["targetKind"], "default");
     assert_eq!(miss["policy"], "允许直连");
-    // No DNS resolution: a single label is simply unmatched.
-    assert_eq!(matched("localhost").await["matched"], false);
 
-    // Order priority: the first matching group wins.
-    {
-        let mut d = s.lock().await;
-        d.settings["exitRoute"] = json!([
-            {"node":"B","rules":["example.org"]},
-            {"port":1055,"rules":["example.org"]}
-        ]);
-    }
-    let first = matched("sub.example.org").await;
-    assert_eq!(first["ruleIndex"], 1);
-    assert_eq!(first["target"], "B");
-    assert_eq!(first["targetKind"], "node");
-
-    for (auto_switch, direct, expected) in [
-        (false, false, "严格模式"),
-        (true, false, "仅备用节点"),
-        (true, true, "备用后允许直连"),
+    for (mode, expected_rule, expected_kind, expected_target) in [
+        ("direct", "DIRECT", "direct", "DIRECT"),
+        ("global", "GLOBAL", "default", "B"),
     ] {
         {
             let mut d = s.lock().await;
-            d.settings["autoSwitch"] = json!(auto_switch);
-            d.settings["directFallback"] = json!(direct);
+            d.settings["mode"] = json!(mode);
         }
-        assert_eq!(matched("198.51.100.1").await["policy"], expected);
+        let result = matched("api.blocked.invalid:8443").await;
+        assert_eq!(result["mode"], mode);
+        assert_eq!(result["matched"], false);
+        assert_eq!(result["rule"], expected_rule);
+        assert_eq!(result["targetKind"], expected_kind);
+        assert_eq!(result["target"], expected_target);
     }
+    {
+        let mut d = s.lock().await;
+        d.settings["mode"] = json!("rule");
+    }
+    let udp = rules_match(
+        State(s.clone()),
+        Json(json!({"query": "api.blocked.invalid", "network": "udp"})),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(udp["network"], "udp");
+    assert_eq!(udp["matched"], true);
+    assert_eq!(udp["ruleIndex"], 0);
 
-    for bad_query in [
+    for bad in [
         json!({"query": ""}),
         json!({"query": "   "}),
         json!({"query": "https://example.org"}),
         json!({"query": "example.org:abc"}),
         json!({"query": "x".repeat(261)}),
         json!({}),
+        json!({"query":"example.org:443","network":"icmp"}),
+        json!({"query":"example.org:443","network":1}),
     ] {
-        let (code, _) = rules_match(State(s.clone()), Json(bad_query))
-            .await
-            .unwrap_err();
+        let (code, _) = rules_match(State(s.clone()), Json(bad)).await.unwrap_err();
         assert_eq!(code, StatusCode::BAD_REQUEST);
     }
     // No exit route: only the MATCH fallback row is present.
@@ -590,8 +600,8 @@ async fn rules_list_and_match_cover_priority_and_fallback() {
         d.settings["exitRoute"] = V::Null;
     }
     let Json(rules) = rules_list(State(s.clone())).await.unwrap();
-    assert_eq!(rules["rules"].as_array().unwrap().len(), 1);
-    assert_eq!(rules["rules"][0]["type"], "MATCH");
+    assert_eq!(rules["tailscaleRoutes"].as_array().unwrap().len(), 1);
+    assert_eq!(rules["tailscaleRoutes"][0]["type"], "MATCH");
 }
 
 #[tokio::test]
@@ -795,7 +805,7 @@ async fn backup_export_and_import_roundtrip_and_validation() {
         json!({}),
         json!({"schema": 2, "app": "Lumi", "settings": exported["settings"], "profiles": exported["profiles"]}),
         json!({"schema": 1, "app": "Other", "settings": exported["settings"], "profiles": exported["profiles"]}),
-        json!({"schema": 1, "app": "Lumi", "settings": {"mode": "rule"}, "profiles": exported["profiles"]}),
+        json!({"schema": 1, "app": "Lumi", "settings": {"mode": "invalid"}, "profiles": exported["profiles"]}),
         json!({"schema": 1, "app": "Lumi", "settings": exported["settings"], "profiles": [{"id": "x"}]}),
         json!({"schema": 1, "app": "Lumi", "settings": exported["settings"], "profiles": [{"id": "p1", "name": "A", "format": "Clash", "rawConfig": "proxies: [{name: A, type: direct}]"}]}),
     ] {
@@ -1028,4 +1038,235 @@ async fn real_worker_hot_switch_connections_and_batch_delays() {
     assert_eq!(back["workerPid"].as_u64().unwrap(), pid);
     assert_eq!(back["selectedNode"], "A");
     s.lock().await.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn rulesets_and_rules_api_cover_validation_modes_and_delete_guard() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = fixture(dir.path());
+    let Json(empty) = rulesets_list(State(s.clone())).await;
+    assert_eq!(empty, json!({"ruleSets": []}));
+
+    let source = "\
+# test rule set
+DOMAIN-SUFFIX,blocked.invalid
+DOMAIN,exact.blocked.invalid
+IP-CIDR,192.0.2.0/24,no-resolve
+";
+    let Json(created) = rulesets_create(
+        State(s.clone()),
+        Json(json!({"name": "blocked", "source": source})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(created["name"], "blocked");
+    assert_eq!(created["accepted"], 3);
+    assert_eq!(created["domainSuffixes"], 1);
+    assert_eq!(created["exactDomains"], 1);
+    assert_eq!(created["ipv4Ranges"], 1);
+    assert!(dir.path().join("rulesets/blocked.rrs").is_file());
+
+    let mut builder = rill::router::RrsBuilder::new();
+    builder.add_domain("exact.invalid").unwrap();
+    let extra_bytes = builder.compile().unwrap();
+    let Json(extra) = rulesets_create(
+        State(s.clone()),
+        Json(json!({
+            "name": "extra",
+            "rrsBase64": rill::router::encode_base64(&extra_bytes)
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(extra["name"], "extra");
+    assert_eq!(extra["exactDomains"], 1);
+
+    let Json(listed) = rulesets_list(State(s.clone())).await;
+    let sets = listed["ruleSets"].as_array().unwrap();
+    assert_eq!(sets.len(), 2);
+    assert_eq!(sets[0]["name"], "blocked");
+    assert_eq!(sets[1]["name"], "extra");
+
+    for bad_body in [
+        json!({}),
+        json!({"name": "../escape", "source": source}),
+        json!({"name": ".hidden", "source": source}),
+        json!({"name": "bad/name", "source": source}),
+        json!({"name": "bad", "source": source, "rrsBase64": "AAAA"}),
+        json!({"name": "bad"}),
+        json!({"name": "bad", "source": 5}),
+        json!({"name": "bad", "rrsBase64": 5}),
+        json!({"name": "bad", "source": source, "extra": 1}),
+        json!({"name": "bad", "rrsBase64": "!!!!"}),
+        json!({"name": "bad", "rrsBase64": rill::router::encode_base64(b"bad")}),
+    ] {
+        let (code, _) = rulesets_create(State(s.clone()), Json(bad_body))
+            .await
+            .unwrap_err();
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+    }
+    assert!(!dir.path().join("rulesets/bad.rrs").exists());
+
+    let valid_rules = json!([
+        {"type":"RULE-SET","payload":"blocked","target":"REJECT"},
+        {"type":"DOMAIN-SUFFIX","payload":"direct.invalid","target":"DIRECT"}
+    ]);
+    for bad in [
+        json!({"rules":[{"type":"RULE-SET","payload":"missing","target":"REJECT"}]}),
+        json!({"rules":"not-an-array"}),
+        json!({"rules":{}}),
+        json!({"rules":valid_rules,"mode":"invalid"}),
+        json!({"rules":valid_rules,"extra":1}),
+        json!({"mode":"rule"}),
+    ] {
+        let (code, _) = save_rules(State(s.clone()), Json(bad)).await.unwrap_err();
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+    }
+    let Json(saved) = save_rules(
+        State(s.clone()),
+        Json(json!({"rules": valid_rules, "mode": "rule"})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(saved["mode"], "rule");
+    assert_eq!(saved["ruleCount"], 2);
+    assert_eq!(saved["rules"].as_array().unwrap().len(), 2);
+    assert_eq!(saved["rules"][0]["type"], "RULE-SET");
+    assert_eq!(saved["rules"][0]["payload"], "blocked");
+    assert_eq!(saved["rules"][0]["target"], "REJECT");
+    assert_eq!(saved["rules"][1]["target"], "DIRECT");
+    let (persisted, _) = config::load(dir.path()).unwrap();
+    assert_eq!(persisted["mode"], "rule");
+    assert_eq!(persisted["rules"].as_array().unwrap().len(), 2);
+
+    // All three modes switch cleanly and report status/rule count.
+    for mode in ["direct", "global", "rule"] {
+        let Json(status) = set_mode(State(s.clone()), Json(json!({"mode": mode})))
+            .await
+            .unwrap();
+        assert_eq!(status["mode"], mode);
+        assert_eq!(status["settings"]["mode"], mode);
+        assert_eq!(status["ruleCount"], 2);
+        assert_eq!(status["warnings"], json!([]));
+        let (stored, _) = config::load(dir.path()).unwrap();
+        assert_eq!(stored["mode"], mode);
+    }
+    for bad in [json!({}), json!({"mode":"invalid"}), json!({"mode":1})] {
+        let (code, _) = set_mode(State(s.clone()), Json(bad)).await.unwrap_err();
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+    }
+
+    // PATCH mode-only persists without touching rules.
+    let Json(patched) = patch(State(s.clone()), Json(json!({"mode": "direct"})))
+        .await
+        .unwrap();
+    assert_eq!(patched["mode"], "direct");
+    assert_eq!(patched["rules"].as_array().unwrap().len(), 2);
+    let (stored, _) = config::load(dir.path()).unwrap();
+    assert_eq!(stored["mode"], "direct");
+
+    // PATCH with rules validates disk references and persists.
+    let Json(patched) = patch(
+        State(s.clone()),
+        Json(json!({"mode":"rule","rules":valid_rules})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(patched["mode"], "rule");
+    assert_eq!(patched["rules"].as_array().unwrap().len(), 2);
+    for bad in [
+        json!({"rules":[{"type":"RULE-SET","payload":"missing","target":"REJECT"}]}),
+        json!({"rules":"broken"}),
+        json!({"mode":"invalid"}),
+    ] {
+        let (code, _) = patch(State(s.clone()), Json(bad)).await.unwrap_err();
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+    }
+    let (stored, _) = config::load(dir.path()).unwrap();
+    assert_eq!(stored["mode"], "rule");
+
+    let (code, Json(error)) = rulesets_delete(State(s.clone()), RoutePath("blocked".into()))
+        .await
+        .unwrap_err();
+    assert_eq!(code, StatusCode::CONFLICT);
+    assert_eq!(error["error"], "该规则集正在被规则引用，请先移除相关规则");
+    let (code, _) = rulesets_delete(State(s.clone()), RoutePath("../x".into()))
+        .await
+        .unwrap_err();
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    let (code, _) = rulesets_delete(State(s.clone()), RoutePath("missing".into()))
+        .await
+        .unwrap_err();
+    assert_eq!(code, StatusCode::NOT_FOUND);
+
+    // Unreferenced sets delete at once.
+    let Json(deleted_extra) =
+        rulesets_delete(State(s.clone()), RoutePath("extra".into()))
+            .await
+            .unwrap();
+    assert_eq!(deleted_extra["deleted"], "extra");
+
+    // Clearing rules removes the reference guard.
+    let Json(cleared) = save_rules(State(s.clone()), Json(json!({"rules": []})))
+        .await
+        .unwrap();
+    assert_eq!(cleared["ruleCount"], 0);
+    assert_eq!(cleared["mode"], "rule");
+    let Json(deleted) = rulesets_delete(State(s.clone()), RoutePath("blocked".into()))
+        .await
+        .unwrap();
+    assert_eq!(deleted["deleted"], "blocked");
+    assert!(!dir.path().join("rulesets/blocked.rrs").exists());
+    let Json(listed) = rulesets_list(State(s.clone())).await;
+    assert_eq!(listed["ruleSets"], json!([]));
+}
+
+#[test]
+fn pool_document_embeds_routing_with_only_referenced_rule_sets() {
+    let dir = tempfile::tempdir().unwrap();
+    crate::rulesets::save_from_source(dir.path(), "blocked", "DOMAIN-SUFFIX,blocked.invalid\n")
+        .unwrap();
+    crate::rulesets::save_from_source(dir.path(), "unused", "DOMAIN-SUFFIX,unused.invalid\n")
+        .unwrap();
+    let profiles = vec![json!({
+        "id":"p","kind":"local","name":"P","format":"Clash",
+        "nodes":2,"rawConfig":CLASH,"selectedNode":"A"
+    })];
+    let mut settings = json!({
+        "activeProfileId":"p","mode":"global","mixedPort":7890,"apiPort":9090,
+        "systemProxy":false,"tunMode":false,"allowLan":false,"fakeIp":false,
+        "rules":[]
+    });
+    let node = config::selected(&settings, &profiles).unwrap();
+    let pool = config::pool_document(&settings, &profiles, &node, dir.path()).unwrap();
+    assert!(pool.get("routing").is_none());
+
+    settings["mode"] = json!("rule");
+    settings["rules"] = json!([{"type":"RULE-SET","payload":"blocked","target":"REJECT"}]);
+    let pool = config::pool_document(&settings, &profiles, &node, dir.path()).unwrap();
+    let routing = &pool["routing"];
+    assert_eq!(routing["mode"], "rule");
+    assert_eq!(routing["rules"].as_array().unwrap().len(), 1);
+    assert!(routing["ruleSets"]["blocked"].is_string());
+    assert!(routing["ruleSets"].get("unused").is_none());
+    let plan = rill::router::compile_routing_value(
+        routing,
+        rill::router::RoutingMode::Global,
+        false,
+    )
+    .unwrap();
+    let target = rill::Target::from_address("blocked.invalid:443").unwrap();
+    assert_eq!(
+        plan.evaluate(rill::router::NetProto::Tcp, &target).action,
+        rill::router::RuleAction::Reject
+    );
+
+    settings["mode"] = json!("direct");
+    settings["rules"] = json!([]);
+    let pool = config::pool_document(&settings, &profiles, &node, dir.path()).unwrap();
+    assert_eq!(pool["routing"]["mode"], "direct");
+
+    settings["mode"] = json!("rule");
+    settings["rules"] = json!([{"type":"RULE-SET","payload":"missing","target":"REJECT"}]);
+    assert!(config::pool_document(&settings, &profiles, &node, dir.path()).is_err());
 }

@@ -240,6 +240,108 @@ def check_hot_switch_and_connections(control, mixed, listener, backup, user, bac
           'existing connection preserved, live speeds, connection snapshot/close/close-all')
 
 
+def check_rules_and_rulesets(control, mixed):
+    status = call(control, '/api/v1/status')
+    pid = status['workerPid']
+    require(pid > 0, 'worker not running for rules check')
+    source = '\n'.join([
+        '# end-to-end rule set',
+        'DOMAIN-SUFFIX,blocked.invalid',
+        'DOMAIN,exact.blocked.invalid',
+        'IP-CIDR,192.0.2.0/24,no-resolve',
+    ])
+    created = call(control, '/api/v1/rulesets', 'POST', {'name': 'blocked', 'source': source})
+    require(created['name'] == 'blocked' and created['accepted'] == 3, 'ruleset compile failed')
+    listed = call(control, '/api/v1/rulesets')
+    require(any(item['name'] == 'blocked' for item in listed['ruleSets']), 'ruleset not listed')
+
+    rules = [
+        {'type': 'RULE-SET', 'payload': 'blocked', 'target': 'REJECT'},
+        {'type': 'DOMAIN-SUFFIX', 'payload': 'direct.invalid', 'target': 'DIRECT'},
+        {'type': 'IP-CIDR', 'payload': '127.0.0.1/32', 'target': 'DIRECT'},
+    ]
+    saved = call(control, '/api/v1/rules', 'PUT', {'rules': rules, 'mode': 'rule'})
+    require(saved['mode'] == 'rule' and saved['ruleCount'] == 3, 'rules not saved')
+    call(control, '/api/v1/rules', 'POST', {'rules': rules, 'mode': 'rule'})
+    current = call(control, '/api/v1/rules')
+    require(current['mode'] == 'rule' and len(current['rules']) == 3, 'rules not reported')
+    require(any(item['name'] == 'blocked' for item in current['ruleSets']), 'rules request missing sets')
+
+    switched = call(control, '/api/v1/mode', 'POST', {'mode': 'rule'})
+    require(switched['workerPid'] == pid, 'mode switch restarted worker')
+    require(switched['mode'] == 'rule' and switched['settings']['mode'] == 'rule', 'mode not applied')
+    require(switched['ruleCount'] == 3, 'status ruleCount mismatch')
+    logs = call(control, '/api/v1/logs?level=info&limit=200')
+    require(any(e['message'] == '切换运行模式: rule' for e in logs['entries']),
+            'mode switch log missing')
+    call(control, '/api/v1/mode', 'POST', {'mode': 'invalid'}, 400)
+    patched = call(control, '/api/v1/settings', 'PATCH', {'mode': 'direct'})
+    require(patched['mode'] == 'direct' and patched['rules'] == rules, 'patch mode failed')
+    current = call(control, '/api/v1/status')
+    require(current['workerPid'] == pid and current['mode'] == 'direct', 'patch mode restarted worker')
+    patched = call(control, '/api/v1/settings', 'PATCH', {'mode': 'rule'})
+    require(patched['mode'] == 'rule', 'patch mode restore failed')
+    current = call(control, '/api/v1/status')
+    require(current['workerPid'] == pid and current['mode'] == 'rule', 'patch mode restart')
+
+    with socket.create_connection((HOST, mixed), timeout=4) as client:
+        client.sendall(b'CONNECT blocked.invalid:443 HTTP/1.1\r\nHost: blocked.invalid:443\r\n\r\n')
+        response = b''
+        while b'\r\n\r\n' not in response:
+            chunk = client.recv(1024)
+            if not chunk:
+                break
+            response += chunk
+        require(response.startswith(b'HTTP/1.1 403 '), f'expected 403 rejection, got {response[:40]!r}')
+
+    with socket.socket() as target:
+        target.bind((HOST, 0))
+        target.listen()
+        target.settimeout(4)
+        dest = target.getsockname()[1]
+        with socket.create_connection((HOST, mixed), timeout=4) as client:
+            client.sendall(f'CONNECT {HOST}:{dest} HTTP/1.1\r\nHost: {HOST}:{dest}\r\n\r\n'.encode())
+            with target.accept()[0] as peer:
+                peer.settimeout(4)
+                success = b'HTTP/1.1 200 Connection Established\r\n\r\n'
+                require(exact(client, len(success)) == success, 'direct rule failed')
+                client.sendall(b'ping')
+                require(exact(peer, 4) == b'ping', 'direct upstream mismatch')
+                peer.sendall(b'pong')
+                require(exact(client, 4) == b'pong', 'direct downstream mismatch')
+
+    hit = call(control, '/api/v1/rules/match', 'POST', {'query': 'blocked.invalid:443'})
+    require(hit['matched'] is True and hit['mode'] == 'rule', 'offline match failed')
+    require(hit['ruleIndex'] == 0 and hit['rule'] == 'RULE-SET,blocked', 'wrong rule hit')
+    require(hit['target'] == 'REJECT' and hit['targetKind'] == 'reject', 'wrong reject target')
+    hit = call(control, '/api/v1/rules/match', 'POST', {'query': 'x.direct.invalid'})
+    require(hit['matched'] is True and hit['ruleIndex'] == 1, 'direct rule not matched')
+    require(hit['target'] == 'DIRECT' and hit['targetKind'] == 'direct', 'wrong direct target')
+    hit = call(control, '/api/v1/rules/match', 'POST', {'query': f'{HOST}:{dest}', 'network': 'tcp'})
+    require(hit['matched'] is True and hit['ruleIndex'] == 2, 'ip rule not matched')
+    require(hit['targetKind'] == 'direct', 'wrong ip target kind')
+    miss = call(control, '/api/v1/rules/match', 'POST', {'query': 'other.invalid:443'})
+    require(miss['matched'] is False and miss['targetKind'] == 'default', 'default match wrong')
+
+    call(control, '/api/v1/rulesets/blocked', 'DELETE', expected=409)
+    cleared = call(control, '/api/v1/settings', 'PATCH', {'rules': []})
+    require(cleared['rules'] == [], 'rules not cleared')
+    current = call(control, '/api/v1/status')
+    require(current['workerPid'] == pid and current['ruleCount'] == 0,
+            'patch rules restarted worker')
+    back = call(control, '/api/v1/settings', 'PATCH', {'mode': 'global'})
+    require(back['mode'] == 'global', 'mode not restored')
+    require(call(control, '/api/v1/settings')['mode'] == 'global', 'mode not persisted')
+    current = call(control, '/api/v1/status')
+    require(current['workerPid'] == pid and current['mode'] == 'global',
+            'mode switch back restarted worker')
+    removed = call(control, '/api/v1/rulesets/blocked', 'DELETE')
+    require(removed['deleted'] == 'blocked', 'ruleset not deleted')
+    listed = call(control, '/api/v1/rulesets')
+    require(all(item['name'] != 'blocked' for item in listed['ruleSets']), 'ruleset still listed')
+    print('PASS rules: .rrs compile, zero-restart mode switching, REJECT/DIRECT split, offline match, 409 reference guard')
+
+
 def exchange(listener, port, user, http):
     with socket.create_connection((HOST, port), timeout=5) as client:
         if http:
@@ -318,7 +420,7 @@ def check(args, folder):
             require(call(control, '/api/v1/settings')['engine'] == 'rill', 'settings engine mismatch')
             proxies = call(control, '/api/v1/clash/proxies')['proxies']
             require(proxies['GLOBAL']['now'] == NODE and proxies[NODE]['type'] == 'VLESS', 'selector mismatch')
-            call(control, '/api/v1/settings', 'PATCH', {'mode': 'rule'}, 400)
+            call(control, '/api/v1/settings', 'PATCH', {'mode': 'invalid'}, 400)
             require(call(control, '/api/v1/settings')['mode'] == 'global', 'unsupported settings persisted')
             exchange(listener, mixed, user, False)
             exchange(listener, mixed, user, True)
@@ -392,6 +494,7 @@ def check(args, folder):
             require(call(control, '/api/v1/clash/proxies')['lastTcpExit'] == NODE, 'healthy primary not used')
             call(control, '/api/v1/settings', 'PATCH', {'autoSwitch': False, 'directFallback': False, 'backupNode': ''})
             check_hot_switch_and_connections(control, mixed, listener, backup, user, backup_user, folder)
+            check_rules_and_rulesets(control, mixed)
             listener.close()
             no_direct(mixed)
             check_policy(control, mixed, backup, backup_user, folder, imported)

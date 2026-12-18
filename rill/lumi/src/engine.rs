@@ -46,7 +46,7 @@ impl Daemon {
         }
         st
     }
-    fn check(&mut self) {
+    pub(crate) fn check(&mut self) {
         if self.worker.as_mut().is_some_and(Worker::exited) {
             self.worker = None;
             self.started = 0;
@@ -75,7 +75,11 @@ impl Daemon {
                 .map(|node| node.name)
                 .unwrap_or_default(),
         };
-        json!({"selectedNode":selected,"coreState":state,"supervisor":"lumi-rust","engine":"rill","version":env!("CARGO_PKG_VERSION"),"workerPid":self.worker.as_ref().map_or(0,Worker::pid),"startedAt":self.started,"restartCount":self.restarts,"lastError":self.error,"settings":self.public(),"activeProfileId":self.settings["activeProfileId"],"tailscaleState":"Stopped","goroutines":0,"memoryBytes":0,"uploadTotal":0u64,"downloadTotal":0u64,"uploadSpeed":0u64,"downloadSpeed":0u64,"activeConnections":0usize,"shards":0usize,"poolSize":0usize,"tunService":{"supported":false},"warnings":["Rust preview: global Mixed only"]})
+        let mode = self.settings["mode"].as_str().unwrap_or("global");
+        let rule_count = self.settings["rules"]
+            .as_array()
+            .map_or(0, Vec::len);
+        json!({"selectedNode":selected,"coreState":state,"supervisor":"lumi-rust","engine":"rill","version":env!("CARGO_PKG_VERSION"),"mode":mode,"ruleCount":rule_count,"workerPid":self.worker.as_ref().map_or(0,Worker::pid),"startedAt":self.started,"restartCount":self.restarts,"lastError":self.error,"settings":self.public(),"activeProfileId":self.settings["activeProfileId"],"tailscaleState":"Stopped","goroutines":0,"memoryBytes":0,"uploadTotal":0u64,"downloadTotal":0u64,"uploadSpeed":0u64,"downloadSpeed":0u64,"activeConnections":0usize,"shards":0usize,"poolSize":0usize,"tunService":{"supported":false},"warnings":[]})
     }
     pub(crate) async fn stop(&mut self) -> Result<(), String> {
         self.error.clear();
@@ -106,7 +110,7 @@ impl Daemon {
     async fn launch(&mut self) -> Result<(), String> {
         self.validate_routes(&self.settings)?;
         let node = config::selected(&self.settings, &self.profiles)?;
-        let pool = config::pool_nodes(&self.settings, &self.profiles, &node)?;
+        let pool = config::pool_document(&self.settings, &self.profiles, &node, &self.dir)?;
         let port = |key: &str| {
             self.settings[key]
                 .as_u64()

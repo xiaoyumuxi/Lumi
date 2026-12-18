@@ -1,5 +1,5 @@
 use crate::{
-    Daemon, Shared, backup, config, connectivity, metrics, subscription,
+    Daemon, Shared, backup, config, connectivity, metrics, rulesets, subscription,
     engine::{now, save},
 };
 use axum::{
@@ -16,6 +16,7 @@ use serde_json::{Value as V, json};
 use std::{
     collections::HashSet,
     net::{IpAddr, SocketAddr},
+    path::Path,
     time::Duration,
 };
 type Reply = Result<Json<V>, (StatusCode, Json<V>)>;
@@ -598,23 +599,43 @@ fn primary_node(d: &Daemon) -> String {
         .unwrap_or_else(|_| "未选择节点".into())
 }
 
-fn rule_matches(entry: &V, rule: &str, target: &rill::Target) -> bool {
-    let mut single = serde_json::Map::new();
-    if let Some(node) = entry.get("node") {
-        single.insert("node".into(), node.clone());
-    } else if let Some(port) = entry.get("port") {
-        single.insert("port".into(), port.clone());
-    }
-    single.insert("rules".into(), json!([rule]));
-    rill::exit_route::parse_routes(&V::Array(vec![V::Object(single)]))
-        .ok()
-        .and_then(|routes| routes.first().map(|route| route.matches(target)))
-        .unwrap_or(false)
+fn settings_mode(settings: &V) -> Result<rill::router::RoutingMode, String> {
+    let raw = settings["mode"].as_str().ok_or("invalid mode")?;
+    rill::router::RoutingMode::parse(raw).map_err(str::to_string)
 }
 
-async fn rules_list(State(s): State<Shared>) -> Reply {
-    let d = s.lock().await;
-    rill::exit_route::parse_routes(&d.settings["exitRoute"]).map_err(bad)?;
+fn settings_rule_specs(settings: &V) -> Result<Vec<rill::router::RuleSpec>, String> {
+    match settings.get("rules") {
+        None | Some(V::Null) => Ok(Vec::new()),
+        Some(value) => rill::router::parse_rules_value(value),
+    }
+}
+
+/// Compile `settings["mode"]` + `settings["rules"]` with the referenced `.rrs`
+/// sets on disk, returning the in-memory plan and the compact worker routing
+/// document (`{"mode","rules","ruleSets"}`).
+fn compiled_routing(
+    dir: &Path,
+    settings: &V,
+) -> Result<(rill::router::RulePlan, V), String> {
+    let mode = settings_mode(settings)?;
+    let specs = settings_rule_specs(settings)?;
+    let (sets, encoded) = rulesets::load_referenced(dir, &specs)?;
+    let plan = rill::router::RulePlan::compile(mode, &specs, &sets)?;
+    let rules = match settings.get("rules") {
+        Some(value) if !value.is_null() => value.clone(),
+        _ => json!([]),
+    };
+    let routing = json!({
+        "mode": plan.mode.as_str(),
+        "rules": rules,
+        "ruleSets": encoded,
+    });
+    Ok((plan, routing))
+}
+
+fn exit_route_rows(d: &Daemon) -> Result<Vec<V>, String> {
+    rill::exit_route::parse_routes(&d.settings["exitRoute"])?;
     let entries = route_entries(&d.settings["exitRoute"]);
     let mut rules = Vec::new();
     let mut index = 0u64;
@@ -639,10 +660,21 @@ async fn rules_list(State(s): State<Shared>) -> Reply {
         "group": entries.len() + 1,
         "type": "MATCH",
         "payload": "*",
-        "target": primary_node(&d),
+        "target": primary_node(d),
         "targetKind": "default",
     }));
-    Ok(Json(json!({"rules": rules})))
+    Ok(rules)
+}
+
+async fn rules_list(State(s): State<Shared>) -> Reply {
+    let d = s.lock().await;
+    let (plan, _) = compiled_routing(&d.dir, &d.settings).map_err(bad)?;
+    Ok(Json(json!({
+        "mode": plan.mode.as_str(),
+        "rules": plan.describe_rules(),
+        "ruleSets": rulesets::list(&d.dir),
+        "tailscaleRoutes": exit_route_rows(&d).map_err(bad)?,
+    })))
 }
 
 fn parse_target(query: &str) -> Option<rill::Target> {
@@ -701,51 +733,227 @@ async fn rules_match(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
         return Err(bad("invalid query"));
     }
     let target = parse_target(query).ok_or_else(|| bad("invalid query"))?;
+    let network = match body.get("network") {
+        None | Some(V::Null) => rill::router::NetProto::Tcp,
+        Some(V::String(raw)) => rill::router::NetProto::parse(raw).map_err(bad)?,
+        Some(_) => return Err(bad("invalid network")),
+    };
     let d = s.lock().await;
-    let routes = rill::exit_route::parse_routes(&d.settings["exitRoute"]).map_err(bad)?;
-    let entries = route_entries(&d.settings["exitRoute"]);
-    if entries.len() != routes.len() {
-        return Err(bad("invalid exit route"));
-    }
-    let mut base = 0u64;
-    for (i, route) in routes.iter().enumerate() {
-        let entry = entries[i];
-        let items = entry["rules"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-        if route.matches(&target) {
-            for (j, rule) in items.iter().enumerate() {
-                let payload = rule.as_str().unwrap_or("");
-                if rule_matches(entry, payload, &target) {
-                    let (target_name, target_kind) = route_target(entry);
-                    return Ok(Json(json!({
-                        "query": query,
-                        "matched": true,
-                        "ruleIndex": base + j as u64 + 1,
-                        "target": target_name,
-                        "targetKind": target_kind,
-                        "policy": "仅走指定出口，失败即断开",
-                    })));
-                }
-            }
+    let (plan, _) = compiled_routing(&d.dir, &d.settings).map_err(bad)?;
+    let decision = plan.evaluate(network, &target);
+    let matched = decision.rule_index.is_some();
+    let (target_name, target_kind, policy) = match &decision.action {
+        rill::router::RuleAction::Direct => {
+            ("DIRECT".to_owned(), "direct", "直接连接".to_owned())
         }
-        base += items.len() as u64;
-    }
-    let policy = match (
-        d.settings["autoSwitch"] == true,
-        d.settings["directFallback"] == true,
-    ) {
-        (true, true) => "备用后允许直连",
-        (true, false) => "仅备用节点",
-        (false, true) => "允许直连",
-        (false, false) => "严格模式",
+        rill::router::RuleAction::Reject => {
+            ("REJECT".to_owned(), "reject", "拒绝连接".to_owned())
+        }
+        rill::router::RuleAction::Outbound(name) if matched && name != "GLOBAL" => {
+            (name.clone(), "node", "仅走指定出口，失败即断开".to_owned())
+        }
+        rill::router::RuleAction::Outbound(_) => {
+            let policy = match (
+                d.settings["autoSwitch"] == true,
+                d.settings["directFallback"] == true,
+            ) {
+                (true, true) => "备用后允许直连",
+                (true, false) => "仅备用节点",
+                (false, true) => "允许直连",
+                (false, false) => "严格模式",
+            };
+            (primary_node(&d), "default", policy.to_owned())
+        }
     };
     Ok(Json(json!({
         "query": query,
-        "matched": false,
-        "ruleIndex": V::Null,
-        "target": primary_node(&d),
-        "targetKind": "default",
+        "network": network.as_str(),
+        "mode": plan.mode.as_str(),
+        "matched": matched,
+        "ruleIndex": decision.rule_index,
+        "rule": decision.rule_label,
+        "target": target_name,
+        "targetKind": target_kind,
         "policy": policy,
     })))
+}
+
+async fn save_rules(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
+    let obj = body.as_object().ok_or_else(|| bad("object required"))?;
+    for key in obj.keys() {
+        if !matches!(key.as_str(), "rules" | "mode") {
+            return Err(bad("unsupported rule field"));
+        }
+    }
+    let rules = body.get("rules").ok_or_else(|| bad("rules required"))?;
+    rill::router::parse_rules_value(rules).map_err(bad)?;
+    let mut d = s.lock().await;
+    let mode = match obj.get("mode") {
+        None | Some(V::Null) => settings_mode(&d.settings).map_err(bad)?,
+        Some(V::String(raw)) => rill::router::RoutingMode::parse(raw).map_err(bad)?,
+        Some(_) => return Err(bad("invalid mode")),
+    };
+    let mut next = d.settings.clone();
+    next["mode"] = json!(mode.as_str());
+    next["rules"] = rules.clone();
+    config::validate(&next).map_err(bad)?;
+    let (plan, routing) = compiled_routing(&d.dir, &next).map_err(bad)?;
+    d.check();
+    if d.worker.is_some() {
+        let result = d.worker.as_ref().unwrap().update_rules(routing).await;
+        if let Err(e) = result {
+            return Err(bad(e));
+        }
+    }
+    let prev = d.settings.clone();
+    d.settings = next;
+    if let Err(e) = save(&d.dir.join("settings.json"), &d.settings) {
+        d.settings = prev.clone();
+        if d.worker.is_some()
+            && let Ok((_, old_routing)) = compiled_routing(&d.dir, &prev)
+        {
+            let _ = d
+                .worker
+                .as_ref()
+                .unwrap()
+                .update_rules(old_routing)
+                .await;
+        }
+        return Err(bad(e));
+    }
+    d.logs.push(
+        "info",
+        "daemon",
+        &format!("更新分流规则: {} 条", plan.rules.len()),
+    );
+    Ok(Json(json!({
+        "mode": plan.mode.as_str(),
+        "rules": plan.describe_rules(),
+        "ruleCount": plan.rules.len(),
+    })))
+}
+
+async fn set_mode(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
+    body.as_object().ok_or_else(|| bad("object required"))?;
+    let raw = body
+        .get("mode")
+        .and_then(V::as_str)
+        .ok_or_else(|| bad("mode required"))?;
+    let mode = rill::router::RoutingMode::parse(raw)
+        .map_err(bad)?
+        .as_str();
+    let mut d = s.lock().await;
+    let mut next = d.settings.clone();
+    next["mode"] = json!(mode);
+    config::validate(&next).map_err(bad)?;
+    d.check();
+    if d.worker.is_some() {
+        let result = d.worker.as_ref().unwrap().set_mode(mode).await;
+        if let Err(e) = result {
+            return Err(bad(e));
+        }
+        let old = d.settings["mode"].as_str().unwrap_or("global").to_owned();
+        d.settings = next;
+        if let Err(e) = save(&d.dir.join("settings.json"), &d.settings) {
+            d.settings["mode"] = json!(old);
+            if d.worker.is_some() {
+                let _ = d.worker.as_ref().unwrap().set_mode(&old).await;
+            }
+            return Err(bad(e));
+        }
+        d.logs
+            .push("info", "daemon", &format!("切换运行模式: {mode}"));
+        return Ok(Json(d.status()));
+    }
+    d.apply(next, false).await.map_err(bad)?;
+    d.logs
+        .push("info", "daemon", &format!("切换运行模式: {mode}"));
+    Ok(Json(d.status()))
+}
+
+fn rules_reference_set(settings: &V, name: &str) -> bool {
+    settings["rules"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|rule| {
+            rule["type"]
+                .as_str()
+                .is_some_and(|kind| kind.eq_ignore_ascii_case("RULE-SET"))
+                && rule["payload"].as_str() == Some(name)
+        })
+}
+
+async fn rulesets_list(State(s): State<Shared>) -> Json<V> {
+    let d = s.lock().await;
+    Json(json!({"ruleSets": rulesets::list(&d.dir)}))
+}
+
+async fn rulesets_create(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
+    let obj = body.as_object().ok_or_else(|| bad("object required"))?;
+    for key in obj.keys() {
+        if !matches!(key.as_str(), "name" | "source" | "rrsBase64") {
+            return Err(bad("unsupported rule set field"));
+        }
+    }
+    let name = obj
+        .get("name")
+        .and_then(V::as_str)
+        .ok_or_else(|| bad("name required"))?;
+    if !rulesets::valid_name(name) {
+        return Err(bad("invalid rule set name"));
+    }
+    let source = match obj.get("source") {
+        None | Some(V::Null) => None,
+        Some(V::String(text)) => Some(text.as_str()),
+        Some(_) => return Err(bad("source must be a string")),
+    };
+    let encoded = match obj.get("rrsBase64") {
+        None | Some(V::Null) => None,
+        Some(V::String(text)) => Some(text.as_str()),
+        Some(_) => return Err(bad("rrsBase64 must be a string")),
+    };
+    let d = s.lock().await;
+    let summary = match (source, encoded) {
+        (Some(source), None) => {
+            rulesets::save_from_source(&d.dir, name, source).map_err(bad)?
+        }
+        (None, Some(encoded)) => {
+            rulesets::save_from_base64(&d.dir, name, encoded).map_err(bad)?
+        }
+        _ => return Err(bad("provide exactly one of source or rrsBase64")),
+    };
+    if rules_reference_set(&d.settings, name) && d.worker.is_some() {
+        let (_, routing) = compiled_routing(&d.dir, &d.settings).map_err(bad)?;
+        let result = d.worker.as_ref().unwrap().update_rules(routing).await;
+        if let Err(e) = result {
+            return Err(bad(e));
+        }
+        d.logs
+            .push("info", "daemon", &format!("热更新规则集: {name}"));
+    }
+    Ok(Json(summary))
+}
+
+async fn rulesets_delete(
+    State(s): State<Shared>,
+    RoutePath(name): RoutePath<String>,
+) -> Reply {
+    if !rulesets::valid_name(&name) {
+        return Err(bad("invalid rule set name"));
+    }
+    let d = s.lock().await;
+    if rules_reference_set(&d.settings, &name) {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({"error": "该规则集正在被规则引用，请先移除相关规则"})),
+        ));
+    }
+    match rulesets::delete(&d.dir, &name) {
+        Ok(()) => Ok(Json(json!({"deleted": name}))),
+        Err(e) if e.contains("not found") => Err(missing(e)),
+        Err(e) => Err(bad(e)),
+    }
 }
 
 async fn store(d: &mut Daemon, p: V, activate: bool) -> Result<(), (StatusCode, Json<V>)> {
@@ -776,11 +984,13 @@ async fn store(d: &mut Daemon, p: V, activate: bool) -> Result<(), (StatusCode, 
 }
 async fn patch(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
     let mut d = s.lock().await;
+    let obj = body.as_object().ok_or_else(|| bad("object required"))?;
     let mut next = d.settings.clone();
-    for (k, v) in body.as_object().ok_or_else(|| bad("object required"))? {
+    for (k, v) in obj {
         if !matches!(
             k.as_str(),
             "mode"
+                | "rules"
                 | "activeProfileId"
                 | "autoSwitch"
                 | "directFallback"
@@ -800,7 +1010,81 @@ async fn patch(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
         }
         next[k] = v.clone()
     }
+    config::validate(&next).map_err(bad)?;
+    let routing_only = obj
+        .keys()
+        .all(|key| matches!(key.as_str(), "mode" | "rules"));
+    let has_rules = obj.contains_key("rules");
+    let has_mode = obj.contains_key("mode");
+    let compiled = if has_rules {
+        Some(compiled_routing(&d.dir, &next).map_err(bad)?)
+    } else {
+        None
+    };
+    d.check();
+    if routing_only && d.worker.is_some() {
+        if let Some((plan, routing)) = &compiled {
+            let result = d
+                .worker
+                .as_ref()
+                .unwrap()
+                .update_rules(routing.clone())
+                .await;
+            if let Err(e) = result {
+                return Err(bad(e));
+            }
+            let prev = d.settings.clone();
+            let old_routing = compiled_routing(&d.dir, &prev).ok().map(|(_, r)| r);
+            let old_mode = prev["mode"].as_str().unwrap_or("global").to_owned();
+            d.settings = next;
+            if let Err(e) = save(&d.dir.join("settings.json"), &d.settings) {
+                d.settings = prev;
+                if let Some(old) = old_routing {
+                    let _ = d.worker.as_ref().unwrap().update_rules(old).await;
+                } else if d.worker.is_some() {
+                    let _ = d.worker.as_ref().unwrap().set_mode(&old_mode).await;
+                }
+                return Err(bad(e));
+            }
+            if has_mode {
+                let mode = d.settings["mode"].as_str().unwrap_or("global");
+                d.logs
+                    .push("info", "daemon", &format!("切换运行模式: {mode}"));
+            }
+            d.logs.push(
+                "info",
+                "daemon",
+                &format!("更新分流规则: {} 条", plan.rules.len()),
+            );
+            return Ok(Json(d.public()));
+        }
+        let mode = next["mode"].as_str().unwrap_or("global").to_owned();
+        let old_mode = d.settings["mode"].as_str().unwrap_or("global").to_owned();
+        let result = d.worker.as_ref().unwrap().set_mode(&mode).await;
+        if let Err(e) = result {
+            return Err(bad(e));
+        }
+        d.settings = next;
+        if let Err(e) = save(&d.dir.join("settings.json"), &d.settings) {
+            d.settings["mode"] = json!(old_mode);
+            let _ = d.worker.as_ref().unwrap().set_mode(&old_mode).await;
+            return Err(bad(e));
+        }
+        d.logs
+            .push("info", "daemon", &format!("切换运行模式: {mode}"));
+        return Ok(Json(d.public()));
+    }
     d.apply(next, false).await.map_err(bad)?;
+    if has_rules {
+        let count = d.settings["rules"].as_array().map_or(0, Vec::len);
+        d.logs
+            .push("info", "daemon", &format!("更新分流规则: {count} 条"));
+    }
+    if has_mode {
+        let mode = d.settings["mode"].as_str().unwrap_or("global").to_owned();
+        d.logs
+            .push("info", "daemon", &format!("切换运行模式: {mode}"));
+    }
     Ok(Json(d.public()))
 }
 async fn manage(State(s): State<Shared>, RoutePath(action): RoutePath<String>) -> Reply {
@@ -1250,8 +1534,11 @@ pub(crate) fn app(s: Shared, addr: SocketAddr) -> Router {
  .route("/nodes",get(nodes_list))
  .route("/nodes/select",post(nodes_select))
  .route("/clash/proxies",get(|State(s):State<Shared>|async move{let d=s.lock().await;d.worker.as_ref().ok_or_else(||bad("worker stopped"))?.proxies().await.map(Json).map_err(bad)}))
- .route("/rules",get(rules_list))
+ .route("/mode",post(set_mode))
+ .route("/rules",get(rules_list).put(save_rules).post(save_rules))
  .route("/rules/match",post(rules_match))
+ .route("/rulesets",get(rulesets_list).post(rulesets_create))
+ .route("/rulesets/{name}",delete(rulesets_delete))
  .route("/tun/service",get(||async{Json(json!({"supported":false}))}))
  .with_state(s)
  .nest("/tailscale", crate::tailscale::routes());

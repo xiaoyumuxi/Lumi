@@ -203,6 +203,57 @@ impl Worker {
         Ok(reply)
     }
 
+    /// Zero-restart routing mode switch inside the running worker.
+    pub async fn set_mode(&self, mode: &str) -> Result<Value, String> {
+        self.alive()?;
+        let body = serde_json::json!({"mode": mode});
+        let reply = request_with(
+            self.ipc,
+            "POST",
+            "/internal/mode",
+            Some(&body),
+            REQUEST_TIMEOUT,
+        )
+        .await?;
+        if reply["ok"] != true {
+            return Err("Rill refused mode switch".into());
+        }
+        Ok(reply)
+    }
+
+    /// Hot-replace routing rules and referenced rule sets. The worker accepts
+    /// up to 4 MiB on this route, so allow a matching bounded body window.
+    pub async fn update_rules(&self, routing: Value) -> Result<Value, String> {
+        self.alive()?;
+        let reply = request_with(
+            self.ipc,
+            "POST",
+            "/internal/rules",
+            Some(&routing),
+            Duration::from_secs(10),
+        )
+        .await?;
+        if reply["ok"] != true {
+            return Err("Rill refused rules update".into());
+        }
+        Ok(reply)
+    }
+
+    /// Evaluate one target against the worker's current compiled routing plan.
+    #[allow(dead_code)]
+    pub async fn match_rule(&self, target: &str, network: &str) -> Result<Value, String> {
+        self.alive()?;
+        let body = serde_json::json!({"target": target, "network": network});
+        request_with(
+            self.ipc,
+            "POST",
+            "/internal/rules/match",
+            Some(&body),
+            REQUEST_TIMEOUT,
+        )
+        .await
+    }
+
     /// Dial one node directly and measure delay without changing GLOBAL.
     pub async fn probe_delay(
         &self,

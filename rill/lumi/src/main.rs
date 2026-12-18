@@ -5,6 +5,7 @@ mod connectivity;
 mod engine;
 mod logs;
 mod metrics;
+mod rulesets;
 mod subscription;
 mod tailscale;
 mod worker;
