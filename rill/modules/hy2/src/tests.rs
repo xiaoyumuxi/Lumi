@@ -40,8 +40,12 @@ async fn handshake_reports_success_and_observes_pipe_close() {
 
 #[test]
 fn rejected_open_consumes_socket() {
-    let api = unsafe { &*rill_hy2_v2() };
-    assert_eq!(api.abi, 2);
+    let descriptor = unsafe { &*rill_module_v3() };
+    assert_eq!(descriptor.abi, rill_sdk::ABI);
+    assert_eq!(descriptor.kind, rill_sdk::KIND_SESSION);
+    assert_eq!(unsafe { std::slice::from_raw_parts(descriptor.id_ptr, descriptor.id_len) }, b"outbound.hy2");
+    let api = unsafe { &*(descriptor.api as *const Hy2Api) };
+    assert_eq!(api.abi, 3);
     let (mut host, raw) = pair();
     unsafe {
         assert_eq!((api.create)(b"{}".as_ptr(), 2), 0);

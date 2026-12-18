@@ -101,6 +101,7 @@ impl Plan {
                 || !matches!(
                     node.args.first().map(String::as_str),
                     Some("vless" | "native-vless" | "hy2" | "hysteria2" | "native-hy2")
+                        | Some("ss" | "shadowsocks" | "native-ss")
                 )
             {
                 return Err(INVALID);

@@ -1,6 +1,6 @@
 mod relay;
 
-use rill_sdk::Hy2Api;
+use rill_sdk::{Hy2Api, ModuleDescriptor, ModuleEntry};
 use rsteria2::{Config, ReconnectableClient};
 use std::{
     net::TcpStream,
@@ -18,9 +18,21 @@ static API: Hy2Api = Hy2Api {
     destroy,
 };
 
+static ID: &[u8] = b"outbound.hy2";
+
+static DESCRIPTOR: ModuleDescriptor = ModuleDescriptor {
+    abi: rill_sdk::ABI,
+    kind: rill_sdk::KIND_SESSION,
+    id_ptr: ID.as_ptr(),
+    id_len: ID.len(),
+    api: &API as *const Hy2Api as *const core::ffi::c_void,
+};
+
+const _: ModuleEntry = rill_module_v3;
+
 #[unsafe(no_mangle)]
-pub fn rill_hy2_v2() -> *const Hy2Api {
-    &API
+pub fn rill_module_v3() -> *const ModuleDescriptor {
+    &DESCRIPTOR
 }
 
 #[derive(serde::Deserialize)]

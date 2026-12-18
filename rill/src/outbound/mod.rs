@@ -6,6 +6,7 @@ mod hy2;
 pub mod model;
 mod native;
 mod native_hy2;
+pub(crate) mod ss;
 pub(crate) mod vless;
 use self::model::{BuiltinProtocol, Node, Proxy, Route, Server, Tls};
 pub use erased::{Outbound, Stream};
@@ -143,6 +144,17 @@ impl Registry {
         registry
             .register("native-hy2", &[], native_hy2::factory)
             .expect("HY2 module");
+        registry
+            .register("native-ss", &[], ss::native_factory)
+            .expect("SS module");
+        #[cfg(feature = "static-ss")]
+        registry
+            .register("ss", &["shadowsocks"], ss::factory)
+            .expect("SS module");
+        #[cfg(not(feature = "static-ss"))]
+        registry
+            .register("ss", &["shadowsocks"], ss::native_factory)
+            .expect("SS module");
         let factories: &[(BuiltinProtocol, Factory)] = &[
             #[cfg(feature = "static-direct")]
             (BuiltinProtocol::Direct, |_| {

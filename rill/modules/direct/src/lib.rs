@@ -1,3 +1,4 @@
+use rill_sdk::{DirectApi, ModuleDescriptor, ModuleEntry};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::{
     io,
@@ -22,7 +23,7 @@ fn pending(error: &io::Error) -> bool {
     return error.kind() == io::ErrorKind::WouldBlock;
 }
 
-fn connect(addr: SocketAddr) -> io::Result<Socket> {
+fn open_stream(addr: SocketAddr) -> io::Result<Socket> {
     let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
     socket.set_nonblocking(true)?;
     match socket.connect(&addr.into()) {
@@ -34,30 +35,51 @@ fn connect(addr: SocketAddr) -> io::Result<Socket> {
 
 /// Rust ABI. A nonnegative result transfers ownership to the caller, who must
 /// wait for writability and check SO_ERROR before using the stream.
-#[unsafe(no_mangle)]
-pub fn rill_direct_connect_v2(family: u8, hi: u64, lo: u64, port: u16, scope: u32) -> i64 {
+fn direct_connect(family: u8, hi: u64, lo: u64, port: u16, scope: u32) -> i64 {
     let Some(addr) = address(family, hi, lo, port, scope) else {
         return -1;
     };
-    let Ok(socket) = connect(addr) else {
+    let Ok(socket) = open_stream(addr) else {
         return -1;
     };
     transfer(socket)
 }
 
 /// Rust ABI. Success transfers a connected, nonblocking datagram socket.
-#[unsafe(no_mangle)]
-pub fn rill_direct_udp_v2(family: u8, hi: u64, lo: u64, port: u16, scope: u32) -> i64 {
+fn direct_udp(family: u8, hi: u64, lo: u64, port: u16, scope: u32) -> i64 {
     let Some(addr) = address(family, hi, lo, port, scope) else {
         return -1;
     };
-    let Ok(socket) = udp(addr) else {
+    let Ok(socket) = open_datagram(addr) else {
         return -1;
     };
     transfer(socket)
 }
 
-fn udp(addr: SocketAddr) -> io::Result<Socket> {
+static API: DirectApi = DirectApi {
+    abi: rill_sdk::ABI,
+    connect: direct_connect,
+    udp: direct_udp,
+};
+
+static ID: &[u8] = b"outbound.direct";
+
+static DESCRIPTOR: ModuleDescriptor = ModuleDescriptor {
+    abi: rill_sdk::ABI,
+    kind: rill_sdk::KIND_DIRECT,
+    id_ptr: ID.as_ptr(),
+    id_len: ID.len(),
+    api: &API as *const DirectApi as *const core::ffi::c_void,
+};
+
+const _: ModuleEntry = rill_module_v3;
+
+#[unsafe(no_mangle)]
+pub fn rill_module_v3() -> *const ModuleDescriptor {
+    &DESCRIPTOR
+}
+
+fn open_datagram(addr: SocketAddr) -> io::Result<Socket> {
     let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
     socket.set_nonblocking(true)?;
     let local = match addr {
@@ -96,8 +118,8 @@ mod tests {
         for (family, hi, lo, scope) in
             [(5, 0, 0, 0), (4, 1, 0, 0), (4, 0, 1 << 32, 0), (4, 0, 0, 1)]
         {
-            assert!(rill_direct_connect_v2(family, hi, lo, 80, scope) < 0);
-            assert!(rill_direct_udp_v2(family, hi, lo, 80, scope) < 0);
+            assert!(direct_connect(family, hi, lo, 80, scope) < 0);
+            assert!(direct_udp(family, hi, lo, 80, scope) < 0);
         }
     }
 
@@ -135,7 +157,7 @@ mod tests {
         let limit = Some(std::time::Duration::from_secs(2));
         peer.set_read_timeout(limit).unwrap();
         let addr = peer.local_addr().unwrap();
-        let raw = rill_direct_udp_v2(4, 0, 0x7f00_0001, addr.port(), 0);
+        let raw = direct_udp(4, 0, 0x7f00_0001, addr.port(), 0);
         // SAFETY: the module just transferred sole ownership.
         let socket = UdpSocket::from(unsafe { take_socket(raw) });
         assert_eq!(socket.peer_addr().unwrap(), addr);
@@ -155,7 +177,7 @@ mod tests {
     fn transfers_nonblocking_loopback_socket() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let addr = listener.local_addr().unwrap();
-        let raw = rill_direct_connect_v2(4, 0, 0x7f00_0001, addr.port(), 0);
+        let raw = direct_connect(4, 0, 0x7f00_0001, addr.port(), 0);
         // SAFETY: the module just transferred sole ownership.
         let socket = unsafe { take_socket(raw) };
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);

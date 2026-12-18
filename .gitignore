@@ -52,6 +52,11 @@
 !/rill/modules/direct/Cargo.lock
 !/rill/modules/direct/src/
 !/rill/modules/direct/src/*.rs
+!/rill/modules/ss/
+!/rill/modules/ss/Cargo.toml
+!/rill/modules/ss/Cargo.lock
+!/rill/modules/ss/src/
+!/rill/modules/ss/src/*.rs
 !/rill/tools/
 !/rill/tools/*.py
 !/rill/tools/signing-requirements.txt

@@ -11,6 +11,7 @@ name = "direct"
 crate-type = ["cdylib"]
 
 [dependencies]
+rill-sdk = { path = "../../sdk" }
 socket2 = "0.6"
 
 [target.'cfg(unix)'.dependencies]

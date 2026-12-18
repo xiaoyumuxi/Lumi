@@ -1,4 +1,4 @@
-"""Package the Direct library. Supply signing material only via the environment."""
+"""Package a module library. Supply signing material only via the environment."""
 
 import argparse
 import hashlib
@@ -69,7 +69,7 @@ def read_library(path):
 
 
 def package(library, output, target, module="direct"):
-    if module not in ("direct", "hy2", "vless") or target not in LIBRARIES or library.name != LIBRARIES[target].replace("direct", module):
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,31}", module) or target not in LIBRARIES or library.name != LIBRARIES[target].replace("direct", module):
         raise ValueError("invalid library name or target")
     reject_links(output)
     data = read_library(library)
@@ -77,7 +77,7 @@ def package(library, output, target, module="direct"):
     manifest = (
         "rill-module-v1\n"
         f"id=outbound.{module}\n"
-        "abi=2\n"
+        "abi=3\n"
         f"build={build}\n"
         f"target={target}\n"
         f"sha256={hashlib.sha256(data).hexdigest()}\n"
@@ -109,12 +109,12 @@ def main(argv=None):
     parser.add_argument("--library", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--target", required=True)
-    parser.add_argument("--module", choices=("direct", "hy2", "vless"), default="direct")
+    parser.add_argument("--module", default="direct")
     args = parser.parse_args(argv)
     try:
         package(args.library, args.output, args.target, args.module)
     except (OSError, ValueError):
-        print("Direct signing failed. Check inputs, signing environment and output directory.", file=sys.stderr)
+        print("Module signing failed. Check inputs, signing environment and output directory.", file=sys.stderr)
         return 1
     return 0
 

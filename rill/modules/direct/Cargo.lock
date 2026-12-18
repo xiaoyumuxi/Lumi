@@ -13,8 +13,13 @@ name = "rill-direct"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "rill-sdk",
  "socket2",
 ]
+
+[[package]]
+name = "rill-sdk"
+version = "0.1.0"
 
 [[package]]
 name = "socket2"

@@ -7,6 +7,8 @@ fn configuration_fails_closed() {
     assert_shared::<DirectModule>();
     assert_shared::<VlessModule>();
     assert_shared::<Hy2Module>();
+    assert_shared::<StreamProtocolModule>();
+    assert_shared::<StreamProtocolConfig>();
     assert!(configured_hex(None).is_err());
     for value in [
         "a".repeat(63),
@@ -20,6 +22,42 @@ fn configuration_fails_closed() {
 }
 
 #[test]
+fn module_names_are_strict_generic_identifiers() {
+    for valid in [
+        "direct",
+        "vless",
+        "hy2",
+        "ss",
+        "a",
+        "0test",
+        "a-b_c",
+        "ss2024",
+        &"a".repeat(32),
+    ] {
+        assert!(valid_module_name(valid), "{valid}");
+    }
+    for invalid in [
+        "",
+        "A",
+        "SS",
+        "-ss",
+        "_ss",
+        "s.s",
+        "s/s",
+        "s\\s",
+        "s s",
+        "s\ns",
+        "..",
+        "../ss",
+        "ss\u{00e9}",
+        &"a".repeat(33),
+    ] {
+        assert!(!valid_module_name(invalid), "{invalid}");
+    }
+    assert!(!valid_module_name(&"a".repeat(33)));
+}
+
+#[test]
 fn freeze_serializes_with_loading_and_rejects_every_entry() {
     use std::sync::mpsc;
     use std::time::Duration;
@@ -27,6 +65,9 @@ fn freeze_serializes_with_loading_and_rejects_every_entry() {
     if option_env!("RILL_MODULE_PUBLIC_KEY").is_none() || option_env!("RILL_BUILD_ID").is_none() {
         assert!(
             matches!(load_direct(Path::new("")), Err(e) if e.kind() == io::ErrorKind::PermissionDenied)
+        );
+        assert!(
+            matches!(load_stream_protocol("ss", Path::new("")), Err(e) if e.kind() == io::ErrorKind::PermissionDenied)
         );
     }
     let timeout = Duration::from_secs(5);
@@ -63,10 +104,20 @@ fn freeze_serializes_with_loading_and_rejects_every_entry() {
         load_direct(dir).err(),
         load_vless(dir).err(),
         load_hy2(dir).err(),
+        load_stream_protocol("ss", dir).err(),
+        load_stream_protocol("future_module-1", dir).err(),
     ] {
         let err = err.unwrap();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(err.to_string(), "module loading frozen");
+    }
+    // Invalid names fail before touching the loader state or filesystem.
+    for invalid in ["", "../ss", "SS", "a.b", &"a".repeat(33)] {
+        let err = match load_stream_protocol(invalid, dir) {
+            Err(err) => err,
+            Ok(_) => panic!("invalid module name accepted"),
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }
 
@@ -110,18 +161,72 @@ fn vless_checks_output_lengths_and_response() {
     assert!(module.response([1, 0]).is_err());
 }
 
+static STREAM_API: StreamProtocolApi = StreamProtocolApi {
+    abi: ABI,
+    create_config: |_, _| 0,
+    destroy_config: |_| {},
+    create_session: |_, _, _, _, _| 0,
+    destroy_session: |_| {},
+    seal: |_, _, _, _, _| -1,
+    open: |_, _, _, _, _, _| -1,
+    seal_udp: None,
+    open_udp: None,
+};
+
+static STREAM_WRONG_ABI: StreamProtocolApi = StreamProtocolApi {
+    abi: 2,
+    create_config: |_, _| 0,
+    destroy_config: |_| {},
+    create_session: |_, _, _, _, _| 0,
+    destroy_session: |_| {},
+    seal: |_, _, _, _, _| -1,
+    open: |_, _, _, _, _, _| -1,
+    seal_udp: None,
+    open_udp: None,
+};
+
+const ID: &[u8] = b"outbound.ss";
+
+fn stream_descriptor(api: *const StreamProtocolApi) -> ModuleDescriptor {
+    ModuleDescriptor {
+        abi: ABI,
+        kind: KIND_STREAM_PROTOCOL,
+        id_ptr: ID.as_ptr(),
+        id_len: ID.len(),
+        api: api as *const core::ffi::c_void,
+    }
+}
+
 #[test]
-fn hy2_requires_non_null_v2_table() {
-    static API: Hy2Api = Hy2Api {
-        abi: 2,
-        create: |_, _| 0,
-        open: |_, _, _, _, _| -1,
-        destroy: |_| {},
+fn stream_protocol_descriptor_validation() {
+    let valid = stream_descriptor(&STREAM_API);
+    assert!(StreamProtocolModule::from_descriptor("ss", &valid).is_ok());
+    // Name, ABI, ID, kind, null API and API table ABI are each checked.
+    assert!(StreamProtocolModule::from_descriptor("SS", &valid).is_err());
+    assert!(StreamProtocolModule::from_descriptor("direct", &valid).is_err());
+    let mut wrong = stream_descriptor(&STREAM_API);
+    wrong.abi = 2;
+    assert!(StreamProtocolModule::from_descriptor("ss", &wrong).is_err());
+    let mut wrong = stream_descriptor(&STREAM_API);
+    wrong.kind = KIND_SESSION;
+    assert!(StreamProtocolModule::from_descriptor("ss", &wrong).is_err());
+    let mut wrong = stream_descriptor(&STREAM_API);
+    wrong.api = std::ptr::null();
+    assert!(StreamProtocolModule::from_descriptor("ss", &wrong).is_err());
+    let mut wrong = stream_descriptor(&STREAM_API);
+    wrong.id_ptr = std::ptr::null();
+    assert!(StreamProtocolModule::from_descriptor("ss", &wrong).is_err());
+    let mut wrong = stream_descriptor(&STREAM_API);
+    wrong.id_len = 0;
+    assert!(StreamProtocolModule::from_descriptor("ss", &wrong).is_err());
+    let wrong = stream_descriptor(&STREAM_WRONG_ABI);
+    assert!(StreamProtocolModule::from_descriptor("ss", &wrong).is_err());
+    let wrong = ModuleDescriptor {
+        id_ptr: b"outbound.other".as_ptr(),
+        id_len: b"outbound.other".len(),
+        ..stream_descriptor(&STREAM_API)
     };
-    static WRONG: Hy2Api = Hy2Api { abi: 1, ..API };
-    assert!(hy2_module(None).is_err());
-    assert!(hy2_module(Some(&WRONG)).is_err());
-    assert!(std::ptr::eq(hy2_module(Some(&API)).unwrap().api(), &API));
+    assert!(StreamProtocolModule::from_descriptor("ss", &wrong).is_err());
 }
 
 #[test]
@@ -131,13 +236,9 @@ fn signed_manifest_must_match_exactly() {
     let pair = Ed25519KeyPair::from_seed_unchecked(&[42; 32]).unwrap();
     let key = pair.public_key().as_ref().try_into().unwrap();
     let build = "ab".repeat(32);
-    for (kind, name) in [
-        (Kind::Direct, "direct"),
-        (Kind::Vless, "vless"),
-        (Kind::Hy2, "hy2"),
-    ] {
+    for name in ["direct", "vless", "hy2", "ss", "future_protol"] {
         let manifest = format!(
-            "rill-module-v1\nid=outbound.{name}\nabi=2\nbuild={build}\ntarget={TARGET}\nsha256=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n"
+            "rill-module-v1\nid=outbound.{name}\nabi=3\nbuild={build}\ntarget={TARGET}\nsha256=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n"
         );
         let sign = |text: &str| {
             fs::write(dir.join(format!("{name}.manifest")), text).unwrap();
@@ -147,28 +248,29 @@ fn signed_manifest_must_match_exactly() {
             )
             .unwrap();
         };
-        let verify = || verified_image(kind, dir, key, &build);
+        let verify = || verified_image(name, dir, key, &build);
         assert!(verify().is_err());
-        fs::write(dir.join(kind.library()), b"abc").unwrap();
+        let library = library_name(name);
+        fs::write(dir.join(&library), b"abc").unwrap();
         for wrong in [
             manifest.replace(&format!("outbound.{name}"), name),
             manifest.replace(name, if name == "direct" { "hy2" } else { "direct" }),
-            manifest.replace("abi=2", "abi=1"),
+            manifest.replace("abi=3", "abi=2"),
             manifest.replace(&build, &"cd".repeat(32)),
             manifest.replace(TARGET, "other"),
             manifest.replace('\n', "\r\n"),
             manifest.trim_end().to_owned(),
-            format!("{manifest}abi=2\n"),
+            format!("{manifest}abi=3\n"),
         ] {
             sign(&wrong);
             assert!(verify().is_err());
         }
         sign(&manifest);
-        assert!(verified_image(kind, dir, &[1; 32], &build).is_err());
+        assert!(verified_image(name, dir, &[1; 32], &build).is_err());
         let verified = verify().unwrap();
-        fs::write(dir.join(kind.library()), b"xyz").unwrap();
+        fs::write(dir.join(&library), b"xyz").unwrap();
         assert!(verify().is_err());
-        let (guard, copy) = stage(kind, &verified).unwrap();
+        let (guard, copy) = stage(name, &verified).unwrap();
         assert!(copy.is_absolute());
         assert_eq!(fs::read(&copy).unwrap(), b"abc");
         #[cfg(unix)]
@@ -181,19 +283,20 @@ fn signed_manifest_must_match_exactly() {
         }
         drop(guard);
         assert!(!copy.exists());
-        fs::write(dir.join(kind.library()), b"abc").unwrap();
+        fs::write(dir.join(&library), b"abc").unwrap();
         for size in [0, 63, 64, 65] {
             fs::write(dir.join(format!("{name}.sig")), vec![0; size]).unwrap();
             assert!(verify().is_err());
         }
     }
+    assert!(verified_image("../direct", dir, key, &build).is_err());
 }
 
 #[test]
 fn rejects_non_regular_and_oversized_files() {
     let dir = tempfile::tempdir().unwrap();
     assert!(read_file(dir.path(), MAX_LIBRARY).is_err());
-    let file = dir.path().join(Kind::Direct.library());
+    let file = dir.path().join(library_name("direct"));
     fs::write(&file, b"abc").unwrap();
     assert!(read_file(&file, 2).is_err());
     #[cfg(unix)]

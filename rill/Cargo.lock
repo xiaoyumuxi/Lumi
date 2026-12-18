@@ -1136,6 +1136,8 @@ dependencies = [
  "rill-loader",
  "rill-relay",
  "rill-sdk",
+ "rill-ss",
+ "ring",
  "rsteria2",
  "serde",
  "serde_json",
@@ -1173,6 +1175,15 @@ dependencies = [
 [[package]]
 name = "rill-sdk"
 version = "0.1.0"
+
+[[package]]
+name = "rill-ss"
+version = "0.1.0"
+dependencies = [
+ "rill-sdk",
+ "ring",
+ "serde_json",
+]
 
 [[package]]
 name = "ring"

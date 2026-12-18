@@ -1,14 +1,15 @@
-const _: rill_sdk::VlessHeader = rill_vless_header_v2;
-const _: rill_sdk::VlessResponse = rill_vless_response_v2;
+use rill_sdk::{ModuleDescriptor, ModuleEntry, VlessApi};
+
+const _: rill_sdk::VlessHeader = vless_header;
+const _: rill_sdk::VlessResponse = vless_response;
 
 /// Encode a fixed-destination request without addons. Zero means failure.
 ///
 /// # Safety
 /// Non-null inputs must be readable for 16 and `len` bytes respectively,
 /// and `out` must be writable for `capacity` bytes and disjoint from both.
-#[allow(clippy::too_many_arguments, reason = "fixed VlessHeader v2 ABI")]
-#[unsafe(no_mangle)]
-pub unsafe fn rill_vless_header_v2(
+#[allow(clippy::too_many_arguments, reason = "fixed VlessHeader v3 ABI")]
+pub unsafe fn vless_header(
     uuid: *const u8,
     command: u8,
     port: u16,
@@ -50,9 +51,31 @@ pub unsafe fn rill_vless_header_v2(
     size
 }
 
-#[unsafe(no_mangle)]
-pub fn rill_vless_response_v2(version: u8, addons: u8) -> i32 {
+pub fn vless_response(version: u8, addons: u8) -> i32 {
     if version == 0 { i32::from(addons) } else { -1 }
+}
+
+static API: VlessApi = VlessApi {
+    abi: rill_sdk::ABI,
+    header: vless_header,
+    response: vless_response,
+};
+
+static ID: &[u8] = b"outbound.vless";
+
+static DESCRIPTOR: ModuleDescriptor = ModuleDescriptor {
+    abi: rill_sdk::ABI,
+    kind: rill_sdk::KIND_VLESS_CODEC,
+    id_ptr: ID.as_ptr(),
+    id_len: ID.len(),
+    api: &API as *const VlessApi as *const core::ffi::c_void,
+};
+
+const _: ModuleEntry = rill_module_v3;
+
+#[unsafe(no_mangle)]
+pub fn rill_module_v3() -> *const ModuleDescriptor {
+    &DESCRIPTOR
 }
 
 #[cfg(test)]
@@ -61,7 +84,7 @@ mod tests {
 
     fn encode(command: u8, kind: u8, address: &[u8], out: &mut [u8]) -> usize {
         unsafe {
-            rill_vless_header_v2(
+            vless_header(
                 [7; 16].as_ptr(),
                 command,
                 443,
@@ -107,8 +130,8 @@ mod tests {
             assert_eq!(encode(1, kind, &vec![0; len], &mut out), 0);
         }
         assert_eq!(encode(3, 1, &[0; 4], &mut out), 0);
-        assert_eq!(rill_vless_response_v2(0, 0), 0);
-        assert_eq!(rill_vless_response_v2(0, 255), 255);
-        assert!(rill_vless_response_v2(1, 0) < 0);
+        assert_eq!(vless_response(0, 0), 0);
+        assert_eq!(vless_response(0, 255), 255);
+        assert!(vless_response(1, 0) < 0);
     }
 }

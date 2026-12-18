@@ -141,6 +141,7 @@ pub fn protocol_info(args: &[String]) -> (&'static str, bool) {
                 .any(|a| a == "--ws-host" || a.starts_with("--ws-host=")),
         ),
         Some("hysteria2" | "hy2" | "native-hy2") => ("Hysteria2", true),
+        Some("ss" | "shadowsocks" | "native-ss") => ("Shadowsocks", true),
         _ => ("Other", false),
     }
 }
@@ -713,7 +714,7 @@ impl OutboundPool {
             .await
     }
 
-    #[cfg(test)]
+    /// Probe one node with an explicit loopback policy and optional trust root.
     pub async fn probe_delay_with_policy(
         &self,
         name: &str,

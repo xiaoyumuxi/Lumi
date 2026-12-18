@@ -68,7 +68,7 @@ class SignModuleTests(unittest.TestCase):
                 self.assertEqual({p.name for p in self.output.iterdir()}, {name, "direct.manifest", "direct.sig"})
                 self.assertEqual((self.output / name).read_bytes(), DATA)
                 manifest = (self.output / "direct.manifest").read_bytes()
-                expected = (b"rill-module-v1\nid=outbound.direct\nabi=2\nbuild=" + b"ab" * 32
+                expected = (b"rill-module-v1\nid=outbound.direct\nabi=3\nbuild=" + b"ab" * 32
                             + b"\ntarget=" + target.encode() + b"\nsha256="
                             + hashlib.sha256(DATA).hexdigest().encode() + b"\n")
                 self.assertEqual(manifest, expected)
@@ -92,11 +92,28 @@ class SignModuleTests(unittest.TestCase):
         self.rejected(extra=("--seed", self.env["RILL_MODULE_SIGNING_SEED"]))
 
     def test_target_and_name(self):
-        for target in ("aarch64-apple-darwin", "fake-unknown-linux-gnu", TARGET + "\nabi=2", "../linux"):
+        for target in ("aarch64-apple-darwin", "fake-unknown-linux-gnu", TARGET + "\nabi=3", "../linux"):
             self.rejected(target=target)
         self.library = self.root / "other.so"
         self.library.write_bytes(DATA)
         self.rejected()
+
+    def test_module_names(self):
+        for module in ("ss", "future_module-1", "a" * 32):
+            with self.subTest(module=module):
+                self.library = self.root / sign_module.LIBRARIES[TARGET].replace("direct", module)
+                self.library.write_bytes(DATA)
+                self.output = self.root / f"out-{module}"
+                self.assertEqual(self.invoke(extra=("--module", module)), 0)
+                manifest = (self.output / f"{module}.manifest").read_bytes()
+                self.assertIn(f"id=outbound.{module}\nabi=3\n".encode("ascii"), manifest)
+                self.assertEqual((self.output / self.library.name).read_bytes(), DATA)
+        for index, module in enumerate(("", "SS", "../ss", "ss/x", "-ss", "a" * 33, "a.b")):
+            with self.subTest(invalid=module):
+                self.library = self.root / f"bad{index}.so"
+                self.library.write_bytes(DATA)
+                self.output = self.root / f"bad-{index}"
+                self.rejected(extra=("--module", module))
 
     def test_size_bounds(self):
         for size in (0, 64 * 1024 * 1024 + 1, 64 * 1024 * 1024):

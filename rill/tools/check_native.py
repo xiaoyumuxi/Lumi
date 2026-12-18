@@ -103,7 +103,7 @@ def run():
         sig.write_bytes(signature)
         manifest.write_bytes(original + b'\n')
         reject('modified manifest')
-        for label, field, replacement in [('build',env[BUILD],'0'*64),('target',target,'other-platform'),('ABI','abi=2','abi=1'),('module ID','outbound.direct','outbound.other')]:
+        for label, field, replacement in [('build',env[BUILD],'0'*64),('target',target,'other-platform'),('ABI','abi=3','abi=2'),('module ID','outbound.direct','outbound.other')]:
             data = original.replace(field.encode(),replacement.encode())
             assert data != original
             manifest.write_bytes(data)
@@ -161,7 +161,7 @@ def run():
         if os.name != 'nt':
             assert p.returncode == 0 and not list(Path(tmp).glob('rill-direct-*'))
         assert hashlib.sha256(exe.read_bytes()).digest() == identity
-        for module_id in ('vless', 'hy2'):
+        for module_id in ('vless', 'hy2', 'ss'):
             build('rill-' + module_id, '--manifest-path', f'modules/{module_id}/Cargo.toml')
             src = output / library.name.replace('direct', module_id)
             staged = Path(tmp) / module_id
@@ -170,6 +170,29 @@ def run():
                            check=True, env={**env, SEED:key.private_bytes_raw().hex()})
             for artifact in staged.iterdir():
                 artifact.rename(directory / artifact.name)
+        # Signed generic stream-protocol module (ABI v3) must load through native-ss.
+        ss_args = [str(exe), '--listen', '127.0.0.1:0', 'native-ss', '--server', '127.0.0.1:1',
+                   '--cipher', 'aes-256-gcm', '--module-dir', str(directory)]
+        p = subprocess.Popen(ss_args, env={**runtime, 'RILL_SS_PASSWORD': 'synthetic'}, stderr=subprocess.PIPE, text=True)
+        try:
+            line = p.stderr.readline()
+            if not line.startswith('SOCKS5 listening on '):
+                raise RuntimeError(f'valid ss module failed: {line}')
+        finally:
+            if os.name == 'nt':
+                p.terminate()
+            else:
+                p.send_signal(signal.SIGINT)
+            try:
+                p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait(timeout=5)
+                raise
+            finally:
+                p.stderr.close()
+        if os.name != 'nt' and p.returncode != 0:
+            raise RuntimeError(f'valid ss host exited with {p.returncode}')
         subprocess.run(['cargo', 'test', '--locked', '--no-default-features', '-p', 'rill',
                         '--test', 'loopback', '--test', 'presets', '--test', 'hy2_udp',
                         '--', '--include-ignored'], check=True, timeout=300,
@@ -180,7 +203,7 @@ def run():
             module.write_bytes(library.read_bytes())
             subprocess.run([sys.executable, '-B', 'tools/check_lumi.py', '--rust', '--daemon', rust,
                             '--rill', str(exe), '--module-dir', str(directory)], check=True, timeout=65)
-        print('PASS: signed Direct, same host, 3 TCP exchanges and 2 UDP loopback targets via one association')
+        print('PASS: signed Direct, same host, 3 TCP exchanges, 2 UDP loopback targets and ABI v3 native-ss load')
 
 
 if __name__ == '__main__':

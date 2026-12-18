@@ -5,12 +5,14 @@ use rill::{
 use std::{net::SocketAddr, time::Duration};
 pub const USAGE: &str = "rill [--listen IP:PORT] [--name NAME] [--timeout-ms MS] MODE
   direct (only with static-direct)
-  native-direct | native-vless | native-hy2 --module-dir DIR (signed; add protocol options below)
+  native-direct | native-vless | native-hy2 | native-ss --module-dir DIR (signed; add protocol options below)
   vless --server HOST:PORT [--sni NAME] [--ca PEM_FILE] [--plain | --ws-host HOST (--ws-path PATH | --ws-path-env)]
     WSS requires TLS, TCP only. --ws-path-env reads RILL_WS_PATH.
   hy2 | hysteria2 --server HOST:PORT [--sni NAME] [--ca PEM_FILE] [--up-mbps N] [--down-mbps N]
+  ss | shadowsocks --server HOST:PORT --cipher aes-256-gcm|aes-128-gcm|chacha20-poly1305
+    Password is read only from RILL_SS_PASSWORD. TCP and UDP supported.
 Loopback only (default 127.0.0.1:1080). Timeout: 1..86400000 ms (default 15000).
-Set RILL_VLESS_UUID or RILL_HY2_AUTH. Rates are positive integer Mbit/s.
+Set RILL_VLESS_UUID, RILL_HY2_AUTH or RILL_SS_PASSWORD. Rates are positive integer Mbit/s.
 --plain requires a loopback server IP and excludes --ca and --sni.";
 
 pub fn parse(
@@ -53,6 +55,10 @@ pub fn parse_with(
         },
         "hysteria2" | "hy2" | "native-hy2" => super::lumi::Protocol {
             name: "Hysteria2",
+            udp: true,
+        },
+        "ss" | "shadowsocks" | "native-ss" => super::lumi::Protocol {
+            name: "Shadowsocks",
             udp: true,
         },
         _ => super::lumi::Protocol {
