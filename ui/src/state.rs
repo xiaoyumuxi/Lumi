@@ -11,6 +11,7 @@ pub(super) struct Ui {
     pub message: Signal<String>,
     pub status: Signal<Value>,
     pub tail: Signal<Value>,
+    pub profiles: Signal<Value>,
     pub draft: Signal<String>,
     pub preview: Signal<Value>,
     pub limit: Signal<usize>,
@@ -24,6 +25,9 @@ pub(super) struct Ui {
     pub exit_node: Signal<String>,
     pub exit_port: Signal<String>,
     pub exit_rules: Signal<String>,
+    pub sidebar_collapsed: Signal<bool>,
+    pub more_open: Signal<bool>,
+    pub status_open: Signal<bool>,
 }
 
 impl Ui {
@@ -37,6 +41,7 @@ impl Ui {
             message: signal(String::new()),
             status: signal(Value::Null),
             tail: signal(Value::Null),
+            profiles: signal(Value::Null),
             draft: signal(String::new()),
             preview: signal(Value::Null),
             limit: signal(30),
@@ -50,6 +55,9 @@ impl Ui {
             exit_node: signal(String::new()),
             exit_port: signal(String::new()),
             exit_rules: signal(String::new()),
+            sidebar_collapsed: signal(false),
+            more_open: signal(false),
+            status_open: signal(false),
         };
         if is_desktop() || cfg!(target_os = "android") {
             ui.refresh();
@@ -61,6 +69,7 @@ impl Ui {
     pub fn navigate(self, tab: usize) {
         self.confirm_direct.set(false);
         self.confirm_clear.set(None);
+        self.more_open.set(false);
         self.tab.set(tab);
         self.message.set(String::new());
         self.refresh();
@@ -73,7 +82,7 @@ impl Ui {
         {
             return;
         }
-        let tail = is_desktop() && self.tab.get_untracked() == 3;
+        let tail = is_desktop() && matches!(self.tab.get_untracked(), 0 | 3);
         if tail && self.status.get_untracked().is_null() {
             self.status.set(json!({}));
         }
@@ -81,52 +90,63 @@ impl Ui {
         self.polling.set(true);
         self.owner.run(|| {
             spawn(async move {
-                let result = blocking(move || {
-                    let status = backend::get("/api/v1/status")?;
-                    Ok((
-                        status,
-                        tail.then(|| backend::get("/api/v1/tailscale/status")),
-                    ))
-                })
-                .await
-                .unwrap_or_else(|e| Err(e.to_string()));
+                let result: Result<(Value, Option<Result<Value, String>>, Option<Value>), String> =
+                    async move {
+                        let status = backend::get("/api/v1/status").await?;
+                        let peers = if tail {
+                            Some(backend::get("/api/v1/tailscale/status").await)
+                        } else {
+                            None
+                        };
+                        let profiles = backend::get("/api/v1/profiles").await.ok();
+                        Ok((status, peers, profiles))
+                    }
+                    .await;
                 self.polling.set(false);
                 // A mutation or a change of data source invalidates this snapshot.
-                if self.revision.get() != rev || tail != (is_desktop() && self.tab.get() == 3) {
+                if self.revision.get() != rev
+                    || tail != (is_desktop() && matches!(self.tab.get(), 0 | 3))
+                {
                     self.refresh();
                     return;
                 }
-                let (data, peers) =
-                    result.unwrap_or_else(|e| (json!({"readError":e}), Some(Err(e))));
+                let (data, peers, profiles) = result
+                    .unwrap_or_else(|e| (json!({"readError": e.clone()}), Some(Err(e)), None));
                 if data != self.status.get() {
                     self.status.set(data);
                 }
                 if let Some(peers) = peers {
-                    let peers = peers.unwrap_or_else(|e| json!({"readError":e}));
+                    let peers = peers.unwrap_or_else(|e| json!({"readError": e}));
                     if peers != self.tail.get() {
                         self.tail.set(peers);
+                    }
+                }
+                if let Some(profiles) = profiles {
+                    if profiles != self.profiles.get() {
+                        self.profiles.set(profiles);
                     }
                 }
             });
         });
     }
 
-    pub fn request(self, path: &'static str, body: Value, done: impl FnOnce(Value) + 'static) {
+    pub fn request(self, path: impl Into<String>, body: Value, done: impl FnOnce(Value) + 'static) {
         if !is_desktop() || self.busy.get_untracked() {
             return;
         }
+        let path = path.into();
         self.revision.update(|n| *n += 1);
         self.busy.set(true);
         self.message.set(String::new());
         // Keep tasks under the root even when a dynamic page is replaced.
         self.owner.run(|| {
             spawn(async move {
-                let result = blocking(move || match path {
-                    "/api/v1/settings" | "/api/v1/tailscale/config" => backend::patch(path, body),
-                    _ => backend::post(path, body),
-                })
-                .await
-                .unwrap_or_else(|e| Err(e.to_string()));
+                let result = match path.as_str() {
+                    "/api/v1/settings" | "/api/v1/tailscale/config" => {
+                        backend::patch(&path, body).await
+                    }
+                    _ => backend::post(&path, body).await,
+                };
                 self.busy.set(false);
                 match result {
                     Ok(data) => done(data),
@@ -135,6 +155,43 @@ impl Ui {
                 self.refresh();
             });
         });
+    }
+
+    pub fn toggle_core(self) {
+        if !is_desktop() || self.busy.get_untracked() {
+            return;
+        }
+        let running = self.status.get_untracked()["coreState"] == "running";
+        let path = if running {
+            "/api/v1/core/stop"
+        } else {
+            "/api/v1/core/start"
+        };
+        self.request(path, json!({}), move |status| {
+            self.status.set(status);
+        });
+    }
+
+    pub fn activate_profile(self, id: String) {
+        if !is_desktop() || self.busy.get_untracked() {
+            return;
+        }
+        if id.is_empty()
+            || !id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            self.message.set("配置标识无效".into());
+            return;
+        }
+        self.request(
+            format!("/api/v1/profiles/{id}/activate"),
+            json!({}),
+            move |status| {
+                self.status.set(status);
+                self.message.set("已切换当前配置".into());
+            },
+        );
     }
 
     pub fn open(self, url: &'static str) {

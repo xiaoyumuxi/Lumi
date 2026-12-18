@@ -72,6 +72,16 @@ nsh --version | grep -Eq '^nsh 0\.10\.' || { echo 'Lumi requires NSH 0.10.x' >&2
 ensure_daemon
 cd "$DIR"
 if [[ ${1:-} == --web ]]; then
+  # The web runtime builds zstd-sys for wasm32; macOS clang/ar can target wasm.
+  if [[ "$(uname -s)" == Darwin ]]; then
+    : "${CC_wasm32_unknown_unknown:=clang}"
+    : "${AR_wasm32_unknown_unknown:=ar}"
+    export CC_wasm32_unknown_unknown AR_wasm32_unknown_unknown
+  fi
+  if command -v rustup >/dev/null 2>&1; then
+    rustup target list --installed 2>/dev/null | grep -qx 'wasm32-unknown-unknown' ||
+      rustup target add wasm32-unknown-unknown
+  fi
   set -- --target web --port "$PORT"
 fi
 nsh run . "$@" <&0 &

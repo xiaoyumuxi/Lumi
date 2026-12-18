@@ -1,5 +1,7 @@
-//! Blocking loopback adapter. Only call off the NSH UI thread.
+//! Loopback adapter to the local Lumi daemon.
 use serde_json::Value;
+
+#[cfg(not(target_arch = "wasm32"))]
 use std::{sync::OnceLock, time::Duration};
 
 fn endpoint(path: &str) -> Result<String, String> {
@@ -20,6 +22,7 @@ fn endpoint(path: &str) -> Result<String, String> {
     Ok(format!("http://127.0.0.1:{port}{path}"))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn request(method: &str, path: &str, body: Value) -> Result<Value, String> {
     static CLIENT: OnceLock<ureq::Agent> = OnceLock::new();
     let client = CLIENT.get_or_init(|| {
@@ -53,23 +56,53 @@ fn request(method: &str, path: &str, body: Value) -> Result<Value, String> {
         .map_err(|_| "后台响应异常")?;
     let result: Value = serde_json::from_slice(&bytes).map_err(|_| "后台响应异常")?;
     if !ok {
-        return Err(match res.status().as_u16() {
-            429 => "操作过于频繁，请稍后重试",
-            501 => "当前平台暂不支持此操作",
-            _ => "操作失败，请检查配置和服务状态",
-        }
-        .into());
+        return Err(status_error(res.status().as_u16()).into());
     }
     Ok(result)
 }
-pub fn get(path: &str) -> Result<Value, String> {
-    request("GET", path, Value::Null)
+
+fn status_error(status: u16) -> &'static str {
+    match status {
+        429 => "操作过于频繁，请稍后重试",
+        501 => "当前平台暂不支持此操作",
+        _ => "操作失败，请检查配置和服务状态",
+    }
 }
-pub fn post(path: &str, body: Value) -> Result<Value, String> {
-    request("POST", path, body)
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn send(method: &'static str, path: String, body: Value) -> Result<Value, String> {
+    super::blocking(move || request(method, &path, body))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()))
 }
-pub fn patch(path: &str, body: Value) -> Result<Value, String> {
-    request("PATCH", path, body)
+
+// WebAssembly has no blocking threads: use the engine's browser fetch instead.
+#[cfg(target_arch = "wasm32")]
+async fn send(method: &'static str, path: String, body: Value) -> Result<Value, String> {
+    use nsh_core::prelude::{HttpRequest, fetch};
+    let mut req = HttpRequest::new(method, endpoint(&path)?);
+    if !body.is_null() {
+        req = req
+            .header("Content-Type", "application/json")
+            .body(body.to_string());
+    }
+    let res = fetch(req).await.map_err(|_| "无法连接 Lumi 本地服务")?;
+    let status = res.status();
+    let result: Value = serde_json::from_slice(&res.body).map_err(|_| "后台响应异常")?;
+    if !res.ok() {
+        return Err(status_error(status).into());
+    }
+    Ok(result)
+}
+
+pub async fn get(path: &str) -> Result<Value, String> {
+    send("GET", path.to_owned(), Value::Null).await
+}
+pub async fn post(path: &str, body: Value) -> Result<Value, String> {
+    send("POST", path.to_owned(), body).await
+}
+pub async fn patch(path: &str, body: Value) -> Result<Value, String> {
+    send("PATCH", path.to_owned(), body).await
 }
 
 #[test]
