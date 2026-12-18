@@ -13,7 +13,7 @@ fn native(registry: &mut Registry) {
     registry.register::<App>();
 }
 
-const TABS: [&str; 5] = ["仪表", "节点", "订阅", "Tailscale", "设置"];
+const TABS: [&str; 6] = ["仪表", "节点", "订阅", "Tailscale", "设置", "分流"];
 
 #[component]
 pub fn App() -> impl IntoElement {
@@ -36,7 +36,8 @@ pub fn App() -> impl IntoElement {
                 } else {
                     nav = nav.flex_row();
                 }
-                for (i, title) in TABS.iter().enumerate() {
+                let tabs = if is_desktop() { &TABS[..] } else { &TABS[..5] };
+                for (i, title) in tabs.iter().enumerate() {
                     let mut tab = view()
                         .rounded(px(12.))
                         .py_3()

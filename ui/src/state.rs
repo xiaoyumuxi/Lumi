@@ -17,6 +17,11 @@ pub(super) struct Ui {
     pub backup: Signal<String>,
     pub query: Signal<String>,
     pub devices: Signal<String>,
+    pub confirm_direct: Signal<bool>,
+    pub confirm_clear: Signal<Option<Vec<Value>>>,
+    pub editing: Signal<Option<(Vec<Value>, usize)>>,
+    pub use_tail: Signal<bool>,
+    pub exit_node: Signal<String>,
     pub exit_port: Signal<String>,
     pub exit_rules: Signal<String>,
 }
@@ -38,6 +43,11 @@ impl Ui {
             backup: signal(String::new()),
             query: signal(String::new()),
             devices: signal(String::new()),
+            confirm_direct: signal(false),
+            confirm_clear: signal(None),
+            editing: signal(None),
+            use_tail: signal(false),
+            exit_node: signal(String::new()),
             exit_port: signal(String::new()),
             exit_rules: signal(String::new()),
         };
@@ -49,6 +59,8 @@ impl Ui {
     }
 
     pub fn navigate(self, tab: usize) {
+        self.confirm_direct.set(false);
+        self.confirm_clear.set(None);
         self.tab.set(tab);
         self.message.set(String::new());
         self.refresh();

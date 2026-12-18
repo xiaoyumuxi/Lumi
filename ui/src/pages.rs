@@ -16,6 +16,7 @@ pub(super) fn page(ui: Ui, tab: usize) -> View {
         1 => nodes(ui),
         2 => subscription(ui),
         3 => tailnet(ui),
+        5 => routes(ui),
         _ => settings(ui),
     }
 }
@@ -282,6 +283,19 @@ fn settings(ui: Ui) -> View {
                         save(ui, json!({"autoSwitch":false}))
                     }));
             }
+            if !direct && ui.confirm_direct.get() {
+                return body
+                    .child(note("确认允许直连？代理失败时将绕过代理，暴露真实 IP。"))
+                    .child(
+                        row()
+                            .child(button("取消", false, move || {
+                                ui.confirm_direct.set(false)
+                            }))
+                            .child(button("确认允许直连", false, move || {
+                                save(ui, json!({"directFallback":true}))
+                            })),
+                    );
+            }
             body.child(note("允许直连会暴露真实 IP，且可能绕过代理。"))
                 .child(button(
                     if direct {
@@ -290,7 +304,13 @@ fn settings(ui: Ui) -> View {
                         "允许失败时直连"
                     },
                     false,
-                    move || save(ui, json!({"directFallback":!direct})),
+                    move || {
+                        if direct {
+                            save(ui, json!({"directFallback":false}))
+                        } else {
+                            ui.confirm_direct.set(true)
+                        }
+                    },
                 ))
         }))
         .child(
@@ -312,39 +332,240 @@ fn settings(ui: Ui) -> View {
 }
 
 fn save(ui: Ui, body: Value) {
+    save_settings(ui, body, false);
+}
+
+fn save_settings(ui: Ui, body: Value, submitted_form: bool) {
+    ui.confirm_direct.set(false);
+    ui.confirm_clear.set(None);
     ui.request("/api/v1/settings", body, move |settings| {
         ui.status.update(|v| v["settings"] = settings);
+        if submitted_form {
+            reset_editor(ui);
+        }
         ui.message.set("路由设置已更新".into());
     });
+}
+
+fn route_list(settings: &Value) -> Option<Vec<Value>> {
+    if !settings.is_object() {
+        return None;
+    }
+    match &settings["exitRoute"] {
+        Value::Null => Some(vec![]),
+        Value::Array(items) => Some(items.clone()),
+        item @ Value::Object(_) => Some(vec![item.clone()]),
+        _ => None,
+    }
+}
+
+fn route_entry(node: &str, port: Option<&str>, raw: &str) -> Result<Value, &'static str> {
+    let rules: Vec<_> = raw
+        .split([',', '，', '\n'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if rules.is_empty() {
+        return Err("请填写至少一条匹配规则");
+    }
+    if rules.len() > 128 {
+        return Err("每个出口最多填写 128 个匹配条件");
+    }
+    if let Some(port) = port {
+        let port = port
+            .trim()
+            .parse::<u16>()
+            .ok()
+            .filter(|p| *p >= 1024)
+            .ok_or("请填写 1024–65535 的本机端口")?;
+        Ok(json!({"port":port,"rules":rules}))
+    } else if node.trim().is_empty() {
+        Err("请填写订阅节点的精确名称")
+    } else {
+        Ok(json!({"node":node.trim(),"rules":rules}))
+    }
+}
+
+fn reset_editor(ui: Ui) {
+    ui.editing.set(None);
+    ui.exit_rules.set(String::new());
+    ui.exit_node.set(String::new());
+    ui.exit_port.set(String::new());
+}
+
+fn submit_route(ui: Ui) {
+    let Some(mut items) = route_list(&ui.status.get()["settings"]) else {
+        ui.message.set("无法读取分流配置，请先刷新".into());
+        return;
+    };
+    let port = ui.exit_port.get();
+    let entry = match route_entry(
+        &ui.exit_node.get(),
+        ui.use_tail.get().then_some(&port),
+        &ui.exit_rules.get(),
+    ) {
+        Ok(entry) => entry,
+        Err(e) => {
+            ui.message.set(e.into());
+            return;
+        }
+    };
+    if let Some((snapshot, index)) = ui.editing.get() {
+        if snapshot != items {
+            ui.message.set("分流配置已变化，请取消后重新编辑".into());
+            return;
+        }
+        items[index] = entry;
+    } else {
+        if items.len() >= 16 {
+            ui.message
+                .set("最多支持 16 条分流，请编辑或删除已有规则".into());
+            return;
+        }
+        items.push(entry);
+    }
+    save_settings(ui, json!({"exitRoute":items}), true);
+}
+
+fn route_editor(ui: Ui) -> View {
+    let editing = ui.editing.get().map(|(_, i)| i);
+    let tail = ui.use_tail.get();
+    let mut form = card()
+        .child(text(editing.map_or_else(
+            || "新增规则".to_owned(),
+            |i| format!("编辑第 {} 条", i + 1),
+        )))
+        .child(
+            row()
+                .child(button("订阅节点", !tail, move || {
+                    ui.use_tail.set(false)
+                }))
+                .child(button("Tailscale", tail, move || ui.use_tail.set(true))),
+        );
+    form = if tail {
+        form.child(note("仅限已配置出口的本机 Tailscale 用户态 SOCKS5，独立于设备联动。Lumi 无法核验实际公网出口。"))
+            .child(field(ui.exit_port,"本机 SOCKS5 端口，例如 1055",false))
+    } else {
+        form.child(field(ui.exit_node, "当前订阅中的精确节点名", false))
+    };
+    let mut actions = row().child(button(
+        if editing.is_some() {
+            "保存修改"
+        } else {
+            "追加到末尾"
+        },
+        true,
+        move || submit_route(ui),
+    ));
+    if editing.is_some() {
+        actions = actions.child(button("取消编辑", false, move || reset_editor(ui)));
+    }
+    form.child(field(
+        ui.exit_rules,
+        "域名后缀、IP 或 CIDR，用逗号或换行分隔",
+        true,
+    ))
+    .child(actions)
+}
+
+fn route_rows(ui: Ui) -> View {
+    let Some(items) = route_list(&ui.status.get()["settings"]) else {
+        return card().child(note("暂时无法读取分流配置"));
+    };
+    if items.is_empty() {
+        return card().child(note("未启用分流 · 沿用节点策略"));
+    }
+    let items = std::rc::Rc::new(items);
+    let mut list = card().child(text(format!("已启用 · {} 条", items.len())));
+    let editing = ui.editing.get().is_some();
+    for (i, item) in items.iter().enumerate() {
+        let target = match item["node"].as_str() {
+            Some(name) => format!("订阅节点 · {name}"),
+            None => format!("Tailscale · 127.0.0.1:{}", item["port"]),
+        };
+        let rules = item["rules"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        list = list
+            .child(text(format!("{}. {target}", i + 1)))
+            .child(note(rules.clone()));
+        if editing {
+            continue;
+        }
+        let snapshot = items.clone();
+        let mut actions = row().child(button("编辑", false, move || {
+            let entry = &snapshot[i];
+            ui.confirm_clear.set(None);
+            ui.use_tail.set(entry["port"].is_number());
+            ui.exit_node.set(string(entry, "node").to_owned());
+            ui.exit_port.set(
+                entry["port"]
+                    .as_u64()
+                    .map(|n| n.to_string())
+                    .unwrap_or_default(),
+            );
+            ui.exit_rules.set(rules.clone());
+            ui.editing.set(Some((snapshot.as_ref().clone(), i)));
+        }));
+        for (label, j) in [
+            ("上移", i.checked_sub(1)),
+            ("下移", (i + 1 < items.len()).then_some(i + 1)),
+        ] {
+            if let Some(j) = j {
+                let snapshot = items.clone();
+                actions = actions.child(button(label, false, move || {
+                    let mut next = snapshot.as_ref().clone();
+                    next.swap(i, j);
+                    save(ui, json!({"exitRoute":next}));
+                }));
+            }
+        }
+        if items.len() > 1 {
+            let snapshot = items.clone();
+            actions = actions.child(button("删除", false, move || {
+                let mut next = snapshot.as_ref().clone();
+                next.remove(i);
+                save(ui, json!({"exitRoute":next}));
+            }));
+        }
+        list = list.child(actions);
+    }
+    if editing {
+        return list;
+    }
+    if ui.confirm_clear.get().as_ref() == Some(items.as_ref()) {
+        list.child(note(
+            "确认删除全部规则并关闭分流？原命中流量将恢复节点策略，可能允许直连。",
+        ))
+        .child(
+            row()
+                .child(button("取消", false, move || ui.confirm_clear.set(None)))
+                .child(button("确认清空并关闭", false, move || {
+                    save(ui, json!({"exitRoute":null}))
+                })),
+        )
+    } else {
+        list.child(button("清空并关闭分流", false, move || {
+            ui.confirm_clear.set(Some(items.as_ref().clone()))
+        }))
+    }
+}
+
+fn routes(ui: Ui) -> View {
+    view().gap_3().child(note("仅支持桌面 TCP，首条匹配优先。命中后只走指定出口，失败即断开，不降级；未命中沿用节点策略。启用后阻断所有 UDP。保存、排序和删除会重启转发。"))
+        .child(dynamic(move || {
+            if ui.busy.get() { return card().child(note("处理中…")); }
+            view().gap_3().child(dynamic(move || route_editor(ui))).child(dynamic(move || route_rows(ui)))
+        }))
 }
 
 fn tailnet(ui: Ui) -> View {
     view()
         .gap_3()
-        .child(card()
-            .child(headline("Exit Node 分流"))
-            .child(note("独立于设备联动。仅限已配置出口的本机 Tailscale 用户态 SOCKS5，不是系统全局 VPN。Lumi 无法核验该服务的实际公网出口。"))
-            .child(dynamic(move || {
-                let state = ui.status.get();
-                let route = &state["settings"]["exitRoute"];
-                if state.get("settings").is_none(){return view().child(note("等待核心状态"));}
-                if route.is_null(){return view().child(note("未启用 · 流量沿用节点策略"));}
-                let port = route["port"].to_string();
-                let names = route["rules"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(", ");
-                view().gap_2().child(note(format!("已配置 · 127.0.0.1:{port} · {names}")))
-                    .child(row().child(button("编辑",false,move ||{ui.exit_port.set(port.clone());ui.exit_rules.set(names.clone());}))
-                    .child(button("关闭分流",false,move ||save(ui,json!({"exitRoute":null})))))
-            }))
-            .child(field(ui.exit_port,"本机 SOCKS5 端口，例如 1055",false))
-            .child(field(ui.exit_rules,"域名后缀、IP 或 CIDR，用逗号或换行分隔",true))
-            .child(note("命中的 TCP 只走指定入口，失败即断开；未命中走原策略。启用后拒绝所有 UDP，应用时重启转发。"))
-            .child(button("应用 TCP 分流",true,move || {
-                let Ok(port)=ui.exit_port.get().trim().parse::<u16>() else {ui.message.set("请填写本机端口".into());return;};
-                let raw=ui.exit_rules.get();
-                let rules:Vec<_>=raw.split([',','，','\n']).map(str::trim).filter(|s| !s.is_empty()).collect();
-                if port<1024 || rules.is_empty(){ui.message.set("请填写 1024–65535 端口和至少一条规则".into());return;}
-                save(ui,json!({"exitRoute":{"port":port,"rules":rules}}));
-            })))
         .child(dynamic(move || {
             let t = ui.tail.get();
             if t.is_null() {
@@ -474,4 +695,42 @@ fn tailnet(ui: Ui) -> View {
                 list
             }
         }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn routes_preserve_legacy_target_and_array_order() {
+        let local = json!({"port":1055,"rules":["192.0.2.0/24"]});
+        let node = json!({"node":"节点 A","rules":["example.org","example.net"]});
+        assert_eq!(
+            route_list(&json!({"exitRoute":local})),
+            Some(vec![local.clone()])
+        );
+        assert_eq!(
+            route_list(&json!({"exitRoute":[node,local]})),
+            Some(vec![node, local])
+        );
+        assert_eq!(route_list(&json!({"exitRoute":null})), Some(vec![]));
+        assert_eq!(route_list(&Value::Null), None);
+    }
+
+    #[test]
+    fn route_form_only_sends_selected_target() {
+        assert_eq!(
+            route_entry(" 节点 A ", None, "example.org，\n example.net,").unwrap(),
+            json!({"node":"节点 A","rules":["example.org","example.net"]})
+        );
+        assert_eq!(
+            route_entry("节点 A", Some("1055"), "192.0.2.0/24").unwrap(),
+            json!({"port":1055,"rules":["192.0.2.0/24"]})
+        );
+        for port in ["", "1023", "65536"] {
+            assert!(route_entry("节点 A", Some(port), "example.org").is_err());
+        }
+        assert!(route_entry(" ", None, "example.org").is_err());
+        assert!(route_entry("节点 A", None, "，,\n").is_err());
+    }
 }
