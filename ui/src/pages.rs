@@ -129,6 +129,8 @@ fn protocol_tone(protocol: &str) -> Tone {
     match protocol {
         "Hysteria2" => Tone::Violet,
         "VLESS" => Tone::Blue,
+        "Trojan" => Tone::Amber,
+        "VMess" => Tone::Sky,
         "Shadowsocks" => Tone::Sky,
         _ => Tone::Slate,
     }
@@ -320,17 +322,14 @@ fn mobile(ui: Ui, tab: usize) -> View {
                 Icon::Tailscale,
                 Tone::Green,
                 "Tailscale",
-                "系统客户端",
+                "内置小核 (tsnet)",
                 None,
             ))
             .child(note(
-                "Android 同一用户只能运行一个 VPN。打开应用不会切换出口，连接 Tailscale 会替换当前 VPN。",
+                "桌面端由内置 lumi-tailscale 用户态小核提供 Tailscale 连接并自动分流共存；移动端请在系统 VPN 设置中连接。",
             ))
-            .child(button("打开 Tailscale", true, move || {
+            .child(button("打开 Tailscale 设置", true, move || {
                 ui.open("lumi://vpn/tailscale")
-            }))
-            .child(button("获取官方客户端", false, move || {
-                ui.open("https://tailscale.com/download")
             })),
         _ => {
             let desc = match tab {
@@ -947,7 +946,10 @@ fn tailscale_card(ui: Ui, t: &Value, span: u16) -> View {
     let enabled = t["enabled"] == true;
     let available = t["available"] == true;
     let running = enabled && t["backendState"] == "Running";
-    let needs_login = enabled && t["backendState"] == "NeedsLogin";
+    let auth_url = string(t, "authUrl").to_owned();
+    let needs_login = enabled
+        && !running
+        && (t["backendState"] == "NeedsLogin" || !auth_url.is_empty());
     let online_peers: Vec<&Value> = t["peers"]
         .as_array()
         .map(|list| {
@@ -966,32 +968,29 @@ fn tailscale_card(ui: Ui, t: &Value, span: u16) -> View {
         ("不可用", Tone::Red)
     } else if !enabled {
         ("已关闭", Tone::Slate)
+    } else if !available {
+        ("不可用", Tone::Red)
     } else if needs_login {
         ("待登录", Tone::Amber)
     } else if running {
         ("运行中", Tone::Green)
-    } else if !available {
-        ("不可用", Tone::Red)
     } else {
         ("已停止", Tone::Slate)
     };
     let subtitle = if t.is_null() {
-        "正在读取系统客户端…".to_owned()
+        "正在读取内置小核…".to_owned()
+    } else if t["readError"].is_string() {
+        "内置小核状态读取失败".to_owned()
     } else if !enabled {
-        "Lumi 联动未开启".to_owned()
+        "内置小核 (tsnet) · 未开启".to_owned()
     } else if !available {
-        "无法读取系统客户端".to_owned()
+        "内置小核不可用".to_owned()
+    } else if needs_login {
+        "内置小核 (tsnet) · 待登录授权".to_owned()
+    } else if running {
+        format!("内置小核 (tsnet) · 在线 {} 台设备", online)
     } else {
-        let network = string(t, "networkName");
-        format!(
-            "{} · {} 在线",
-            if network.is_empty() {
-                "Tailnet"
-            } else {
-                network
-            },
-            online
-        )
+        "内置小核 (tsnet) · 已停止".to_owned()
     };
     let mut c = card().col_span(span).child(section_header(
         Icon::Tailscale,
@@ -1003,95 +1002,126 @@ fn tailscale_card(ui: Ui, t: &Value, span: u16) -> View {
                 .flex_row()
                 .items_center()
                 .gap_2()
+                .child(badge("内置小核", Tone::Sky, false))
                 .child(badge(label, tone, false))
                 .child(button("管理", false, move || ui.navigate(3))),
         ),
     ));
     if t.is_null() {
-        c = c.child(note("正在读取 Tailscale 状态…"));
+        c = c.child(note("正在读取内置 Tailscale 小核状态…"));
     } else if let Some(e) = t["readError"].as_str() {
         c = c.child(warning_box(e.to_owned()));
     } else if !enabled {
         c = c.child(dashed_note(
-            "Lumi 联动未开启。系统 Tailscale 不受影响，可在 Tailscale 页开启联动或打开官方客户端。",
+            "内置 Tailscale 小核未开启。开启后无需另装客户端，自动与 VPN 规则分流共存（100.64.0.0/10、*.ts.net 与子网路由走内置小核，其余流量照常分流）。",
         ));
     } else if !available {
         let msg = t["error"]
             .as_str()
             .or_else(|| t["message"].as_str())
-            .unwrap_or("无法读取系统客户端");
+            .unwrap_or("未找到内置 lumi-tailscale 可执行文件");
         c = c.child(warning_box(msg.to_owned()));
+    } else if !auth_url.is_empty() && !running {
+        c = c.child(warning_box(
+            "需要完成 Tailscale 登录授权，可在 Tailscale 页打开浏览器登录或复制登录链接。",
+        ));
     } else if needs_login {
         c = c.child(warning_box(
-            "需要登录 Tailscale 完成授权，可在 Tailscale 页复制登录链接。",
+            "需要登录 Tailscale 完成授权，可在 Tailscale 页获取登录链接。",
         ));
-    } else if online_peers.is_empty() {
-        c = c.child(dashed_note(if t["backendState"] == "Running" {
-            "暂无在线对端设备。"
-        } else {
-            "开启联动并连接 Tailscale 后，在此显示在线设备。"
-        }));
-    } else {
-        let mut list = view().flex_row().flex_wrap().gap_2();
-        for p in online_peers.into_iter().take(6) {
-            let name = string(p, "name");
-            let ip = string(p, "ip").to_owned();
-            let exit = p["exitNode"] == true;
-            list = list.child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .rounded(px(12.))
-                    .border(px(1.))
-                    .border_color(|| theme().border.opacity(0.7))
-                    .bg(|| token_color("surface").opacity(0.7))
-                    .px_3()
-                    .py_2()
-                    .active(|s| s.opacity(0.7))
-                    .on_press(move || ui.copy(ip.clone()))
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap_1p5()
-                            .child(
-                                view()
-                                    .size(px(6.))
-                                    .rounded(px(999.))
-                                    .bg(|| tone_bg(Tone::Green)),
-                            )
-                            .child(
-                                text(if name.is_empty() {
-                                    "未命名设备".to_owned()
-                                } else {
-                                    name.to_owned()
-                                })
-                                .text_size(px(12.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(|| theme().foreground),
-                            ),
-                    )
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap_1p5()
-                            .child(if exit {
-                                badge("出口", Tone::Sky, false).into_element()
-                            } else {
-                                view().into_element()
-                            })
-                            .child(
-                                text(string(p, "ip").to_owned())
-                                    .text_size(px(11.))
-                                    .text_color(|| theme().muted_foreground),
-                            ),
-                    ),
-            );
+    } else if running {
+        let ips = t["tailscaleIPs"]
+            .as_array()
+            .map(|list| {
+                list.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        let socks = string(t, "socksAddr");
+        let mut detail = String::new();
+        if !ips.is_empty() {
+            detail.push_str(&format!("本机地址 {ips}"));
         }
-        c = c.child(list);
+        if !socks.is_empty() {
+            if !detail.is_empty() {
+                detail.push_str(" · ");
+            }
+            detail.push_str(&format!("分流出口 {socks}"));
+        }
+        if !detail.is_empty() {
+            c = c.child(note(detail));
+        }
+        if online_peers.is_empty() {
+            c = c.child(dashed_note("暂无在线对端设备。"));
+        } else {
+            let mut list = view().flex_row().flex_wrap().gap_2();
+            for p in online_peers.into_iter().take(6) {
+                let name = string(p, "name");
+                let ip = string(p, "ip").to_owned();
+                let copy_ip = ip.clone();
+                let exit = p["exitNodeOption"] == true || p["exitNode"] == true;
+                list = list.child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .rounded(px(12.))
+                        .border(px(1.))
+                        .border_color(|| theme().border.opacity(0.7))
+                        .bg(|| token_color("surface").opacity(0.7))
+                        .px_3()
+                        .py_2()
+                        .active(|s| s.opacity(0.7))
+                        .on_press(move || ui.copy(copy_ip.clone()))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    view()
+                                        .size(px(6.))
+                                        .rounded(px(999.))
+                                        .bg(|| tone_bg(Tone::Green)),
+                                )
+                                .child(
+                                    text(if name.is_empty() {
+                                        "未命名设备".to_owned()
+                                    } else {
+                                        name.to_owned()
+                                    })
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(|| theme().foreground),
+                                ),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
+                                .child(if exit {
+                                    badge("出口", Tone::Sky, false).into_element()
+                                } else {
+                                    view().into_element()
+                                })
+                                .child(
+                                    text(ip)
+                                        .text_size(px(11.))
+                                        .text_color(|| theme().muted_foreground),
+                                ),
+                        ),
+                );
+            }
+            c = c.child(list);
+        }
+    } else {
+        c = c.child(dashed_note(
+            "内置 Tailscale 小核已开启但尚未就绪，可在 Tailscale 页查看详情或重新登录。",
+        ));
     }
     c
 }
@@ -3801,10 +3831,10 @@ fn tailnet(ui: Ui) -> View {
                         Icon::Tailscale,
                         Tone::Green,
                         "Tailscale",
-                        "系统客户端",
-                        None,
+                        "内置小核 (tsnet)",
+                        Some(badge("内置小核 · tsnet", Tone::Sky, false)),
                     ))
-                    .child(dashed_note("读取系统客户端…"));
+                    .child(dashed_note("正在读取内置 Tailscale 小核状态…"));
             }
             if let Some(e) = t["readError"].as_str() {
                 return card()
@@ -3812,76 +3842,163 @@ fn tailnet(ui: Ui) -> View {
                         Icon::Tailscale,
                         Tone::Green,
                         "Tailscale",
-                        "系统客户端",
-                        None,
+                        "内置小核 (tsnet)",
+                        Some(badge("内置小核 · tsnet", Tone::Sky, false)),
                     ))
                     .child(warning_box(e.to_owned()));
             }
             let enabled = t["enabled"] == true;
             let available = t["available"] == true;
-            let title = match string(&t, "backendState") {
-                _ if !enabled => "查看你的设备".to_owned(),
-                _ if !available => "客户端不可用".to_owned(),
-                "Running" => t["networkName"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("已连接 Tailnet")
-                    .to_owned(),
-                "NeedsLogin" => "请登录 Tailscale".to_owned(),
-                "NeedsMachineAuth" => "等待管理员批准".to_owned(),
-                _ => "请在客户端连接网络".to_owned(),
+            let backend_state = string(&t, "backendState").to_owned();
+            let running = backend_state == "Running";
+            let auth_url = string(&t, "authUrl").to_owned();
+            let hostname = string(&t, "hostname").to_owned();
+            let dns_name = string(&t, "dnsName").to_owned();
+            let magic_suffix = string(&t, "magicDnsSuffix").to_owned();
+            let socks = string(&t, "socksAddr").to_owned();
+            let exit_node = string(&t, "exitNode").to_owned();
+            let accept_routes = t["acceptRoutes"] == true;
+            let ips = t["tailscaleIPs"]
+                .as_array()
+                .map(|list| {
+                    list.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            let advertised = t["advertisedSubnets"]
+                .as_array()
+                .map(|list| {
+                    list.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            let title = if !enabled {
+                "内置 Tailscale 小核 (tsnet)".to_owned()
+            } else if !available {
+                "内置小核不可用".to_owned()
+            } else if running {
+                if !dns_name.is_empty() {
+                    dns_name.clone()
+                } else if !magic_suffix.is_empty() {
+                    format!("已连接 {magic_suffix}")
+                } else {
+                    "已连接 Tailnet".to_owned()
+                }
+            } else if !auth_url.is_empty() {
+                "完成 Tailscale 登录授权".to_owned()
+            } else {
+                match backend_state.as_str() {
+                    "NeedsLogin" => "等待 Tailscale 登录".to_owned(),
+                    "NeedsMachineAuth" => "等待管理员批准".to_owned(),
+                    "Starting" => "正在启动内置小核…".to_owned(),
+                    _ => "内置小核已停止".to_owned(),
+                }
             };
             let state_label = if !enabled {
                 "已关闭"
             } else if !available {
                 "不可用"
+            } else if !auth_url.is_empty() && !running {
+                "待登录"
             } else {
-                match string(&t, "backendState") {
+                match backend_state.as_str() {
                     "Running" => "运行中",
                     "NeedsLogin" => "待登录",
+                    "NeedsMachineAuth" => "待批准",
+                    "Starting" => "启动中",
                     _ => "已停止",
                 }
             };
             let tone = match state_label {
                 "运行中" => Tone::Green,
-                "待登录" => Tone::Amber,
+                "待登录" | "待批准" | "启动中" => Tone::Amber,
                 "不可用" => Tone::Red,
                 _ => Tone::Slate,
             };
             let mut actions = row().child(button(
                 if enabled {
-                    "关闭联动"
+                    "关闭内置小核"
                 } else {
-                    "开启联动"
+                    "开启内置小核"
                 },
                 !enabled,
                 move || {
                     ui.request(
                         "/api/v1/tailscale/config",
-                        json!({"enabled":!enabled}),
-                        move |v| ui.tail.set(v),
+                        json!({"enabled": !enabled}),
+                        move |v| {
+                            let error = string(&v, "error").to_owned();
+                            ui.tail.set(v);
+                            if error.is_empty() {
+                                ui.message.set(
+                                    if enabled {
+                                        "已关闭内置 Tailscale 小核，流量恢复按原规则分流".into()
+                                    } else {
+                                        "已开启内置 Tailscale 小核".into()
+                                    },
+                                );
+                            } else {
+                                ui.message.set(format!("操作失败 · {error}"));
+                            }
+                        },
                     );
                 },
             ));
-            if enabled {
-                actions = actions.child(button("打开 Tailscale", true, move || {
+            if enabled && available && !running && !auth_url.is_empty() {
+                let link = auth_url.clone();
+                let copy_link = auth_url.clone();
+                actions = actions
+                    .child(button("打开浏览器登录 Tailscale", true, move || {
+                        ui.open_link(link.clone())
+                    }))
+                    .child(button("复制登录链接", false, move || {
+                        ui.copy_text("登录链接", copy_link.clone())
+                    }));
+            } else if enabled && available && !running {
+                actions = actions.child(button("登录 Tailscale", true, move || {
                     ui.request("/api/v1/tailscale/login", json!({}), move |v| {
-                        if v["opened"] != true {
-                            ui.message.set("请手动打开系统 Tailscale 客户端".into())
+                        let auth = string(&v, "authUrl").to_owned();
+                        let error = string(&v, "error").to_owned();
+                        if v.is_object() {
+                            ui.tail.set(v.clone());
+                        }
+                        if !auth.is_empty() {
+                            ui.message.set("已获取 Tailscale 登录链接，请打开浏览器完成授权".into());
+                        } else if !error.is_empty() {
+                            ui.message.set(format!("登录失败 · {error}"));
+                        } else if v["loggedIn"] == true {
+                            ui.message.set("Tailscale 已登录".into());
+                        } else {
+                            ui.message.set("已发起 Tailscale 登录".into());
                         }
                     });
                 }));
             }
-            if !available || !enabled {
-                actions = actions.child(button("下载客户端", false, move || {
-                    ui.open("https://tailscale.com/download")
+            if enabled && available && running {
+                actions = actions.child(button("重新登录", false, move || {
+                    ui.request("/api/v1/tailscale/login", json!({}), move |v| {
+                        if v.is_object() {
+                            ui.tail.set(v.clone());
+                        }
+                        let auth = string(&v, "authUrl").to_owned();
+                        if !auth.is_empty() {
+                            ui.message.set("已获取 Tailscale 登录链接，请打开浏览器完成授权".into());
+                        } else {
+                            ui.message.set("Tailscale 已在线".into());
+                        }
+                    });
                 }));
             }
-            let backend_state = string(&t, "backendState").to_owned();
+            let confirm_logout = ui.confirm_ts_logout.get();
             let can_logout = enabled
                 && available
                 && matches!(backend_state.as_str(), "Running" | "NeedsMachineAuth");
-            let confirm_logout = ui.confirm_ts_logout.get();
             if can_logout && !confirm_logout {
                 actions = actions.child(button("退出登录", false, move || {
                     ui.confirm_ts_logout.set(true)
@@ -3893,26 +4010,55 @@ fn tailnet(ui: Ui) -> View {
                     Tone::Green,
                     "Tailscale",
                     if enabled {
-                        "系统客户端"
+                        if socks.is_empty() {
+                            "内置小核 (tsnet) · 自动分流".to_owned()
+                        } else {
+                            format!("内置小核 (tsnet) · 出口 {socks}")
+                        }
                     } else {
-                        "Lumi 联动未开启"
+                        "内置小核 (tsnet) · 未开启".to_owned()
                     },
-                    Some(badge(state_label, tone, false)),
+                    Some(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(badge("内置小核 · tsnet", Tone::Sky, false))
+                            .child(badge(state_label, tone, false)),
+                    ),
                 ))
                 .child(headline(title))
                 .child(note(
-                    "由官方客户端管理登录、连接和出口。关闭联动不会断开系统 VPN。",
+                    "由内置 lumi-tailscale（tsnet 用户态小核）管理登录、连接与自动分流；不创建 utun、不改写系统路由，可与现有 VPN 规则共存。",
                 ));
             if enabled && !available {
                 let msg = t["error"]
                     .as_str()
                     .or_else(|| t["message"].as_str())
-                    .unwrap_or("无法读取 Tailscale 状态");
+                    .unwrap_or("未找到内置 lumi-tailscale 可执行文件");
                 c = c.child(warning_box(msg.to_owned()));
-            } else if enabled && string(&t, "backendState") == "NeedsLogin" {
+            } else if !enabled && !available {
                 c = c.child(warning_box(
-                    "需要在系统中完成 Tailscale 登录授权；Lumi 只读取状态，不管理登录。",
+                    "未找到内置 lumi-tailscale 可执行文件，请重新安装 Lumi 或设置 LUMI_TAILSCALE_BIN。",
                 ));
+            } else if enabled && !running && !auth_url.is_empty() {
+                c = c.child(warning_box(
+                    "浏览器尚未完成 Tailscale 登录授权。点击「打开浏览器登录 Tailscale」，或复制登录链接后在其他浏览器中打开。",
+                ));
+            } else if enabled && backend_state == "NeedsLogin" {
+                c = c.child(warning_box(
+                    "需要完成 Tailscale 登录授权；点击「登录 Tailscale」获取登录链接。",
+                ));
+            } else if enabled && backend_state == "NeedsMachineAuth" {
+                c = c.child(warning_box(
+                    "已登录，等待 Tailnet 管理员批准此设备。",
+                ));
+            } else if enabled && !running {
+                let msg = t["error"]
+                    .as_str()
+                    .or_else(|| t["message"].as_str())
+                    .unwrap_or("内置 Tailscale 小核未运行");
+                c = c.child(warning_box(msg.to_owned()));
             }
             let mut c = c.child(actions);
             if can_logout && confirm_logout {
@@ -3936,18 +4082,87 @@ fn tailnet(ui: Ui) -> View {
                             })),
                     );
             }
+            if enabled {
+                let subnet_value = if advertised.is_empty() {
+                    "100.64.0.0/10 · fd7a:115c:a1e0::/48 · *.ts.net".to_owned()
+                } else {
+                    format!(
+                        "100.64.0.0/10 · fd7a:115c:a1e0::/48 · *.ts.net · {advertised}"
+                    )
+                };
+                let magic = if magic_suffix.is_empty() {
+                    "—".to_owned()
+                } else if dns_name.is_empty() {
+                    format!("{hostname}.{magic_suffix}")
+                } else {
+                    dns_name.clone()
+                };
+                let ips_value = if ips.is_empty() {
+                    if backend_state == "NeedsLogin" || !auth_url.is_empty() {
+                        "待登录后分配".to_owned()
+                    } else {
+                        "—".to_owned()
+                    }
+                } else {
+                    ips.clone()
+                };
+                let socks_value = if socks.is_empty() {
+                    "启动后自动分配".to_owned()
+                } else {
+                    socks.clone()
+                };
+                c = c.child(
+                    view()
+                        .gap_2p5()
+                        .rounded(px(12.))
+                        .border(px(1.))
+                        .border_color(|| theme().border.opacity(0.7))
+                        .bg(|| token_color("surface").opacity(0.7))
+                        .px_3()
+                        .py_2p5()
+                        .child(detail_row("内置模式", "lumi-tailscale · tsnet 用户态"))
+                        .child(detail_row(
+                            "后端状态",
+                            if backend_state.is_empty() {
+                                "Stopped".to_owned()
+                            } else {
+                                backend_state.clone()
+                            },
+                        ))
+                        .child(detail_row("节点主机名", hostname.clone()))
+                        .child(detail_row("Tailnet 地址", ips_value))
+                        .child(detail_row("MagicDNS", magic))
+                        .child(detail_row("本机 SOCKS5 出口", socks_value))
+                        .child(detail_row("自动分流网段", subnet_value))
+                        .child(detail_row(
+                            "接受子网路由",
+                            if accept_routes { "开启" } else { "关闭" },
+                        ))
+                        .child(detail_row(
+                            "出口节点",
+                            if exit_node.is_empty() {
+                                "未设置".to_owned()
+                            } else {
+                                exit_node.clone()
+                            },
+                        )),
+                );
+            }
             c
         }))
         .child(field(ui.devices, "搜索设备、系统或地址", false))
         .child(dynamic(move || {
             let t = ui.tail.get();
             let mut list = view().gap_3();
+            let auth_pending = t["enabled"] == true
+                && !string(&t, "authUrl").is_empty()
+                && t["backendState"] != "Running";
             if t["enabled"] != true || t["backendState"] != "Running" {
                 return list.child(dashed_note(
-                    if t["enabled"] == true && t["backendState"] == "NeedsLogin" {
+                    if auth_pending || (t["enabled"] == true && t["backendState"] == "NeedsLogin") {
                         "完成登录授权后可查看 Tailnet 设备。"
                     } else {
-                        "开启 Lumi Tailscale 联动并连接后，可在此搜索、复制地址与测试设备。"
+                        "开启内置 Tailscale 小核并完成登录后，可在此搜索、复制地址与测试设备。"
                     },
                 ));
             }
@@ -4010,8 +4225,13 @@ fn tailnet(ui: Ui) -> View {
                             ),
                     )
                     .child(note(format!(
-                        "{} · {address}",
-                        if online { "在线" } else { "离线" }
+                        "{} · {}",
+                        if online { "在线" } else { "离线" },
+                        if address.is_empty() {
+                            "无地址"
+                        } else {
+                            &address
+                        }
                     )));
                 let mut actions = row();
                 if !address.is_empty() {
@@ -4028,11 +4248,16 @@ fn tailnet(ui: Ui) -> View {
                         let label = label_ip.clone();
                         ui.request(
                             "/api/v1/tailscale/ping",
-                            json!({"target":ip,"ip":ip}),
+                            json!({"target": ip, "ip": ip}),
                             move |v| {
                                 ui.message.set(match v["latencyMs"].as_f64() {
                                     Some(ms) => {
-                                        format!("{label} · {ms:.1} ms · {}", string(&v, "path"))
+                                        let path = string(&v, "path");
+                                        if path.is_empty() {
+                                            format!("{label} · {ms:.1} ms")
+                                        } else {
+                                            format!("{label} · {ms:.1} ms · {path}")
+                                        }
                                     }
                                     None => format!("{label} 测试失败"),
                                 });

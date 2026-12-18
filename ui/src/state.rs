@@ -699,6 +699,24 @@ impl Ui {
         });
     }
 
+    pub fn open_link(self, url: String) {
+        if !(url.starts_with("https://") || url.starts_with("http://")) {
+            self.message.set("登录链接无效".into());
+            return;
+        }
+        self.owner.run(|| {
+            spawn(async move {
+                self.message.set(
+                    if open_url(url).await {
+                        "已打开 Tailscale 登录页面".into()
+                    } else {
+                        "无法打开浏览器，请复制登录链接手动打开".into()
+                    },
+                );
+            });
+        });
+    }
+
     pub fn test_current_node_delay(self) {
         if !is_desktop() || self.node_delay_busy.get_untracked() {
             return;

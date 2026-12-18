@@ -123,11 +123,24 @@ def build_rust(work, bin_dir, mac):
         shutil.copy2(target / triple / 'release' / (name + suffix), bin_dir / (dest + suffix))
 
 
+def build_tailscale(work, bin_dir, mac):
+    go = shutil.which('go')
+    require(go, 'Go toolchain required to build lumi-tailscale')
+    env = os.environ.copy()
+    env.update(CGO_ENABLED='0', GOOS='darwin' if mac else 'windows',
+               GOARCH='arm64' if mac else 'amd64')
+    output = work / 'go' / ('lumi-tailscale' if mac else 'lumi-tailscale.exe')
+    output.parent.mkdir(parents=True, exist_ok=True)
+    run(go, 'build', '-trimpath', '-ldflags', '-s -w', '-o', str(output),
+        './cmd/lumi-tailscale', cwd=ROOT / 'tailscale-helper', env=env)
+    shutil.copy2(output, bin_dir / output.name)
+
+
 def verify_mac(app, credentials):
     contents = app / 'Contents'
     info = plistlib.loads((contents / 'Info.plist').read_bytes())
     require(info['CFBundleExecutable'] == 'Lumi', 'Wrong app entry')
-    for name in ['Lumi', 'Lumi-ui', 'lumi-core', 'rill']:
+    for name in ['Lumi', 'Lumi-ui', 'lumi-core', 'rill', 'lumi-tailscale']:
         binary = contents / 'MacOS' / name
         require(os.access(binary, os.X_OK) and run('lipo', '-archs', binary, capture=True) == 'arm64',
                 f'Expected executable arm64 {name}')
@@ -151,7 +164,7 @@ def sign_mac(app, credentials):
     identity, profile = credentials or ('-', None)
     flags = ['--force', '--sign', identity, '--options', 'runtime',
              '--timestamp' if credentials else '--timestamp=none']
-    for name in ['Lumi-ui', 'lumi-core', 'rill']:
+    for name in ['Lumi-ui', 'lumi-core', 'rill', 'lumi-tailscale']:
         run('codesign', *flags, app / 'Contents/MacOS' / name)
     run('codesign', *flags, app)
     run('codesign', '--verify', '--deep', '--strict', app)
@@ -166,7 +179,7 @@ def sign_mac(app, credentials):
 
 def windows_code(app):
     files = [p for p in app.rglob('*') if p.suffix.lower() in {'.exe', '.dll'}]
-    for required in ['Lumi.exe', 'lumi-core.exe', 'rill.exe', 'ui/Lumi.exe']:
+    for required in ['Lumi.exe', 'lumi-core.exe', 'rill.exe', 'lumi-tailscale.exe', 'ui/Lumi.exe']:
         require(app / required in files, f'Missing {required}')
     for path in files:
         with path.open('rb') as pe:
@@ -217,7 +230,8 @@ def smoke_core(bin_dir, data, mac):
                     status = json.loads(response.read(1 << 20))
                     require(response.status == 200 and status.get('supervisor') == 'lumi-rust' and
                             status.get('engine') == 'rill' and status.get('coreState') == 'running' and
-                            status.get('workerPid', 0) > 0, 'Bundled rill worker failed')
+                            status.get('workerPid', 0) > 0 and
+                            status.get('tailscaleEmbedded') is True, 'Bundled rill worker failed')
                     return
                 except (OSError, http.client.HTTPException):
                     time.sleep(0.2)
@@ -240,6 +254,7 @@ def smoke_core(bin_dir, data, mac):
 def build(work, mac, credentials):
     app, bin_dir = package_ui(work, mac)
     build_rust(work, bin_dir, mac)
+    build_tailscale(work, bin_dir, mac)
     archive = work / 'desktop.zip'
     check = work / 'verify'
     if mac:
@@ -267,7 +282,7 @@ def build(work, mac, credentials):
     source = json.loads((work / 'source/nsh.json').read_bytes())
     require(all(metadata[k] == source[k] for k in ('id', 'name', 'version')), 'Wrong NSH app')
     # Compare *signed* payloads, including in cross-tests that cannot run PE files.
-    for name in ['Lumi', 'lumi-core', 'rill']:
+    for name in ['Lumi', 'lumi-core', 'rill', 'lumi-tailscale']:
         binary = name if mac else name + '.exe'
         require(filecmp.cmp(bin_dir / binary, verified / binary, shallow=False),
                 f'Archive binary mismatch: {binary}')
