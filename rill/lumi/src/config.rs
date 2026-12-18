@@ -114,6 +114,7 @@ pub fn validate(settings: &Value) -> Result<(), String> {
             "autoSwitch",
             "directFallback",
             "backupNode",
+            "exitRoute",
         ],
     ) || settings["mode"] != "global"
         || !["systemProxy", "tunMode", "allowLan", "fakeIp"]
@@ -125,6 +126,15 @@ pub fn validate(settings: &Value) -> Result<(), String> {
         );
     }
     policy(settings)?;
+    if !settings["exitRoute"].is_null() {
+        let route = rill::exit_route::Rules::parse(&settings["exitRoute"])?;
+        if ["mixedPort", "apiPort"]
+            .iter()
+            .any(|key| port(&settings[*key]) == Some(route.port))
+        {
+            return Err("Exit proxy port conflict".into());
+        }
+    }
     if settings.get("dns").is_some_and(|dns| {
         !only(
             dns,
@@ -256,7 +266,7 @@ pub fn selected(settings: &Value, profiles: &[Value]) -> Result<Node, String> {
     let dir = environment("LUMI_RILL_MODULE_DIR")?;
     let mut primary = select(settings, profiles, name.as_deref(), dir.as_deref())?;
     let (switch, direct, backup) = policy(settings)?;
-    if !switch && !direct {
+    if !switch && !direct && settings["exitRoute"].is_null() {
         return Ok(primary);
     }
     let alternate = if switch {
@@ -273,7 +283,7 @@ pub fn selected(settings: &Value, profiles: &[Value]) -> Result<Node, String> {
         None => json!(["direct"]),
     });
     let plan =
-        json!({"autoSwitch":switch,"directFallback":direct,"backup":alternate,"direct":fallback})
+        json!({"autoSwitch":switch,"directFallback":direct,"backup":alternate,"direct":fallback,"exitRoute":settings["exitRoute"]})
             .to_string();
     if plan.len() > 16384 {
         return Err("failover configuration too large".into());

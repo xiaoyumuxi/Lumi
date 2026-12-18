@@ -136,6 +136,7 @@ async fn patch(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
                 | "autoSwitch"
                 | "directFallback"
                 | "backupNode"
+                | "exitRoute"
                 | "mixedPort"
                 | "apiPort"
                 | "logLevel"

@@ -771,6 +771,7 @@ dependencies = [
  "base64 0.22.1",
  "pico-args",
  "reqwest",
+ "rill",
  "serde_json",
  "serde_yaml_ng",
  "tempfile",

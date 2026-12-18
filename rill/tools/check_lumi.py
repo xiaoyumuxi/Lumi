@@ -202,6 +202,36 @@ def check(args, folder):
             require(call(control, '/api/v1/settings')['mode'] == 'global', 'unsupported settings persisted')
             exchange(listener, mixed, user, False)
             exchange(listener, mixed, user, True)
+            with socket.socket() as exit_server:
+                exit_server.bind((HOST, 0))
+                exit_server.listen()
+                exit_server.settimeout(3)
+                route = {'port': exit_server.getsockname()[1], 'rules': ['example.org', '192.0.2.0/24']}
+                call(control, '/api/v1/settings', 'PATCH', {'exitRoute': dict(route, port=mixed)}, 400)
+                call(control, '/api/v1/settings', 'PATCH', {'exitRoute': route})
+                exchange(listener, mixed, user, False)
+                require(not select.select([exit_server], [], [], 0)[0], 'ordinary target hit exit')
+                with socket.create_connection((HOST, mixed), 3) as c:
+                    c.sendall(b'CONNECT a.example.org:443 HTTP/1.1\r\nHost: a.example.org:443\r\n\r\n')
+                    with exit_server.accept()[0] as upstream:
+                        upstream.settimeout(3)
+                        require(exact(upstream,3)==bytes([5,1,0]),'exit greeting')
+                        upstream.sendall(bytes([5,0]))
+                        req=bytes([5,1,0,3,13])+b'a.example.org'+bytes([1,187])
+                        require(exact(upstream,len(req))==req,'exit target changed')
+                        upstream.sendall(bytes([5,0,0,1,127,0,0,1,0,80]))
+                        require(b'200' in c.recv(1024),'CONNECT not confirmed')
+                        c.sendall(b'routed')
+                        require(exact(upstream,6)==b'routed','exit upstream')
+                        upstream.sendall(b'return')
+                        require(exact(c,6)==b'return','exit downstream')
+                require(call(control,'/api/v1/clash/proxies')['lastTcpExit']=='TAILSCALE','exit telemetry')
+            with socket.create_connection((HOST,mixed),3) as c:
+                c.sendall(b'CONNECT a.example.org:443 HTTP/1.1\r\nHost: a.example.org:443\r\n\r\n')
+                require(b'200' not in c.recv(1024),'missing exit accepted')
+            require(not select.select([listener,backup],[],[],0.1)[0],'exit failure escaped to another proxy')
+            call(control, '/api/v1/settings', 'PATCH', {'exitRoute': None})
+            print('PASS split TCP: rule hit, miss, return bytes, exit outage, no alternate proxy')
             config = {'override': True, 'hosts': ['local.invalid=192.0.2.10'], 'remoteServer': '192.0.2.53'}
             call(control, '/api/v1/settings', 'PATCH', {'tunMode': True}, 400)
             call(control, '/api/v1/settings', 'PATCH', {'systemProxy': True}, 400)

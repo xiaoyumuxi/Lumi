@@ -17,6 +17,8 @@ pub(super) struct Ui {
     pub backup: Signal<String>,
     pub query: Signal<String>,
     pub devices: Signal<String>,
+    pub exit_port: Signal<String>,
+    pub exit_rules: Signal<String>,
 }
 
 impl Ui {
@@ -36,6 +38,8 @@ impl Ui {
             backup: signal(String::new()),
             query: signal(String::new()),
             devices: signal(String::new()),
+            exit_port: signal(String::new()),
+            exit_rules: signal(String::new()),
         };
         if is_desktop() || cfg!(target_os = "android") {
             ui.refresh();
@@ -58,16 +62,19 @@ impl Ui {
             return;
         }
         let tail = is_desktop() && self.tab.get_untracked() == 3;
+        if tail && self.status.get_untracked().is_null() {
+            self.status.set(json!({}));
+        }
         let rev = self.revision.get_untracked();
         self.polling.set(true);
         self.owner.run(|| {
             spawn(async move {
                 let result = blocking(move || {
-                    backend::get(if tail {
-                        "/api/v1/tailscale/status"
-                    } else {
-                        "/api/v1/status"
-                    })
+                    let status = backend::get("/api/v1/status")?;
+                    Ok((
+                        status,
+                        tail.then(|| backend::get("/api/v1/tailscale/status")),
+                    ))
                 })
                 .await
                 .unwrap_or_else(|e| Err(e.to_string()));
@@ -77,10 +84,16 @@ impl Ui {
                     self.refresh();
                     return;
                 }
-                let target = if tail { self.tail } else { self.status };
-                let data = result.unwrap_or_else(|e| json!({"readError":e}));
-                if data != target.get() {
-                    target.set(data);
+                let (data, peers) =
+                    result.unwrap_or_else(|e| (json!({"readError":e}), Some(Err(e))));
+                if data != self.status.get() {
+                    self.status.set(data);
+                }
+                if let Some(peers) = peers {
+                    let peers = peers.unwrap_or_else(|e| json!({"readError":e}));
+                    if peers != self.tail.get() {
+                        self.tail.set(peers);
+                    }
                 }
             });
         });

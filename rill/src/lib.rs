@@ -8,6 +8,7 @@ mod forward {
     pub mod dispatch;
     pub(crate) mod udp;
 }
+pub mod exit_route;
 pub mod outbound;
 
 pub use forward::dispatch;

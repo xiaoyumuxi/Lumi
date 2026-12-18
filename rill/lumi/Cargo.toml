@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+rill = { path = "..", default-features = false }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json"] }
 tokio = { version = "1", features = ["rt", "net", "sync", "macros", "signal", "time", "io-util", "process"] }
 serde_json = "1"

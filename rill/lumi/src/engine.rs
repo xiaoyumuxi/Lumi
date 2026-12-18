@@ -109,6 +109,11 @@ impl Daemon {
             next["backupNode"] = json!("");
         }
         config::validate(&next)?;
+        if let Some(p) = next["exitRoute"]["port"].as_u64()
+            && [self.ipc.port() as u64, self.listen.port() as u64].contains(&p)
+        {
+            return Err("Exit proxy conflicts with control port".into());
+        }
         self.check();
         let running = self.worker.is_some();
         if running || activate || next["autoSwitch"] == true || next["directFallback"] == true {
@@ -118,9 +123,11 @@ impl Daemon {
             self.stop().await?;
         }
         // A revoked permission must not come back if the replacement worker cannot start.
-        let revoked = ["autoSwitch", "directFallback"]
-            .iter()
-            .any(|key| self.settings[*key] == true && next[*key] != true);
+        let revoked = (!self.settings["exitRoute"].is_null()
+            && next["exitRoute"] != self.settings["exitRoute"])
+            || ["autoSwitch", "directFallback"]
+                .iter()
+                .any(|key| self.settings[*key] == true && next[*key] != true);
         let prev = std::mem::replace(&mut self.settings, next);
         let result = async {
             if running || activate {
@@ -135,7 +142,9 @@ impl Daemon {
             if revoked {
                 self.settings["autoSwitch"] = json!(false);
                 self.settings["directFallback"] = json!(false);
-                self.error = "Worker stopped; fallback permissions revoked".into();
+                // Preserve the last working split on failed replacement. Removing it
+                // could silently send protected targets to the normal proxy after restart.
+                self.error = "Worker stopped; routing permissions revoked".into();
                 save(&self.dir.join("settings.json"), &self.settings)?;
                 return Err(self.error.clone());
             }

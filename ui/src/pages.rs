@@ -314,13 +314,37 @@ fn settings(ui: Ui) -> View {
 fn save(ui: Ui, body: Value) {
     ui.request("/api/v1/settings", body, move |settings| {
         ui.status.update(|v| v["settings"] = settings);
-        ui.message.set("回退设置已更新".into());
+        ui.message.set("路由设置已更新".into());
     });
 }
 
 fn tailnet(ui: Ui) -> View {
     view()
         .gap_3()
+        .child(card()
+            .child(headline("Exit Node 分流"))
+            .child(note("独立于设备联动。仅限已配置出口的本机 Tailscale 用户态 SOCKS5，不是系统全局 VPN。Lumi 无法核验该服务的实际公网出口。"))
+            .child(dynamic(move || {
+                let state = ui.status.get();
+                let route = &state["settings"]["exitRoute"];
+                if state.get("settings").is_none(){return view().child(note("等待核心状态"));}
+                if route.is_null(){return view().child(note("未启用 · 流量沿用节点策略"));}
+                let port = route["port"].to_string();
+                let names = route["rules"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(", ");
+                view().gap_2().child(note(format!("已配置 · 127.0.0.1:{port} · {names}")))
+                    .child(row().child(button("编辑",false,move ||{ui.exit_port.set(port.clone());ui.exit_rules.set(names.clone());}))
+                    .child(button("关闭分流",false,move ||save(ui,json!({"exitRoute":null})))))
+            }))
+            .child(field(ui.exit_port,"本机 SOCKS5 端口，例如 1055",false))
+            .child(field(ui.exit_rules,"域名后缀、IP 或 CIDR，用逗号或换行分隔",true))
+            .child(note("命中的 TCP 只走指定入口，失败即断开；未命中走原策略。启用后拒绝所有 UDP，应用时重启转发。"))
+            .child(button("应用 TCP 分流",true,move || {
+                let Ok(port)=ui.exit_port.get().trim().parse::<u16>() else {ui.message.set("请填写本机端口".into());return;};
+                let raw=ui.exit_rules.get();
+                let rules:Vec<_>=raw.split([',','，','\n']).map(str::trim).filter(|s| !s.is_empty()).collect();
+                if port<1024 || rules.is_empty(){ui.message.set("请填写 1024–65535 端口和至少一条规则".into());return;}
+                save(ui,json!({"exitRoute":{"port":port,"rules":rules}}));
+            })))
         .child(dynamic(move || {
             let t = ui.tail.get();
             if t.is_null() {

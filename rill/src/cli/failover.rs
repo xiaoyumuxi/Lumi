@@ -1,6 +1,9 @@
 //! Opt-in Lumi policy. Only startup sees the plan and its credentials.
+mod exit;
+
 use super::lumi::valid_node;
 use pico_args::Arguments;
+use rill::exit_route::Rules;
 use rill::{
     Target,
     builtin::{Outbound, Registry},
@@ -33,6 +36,8 @@ struct Policy {
     backup: Option<Backup>,
     #[serde(deserialize_with = "nullable")]
     direct: Option<Vec<String>>,
+    #[serde(default)]
+    exit_route: Option<serde_json::Value>,
 }
 
 // Both keys must be present even when their value is null.
@@ -50,6 +55,7 @@ struct Backup {
 
 pub(crate) struct Plan {
     policy: Policy,
+    exit: Option<Rules>,
     last: Arc<LastExit>,
 }
 
@@ -69,10 +75,15 @@ impl Plan {
         if !raw.trim_start().starts_with('{') {
             return Err(INVALID);
         }
-        let policy: Policy = serde_json::from_str(raw).map_err(|_| INVALID)?;
+        let mut policy: Policy = serde_json::from_str(raw).map_err(|_| INVALID)?;
+        let exit = policy
+            .exit_route
+            .take()
+            .map(|value| Rules::parse(&value))
+            .transpose()?;
         if policy.auto_switch != policy.backup.is_some()
             || policy.direct_fallback != policy.direct.is_some()
-            || !(policy.auto_switch || policy.direct_fallback)
+            || !(policy.auto_switch || policy.direct_fallback || exit.is_some())
         {
             return Err(INVALID);
         }
@@ -102,8 +113,12 @@ impl Plan {
             }
             names.push("DIRECT".into());
         }
+        if exit.is_some() {
+            names.push("TAILSCALE".into());
+        }
         Ok(Self {
             policy,
+            exit,
             last: Arc::new(LastExit {
                 names,
                 index: AtomicUsize::new(0),
@@ -143,6 +158,10 @@ impl Plan {
         }
         Ok(Fallbacks {
             drivers,
+            exit: self.exit.map(|rules| {
+                let driver = Outbound::new(exit::Socks(rules.port));
+                (rules, driver)
+            }),
             last: self.last,
         })
     }
@@ -150,6 +169,7 @@ impl Plan {
 
 pub(crate) struct Fallbacks {
     drivers: Vec<Outbound>,
+    exit: Option<(Rules, Outbound)>,
     last: Arc<LastExit>,
 }
 
@@ -190,6 +210,18 @@ impl Driver for Attempt<'_> {
     type Connection = <Outbound as Driver>::Connection;
 
     async fn open(&self, target: &Target) -> io::Result<Self::Connection> {
+        // A matched route owns the entire attempt, including failures.
+        if let Some((rules, driver)) = &self.fallbacks.exit
+            && rules.matches(target)
+        {
+            let stream = timeout(self.deadline, driver.open(target)).await??;
+            self.opened
+                .set(driver)
+                .map_err(|_| ErrorKind::AlreadyExists)?;
+            let last = &self.fallbacks.last;
+            last.index.store(last.names.len() - 1, Ordering::Relaxed);
+            return Ok(stream);
+        }
         let end = Instant::now() + self.deadline;
         let extra = &self.fallbacks.drivers;
         for (i, driver) in std::iter::once(self.primary).chain(extra).enumerate() {
@@ -226,10 +258,14 @@ impl Driver for Attempt<'_> {
 
     async fn associate(
         &self,
-        control: TcpStream,
+        mut control: TcpStream,
         hint: Target,
         deadline: Duration,
     ) -> io::Result<()> {
+        // UDP destinations can change on every datagram, regardless of the hint.
+        if self.fallbacks.exit.is_some() {
+            return rill::socks::reply(&mut control, 7).await;
+        }
         self.primary.associate(control, hint, deadline).await
     }
 }
@@ -314,9 +350,9 @@ mod tests {
         assert!(build(json!([uuid, ["OTHER", "unused"]])).is_err());
     }
 
-    struct Probe {
-        failure: Option<ErrorKind>,
-        opens: Arc<AtomicUsize>,
+    pub(super) struct Probe {
+        pub(super) failure: Option<ErrorKind>,
+        pub(super) opens: Arc<AtomicUsize>,
     }
     impl Driver for Probe {
         type Connection = DuplexStream;
@@ -353,6 +389,7 @@ mod tests {
             let primary = probe(Some(ErrorKind::TimedOut));
             let direct = Arc::new(AtomicUsize::new(0));
             let fallbacks = Fallbacks {
+                exit: None,
                 drivers: vec![
                     probe(Some(ErrorKind::ConnectionRefused)),
                     Outbound::new(Probe {
