@@ -121,6 +121,17 @@
 !/theme.json
 !/start.sh
 !/start.ps1
+!/tailscale-helper/
+!/tailscale-helper/go.mod
+!/tailscale-helper/go.sum
+!/tailscale-helper/cmd/
+!/tailscale-helper/cmd/lumi-tailscale/
+!/tailscale-helper/cmd/lumi-tailscale/*.go
+!/tailscale-helper/internal/
+!/tailscale-helper/internal/socks/
+!/tailscale-helper/internal/socks/*.go
+!/tailscale-helper/internal/server/
+!/tailscale-helper/internal/server/*.go
 
 # Keep runtime data and local overrides private even inside source trees.
 .nexa-dev/
