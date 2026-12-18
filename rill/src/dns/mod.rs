@@ -100,6 +100,10 @@ pub struct DnsConfig {
     pub remote_server: SocketAddr,
     pub hosts: HashMap<String, Vec<IpAddr>>,
     pub fake_ip_exclude: Vec<String>,
+    /// Suffixes that must be resolved against `direct_server` instead of being
+    /// proxied. Filled with proxy server hostnames so dialling a node never
+    /// depends on its own tunnel (or on the OS resolver pointing back here).
+    pub direct_domains: Vec<String>,
 }
 
 impl Default for DnsConfig {
@@ -113,6 +117,7 @@ impl Default for DnsConfig {
             remote_server: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53),
             hosts: HashMap::new(),
             fake_ip_exclude: DEFAULT_EXCLUDES.iter().map(|s| s.to_string()).collect(),
+            direct_domains: Vec::new(),
         }
     }
 }
@@ -279,6 +284,7 @@ impl DnsConfig {
                     | "remoteServer"
                     | "hosts"
                     | "fakeIpExclude"
+                    | "directDomains"
             ) {
                 return Err(format!("unknown dns field: {key}"));
             }
@@ -357,6 +363,23 @@ impl DnsConfig {
                 }
             }
         }
+        if let Some(value) = object.get("directDomains") {
+            let items = value
+                .as_array()
+                .ok_or_else(|| "invalid dns directDomains".to_string())?;
+            if items.len() > 256 {
+                return Err("too many dns directDomains".to_string());
+            }
+            for item in items {
+                let raw = item
+                    .as_str()
+                    .ok_or_else(|| "invalid dns directDomains".to_string())?;
+                let suffix = normalize_domain_name(raw)?;
+                if !config.direct_domains.contains(&suffix) {
+                    config.direct_domains.push(suffix);
+                }
+            }
+        }
         // Validate the configured FakeIP ranges eagerly.
         FakeIpPool::from_cidrs(
             &config.fake_ip_v4_cidr,
@@ -371,6 +394,7 @@ struct DnsInner {
     config: DnsConfig,
     hosts: HashMap<String, Vec<IpAddr>>,
     exclude: Vec<String>,
+    direct_domains: Vec<String>,
     fake: FakeIpPool,
     router: Router,
     pool: Arc<OutboundPool>,
@@ -414,11 +438,18 @@ impl DnsResolver {
             .map(|suffix| suffix.trim_matches('.').to_ascii_lowercase())
             .filter(|suffix| !suffix.is_empty())
             .collect();
+        let direct_domains = config
+            .direct_domains
+            .iter()
+            .map(|suffix| suffix.trim_matches('.').to_ascii_lowercase())
+            .filter(|suffix| !suffix.is_empty())
+            .collect();
         Ok(Self {
             inner: Arc::new(DnsInner {
                 config,
                 hosts,
                 exclude,
+                direct_domains,
                 fake,
                 router,
                 pool,
@@ -511,13 +542,21 @@ impl DnsResolver {
         Ok(out)
     }
 
-    fn excluded(&self, qname: &str) -> bool {
-        self.inner.exclude.iter().any(|suffix| {
+    fn suffix_matches(list: &[String], qname: &str) -> bool {
+        list.iter().any(|suffix| {
             qname == suffix
                 || qname
                     .strip_suffix(suffix.as_str())
                     .is_some_and(|prefix| prefix.ends_with('.'))
         })
+    }
+
+    fn excluded(&self, qname: &str) -> bool {
+        Self::suffix_matches(&self.inner.exclude, qname)
+    }
+
+    fn direct_domain(&self, qname: &str) -> bool {
+        Self::suffix_matches(&self.inner.direct_domains, qname)
     }
 
     fn classify(&self, packet: &[u8]) -> io::Result<(DnsQuery, Action)> {
@@ -560,6 +599,18 @@ impl DnsResolver {
             host: Host::Domain(query.qname.clone()),
             port: 53,
         };
+        // Proxy server hostnames must resolve through the direct upstream,
+        // never through the proxy they are needed to reach.
+        if self.direct_domain(&query.qname) {
+            return Ok((
+                query.clone(),
+                if inner.direct_available {
+                    Action::Direct(inner.config.direct_server)
+                } else {
+                    Action::Reply(wire::build_rcode(&query, RCODE_SERVFAIL))
+                },
+            ));
+        }
         let decision = inner.router.snapshot().evaluate(NetProto::Udp, &target);
         match decision.action {
             RuleAction::Reject => Ok((
@@ -942,7 +993,8 @@ mod tests {
                 "directServer": "127.0.0.1:5353",
                 "remoteServer": "1.1.1.1:5353",
                 "hosts": {"Host.Test": ["127.0.0.2", "::1"], "single.test": "10.0.0.2"},
-                "fakeIpExclude": ["edge.example.", "EDGE.EXAMPLE", "edge.example"]
+                "fakeIpExclude": ["edge.example.", "EDGE.EXAMPLE", "edge.example"],
+                "directDomains": ["Node.Example.", "node.example"]
             }
         }"#;
         let parsed = DnsConfig::from_pool_json(raw).unwrap();
@@ -961,6 +1013,7 @@ mod tests {
             1
         );
         assert!(parsed.fake_ip_exclude.contains(&"tailscale.com".to_string()));
+        assert_eq!(parsed.direct_domains, vec!["node.example"]);
 
         for bad in [
             r#"{"dns": {"unknown": 1}}"#,
@@ -1055,6 +1108,41 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(answer_ipv4(&answer), Ipv4Addr::new(10, 1, 2, 3));
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn direct_domains_resolve_through_direct_upstream_in_global_mode() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            loop {
+                let Ok((n, from)) = server.recv_from(&mut buf).await else {
+                    break;
+                };
+                let parsed = wire::parse_query(&buf[..n]).unwrap();
+                let answer = wire::build_a_response(&parsed, Ipv4Addr::new(10, 1, 2, 3), 60);
+                let _ = server.send_to(&answer, from).await;
+            }
+        });
+        let mut config = DnsConfig::default();
+        config.direct_server = addr;
+        config.remote_server = addr;
+        config.direct_domains = vec!["node.example".to_string()];
+        let (resolver, _) = resolver_with(config, RoutingMode::Global, vec![], None, true);
+        // A proxy server hostname must bypass the tunnel's own remote DNS
+        // path and be answered by the direct upstream instead.
+        let answer = resolver
+            .resolve_packet_async(&make_query("node.example", TYPE_A))
+            .await
+            .unwrap();
+        assert_eq!(answer_ipv4(&answer), Ipv4Addr::new(10, 1, 2, 3));
+        let sub = resolver
+            .resolve_packet_async(&make_query("api.node.example", TYPE_A))
+            .await
+            .unwrap();
+        assert_eq!(answer_ipv4(&sub), Ipv4Addr::new(10, 1, 2, 3));
         task.abort();
     }
 

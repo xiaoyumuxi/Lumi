@@ -863,8 +863,11 @@ fn proxy_server_domains(pool: &Value) -> Vec<String> {
     out
 }
 
-/// Append every configured proxy server domain to `dns.fakeIpExclude` (only
-/// when the pool actually carries a `dns` block), deduplicated.
+/// Append every configured proxy server domain to `dns.fakeIpExclude` and
+/// `dns.directDomains` (only when the pool actually carries a `dns` block),
+/// deduplicated. Excluding them from FakeIP stops a proxy from ever being
+/// dialed by a placeholder address, and resolving them directly breaks the
+/// dependency on the tunnel they establish.
 fn append_proxy_domains_to_dns(pool: &mut Value) {
     let domains = proxy_server_domains(pool);
     if domains.is_empty() {
@@ -873,25 +876,27 @@ fn append_proxy_domains_to_dns(pool: &mut Value) {
     let Some(dns) = pool.get_mut("dns").and_then(Value::as_object_mut) else {
         return;
     };
-    let mut exclude: Vec<String> = dns
-        .get("fakeIpExclude")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-    let mut seen: HashSet<String> = exclude.iter().map(|s| s.to_ascii_lowercase()).collect();
-    for domain in domains {
-        if seen.insert(domain.clone()) {
-            exclude.push(domain);
+    for key in ["fakeIpExclude", "directDomains"] {
+        let mut list: Vec<String> = dns
+            .get(key)
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut seen: HashSet<String> = list.iter().map(|s| s.to_ascii_lowercase()).collect();
+        for domain in &domains {
+            if seen.insert(domain.clone()) {
+                list.push(domain.clone());
+            }
         }
-    }
-    if !exclude.is_empty() {
-        dns.insert("fakeIpExclude".into(), json!(exclude));
+        if !list.is_empty() {
+            dns.insert(key.into(), json!(list));
+        }
     }
 }
 
@@ -2983,6 +2988,13 @@ proxy-groups: []";
             .filter_map(Value::as_str)
             .collect();
         assert_eq!(exclude, vec!["edge.example"]);
+        let direct: Vec<&str> = pool["dns"]["directDomains"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(direct, vec!["edge.example"]);
 
         // IP-literal server endpoints are not domains and are never emitted.
         let node = pick(PLAIN, Some("demo")).unwrap();
@@ -2995,6 +3007,7 @@ proxy-groups: []";
         )
         .unwrap();
         assert!(pool["dns"].get("fakeIpExclude").is_none());
+        assert!(pool["dns"].get("directDomains").is_none());
 
         // Without a dns block nothing is appended.
         let settings = json!({"activeProfileId": "p", "mode": "global"});
