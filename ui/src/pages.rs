@@ -539,10 +539,13 @@ fn sub_card(ui: Ui, status: &Value, profiles: &Value, span: u16) -> View {
         .filter(|s| !s.is_empty())
         .unwrap_or("—")
         .to_owned();
+    let tailscale_only = status["tailscaleOnly"] == true;
     let name = profile
         .and_then(|p| p["name"].as_str())
         .filter(|s| !s.is_empty())
-        .unwrap_or(if active_id.is_empty() {
+        .unwrap_or(if tailscale_only {
+            "仅 Tailscale · 直连"
+        } else if active_id.is_empty() {
             "未选择订阅"
         } else {
             "配置摘要不可用"
@@ -563,6 +566,8 @@ fn sub_card(ui: Ui, status: &Value, profiles: &Value, span: u16) -> View {
         )
     } else if !active_id.is_empty() {
         format!("活动配置 · {active_id}")
+    } else if tailscale_only {
+        "内置 Tailscale 直连模式 · 其他流量走 DIRECT".into()
     } else {
         "粘贴订阅链接或配置内容后可在此查看摘要。".into()
     };

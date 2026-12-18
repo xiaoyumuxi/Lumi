@@ -68,7 +68,7 @@ fn request(method: &str, path: &str, body: Value) -> Result<Value, String> {
         .map_err(|_| "后台响应异常")?;
     let result: Value = serde_json::from_slice(&bytes).map_err(|_| "后台响应异常")?;
     if !ok {
-        return Err(status_error(res.status().as_u16()).into());
+        return Err(error_message(res.status().as_u16(), &result));
     }
     Ok(result)
 }
@@ -79,6 +79,17 @@ fn status_error(status: u16) -> &'static str {
         501 => "当前平台暂不支持此操作",
         _ => "操作失败，请检查配置和服务状态",
     }
+}
+
+/// Prefer the backend's own `error` text over the generic HTTP fallback so
+/// failures such as a missing active profile are not swallowed.
+fn error_message(status: u16, body: &Value) -> String {
+    body["error"]
+        .as_str()
+        .map(str::trim)
+        .filter(|message| !message.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| status_error(status).to_owned())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -102,7 +113,7 @@ async fn send(method: &'static str, path: String, body: Value) -> Result<Value, 
     let status = res.status();
     let result: Value = serde_json::from_slice(&res.body).map_err(|_| "后台响应异常")?;
     if !res.ok() {
-        return Err(status_error(status).into());
+        return Err(error_message(status, &result));
     }
     Ok(result)
 }

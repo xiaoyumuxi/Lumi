@@ -676,6 +676,82 @@ pub fn pool_document_with_tailscale(
     Ok(pool)
 }
 
+/// True when no stored subscription profile is selected at all (empty id or an
+/// id that does not match any profile). Broken or duplicated selections are
+/// not treated as missing, so their own errors still surface.
+pub fn no_active_profile(settings: &Value, profiles: &[Value]) -> bool {
+    let Some(id) = settings["activeProfileId"].as_str().filter(|s| text(s)) else {
+        return true;
+    };
+    !profiles.iter().any(|p| p["id"] == id)
+}
+
+/// Worker plan when only the embedded Tailscale helper is enabled and no
+/// subscription profile is selected: the reserved Tailscale destinations use
+/// the helper's loopback SOCKS5 outbound while every other flow stays DIRECT.
+/// Stored mode/rules are ignored in this mode.
+pub fn tailscale_only_plan(
+    settings: &Value,
+    data_dir: &Path,
+    tailscale_route: &TailscaleRouteConfig,
+) -> Result<(Node, Value), String> {
+    const POOL_LIMIT: usize = 2 * 1024 * 1024;
+    if !tailscale_socks_valid(&tailscale_route.socks_addr) {
+        return Err("Rill: invalid Tailscale route configuration".into());
+    }
+    let node = Node {
+        name: "Lumi-Direct".into(),
+        args: vec!["direct".into()],
+        env: Vec::new(),
+    };
+    let routing = routing_document(
+        &json!({"mode": "direct", "rules": []}),
+        data_dir,
+        Some(tailscale_route),
+    )?
+    .ok_or("Rill: invalid Tailscale route configuration")?;
+    let mut pool = json!({
+        "primary": &node.name,
+        "nodes": [
+            {"name": &node.name, "args": &node.args, "env": &node.env},
+            {
+                "name": TAILSCALE_OUTBOUND,
+                "args": ["socks5", "--server", tailscale_route.socks_addr],
+                "env": [],
+            },
+        ],
+        "routing": routing,
+    });
+    if let Some(dns) = pool_dns(settings) {
+        pool["dns"] = dns;
+    }
+    if pool.to_string().len() > POOL_LIMIT {
+        return Err("Rill pool configuration too large".into());
+    }
+    Ok((node, pool))
+}
+
+/// Resolve the outbound plan for the worker. A selected profile always wins.
+/// Only when no profile is selected at all may an enabled embedded Tailscale
+/// helper run the worker in Tailscale-only direct mode.
+pub fn worker_plan(
+    settings: &Value,
+    profiles: &[Value],
+    data_dir: &Path,
+    tailscale_route: Option<&TailscaleRouteConfig>,
+) -> Result<(Node, Value), String> {
+    if no_active_profile(settings, profiles) {
+        let route = tailscale_route.ok_or(PROFILE)?;
+        return tailscale_only_plan(settings, data_dir, route);
+    }
+    let node = selected(settings, profiles)?;
+    let pool = match tailscale_route {
+        Some(route) => pool_document_with_tailscale(settings, profiles, &node, data_dir, Some(route))?,
+        None => pool_document(settings, profiles, &node, data_dir)?,
+    };
+    Ok((node, pool))
+}
+
 /// Build the `dns` block forwarded to `rill` through `--lumi-pool-stdin`.
 /// Only emitted when FakeIP, TUN or DNS override is enabled.
 fn pool_dns(settings: &Value) -> Option<Value> {
@@ -2897,5 +2973,77 @@ proxy-groups: []";
         .unwrap();
         assert!(pool.get("routing").is_none());
         assert!(pool["nodes"].as_array().unwrap().iter().all(|n| n["name"] != "TAILSCALE"));
+    }
+
+    #[test]
+    fn tailscale_only_worker_plan_requires_no_profile_and_routes_only_tailscale() {
+        let dir = tempfile::tempdir().unwrap();
+        let ts = TailscaleRouteConfig {
+            socks_addr: "127.0.0.1:63294".into(),
+            subnets: vec!["192.168.50.0/24".into(), "100.64.0.0/10".into()],
+        };
+        // Stored mode/rules must not leak into the Tailscale-only plan.
+        let settings = json!({
+            "activeProfileId": "",
+            "mode": "rule",
+            "rules": [{"type":"DOMAIN","payload":"blocked.example","target":"REJECT"}]
+        });
+        let (node, pool) = worker_plan(&settings, &[], dir.path(), Some(&ts)).unwrap();
+        assert_eq!(node.name, "Lumi-Direct");
+        assert_eq!(node.args, ["direct"]);
+        assert_eq!(pool["primary"], "Lumi-Direct");
+        let names: Vec<_> = pool["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["Lumi-Direct", "TAILSCALE"]);
+        let routing = &pool["routing"];
+        assert_eq!(routing["mode"], "rule");
+        let rules = routing["rules"].as_array().unwrap();
+        // 3 fixed Tailscale rules + 1 new subnet (100.64.0.0/10 is a duplicate) + MATCH DIRECT.
+        assert_eq!(rules.len(), 5);
+        assert_eq!(rules[3]["payload"], "192.168.50.0/24");
+        assert_eq!(rules[3]["target"], "TAILSCALE");
+        assert_eq!(rules[4], json!({"type":"MATCH","payload":"","target":"DIRECT"}));
+        let plan = rill::router::compile_routing_value(
+            routing,
+            rill::router::RoutingMode::Global,
+            false,
+        )
+        .unwrap();
+        let ts_target = rill::Target::from_address("lumi.tailbcbb65.ts.net:443").unwrap();
+        assert_eq!(
+            plan.evaluate(rill::router::NetProto::Tcp, &ts_target).action,
+            rill::router::RuleAction::Outbound("TAILSCALE".into())
+        );
+        let other = rill::Target::from_address("example.com:443").unwrap();
+        assert_eq!(
+            plan.evaluate(rill::router::NetProto::Tcp, &other).action,
+            rill::router::RuleAction::Direct
+        );
+        let blocked = rill::Target::from_address("blocked.example:443").unwrap();
+        assert_eq!(
+            plan.evaluate(rill::router::NetProto::Tcp, &blocked).action,
+            rill::router::RuleAction::Direct
+        );
+        // TUN/FakeIP still forwards a DNS block in this mode.
+        let mut tun = settings.clone();
+        tun["fakeIp"] = json!(true);
+        let (_, pool) = worker_plan(&tun, &[], dir.path(), Some(&ts)).unwrap();
+        assert_eq!(pool["dns"]["fakeIp"], true);
+
+        // Without an enabled Tailscale helper the missing profile is still an error.
+        assert_eq!(
+            worker_plan(&settings, &[], dir.path(), None).err().as_deref(),
+            Some(PROFILE)
+        );
+        // A selected profile stays in charge, even if its config is broken.
+        let broken = vec![json!({"id":"p","format":"Clash","rawConfig":"not: [valid"})];
+        let mut selected = settings.clone();
+        selected["activeProfileId"] = json!("p");
+        assert!(!no_active_profile(&selected, &broken));
+        assert!(worker_plan(&selected, &broken, dir.path(), Some(&ts)).is_err());
     }
 }

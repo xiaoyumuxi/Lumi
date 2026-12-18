@@ -897,7 +897,9 @@ fn sidebar_footer_body(ui: Ui) -> View {
     let name = profile
         .and_then(|p| p["name"].as_str())
         .filter(|s| !s.is_empty())
-        .unwrap_or(if active_id.is_empty() {
+        .unwrap_or(if status["tailscaleOnly"] == true {
+            "仅 Tailscale · 直连"
+        } else if active_id.is_empty() {
             "未选择订阅"
         } else {
             "配置摘要不可用"
