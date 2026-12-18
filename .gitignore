@@ -12,6 +12,11 @@
 !/rill/mobile/Cargo.lock
 !/rill/mobile/src/
 !/rill/mobile/src/*.rs
+!/rill/mobile/src/rulesets.rs
+!/rill/tun-helper/
+!/rill/tun-helper/Cargo.toml
+!/rill/tun-helper/src/
+!/rill/tun-helper/src/*.rs
 !/rill/lumi/
 !/rill/lumi/Cargo.toml
 !/rill/lumi/src/

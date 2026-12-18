@@ -7,7 +7,9 @@ mod logs;
 mod metrics;
 mod rulesets;
 mod subscription;
+mod sysproxy;
 mod tailscale;
+mod tun_service;
 mod worker;
 use api::app;
 use engine::Daemon;
@@ -64,6 +66,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         error: String::new(),
         logs: logs::LogBuffer::new(),
         speed: metrics::SpeedMeter::default(),
+        sysproxy: sysproxy::SysProxyManager::new(),
+        tun_service: tun_service::TunServiceClient::new(),
+        dns_listen: None,
     };
     if !d.profiles.is_empty() {
         let _ = d.start().await;

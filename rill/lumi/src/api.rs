@@ -982,10 +982,10 @@ async fn store(d: &mut Daemon, p: V, activate: bool) -> Result<(), (StatusCode, 
     }
     Ok(())
 }
-async fn patch(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
-    let mut d = s.lock().await;
-    let obj = body.as_object().ok_or_else(|| bad("object required"))?;
-    let mut next = d.settings.clone();
+fn merge_settings_patch(
+    obj: &serde_json::Map<String, V>,
+    next: &mut V,
+) -> Result<(), String> {
     for (k, v) in obj {
         if !matches!(
             k.as_str(),
@@ -1005,11 +1005,23 @@ async fn patch(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
                 | "tunMode"
                 | "allowLan"
                 | "fakeIp"
+                | "dns"
         ) {
-            return Err(bad("unsupported Rust setting"));
+            return Err("unsupported Rust setting".into());
         }
         next[k] = v.clone()
     }
+    if obj.get("tunMode").and_then(V::as_bool) == Some(true) && !obj.contains_key("fakeIp") {
+        next["fakeIp"] = json!(true);
+    }
+    Ok(())
+}
+
+async fn patch(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
+    let mut d = s.lock().await;
+    let obj = body.as_object().ok_or_else(|| bad("object required"))?;
+    let mut next = d.settings.clone();
+    merge_settings_patch(obj, &mut next).map_err(bad)?;
     config::validate(&next).map_err(bad)?;
     let routing_only = obj
         .keys()
@@ -1102,6 +1114,20 @@ async fn manage(State(s): State<Shared>, RoutePath(action): RoutePath<String>) -
     .map_err(bad)?;
     Ok(Json(d.status()))
 }
+async fn tun_service_status(State(s): State<Shared>) -> Json<V> {
+    let d = s.lock().await;
+    Json(d.tun_service.status())
+}
+
+async fn tun_service_plan() -> Json<V> {
+    Json(crate::tun_service::install_plan())
+}
+
+async fn configs_get(State(s): State<Shared>) -> Json<V> {
+    let d = s.lock().await;
+    Json(d.public())
+}
+
 fn query_value<'a>(query: &'a str, key: &str) -> Option<&'a str> {
     query
         .split('&')
@@ -1134,6 +1160,11 @@ async fn status(State(s): State<Shared>) -> Json<V> {
                     .min(usize::MAX as u64) as usize);
                 st["shards"] = json!(health["shards"].as_u64().unwrap_or(0).min(usize::MAX as u64) as usize);
                 st["poolSize"] = json!(health["poolSize"].as_u64().unwrap_or(0).min(usize::MAX as u64) as usize);
+                for key in ["allowLan", "dnsListen"] {
+                    if let Some(value) = health.get(key) {
+                        st[key] = value.clone();
+                    }
+                }
                 (active, pid)
             }
             Some((pid, None)) => {
@@ -1539,7 +1570,9 @@ pub(crate) fn app(s: Shared, addr: SocketAddr) -> Router {
  .route("/rules/match",post(rules_match))
  .route("/rulesets",get(rulesets_list).post(rulesets_create))
  .route("/rulesets/{name}",delete(rulesets_delete))
- .route("/tun/service",get(||async{Json(json!({"supported":false}))}))
+ .route("/tun/service",get(tun_service_status).post(tun_service_status))
+ .route("/tun/service/plan",post(tun_service_plan))
+ .route("/configs",get(configs_get))
  .with_state(s)
  .nest("/tailscale", crate::tailscale::routes());
     Router::new()
@@ -1557,3 +1590,45 @@ pub(crate) fn app(s: Shared, addr: SocketAddr) -> Router {
 #[cfg(test)]
 #[path = "subscription_tests.rs"]
 mod subscription_tests;
+
+#[cfg(test)]
+mod patch_tests {
+    use super::*;
+
+    fn patch_settings(base: V, patch: V) -> Result<V, String> {
+        let mut next = base;
+        merge_settings_patch(patch.as_object().unwrap(), &mut next)?;
+        config::validate(&next)?;
+        Ok(next)
+    }
+
+    #[test]
+    fn tun_patch_autofills_fakeip_and_enforces_invariant() {
+        let base = json!({"mode":"global","mixedPort":7890,"apiPort":9090});
+        let next = patch_settings(base.clone(), json!({"tunMode": true})).unwrap();
+        assert_eq!(next["tunMode"], json!(true));
+        assert_eq!(next["fakeIp"], json!(true));
+        // Explicitly disabling FakeIP while enabling TUN is rejected.
+        let err = patch_settings(
+            base.clone(),
+            json!({"tunMode": true, "fakeIp": false}),
+        )
+        .unwrap_err();
+        assert_eq!(err, "TUN 模式必须与 FakeIP 一同启用");
+        // Unsupported keys are rejected before validation.
+        assert_eq!(
+            patch_settings(base.clone(), json!({"bindAddress": "0.0.0.0"})).unwrap_err(),
+            "unsupported Rust setting"
+        );
+        let dns = json!({"override": true, "fakeIpRange": "198.18.0.0/15",
+                         "hosts": ["local.invalid=192.0.2.10"]});
+        let next = patch_settings(
+            base,
+            json!({"tunMode": true, "fakeIp": true, "dns": dns, "allowLan": true,
+                   "systemProxy": cfg!(any(target_os = "macos", target_os = "windows"))}),
+        )
+        .unwrap();
+        assert_eq!(next["allowLan"], json!(true));
+        assert_eq!(next["dns"]["hosts"][0], json!("local.invalid=192.0.2.10"));
+    }
+}

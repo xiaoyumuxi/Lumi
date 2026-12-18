@@ -29,6 +29,9 @@ fn fixture(dir: &Path) -> Shared {
         error: String::new(),
         logs: crate::logs::LogBuffer::new(),
         speed: crate::metrics::SpeedMeter::default(),
+        sysproxy: crate::sysproxy::SysProxyManager::with_dry_run(true),
+        tun_service: crate::tun_service::TunServiceClient::with_dry_run(true),
+        dns_listen: None,
     }))
 }
 

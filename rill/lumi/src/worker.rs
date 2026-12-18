@@ -29,6 +29,7 @@ pub struct Worker {
 }
 
 impl Worker {
+    #[allow(clippy::too_many_arguments)]
     pub async fn start(
         node: Node,
         mixed: u16,
@@ -36,8 +37,17 @@ impl Worker {
         ipc: SocketAddr,
         logs: LogBuffer,
         pool_json: Option<Value>,
+        allow_lan: bool,
+        dns_listen: Option<SocketAddr>,
     ) -> Result<Self, String> {
-        let (mixed, api) = endpoints(mixed, api, ipc)?;
+        let (mixed, api) = endpoints(mixed, api, ipc, allow_lan)?;
+        if let Some(addr) = dns_listen
+            && (addr.ip() != Ipv4Addr::LOCALHOST
+                || addr.port() == 0
+                || [mixed.port(), api.port(), ipc.port()].contains(&addr.port()))
+        {
+            return Err("Rill requires a distinct loopback --dns-listen address".into());
+        }
         let selected_node = node.name.clone();
         let pool_bytes = match pool_json {
             Some(pool) => {
@@ -50,7 +60,15 @@ impl Worker {
             }
             None => None,
         };
-        let mut command = command(node, mixed, api, ipc, pool_bytes.is_some())?;
+        let mut command = command(
+            node,
+            mixed,
+            api,
+            ipc,
+            pool_bytes.is_some(),
+            allow_lan,
+            dns_listen,
+        )?;
         // Avoid even probing an unrelated listener. Rill's own binds remain authoritative.
         for addr in [mixed, api, ipc] {
             TcpListener::bind(addr)
@@ -335,7 +353,12 @@ async fn terminate(child: &mut Child) -> Result<(), String> {
     }
 }
 
-fn endpoints(mixed: u16, api: u16, ipc: SocketAddr) -> Result<(SocketAddr, SocketAddr), String> {
+fn endpoints(
+    mixed: u16,
+    api: u16,
+    ipc: SocketAddr,
+    allow_lan: bool,
+) -> Result<(SocketAddr, SocketAddr), String> {
     let local = Ipv4Addr::LOCALHOST;
     if ipc.ip() != local
         || [mixed, api, ipc.port()].contains(&0)
@@ -344,15 +367,23 @@ fn endpoints(mixed: u16, api: u16, ipc: SocketAddr) -> Result<(SocketAddr, Socke
     {
         return Err("Rill requires three distinct nonzero ports on 127.0.0.1".into());
     }
-    Ok(((local, mixed).into(), (local, api).into()))
+    let mixed_ip = if allow_lan {
+        Ipv4Addr::UNSPECIFIED
+    } else {
+        local
+    };
+    Ok(((mixed_ip, mixed).into(), (local, api).into()))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn command(
     node: Node,
     mixed: SocketAddr,
     api: SocketAddr,
     ipc: SocketAddr,
     pool_stdin: bool,
+    allow_lan: bool,
+    dns_listen: Option<SocketAddr>,
 ) -> Result<Command, String> {
     if node.args.iter().any(|arg| {
         matches!(
@@ -365,6 +396,8 @@ fn command(
                     | "--preset"
                     | "--shards"
                     | "--lumi-pool-stdin"
+                    | "--allow-lan"
+                    | "--dns-listen"
             )
         )
     }) {
@@ -393,6 +426,12 @@ fn command(
         .arg("--lumi-api")
         .arg(api.to_string())
         .args(["--shards", "auto"]);
+    if allow_lan {
+        cmd.arg("--allow-lan");
+    }
+    if let Some(addr) = dns_listen {
+        cmd.arg("--dns-listen").arg(addr.to_string());
+    }
     if pool_stdin {
         cmd.arg("--lumi-pool-stdin").stdin(Stdio::piped());
     } else {
@@ -553,12 +592,21 @@ mod tests {
     #[test]
     fn local_distinct_ports_only() {
         let ipc = "127.0.0.1:3".parse().unwrap();
-        assert!(endpoints(1, 2, ipc).is_ok());
-        for (mixed, api) in [(0, 2), (1, 0), (1, 1), (3, 2), (1, 3)] {
-            assert!(endpoints(mixed, api, ipc).is_err());
-        }
-        for addr in ["127.0.0.1:0", "0.0.0.0:3", "127.0.0.2:3", "[::1]:3"] {
-            assert!(endpoints(1, 2, addr.parse().unwrap()).is_err());
+        assert_eq!(
+            endpoints(1, 2, ipc, false).unwrap(),
+            ("127.0.0.1:1".parse().unwrap(), "127.0.0.1:2".parse().unwrap())
+        );
+        assert_eq!(
+            endpoints(1, 2, ipc, true).unwrap(),
+            ("0.0.0.0:1".parse().unwrap(), "127.0.0.1:2".parse().unwrap())
+        );
+        for allow_lan in [false, true] {
+            for (mixed, api) in [(0, 2), (1, 0), (1, 1), (3, 2), (1, 3)] {
+                assert!(endpoints(mixed, api, ipc, allow_lan).is_err());
+            }
+            for addr in ["127.0.0.1:0", "0.0.0.0:3", "127.0.0.2:3", "[::1]:3"] {
+                assert!(endpoints(1, 2, addr.parse().unwrap(), allow_lan).is_err());
+            }
         }
     }
 
@@ -614,7 +662,14 @@ mod tests {
 
     #[test]
     fn reject_arguments_that_override_worker_flags() {
-        for arg in ["--shards", "--shards=auto", "--lumi-pool-stdin"] {
+        for arg in [
+            "--shards",
+            "--shards=auto",
+            "--lumi-pool-stdin",
+            "--allow-lan",
+            "--dns-listen",
+            "--dns-listen=127.0.0.1:53",
+        ] {
             let node = Node {
                 name: "A".into(),
                 args: vec!["vless".into(), arg.into()],
@@ -627,6 +682,8 @@ mod tests {
                     "127.0.0.1:2".parse().unwrap(),
                     "127.0.0.1:3".parse().unwrap(),
                     false,
+                    false,
+                    None,
                 )
                 .is_err(),
                 "{arg}"

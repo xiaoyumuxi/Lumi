@@ -133,13 +133,15 @@ pub fn validate(settings: &Value) -> Result<(), String> {
     {
         rill::router::parse_rules_value(rules)?;
     }
-    if !["systemProxy", "tunMode", "allowLan", "fakeIp"]
-        .iter()
-        .all(|key| off(settings, key))
-    {
-        return Err(
-            "Rill requires loopback mode without system proxy, TUN or FakeIP".into(),
-        );
+    let system_proxy = network_flag(settings, "systemProxy")?;
+    let tun_mode = network_flag(settings, "tunMode")?;
+    let _allow_lan = network_flag(settings, "allowLan")?;
+    let fake_ip = network_flag(settings, "fakeIp")?;
+    if system_proxy && !cfg!(any(target_os = "macos", target_os = "windows")) {
+        return Err("当前平台不支持系统代理".into());
+    }
+    if tun_mode && !fake_ip {
+        return Err("TUN 模式必须与 FakeIP 一同启用".into());
     }
     policy(settings)?;
     for route in rill::exit_route::parse_routes(&settings["exitRoute"])? {
@@ -153,30 +155,114 @@ pub fn validate(settings: &Value) -> Result<(), String> {
             return Err("Exit proxy port conflict".into());
         }
     }
-    if settings.get("dns").is_some_and(|dns| {
-        !only(
-            dns,
-            &[
-                "override",
-                "directServer",
-                "remoteServer",
-                "strategy",
-                "fakeIpv4Range",
-                "fakeIpv6Range",
-                "sniff",
-                "hosts",
-            ],
-        ) || !off(dns, "override")
-            || dns
-                .get("hosts")
-                .is_some_and(|h| !h.is_null() && !h.as_array().is_some_and(Vec::is_empty))
-    }) {
-        return Err("Rill does not support DNS overrides".into());
+    if let Some(dns) = settings.get("dns") {
+        validate_dns(dns)?;
     }
     match (port(&settings["mixedPort"]), port(&settings["apiPort"])) {
         (Some(a), Some(b)) if a != b => Ok(()),
         _ => Err("Rill requires distinct valid mixed and API ports".into()),
     }
+}
+
+fn network_flag(settings: &Value, key: &str) -> Result<bool, String> {
+    match settings.get(key) {
+        None => Ok(false),
+        Some(Value::Bool(value)) => Ok(*value),
+        _ => Err("invalid network policy".into()),
+    }
+}
+
+fn validate_ipv4_cidr(raw: &str) -> Result<(), String> {
+    let (addr, prefix) = raw
+        .trim()
+        .split_once('/')
+        .ok_or_else(|| "invalid dns fakeIpRange".to_string())?;
+    let addr: std::net::Ipv4Addr = addr
+        .parse()
+        .map_err(|_| "invalid dns fakeIpRange".to_string())?;
+    let prefix: u8 = prefix
+        .parse()
+        .map_err(|_| "invalid dns fakeIpRange".to_string())?;
+    if !(8..=32).contains(&prefix) {
+        return Err("invalid dns fakeIpRange".into());
+    }
+    let mask = u32::MAX << (32 - prefix);
+    let network = u32::from(addr) & mask;
+    let broadcast = network | !mask;
+    if (network as u64 + 3) > (broadcast as u64).saturating_sub(1) {
+        return Err("invalid dns fakeIpRange".into());
+    }
+    Ok(())
+}
+
+fn validate_dns(dns: &Value) -> Result<(), String> {
+    if !dns.is_object()
+        || !only(
+            dns,
+            &[
+                "override",
+                "fakeIpRange",
+                "directServer",
+                "remoteServer",
+                "hosts",
+            ],
+        )
+    {
+        return Err("invalid dns configuration".into());
+    }
+    let _ = network_flag(dns, "override")?;
+    if let Some(range) = dns.get("fakeIpRange") {
+        let raw = range
+            .as_str()
+            .ok_or_else(|| "invalid dns fakeIpRange".to_string())?;
+        validate_ipv4_cidr(raw)?;
+    }
+    for key in ["directServer", "remoteServer"] {
+        if let Some(value) = dns.get(key) {
+            let raw = value
+                .as_str()
+                .ok_or_else(|| format!("invalid dns {key}"))?;
+            let addr: std::net::SocketAddr = raw
+                .parse()
+                .map_err(|_| format!("invalid dns {key}"))?;
+            if addr.port() == 0 {
+                return Err(format!("invalid dns {key}"));
+            }
+        }
+    }
+    if let Some(hosts) = dns.get("hosts") {
+        if hosts.is_null() {
+            return Err("invalid dns hosts".into());
+        }
+        let list = hosts
+            .as_array()
+            .ok_or_else(|| "invalid dns hosts".to_string())?;
+        if list.len() > 4096 {
+            return Err("too many dns hosts".into());
+        }
+        for item in list {
+            let entry = item
+                .as_str()
+                .ok_or_else(|| "invalid dns hosts".to_string())?;
+            let (domain, ip) = entry
+                .split_once('=')
+                .ok_or_else(|| "invalid dns hosts".to_string())?;
+            let domain = domain.trim();
+            if domain.is_empty()
+                || domain.len() > 253
+                || !domain
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+                || domain.split('.').any(str::is_empty)
+            {
+                return Err("invalid dns hosts".into());
+            }
+            ip.trim()
+                .parse::<IpAddr>()
+                .map_err(|_| "invalid dns hosts".to_string())?;
+        }
+    }
+    Ok(())
 }
 
 fn text(s: &str) -> bool {
@@ -425,20 +511,73 @@ pub fn pool_document(
         _ => json!([]),
     };
     let specs = rill::router::parse_rules_value(&rules)?;
-    if mode == rill::router::RoutingMode::Global && specs.is_empty() {
-        return Ok(pool);
+    if !(mode == rill::router::RoutingMode::Global && specs.is_empty()) {
+        let (sets, encoded) = crate::rulesets::load_referenced(data_dir, &specs)?;
+        rill::router::RulePlan::compile(mode, &specs, &sets)?;
+        pool["routing"] = json!({
+            "mode": mode.as_str(),
+            "rules": rules,
+            "ruleSets": encoded,
+        });
     }
-    let (sets, encoded) = crate::rulesets::load_referenced(data_dir, &specs)?;
-    rill::router::RulePlan::compile(mode, &specs, &sets)?;
-    pool["routing"] = json!({
-        "mode": mode.as_str(),
-        "rules": rules,
-        "ruleSets": encoded,
-    });
+    if let Some(dns) = pool_dns(settings) {
+        pool["dns"] = dns;
+    }
     if pool.to_string().len() > POOL_LIMIT {
         return Err("Rill pool configuration too large".into());
     }
     Ok(pool)
+}
+
+/// Build the `dns` block forwarded to `rill` through `--lumi-pool-stdin`.
+/// Only emitted when FakeIP, TUN or DNS override is enabled.
+fn pool_dns(settings: &Value) -> Option<Value> {
+    let fake_ip = settings["fakeIp"] == true;
+    let tun_mode = settings["tunMode"] == true;
+    let dns = settings.get("dns").and_then(Value::as_object);
+    let override_on = dns
+        .and_then(|d| d.get("override"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !(fake_ip || tun_mode || override_on) {
+        return None;
+    }
+    let mut out = serde_json::Map::new();
+    out.insert("fakeIp".into(), json!(fake_ip || tun_mode));
+    if let Some(range) = dns.and_then(|d| d.get("fakeIpRange")).and_then(Value::as_str) {
+        out.insert("fakeIpRange".into(), json!(range));
+    }
+    for key in ["directServer", "remoteServer"] {
+        if let Some(value) = dns.and_then(|d| d.get(key)).and_then(Value::as_str) {
+            out.insert(key.into(), json!(value));
+        }
+    }
+    if let Some(list) = dns.and_then(|d| d.get("hosts")).and_then(Value::as_array) {
+        let mut hosts = serde_json::Map::new();
+        for entry in list.iter().filter_map(Value::as_str) {
+            if let Some((domain, ip)) = entry.split_once('=') {
+                let domain = domain.trim().to_ascii_lowercase();
+                let ip = ip.trim().to_string();
+                match hosts.get_mut(&domain) {
+                    None => {
+                        hosts.insert(domain, json!(ip));
+                    }
+                    Some(slot) => match slot {
+                        Value::String(first) => {
+                            let first = first.clone();
+                            *slot = Value::Array(vec![json!(first), json!(ip)]);
+                        }
+                        Value::Array(items) => items.push(json!(ip)),
+                        _ => {}
+                    },
+                }
+            }
+        }
+        if !hosts.is_empty() {
+            out.insert("hosts".into(), Value::Object(hosts));
+        }
+    }
+    Some(Value::Object(out))
 }
 
 fn clash(raw: &str) -> Option<Value> {
@@ -1195,13 +1334,18 @@ mod tests {
             json!({"apiPort":0}),
             json!({"mixedPort":65536}),
             json!({"apiPort":"9000"}),
-            json!({"systemProxy":true}),
-            json!({"allowLan":true}),
-            json!({"fakeIp":true}),
-            json!({"tunMode":true}),
             json!({"systemProxy":"false"}),
-            json!({"dns":{"override":true}}),
-            json!({"dns":{"hosts":["localhost=127.0.0.1"]}}),
+            json!({"allowLan":1}),
+            json!({"fakeIp":"yes"}),
+            json!({"tunMode":true}),
+            json!({"systemProxy":true,"tunMode":true,"fakeIp":false}),
+            json!({"dns":{"override":"yes"}}),
+            json!({"dns":{"hosts":["bad-entry"]}}),
+            json!({"dns":{"hosts":[{"a":"b"}]}}),
+            json!({"dns":{"hosts":["a.invalid=not-an-ip"]}}),
+            json!({"dns":{"fakeIpRange":"nope"}}),
+            json!({"dns":{"directServer":"1.1.1.1"}}),
+            json!({"dns":{"unknown":true}}),
             json!({"bindAddress":"0.0.0.0"}),
         ] {
             let mut s = base.clone();
@@ -1210,6 +1354,59 @@ mod tests {
                 .extend(patch.as_object().unwrap().clone());
             assert!(validate(&s).is_err());
         }
+    }
+
+    #[test]
+    fn network_stack_flags_validation_and_pool_dns() {
+        let base = json!({"mode":"global", "mixedPort":7890, "apiPort":9090});
+        let mut s = base.clone();
+        s["allowLan"] = json!(true);
+        validate(&s).unwrap();
+        if cfg!(any(target_os = "macos", target_os = "windows")) {
+            let mut p = base.clone();
+            p["systemProxy"] = json!(true);
+            validate(&p).unwrap();
+        } else {
+            let mut p = base.clone();
+            p["systemProxy"] = json!(true);
+            assert!(validate(&p).is_err());
+        }
+        let mut tun = base.clone();
+        tun["tunMode"] = json!(true);
+        tun["fakeIp"] = json!(true);
+        tun["dns"] = json!({
+            "override": true,
+            "fakeIpRange": "198.18.0.0/15",
+            "directServer": "192.0.2.53:5353",
+            "remoteServer": "198.51.100.53:53",
+            "hosts": ["local.invalid=192.0.2.10", "dual.invalid=192.0.2.11"]
+        });
+        validate(&tun).unwrap();
+        let mut bad = base.clone();
+        bad["tunMode"] = json!(true);
+        bad["fakeIp"] = json!(false);
+        assert_eq!(
+            validate(&bad).unwrap_err(),
+            "TUN 模式必须与 FakeIP 一同启用"
+        );
+        let mut implicit_off = base.clone();
+        implicit_off["tunMode"] = json!(true);
+        assert!(validate(&implicit_off).is_err());
+
+        // Pool document only forwards DNS when FakeIP/TUN/override is enabled.
+        assert!(pool_dns(&base).is_none());
+        let dns = pool_dns(&tun).unwrap();
+        assert_eq!(dns["fakeIp"], json!(true));
+        assert_eq!(dns["fakeIpRange"], json!("198.18.0.0/15"));
+        assert_eq!(dns["directServer"], json!("192.0.2.53:5353"));
+        assert_eq!(dns["remoteServer"], json!("198.51.100.53:53"));
+        assert_eq!(dns["hosts"]["local.invalid"], json!("192.0.2.10"));
+        assert_eq!(dns["hosts"]["dual.invalid"], json!("192.0.2.11"));
+        let mut override_only = base.clone();
+        override_only["dns"] = json!({"override": true, "hosts": ["local.invalid=192.0.2.10"]});
+        let dns = pool_dns(&override_only).unwrap();
+        assert_eq!(dns["fakeIp"], json!(false));
+        assert_eq!(dns["hosts"]["local.invalid"], json!("192.0.2.10"));
     }
 
     #[test]

@@ -1,5 +1,5 @@
 [workspace]
-members = ["core", "loader", "sdk", "relay", "lumi"]
+members = ["core", "loader", "sdk", "relay", "lumi", "tun-helper"]
 exclude = ["modules/direct", "modules/vless", "modules/hy2", "modules/ss"]
 default-members = [".", "core"]
 resolver = "3"

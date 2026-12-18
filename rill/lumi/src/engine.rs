@@ -1,10 +1,20 @@
-use crate::{config, logs::LogBuffer, metrics::SpeedMeter, worker::Worker};
+use crate::{
+    config,
+    logs::LogBuffer,
+    metrics::SpeedMeter,
+    sysproxy::SysProxyManager,
+    tun_service::TunServiceClient,
+    worker::Worker,
+};
 use serde_json::{Value as V, json};
 use std::{
-    net::SocketAddr,
+    net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
+
+const DEFAULT_FAKEIP_RANGE: &str = "198.18.0.0/15";
+
 pub(crate) fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -20,6 +30,40 @@ pub(crate) fn save(path: &Path, data: &V) -> Result<(), String> {
     Ok(())
 }
 
+fn dns_listen_addr(
+    mixed: u16,
+    api: u16,
+    ipc: SocketAddr,
+    listen: SocketAddr,
+) -> Result<SocketAddr, String> {
+    let used = [mixed, api, ipc.port(), listen.port()];
+    if let Some(raw) = std::env::var_os("LUMI_RILL_DNS_LISTEN") {
+        let raw = raw
+            .into_string()
+            .map_err(|_| "invalid LUMI_RILL_DNS_LISTEN".to_string())?;
+        let addr: SocketAddr = raw
+            .parse()
+            .map_err(|_| "invalid LUMI_RILL_DNS_LISTEN".to_string())?;
+        if addr.ip() != Ipv4Addr::LOCALHOST || addr.port() == 0 || used.contains(&addr.port()) {
+            return Err("invalid LUMI_RILL_DNS_LISTEN".into());
+        }
+        return Ok(addr);
+    }
+    for _ in 0..32 {
+        let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .map_err(|_| "cannot probe local DNS port".to_string())?;
+        let port = socket
+            .local_addr()
+            .map_err(|_| "cannot read local DNS port".to_string())?
+            .port();
+        drop(socket);
+        if port != 0 && !used.contains(&port) {
+            return Ok((Ipv4Addr::LOCALHOST, port).into());
+        }
+    }
+    Err("cannot allocate local DNS port".into())
+}
+
 pub(crate) struct Daemon {
     pub(crate) dir: PathBuf,
     pub(crate) ipc: SocketAddr,
@@ -32,6 +76,9 @@ pub(crate) struct Daemon {
     pub(crate) error: String,
     pub(crate) logs: LogBuffer,
     pub(crate) speed: SpeedMeter,
+    pub(crate) sysproxy: SysProxyManager,
+    pub(crate) tun_service: TunServiceClient,
+    pub(crate) dns_listen: Option<SocketAddr>,
 }
 impl Daemon {
     pub(crate) fn public(&self) -> V {
@@ -52,6 +99,9 @@ impl Daemon {
             self.started = 0;
             self.speed.reset();
             self.error = "Rill exited unexpectedly".into();
+            let _ = self.sysproxy.clear();
+            let _ = self.tun_service.stop();
+            self.dns_listen = None;
             self.logs
                 .push("error", "daemon", "Rill worker exited unexpectedly");
         }
@@ -79,21 +129,41 @@ impl Daemon {
         let rule_count = self.settings["rules"]
             .as_array()
             .map_or(0, Vec::len);
-        json!({"selectedNode":selected,"coreState":state,"supervisor":"lumi-rust","engine":"rill","version":env!("CARGO_PKG_VERSION"),"mode":mode,"ruleCount":rule_count,"workerPid":self.worker.as_ref().map_or(0,Worker::pid),"startedAt":self.started,"restartCount":self.restarts,"lastError":self.error,"settings":self.public(),"activeProfileId":self.settings["activeProfileId"],"tailscaleState":"Stopped","goroutines":0,"memoryBytes":0,"uploadTotal":0u64,"downloadTotal":0u64,"uploadSpeed":0u64,"downloadSpeed":0u64,"activeConnections":0usize,"shards":0usize,"poolSize":0usize,"tunService":{"supported":false},"warnings":[]})
+        let tun_service = self.tun_service.status();
+        let system_proxy_active = self.sysproxy.is_active();
+        let tun_active = self.tun_service.is_active();
+        let allow_lan = self.settings["allowLan"] == true;
+        let fake_ip = self.settings["fakeIp"] == true;
+        let dns_listen = self.dns_listen.map(|addr| addr.to_string());
+        json!({"selectedNode":selected,"coreState":state,"supervisor":"lumi-rust","engine":"rill","version":env!("CARGO_PKG_VERSION"),"mode":mode,"ruleCount":rule_count,"workerPid":self.worker.as_ref().map_or(0,Worker::pid),"startedAt":self.started,"restartCount":self.restarts,"lastError":self.error,"settings":self.public(),"activeProfileId":self.settings["activeProfileId"],"tailscaleState":"Stopped","goroutines":0,"memoryBytes":0,"uploadTotal":0u64,"downloadTotal":0u64,"uploadSpeed":0u64,"downloadSpeed":0u64,"activeConnections":0usize,"shards":0usize,"poolSize":0usize,"tunService":tun_service,"systemProxyActive":system_proxy_active,"tunActive":tun_active,"allowLan":allow_lan,"fakeIp":fake_ip,"dnsListen":dns_listen,"warnings":[]})
     }
     pub(crate) async fn stop(&mut self) -> Result<(), String> {
         self.error.clear();
         self.started = 0;
         self.speed.reset();
+        let mut result = Ok(());
         if let Some(mut w) = self.worker.take() {
             if let Err(e) = w.stop().await {
                 self.logs
                     .push("error", "daemon", &format!("停止核心失败: {e}"));
-                return Err(e);
+                result = Err(e);
+            } else {
+                self.logs.push("info", "daemon", "Rill worker stopped");
             }
-            self.logs.push("info", "daemon", "Rill worker stopped");
         }
-        Ok(())
+        if let Err(e) = self.sysproxy.clear() {
+            self.logs
+                .push("error", "daemon", &format!("恢复系统代理失败: {e}"));
+            if result.is_ok() {
+                result = Err(e);
+            }
+        }
+        if let Err(e) = self.tun_service.stop() {
+            self.logs
+                .push("error", "daemon", &format!("停止独立 TUN 服务失败: {e}"));
+        }
+        self.dns_listen = None;
+        result
     }
     fn validate_routes(&self, settings: &V) -> Result<bool, String> {
         config::validate(settings)?;
@@ -119,10 +189,56 @@ impl Daemon {
                 .ok_or("invalid or occupied port")
         };
         let (mixed, api) = (port("mixedPort")?, port("apiPort")?);
-        let worker =
-            Worker::start(node, mixed, api, self.ipc, self.logs.clone(), Some(pool)).await?;
+        let allow_lan = self.settings["allowLan"] == true;
+        let tun_mode = self.settings["tunMode"] == true;
+        let fake_ip = self.settings["fakeIp"] == true;
+        let dns_override = self.settings["dns"]["override"] == true;
+        let need_dns = fake_ip || tun_mode || dns_override;
+        let dns_listen = if need_dns {
+            Some(dns_listen_addr(mixed, api, self.ipc, self.listen)?)
+        } else {
+            None
+        };
+        if tun_mode {
+            let range = self.settings["dns"]["fakeIpRange"]
+                .as_str()
+                .unwrap_or(DEFAULT_FAKEIP_RANGE);
+            let dns_port = dns_listen.map(|addr| addr.port()).unwrap_or(0);
+            self.tun_service.start(mixed, dns_port, range)?;
+        }
+        let worker = match Worker::start(
+            node,
+            mixed,
+            api,
+            self.ipc,
+            self.logs.clone(),
+            Some(pool),
+            allow_lan,
+            dns_listen,
+        )
+        .await
+        {
+            Ok(worker) => worker,
+            Err(e) => {
+                if tun_mode {
+                    let _ = self.tun_service.stop();
+                }
+                return Err(e);
+            }
+        };
+        if self.settings["systemProxy"] == true
+            && let Err(e) = self.sysproxy.apply(mixed)
+        {
+            let mut worker = worker;
+            let _ = worker.stop().await;
+            if tun_mode {
+                let _ = self.tun_service.stop();
+            }
+            return Err(e);
+        }
         let pid = worker.pid();
         self.worker = Some(worker);
+        self.dns_listen = dns_listen;
         self.speed.reset();
         self.started = now();
         self.error.clear();
@@ -198,5 +314,12 @@ impl Daemon {
             return Err(e);
         }
         Ok(())
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.sysproxy.clear();
+        let _ = self.tun_service.stop();
     }
 }
