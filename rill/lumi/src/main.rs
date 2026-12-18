@@ -1,6 +1,10 @@
 mod api;
+mod backup;
 mod config;
+mod connectivity;
 mod engine;
+mod logs;
+mod metrics;
 mod subscription;
 mod tailscale;
 mod worker;
@@ -57,6 +61,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         started: 0,
         restarts: 0,
         error: String::new(),
+        logs: logs::LogBuffer::new(),
     };
     if !d.profiles.is_empty() {
         let _ = d.start().await;

@@ -1,4 +1,4 @@
-use crate::config::Node;
+use crate::{config::Node, logs::LogBuffer};
 use serde_json::Value;
 use std::{
     env, io,
@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
     process::{Child, Command},
     time::{sleep, timeout},
@@ -28,7 +28,13 @@ pub struct Worker {
 }
 
 impl Worker {
-    pub async fn start(node: Node, mixed: u16, api: u16, ipc: SocketAddr) -> Result<Self, String> {
+    pub async fn start(
+        node: Node,
+        mixed: u16,
+        api: u16,
+        ipc: SocketAddr,
+        logs: LogBuffer,
+    ) -> Result<Self, String> {
         let (mixed, api) = endpoints(mixed, api, ipc)?;
         let selected_node = node.name.clone();
         let mut command = command(node, mixed, api, ipc)?;
@@ -39,6 +45,28 @@ impl Worker {
                 .map_err(|e| format!("Rill cannot bind {addr}: {e}"))?;
         }
         let mut child = command.spawn().map_err(|e| format!("start Rill: {e}"))?;
+        // Stream worker stderr into the control-plane log buffer. The task ends
+        // on pipe EOF when the child exits, so it never holds the runtime awake.
+        if let Some(stderr) = child.stderr.take() {
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    let lower = line.to_ascii_lowercase();
+                    let level = if lower.contains("error")
+                        || lower.contains("failed")
+                        || lower.contains("unexpectedly")
+                    {
+                        "error"
+                    } else {
+                        "info"
+                    };
+                    logs.push(level, "rill", &line);
+                }
+            });
+        }
         let Some(pid) = child.id() else {
             terminate(&mut child).await?;
             return Err("missing Rill PID".into());
@@ -73,6 +101,14 @@ impl Worker {
 
     pub fn exited(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(Some(_)))
+    }
+
+    /// Real worker health snapshot (including activeInboundTasks).
+    pub async fn health(&self) -> Result<Value, String> {
+        if self.child.id().is_none() {
+            return Err("Rill has exited".into());
+        }
+        request(self.ipc, "GET /internal/health").await
     }
 
     pub async fn stop(&mut self) -> Result<(), String> {
@@ -168,7 +204,7 @@ fn command(
         .args(node.args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
     Ok(cmd)
 }

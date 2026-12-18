@@ -1,22 +1,28 @@
 use crate::{
-    Daemon, Shared, config,
+    Daemon, Shared, backup, config, connectivity, metrics, subscription,
     engine::{now, save},
-    subscription,
 };
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path as RoutePath, Request, State},
-    http::{Method, StatusCode},
+    http::{Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, patch as method_patch, post},
 };
 use base64::Engine;
 use serde_json::{Value as V, json};
-use std::net::SocketAddr;
+use std::{
+    collections::HashSet,
+    net::{IpAddr, SocketAddr},
+    time::Duration,
+};
 type Reply = Result<Json<V>, (StatusCode, Json<V>)>;
 fn bad(msg: impl AsRef<str>) -> (StatusCode, Json<V>) {
     (StatusCode::BAD_REQUEST, Json(json!({"error":msg.as_ref()})))
+}
+fn missing(msg: impl AsRef<str>) -> (StatusCode, Json<V>) {
+    (StatusCode::NOT_FOUND, Json(json!({"error":msg.as_ref()})))
 }
 fn summary(p: &V) -> V {
     let mut v = json!({"rawConfig":""});
@@ -31,12 +37,27 @@ fn summary(p: &V) -> V {
         "used",
         "total",
         "expire",
+        "selectedNode",
     ] {
         if !p[key].is_null() {
             v[key] = p[key].clone()
         }
     }
+    v["hasUrl"] = json!(p["url"].as_str().is_some_and(|u| !u.is_empty()));
     v
+}
+fn index_of(d: &Daemon, id: &str) -> Option<usize> {
+    d.profiles.iter().position(|p| p["id"] == id)
+}
+fn set_optional(target: &mut V, key: &str, value: Option<u64>) {
+    match value {
+        Some(n) => target[key] = json!(n),
+        None => {
+            if let Some(map) = target.as_object_mut() {
+                map.remove(key);
+            }
+        }
+    }
 }
 async fn import(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
     let data = base64::engine::general_purpose::STANDARD
@@ -52,10 +73,65 @@ async fn import(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
     } else {
         "Clash"
     };
+    let candidate = json!({"format": format, "rawConfig": raw});
+    let strict = config::list_nodes(&candidate);
+    let (nodes, saved_raw, report) = match strict {
+        Ok(nodes) if !nodes.is_empty() => {
+            let report = config::inspect_import(&raw).ok();
+            (nodes, raw.clone(), report)
+        }
+        _ => {
+            let report = config::inspect_import(&raw)
+                .map_err(|_| bad("invalid profile configuration"))?;
+            if report.accepted.is_empty() {
+                return Err(bad("no valid nodes"));
+            }
+            let nodes = report.accepted.clone();
+            let saved = report.sanitized_payload.clone();
+            (nodes, saved, Some(report))
+        }
+    };
+    let count = nodes.len();
+    if count == 0 {
+        return Err(bad("no valid nodes"));
+    }
+    let requested = match body.get("selectedNode") {
+        None | Some(V::Null) => None,
+        Some(V::String(name)) => {
+            if !nodes.iter().any(|n| n.name == *name) {
+                return Err(bad("unknown selected node"));
+            }
+            Some(name.clone())
+        }
+        Some(_) => return Err(bad("invalid selectedNode")),
+    };
+    let selected = if let Some(name) = requested {
+        Some(name)
+    } else if nodes.len() == 1 {
+        Some(nodes[0].name.clone())
+    } else {
+        // Prefer an explicit environment pins when it matches a node, otherwise
+        // activate the first usable node so desktop imports work without env.
+        let env_name = std::env::var("LUMI_RILL_NODE").ok();
+        Some(
+            env_name
+                .filter(|name| nodes.iter().any(|node| node.name == *name))
+                .unwrap_or_else(|| nodes[0].name.clone()),
+        )
+    };
+    let (skipped_count, warnings) = match &report {
+        Some(report) => (report.skipped.len(), report.warnings.clone()),
+        None => (0, Vec::new()),
+    };
     let mut d = s.lock().await;
     let id = format!("local-{}", now());
-    let p = json!({"id":id,"kind":"local","name":body["name"].as_str().unwrap_or("Local"),"updated":now(),"format":format,"injectTailscale":false,"nodes":1,"rawConfig":raw});
-    let result = summary(&p);
+    let mut p = json!({"id":id,"kind":"local","name":body["name"].as_str().unwrap_or("Local"),"updated":now(),"format":format,"injectTailscale":false,"nodes":count,"rawConfig":saved_raw});
+    if let Some(name) = selected {
+        p["selectedNode"] = json!(name);
+    }
+    let mut result = summary(&p);
+    result["skippedCount"] = json!(skipped_count);
+    result["warnings"] = json!(warnings);
     store(&mut d, p, body["activate"] == true).await?;
     Ok(Json(result))
 }
@@ -87,16 +163,542 @@ async fn select(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
     } else {
         "Clash"
     };
+    let display = match body.get("profileName") {
+        None | Some(V::Null) => name.to_owned(),
+        Some(V::String(s)) if s.is_empty() => name.to_owned(),
+        Some(V::String(s))
+            if s.len() <= 128 && !s.trim().is_empty() && !s.chars().any(char::is_control) =>
+        {
+            s.clone()
+        }
+        Some(_) => return Err(bad("invalid profileName")),
+    };
+    let url = match body.get("url") {
+        None | Some(V::Null) => None,
+        Some(V::String(s)) if s.is_empty() => None,
+        Some(V::String(s)) => {
+            let parsed = reqwest::Url::parse(s).map_err(|_| bad("invalid url"))?;
+            if !subscription::allowed(&parsed) {
+                return Err(bad("invalid url"));
+            }
+            Some(s.clone())
+        }
+        Some(_) => return Err(bad("invalid url")),
+    };
     let raw = payload.trim().trim_start_matches('\u{feff}');
     let mut d = s.lock().await;
     let timestamp = now();
-    let p = json!({
-        "id":format!("subscription-{timestamp}"), "kind":"local", "name":name,
+    let mut p = json!({
+        "id":format!("subscription-{timestamp}"), "kind":"local", "name":display,
         "selectedNode":name, "updated":timestamp, "format":format,
         "injectTailscale":false, "nodes":nodes.len(), "rawConfig":raw
     });
+    if let Some(url) = url {
+        p["kind"] = json!("remote");
+        p["url"] = json!(url);
+    }
+    for key in ["used", "total", "expire"] {
+        if let Some(value) = body.get(key)
+            && !value.is_null()
+        {
+            let n = value.as_u64().ok_or_else(|| bad("invalid userinfo"))?;
+            p[key] = json!(n);
+        }
+    }
     store(&mut d, p, true).await?;
     Ok(Json(d.status()))
+}
+
+async fn update_profile(State(s): State<Shared>, RoutePath(id): RoutePath<String>) -> Reply {
+    let url = {
+        let d = s.lock().await;
+        let idx = index_of(&d, &id).ok_or_else(|| missing("profile not found"))?;
+        let p = &d.profiles[idx];
+        if p["kind"].as_str() != Some("remote") {
+            return Err(bad("profile is not a remote subscription"));
+        }
+        let url = p["url"].as_str().ok_or_else(|| bad("missing url"))?;
+        let parsed = reqwest::Url::parse(url).map_err(|_| bad("invalid url"))?;
+        if !subscription::allowed(&parsed) {
+            return Err(bad("invalid url"));
+        }
+        parsed.to_string()
+    };
+    let (payload, info) = tokio::task::spawn_blocking(move || subscription::fetch_remote(&url))
+        .await
+        .map_err(|_| bad(subscription::INVALID))?
+        .map_err(bad)?;
+    let payload = subscription::decode_payload(&payload).map_err(bad)?;
+    let payload = payload.trim().trim_start_matches('\u{feff}').to_owned();
+    let nodes = subscription::nodes(&payload).map_err(bad)?;
+    if nodes.is_empty() {
+        return Err(bad(subscription::INVALID));
+    }
+    let format = if nodes[0].1.get("outbounds").is_some() {
+        "sing-box"
+    } else {
+        "Clash"
+    };
+    let names: HashSet<&str> = nodes.iter().map(|(n, _)| n.name.as_str()).collect();
+    let count = nodes.len();
+    let mut d = s.lock().await;
+    let idx = index_of(&d, &id).ok_or_else(|| missing("profile not found"))?;
+    let active = d.settings["activeProfileId"] == id.as_str();
+    let running = d.worker.is_some();
+    let old = d.profiles[idx].clone();
+    let old_selected = old["selectedNode"].as_str().map(str::to_owned);
+    if active && running && old_selected.as_ref().is_some_and(|s| !names.contains(s.as_str())) {
+        return Err(bad(
+            "selected node no longer exists in subscription; select a node again",
+        ));
+    }
+    let selected = match old_selected {
+        Some(ref name) if names.contains(name.as_str()) => Some(name.clone()),
+        Some(_) => nodes.first().map(|(n, _)| n.name.clone()),
+        None => None,
+    };
+    let mut next = old.clone();
+    next["rawConfig"] = json!(payload);
+    next["format"] = json!(format);
+    next["nodes"] = json!(count);
+    next["updated"] = json!(now());
+    set_optional(&mut next, "used", info.used);
+    set_optional(&mut next, "total", info.total);
+    set_optional(&mut next, "expire", info.expire);
+    if let Some(name) = selected {
+        next["selectedNode"] = json!(name);
+    }
+    d.profiles[idx] = next.clone();
+    let path = d.dir.join("profiles.json");
+    if let Err(e) = save(&path, &V::Array(d.profiles.clone())) {
+        d.profiles[idx] = old;
+        return Err(bad(e));
+    }
+    if active && running {
+        let settings = d.settings.clone();
+        if let Err(e) = d.apply(settings, false).await {
+            d.profiles[idx] = old;
+            save(&path, &V::Array(d.profiles.clone())).map_err(bad)?;
+            return Err(bad(e));
+        }
+    }
+    Ok(Json(summary(&next)))
+}
+
+async fn raw_profile(State(s): State<Shared>, RoutePath(id): RoutePath<String>) -> Reply {
+    let d = s.lock().await;
+    let idx = index_of(&d, &id).ok_or_else(|| missing("profile not found"))?;
+    let p = &d.profiles[idx];
+    Ok(Json(json!({
+        "id": p["id"].clone(),
+        "name": p["name"].clone(),
+        "format": p["format"].clone(),
+        "kind": p["kind"].clone(),
+        "selectedNode": p["selectedNode"].clone(),
+        "rawConfig": p["rawConfig"].clone(),
+        "hasUrl": p["url"].as_str().is_some_and(|u| !u.is_empty()),
+    })))
+}
+
+async fn patch_profile(
+    State(s): State<Shared>,
+    RoutePath(id): RoutePath<String>,
+    Json(body): Json<V>,
+) -> Reply {
+    let obj = body.as_object().ok_or_else(|| bad("object required"))?;
+    if obj.is_empty() {
+        return Err(bad("no changes"));
+    }
+    for key in obj.keys() {
+        if !matches!(key.as_str(), "name" | "rawConfig") {
+            return Err(bad("unsupported profile field"));
+        }
+    }
+    let new_name = match obj.get("name") {
+        Some(v) => {
+            let name = v.as_str().ok_or_else(|| bad("invalid name"))?;
+            if name.is_empty()
+                || name.len() > 128
+                || name.trim().is_empty()
+                || name.chars().any(char::is_control)
+            {
+                return Err(bad("invalid name"));
+            }
+            Some(name.to_owned())
+        }
+        None => None,
+    };
+    let new_raw = match obj.get("rawConfig") {
+        Some(v) => {
+            let raw = v.as_str().ok_or_else(|| bad("invalid rawConfig"))?;
+            if raw.is_empty() || raw.len() > subscription::LIMIT {
+                return Err(bad("invalid rawConfig"));
+            }
+            Some(raw.to_owned())
+        }
+        None => None,
+    };
+    let mut d = s.lock().await;
+    let idx = index_of(&d, &id).ok_or_else(|| missing("profile not found"))?;
+    let old = d.profiles[idx].clone();
+    let mut next = old.clone();
+    if let Some(name) = new_name {
+        next["name"] = json!(name);
+    }
+    let raw_changed = new_raw.is_some();
+    if let Some(raw) = new_raw {
+        let format = if serde_json::from_str::<V>(&raw).is_ok_and(|v| v["outbounds"].is_array()) {
+            "sing-box"
+        } else {
+            "Clash"
+        };
+        let candidate = json!({"format": format, "rawConfig": raw});
+        let nodes = config::list_nodes(&candidate)
+            .map_err(|_| bad("invalid profile configuration"))?;
+        if nodes.is_empty() {
+            return Err(bad("no valid nodes"));
+        }
+        next["format"] = json!(format);
+        next["rawConfig"] = json!(raw);
+        next["nodes"] = json!(nodes.len());
+        next["updated"] = json!(now());
+    }
+    let active = d.settings["activeProfileId"] == id.as_str();
+    let running = d.worker.is_some();
+    d.profiles[idx] = next.clone();
+    let path = d.dir.join("profiles.json");
+    if let Err(e) = save(&path, &V::Array(d.profiles.clone())) {
+        d.profiles[idx] = old;
+        return Err(bad(e));
+    }
+    if active && raw_changed
+        && let Err(e) = config::selected(&d.settings, &d.profiles)
+    {
+        d.profiles[idx] = old;
+        save(&path, &V::Array(d.profiles.clone())).map_err(bad)?;
+        return Err(bad(e));
+    }
+    if active && raw_changed && running {
+        let settings = d.settings.clone();
+        if let Err(e) = d.apply(settings, false).await {
+            d.profiles[idx] = old;
+            save(&path, &V::Array(d.profiles.clone())).map_err(bad)?;
+            return Err(bad(e));
+        }
+    }
+    Ok(Json(summary(&next)))
+}
+
+async fn delete_profile(State(s): State<Shared>, RoutePath(id): RoutePath<String>) -> Reply {
+    let mut d = s.lock().await;
+    let idx = index_of(&d, &id).ok_or_else(|| missing("profile not found"))?;
+    let active = d.settings["activeProfileId"] == id.as_str();
+    let old_profile = d.profiles[idx].clone();
+    let old_settings = d.settings.clone();
+    if active {
+        d.stop().await.map_err(bad)?;
+    }
+    d.profiles.remove(idx);
+    let ppath = d.dir.join("profiles.json");
+    if let Err(e) = save(&ppath, &V::Array(d.profiles.clone())) {
+        d.profiles.insert(idx, old_profile);
+        if active {
+            let _ = d.start().await;
+        }
+        return Err(bad(e));
+    }
+    if active {
+        let mut next = old_settings.clone();
+        next["activeProfileId"] = json!("");
+        next["autoSwitch"] = json!(false);
+        next["directFallback"] = json!(false);
+        next["backupNode"] = json!("");
+        next["exitRoute"] = V::Null;
+        d.settings = next;
+        if let Err(e) = save(&d.dir.join("settings.json"), &d.settings) {
+            d.settings = old_settings;
+            d.profiles.insert(idx, old_profile);
+            let _ = save(&ppath, &V::Array(d.profiles.clone()));
+            let _ = save(&d.dir.join("settings.json"), &d.settings);
+            let _ = d.start().await;
+            return Err(bad(e));
+        }
+    }
+    let status = d.status();
+    Ok(Json(json!({
+        "deleted": id,
+        "activeProfileId": d.settings["activeProfileId"].clone(),
+        "status": status,
+    })))
+}
+
+async fn nodes_list(State(s): State<Shared>) -> Json<V> {
+    let d = s.lock().await;
+    let empty = json!({
+        "activeProfileId": "",
+        "selectedNode": "",
+        "backupNode": d.settings["backupNode"].as_str().unwrap_or(""),
+        "autoSwitch": d.settings["autoSwitch"] == true,
+        "directFallback": d.settings["directFallback"] == true,
+        "nodes": []
+    });
+    let Some(id) = d.settings["activeProfileId"].as_str().filter(|s| !s.is_empty()) else {
+        return Json(empty);
+    };
+    let Some(p) = d.profiles.iter().find(|p| p["id"] == id) else {
+        return Json(empty);
+    };
+    let Ok(nodes) = config::list_nodes(p) else {
+        return Json(empty);
+    };
+    Json(json!({
+        "activeProfileId": id,
+        "selectedNode": p["selectedNode"].as_str().unwrap_or(""),
+        "backupNode": d.settings["backupNode"].as_str().unwrap_or(""),
+        "autoSwitch": d.settings["autoSwitch"] == true,
+        "directFallback": d.settings["directFallback"] == true,
+        "nodes": nodes.iter().map(|n| json!({
+            "name": n.name,
+            "protocol": n.protocol,
+            "udp": n.udp,
+            "tls": n.tls,
+            "ws": n.ws,
+        })).collect::<Vec<_>>()
+    }))
+}
+
+async fn nodes_select(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
+    let name = body["name"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| bad("name required"))?
+        .to_owned();
+    let activate = body["activate"] == true;
+    let mut d = s.lock().await;
+    let id = d.settings["activeProfileId"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| bad("no active profile"))?
+        .to_owned();
+    let idx = index_of(&d, &id).ok_or_else(|| bad("no active profile"))?;
+    let nodes = config::list_nodes(&d.profiles[idx]).map_err(bad)?;
+    if !nodes.iter().any(|n| n.name == name) {
+        return Err(bad("unknown node"));
+    }
+    let old = d.profiles[idx].clone();
+    let old_settings = d.settings.clone();
+    let mut next = old.clone();
+    next["selectedNode"] = json!(name);
+    let mut settings = old_settings.clone();
+    if settings["backupNode"].as_str() == Some(name.as_str()) {
+        settings["autoSwitch"] = json!(false);
+        settings["backupNode"] = json!("");
+    }
+    d.profiles[idx] = next.clone();
+    let path = d.dir.join("profiles.json");
+    if let Err(e) = save(&path, &V::Array(d.profiles.clone())) {
+        d.profiles[idx] = old;
+        return Err(bad(e));
+    }
+    if let Err(e) = d.apply(settings, activate).await {
+        d.profiles[idx] = old;
+        let _ = save(&path, &V::Array(d.profiles.clone()));
+        d.settings = old_settings;
+        let _ = save(&d.dir.join("settings.json"), &d.settings);
+        return Err(bad(e));
+    }
+    Ok(Json(d.status()))
+}
+
+fn rule_type(rule: &str) -> &'static str {
+    if rule.contains('/') {
+        "IP-CIDR"
+    } else if rule.parse::<IpAddr>().is_ok() {
+        "IP"
+    } else {
+        "DOMAIN-SUFFIX"
+    }
+}
+
+fn route_entries(value: &V) -> Vec<&V> {
+    match value {
+        V::Null => Vec::new(),
+        V::Object(_) => vec![value],
+        V::Array(items) => items.iter().collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn route_target(entry: &V) -> (String, &'static str) {
+    if let Some(node) = entry["node"].as_str() {
+        return (node.to_owned(), "node");
+    }
+    let port = entry["port"].as_u64().unwrap_or(0);
+    (format!("Tailscale 127.0.0.1:{port}"), "tailscale")
+}
+
+fn primary_node(d: &Daemon) -> String {
+    if let Some(id) = d.settings["activeProfileId"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        && let Some(p) = d.profiles.iter().find(|p| p["id"] == id)
+        && let Some(name) = p["selectedNode"].as_str().filter(|s| !s.is_empty())
+    {
+        return name.to_owned();
+    }
+    config::selected(&d.settings, &d.profiles)
+        .map(|node| node.name)
+        .unwrap_or_else(|_| "未选择节点".into())
+}
+
+fn rule_matches(entry: &V, rule: &str, target: &rill::Target) -> bool {
+    let mut single = serde_json::Map::new();
+    if let Some(node) = entry.get("node") {
+        single.insert("node".into(), node.clone());
+    } else if let Some(port) = entry.get("port") {
+        single.insert("port".into(), port.clone());
+    }
+    single.insert("rules".into(), json!([rule]));
+    rill::exit_route::parse_routes(&V::Array(vec![V::Object(single)]))
+        .ok()
+        .and_then(|routes| routes.first().map(|route| route.matches(target)))
+        .unwrap_or(false)
+}
+
+async fn rules_list(State(s): State<Shared>) -> Reply {
+    let d = s.lock().await;
+    rill::exit_route::parse_routes(&d.settings["exitRoute"]).map_err(bad)?;
+    let entries = route_entries(&d.settings["exitRoute"]);
+    let mut rules = Vec::new();
+    let mut index = 0u64;
+    for (group, entry) in entries.iter().enumerate() {
+        let (target, kind) = route_target(entry);
+        for rule in entry["rules"].as_array().into_iter().flatten() {
+            let payload = rule.as_str().unwrap_or("");
+            index += 1;
+            rules.push(json!({
+                "index": index,
+                "group": group + 1,
+                "type": rule_type(payload),
+                "payload": payload,
+                "target": target,
+                "targetKind": kind,
+            }));
+        }
+    }
+    index += 1;
+    rules.push(json!({
+        "index": index,
+        "group": entries.len() + 1,
+        "type": "MATCH",
+        "payload": "*",
+        "target": primary_node(&d),
+        "targetKind": "default",
+    }));
+    Ok(Json(json!({"rules": rules})))
+}
+
+fn parse_target(query: &str) -> Option<rill::Target> {
+    use rill::{Host, Target};
+    let ip_target = |ip: IpAddr, port: u16| (port != 0).then_some(Target { host: Host::Ip(ip), port });
+    if let Some(rest) = query.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']')?;
+        let ip: IpAddr = host.parse().ok()?;
+        let port = if tail.is_empty() {
+            443
+        } else {
+            tail.strip_prefix(':')?.parse::<u16>().ok()?
+        };
+        return ip_target(ip, port);
+    }
+    if let Ok(socket) = query.parse::<SocketAddr>() {
+        return ip_target(socket.ip(), socket.port());
+    }
+    if let Ok(ip) = query.parse::<IpAddr>() {
+        return ip_target(ip, 443);
+    }
+    let (host, port) = if let Some((host, port)) = query.rsplit_once(':') {
+        if host.contains(':') {
+            return None;
+        }
+        (host, port.parse::<u16>().ok()?)
+    } else {
+        (query, 443)
+    };
+    if port == 0 {
+        return None;
+    }
+    let host = host.strip_suffix('.').unwrap_or(host);
+    if host.is_empty() || host.len() > 253 || host.contains(':') {
+        return None;
+    }
+    if !host
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
+        || host.split('.').any(|label| label.is_empty() || label.len() > 63)
+    {
+        return None;
+    }
+    Some(Target {
+        host: Host::Domain(host.to_owned()),
+        port,
+    })
+}
+
+async fn rules_match(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
+    let query = body["query"]
+        .as_str()
+        .ok_or_else(|| bad("query required"))?
+        .trim();
+    if query.is_empty() || query.chars().count() > 260 {
+        return Err(bad("invalid query"));
+    }
+    let target = parse_target(query).ok_or_else(|| bad("invalid query"))?;
+    let d = s.lock().await;
+    let routes = rill::exit_route::parse_routes(&d.settings["exitRoute"]).map_err(bad)?;
+    let entries = route_entries(&d.settings["exitRoute"]);
+    if entries.len() != routes.len() {
+        return Err(bad("invalid exit route"));
+    }
+    let mut base = 0u64;
+    for (i, route) in routes.iter().enumerate() {
+        let entry = entries[i];
+        let items = entry["rules"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        if route.matches(&target) {
+            for (j, rule) in items.iter().enumerate() {
+                let payload = rule.as_str().unwrap_or("");
+                if rule_matches(entry, payload, &target) {
+                    let (target_name, target_kind) = route_target(entry);
+                    return Ok(Json(json!({
+                        "query": query,
+                        "matched": true,
+                        "ruleIndex": base + j as u64 + 1,
+                        "target": target_name,
+                        "targetKind": target_kind,
+                        "policy": "仅走指定出口，失败即断开",
+                    })));
+                }
+            }
+        }
+        base += items.len() as u64;
+    }
+    let policy = match (
+        d.settings["autoSwitch"] == true,
+        d.settings["directFallback"] == true,
+    ) {
+        (true, true) => "备用后允许直连",
+        (true, false) => "仅备用节点",
+        (false, true) => "允许直连",
+        (false, false) => "严格模式",
+    };
+    Ok(Json(json!({
+        "query": query,
+        "matched": false,
+        "ruleIndex": V::Null,
+        "target": primary_node(&d),
+        "targetKind": "default",
+        "policy": policy,
+    })))
 }
 
 async fn store(d: &mut Daemon, p: V, activate: bool) -> Result<(), (StatusCode, Json<V>)> {
@@ -169,6 +771,198 @@ async fn manage(State(s): State<Shared>, RoutePath(action): RoutePath<String>) -
     .map_err(bad)?;
     Ok(Json(d.status()))
 }
+fn query_value<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+    query
+        .split('&')
+        .filter_map(|part| part.split_once('='))
+        .find(|(name, _)| *name == key)
+        .map(|(_, value)| value)
+}
+
+async fn status(State(s): State<Shared>) -> Json<V> {
+    let (mut st, active, pid) = {
+        let mut d = s.lock().await;
+        let st = d.status();
+        let (active, pid) = match d.worker.as_ref() {
+            Some(worker) => {
+                let active = worker
+                    .health()
+                    .await
+                    .ok()
+                    .and_then(|health| health.get("activeInboundTasks").and_then(V::as_u64))
+                    .unwrap_or(0);
+                (active, worker.pid())
+            }
+            None => (0, 0),
+        };
+        (st, active, pid)
+    };
+    let memory = tokio::task::spawn_blocking(move || metrics::cached_total_memory_bytes(pid))
+        .await
+        .unwrap_or(0);
+    st["activeInboundTasks"] = json!(active);
+    st["goroutines"] = json!(active);
+    st["memoryBytes"] = json!(memory);
+    Json(st)
+}
+
+async fn logs_get(State(s): State<Shared>, req: Request) -> Reply {
+    let query = req.uri().query().unwrap_or("");
+    let after = query_value(query, "after")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    let level = query_value(query, "level");
+    let limit = query_value(query, "limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(200);
+    let logs = { s.lock().await.logs.clone() };
+    Ok(Json(logs.query(after, level, limit)))
+}
+
+async fn logs_clear(State(s): State<Shared>) -> Reply {
+    let logs = { s.lock().await.logs.clone() };
+    logs.clear();
+    Ok(Json(json!({"ok": true})))
+}
+
+async fn connectivity_get() -> Json<V> {
+    Json(connectivity::targets())
+}
+
+async fn connectivity_probe(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
+    let obj = body.as_object().ok_or_else(|| bad("object required"))?;
+    let id_param = match obj.get("id") {
+        None | Some(V::Null) => None,
+        Some(V::String(value)) => Some(value.as_str()),
+        Some(_) => return Err(bad("invalid id")),
+    };
+    let url_param = match obj.get("url") {
+        None | Some(V::Null) => None,
+        Some(V::String(value)) => Some(value.as_str()),
+        Some(_) => return Err(bad("invalid url")),
+    };
+    let (id, url) = match (id_param, url_param) {
+        (Some(id), None) => {
+            let (_, _, target) = connectivity::target(id).ok_or_else(|| bad("unknown target"))?;
+            (id.to_owned(), target.to_owned())
+        }
+        (None, Some(raw)) => {
+            let parsed = connectivity::safe_url(raw).map_err(bad)?;
+            ("custom".to_owned(), parsed.to_string())
+        }
+        _ => return Err(bad("id or url required")),
+    };
+    let (running, port) = {
+        let mut d = s.lock().await;
+        let running = d.is_running();
+        let port = d.settings["mixedPort"]
+            .as_u64()
+            .and_then(|p| u16::try_from(p).ok())
+            .unwrap_or(0);
+        (running, port)
+    };
+    let checked_at = now();
+    if !running {
+        return Ok(Json(json!({
+            "id": id,
+            "url": url,
+            "status": "stopped",
+            "httpStatus": 0,
+            "latencyMs": 0,
+            "checkedAt": checked_at,
+            "detail": "核心未运行",
+        })));
+    }
+    if port == 0 {
+        return Err(bad("invalid mixedPort"));
+    }
+    let _permit = connectivity::probe_permit().await;
+    let target = url.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        connectivity::probe_blocking(&target, port, Duration::from_secs(10))
+    })
+    .await
+    .map_err(|_| bad("probe task failed"))?;
+    Ok(Json(json!({
+        "id": id,
+        "url": url,
+        "status": result.status,
+        "httpStatus": result.http_status,
+        "latencyMs": result.latency_ms,
+        "checkedAt": checked_at,
+        "detail": result.detail,
+    })))
+}
+
+async fn node_delay(State(s): State<Shared>) -> Reply {
+    let (port, node, url, timeout_ms) = {
+        let mut d = s.lock().await;
+        if !d.is_running() {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(json!({"error": "核心未运行"})),
+            ));
+        }
+        let port = d.settings["mixedPort"]
+            .as_u64()
+            .and_then(|p| u16::try_from(p).ok())
+            .unwrap_or(0);
+        let url = d.settings["delayTestUrl"]
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .unwrap_or("https://www.gstatic.com/generate_204")
+            .to_owned();
+        let timeout_ms = d.settings["delayTestTimeout"]
+            .as_u64()
+            .unwrap_or(5000)
+            .clamp(500, 15000);
+        let node = d
+            .worker
+            .as_ref()
+            .map(|worker| worker.selected_node.clone())
+            .unwrap_or_default();
+        (port, node, url, timeout_ms)
+    };
+    if port == 0 {
+        return Err(bad("invalid mixedPort"));
+    }
+    let parsed = connectivity::safe_url(&url).map_err(|_| bad("无效的测速地址"))?;
+    let target = parsed.to_string();
+    let _permit = connectivity::probe_permit().await;
+    let checked_at = now();
+    let result = tokio::task::spawn_blocking(move || {
+        connectivity::delay_blocking(&target, port, timeout_ms)
+    })
+    .await
+    .map_err(|_| bad("delay test task failed"))?;
+    Ok(Json(json!({
+        "node": node,
+        "ok": result.ok,
+        "delayMs": result.delay_ms,
+        "httpStatus": result.http_status,
+        "checkedAt": checked_at,
+        "error": result.error,
+    })))
+}
+
+async fn backup_export(State(s): State<Shared>) -> Response {
+    let d = s.lock().await;
+    let body = backup::export(d.public(), &d.profiles);
+    ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
+}
+
+async fn backup_import(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
+    let mut d = s.lock().await;
+    match backup::restore(&mut d, &body).await {
+        Ok(value) => Ok(Json(value)),
+        Err(backup::RestoreError::Invalid(message)) => Err(bad(message)),
+        Err(backup::RestoreError::Failed(message)) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": message})),
+        )),
+    }
+}
+
 async fn access(State(addr): State<SocketAddr>, req: Request, next: Next) -> Response {
     let headers = req.headers();
     if !headers
@@ -200,22 +994,34 @@ async fn access(State(addr): State<SocketAddr>, req: Request, next: Next) -> Res
         );
         h.insert(
             "access-control-allow-methods",
-            "GET, POST, PATCH, OPTIONS".parse().unwrap(),
+            "GET, POST, PATCH, DELETE, OPTIONS".parse().unwrap(),
         );
     }
     r
 }
 pub(crate) fn app(s: Shared, addr: SocketAddr) -> Router {
-    let api=Router::new().route("/status",get(|State(s):State<Shared>|async move{Json(s.lock().await.status())}))
+    let api=Router::new().route("/status",get(status))
+ .route("/logs",get(logs_get))
+ .route("/logs/clear",post(logs_clear))
+ .route("/connectivity",get(connectivity_get).post(connectivity_probe))
+ .route("/nodes/delay",post(node_delay))
+ .route("/backup/export",get(backup_export))
+ .route("/backup/import",post(backup_import))
  .route("/settings",get(|State(s):State<Shared>|async move{Json(s.lock().await.public())}).patch(patch))
  .route("/core/{action}",post(manage))
  .route("/profiles",get(|State(s):State<Shared>|async move{let d=s.lock().await;Json(json!({"profiles":d.profiles.iter().map(summary).collect::<Vec<_>>(),"activeProfileId":d.settings["activeProfileId"]}))}))
  .route("/profiles/import-file",post(import))
+ .route("/profiles/{id}",method_patch(patch_profile).delete(delete_profile))
+ .route("/profiles/{id}/raw",get(raw_profile))
+ .route("/profiles/{id}/update",post(update_profile))
  .route("/subscription/preview",post(preview))
  .route("/subscription/select",post(select))
  .route("/profiles/{id}/activate",post(|State(s):State<Shared>,RoutePath(id):RoutePath<String>|async move{let mut d=s.lock().await;let mut next=d.settings.clone();next["activeProfileId"]=json!(id);d.apply(next,true).await.map_err(bad)?;Ok::<_,(StatusCode,Json<V>)>(Json(d.status()))}))
+ .route("/nodes",get(nodes_list))
+ .route("/nodes/select",post(nodes_select))
  .route("/clash/proxies",get(|State(s):State<Shared>|async move{let d=s.lock().await;d.worker.as_ref().ok_or_else(||bad("worker stopped"))?.proxies().await.map(Json).map_err(bad)}))
- .route("/rules",get(||async{Json(json!({"rules":[]}))}))
+ .route("/rules",get(rules_list))
+ .route("/rules/match",post(rules_match))
  .route("/tun/service",get(||async{Json(json!({"supported":false}))}))
  .with_state(s)
  .nest("/tailscale", crate::tailscale::routes());

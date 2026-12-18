@@ -6,11 +6,60 @@ use std::{io::Read, time::Duration};
 pub(crate) const LIMIT: usize = 1 << 20;
 pub(crate) const INVALID: &str = "Rill: invalid or unsupported subscription";
 const FETCH: &str = "Rill: cannot download HTTPS subscription";
+const USERINFO: &str = "subscription-userinfo";
 pub(crate) fn allowed(url: &Url) -> bool {
     url.scheme() == "https"
         && url.host().is_some()
         && url.username().is_empty()
         && url.password().is_none()
+}
+
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+pub struct UserInfo {
+    pub used: Option<u64>,
+    pub total: Option<u64>,
+    /// Unix timestamp in milliseconds (values below 1e12 are treated as seconds).
+    pub expire: Option<u64>,
+}
+
+/// Parse a `Subscription-Userinfo` response header. Unknown keys and malformed
+/// values are ignored; `used`/`total` are only exposed together.
+pub fn parse_userinfo(value: &str) -> UserInfo {
+    let (mut upload, mut download, mut total, mut expire) = (None, None, None, None);
+    for part in value.split(';') {
+        let Some((key, raw)) = part.split_once('=') else {
+            continue;
+        };
+        let raw = raw.trim();
+        if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(n) = raw.parse::<u64>() else {
+            continue;
+        };
+        match key.trim().to_ascii_lowercase().as_str() {
+            "upload" => upload = Some(n),
+            "download" => download = Some(n),
+            "total" => total = Some(n),
+            "expire" => {
+                expire = Some(if n < 1_000_000_000_000 {
+                    n.saturating_mul(1000)
+                } else {
+                    n
+                })
+            }
+            _ => {}
+        }
+    }
+    let mut info = UserInfo::default();
+    if let Some(total) = total.filter(|t| *t > 0)
+        && (upload.is_some() || download.is_some())
+    {
+        info.used = Some(upload.unwrap_or(0).saturating_add(download.unwrap_or(0)));
+        info.total = Some(total);
+    }
+    info.expire = expire;
+    info
 }
 
 pub(crate) fn bounded(reader: impl Read) -> Result<String, String> {
@@ -25,8 +74,8 @@ pub(crate) fn bounded(reader: impl Read) -> Result<String, String> {
     Ok(text)
 }
 
-// Blocking: call on an import worker, never on a Tokio runtime thread.
-fn download(link: &str) -> Result<String, String> {
+/// Blocking: call on an import worker, never on a Tokio runtime thread.
+pub fn fetch_remote(link: &str) -> Result<(String, UserInfo), String> {
     let url = Url::parse(link).map_err(|_| FETCH)?;
     if !allowed(&url) {
         return Err(FETCH.into());
@@ -52,7 +101,26 @@ fn download(link: &str) -> Result<String, String> {
     {
         return Err(FETCH.into());
     }
-    bounded(response)
+    let info = response
+        .headers()
+        .get(USERINFO)
+        .and_then(|v| v.to_str().ok())
+        .map(parse_userinfo)
+        .unwrap_or_default();
+    let payload = bounded(response)?;
+    Ok((payload, info))
+}
+
+pub(crate) fn decode_payload(payload: &str) -> Result<String, String> {
+    // Accept a single base64 envelope around the same strict configuration.
+    if payload.contains(':') {
+        return Ok(payload.to_owned());
+    }
+    let compact: Vec<_> = payload
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    String::from_utf8(STANDARD.decode(compact).map_err(|_| INVALID)?).map_err(|_| INVALID.into())
 }
 
 pub(crate) fn nodes(payload: &str) -> Result<Vec<(Node, Value)>, String> {
@@ -67,23 +135,63 @@ pub fn preview(input: &str) -> Result<Value, String> {
         return Err(INVALID.into());
     }
     let text = input.trim();
-    let mut payload = if text
+    let mut source = None;
+    let mut info = UserInfo::default();
+    let raw = if text
         .get(..8)
         .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
     {
-        download(text)?
+        let (payload, parsed) = fetch_remote(text)?;
+        source = Url::parse(text).ok().map(|url| url.to_string());
+        info = parsed;
+        payload
     } else {
         text.to_owned()
     };
-    // Accept a single base64 envelope around the same strict configuration.
-    if !payload.contains(':') {
-        let compact: Vec<_> = payload
-            .bytes()
-            .filter(|b| !b.is_ascii_whitespace())
-            .collect();
-        payload = String::from_utf8(STANDARD.decode(compact).map_err(|_| INVALID)?)
-            .map_err(|_| INVALID)?;
+    let payload = decode_payload(&raw)?;
+    let report = config::inspect_import(&payload)?;
+    if report.accepted.is_empty() {
+        let mut reasons: Vec<String> = Vec::new();
+        for skipped in report.skipped.iter().take(3) {
+            if !reasons.contains(&skipped.reason) {
+                reasons.push(skipped.reason.clone());
+            }
+        }
+        return Err(if reasons.is_empty() {
+            INVALID.into()
+        } else {
+            format!("{INVALID}: {}", reasons.join("; "))
+        });
     }
-    let names: Vec<_> = nodes(&payload)?.into_iter().map(|(n, _)| n.name).collect();
-    Ok(json!({"names": names, "payload": payload}))
+    let names: Vec<_> = report.accepted.iter().map(|n| n.name.clone()).collect();
+    let skipped: Vec<_> = report
+        .skipped
+        .iter()
+        .map(|s| {
+            json!({
+                "name": s.name,
+                "protocol": s.protocol,
+                "reason": s.reason,
+            })
+        })
+        .collect();
+    let mut result = json!({
+        "names": names,
+        "payload": report.sanitized_payload,
+        "skipped": skipped,
+        "warnings": report.warnings,
+    });
+    if let Some(url) = source {
+        result["sourceUrl"] = json!(url);
+    }
+    if let Some(used) = info.used {
+        result["used"] = json!(used);
+    }
+    if let Some(total) = info.total {
+        result["total"] = json!(total);
+    }
+    if let Some(expire) = info.expire {
+        result["expire"] = json!(expire);
+    }
+    Ok(result)
 }

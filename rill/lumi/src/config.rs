@@ -407,6 +407,247 @@ fn select(
     Err(NODE.into())
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NodeSummary {
+    pub name: String,
+    pub protocol: &'static str,
+    pub udp: bool,
+    pub tls: bool,
+    pub ws: bool,
+}
+
+fn summaries(profile: &Value) -> Result<Vec<NodeSummary>, String> {
+    let raw = profile["rawConfig"].as_str().ok_or(PROFILE)?;
+    let format = profile["format"].as_str().ok_or(PROFILE)?;
+    let sing = format.eq_ignore_ascii_case("sing-box");
+    let (root, list, key) = if sing {
+        (strict_json(raw), "outbounds", "tag")
+    } else if format.eq_ignore_ascii_case("clash") {
+        (clash(raw), "proxies", "name")
+    } else {
+        return Err(PROFILE.into());
+    };
+    let root = root.ok_or(PROFILE)?;
+    if root.get("dns").is_some() {
+        return Err(PROFILE.into());
+    }
+    let items = root[list].as_array().ok_or(PROFILE)?;
+    let mut seen = HashSet::new();
+    for item in items {
+        if !item.is_object() {
+            return Err(PROFILE.into());
+        }
+        if let Some(v) = item.get(key) {
+            let name = v.as_str().filter(|s| !s.is_empty()).ok_or(PROFILE)?;
+            if !seen.insert(name) {
+                return Err("Rill: ambiguous node name".into());
+            }
+        }
+    }
+    Ok(items
+        .iter()
+        .filter_map(|item| {
+            let name = item[key].as_str()?;
+            if !valid_name(name) {
+                return None;
+            }
+            parse_node_info(item, name, sing, None).map(|(_, summary)| summary)
+        })
+        .collect())
+}
+
+/// Safe node metadata for the UI: never contains endpoints or credentials.
+pub fn list_nodes(profile: &Value) -> Result<Vec<NodeSummary>, String> {
+    summaries(profile)
+}
+
+#[allow(dead_code)]
+pub fn count_nodes(raw: &str, format: &str) -> usize {
+    summaries(&json!({"rawConfig": raw, "format": format}))
+        .map(|nodes| nodes.len())
+        .unwrap_or(0)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkippedNode {
+    pub name: String,
+    pub protocol: String,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportReport {
+    pub format: &'static str,
+    pub accepted: Vec<NodeSummary>,
+    pub skipped: Vec<SkippedNode>,
+    pub warnings: Vec<String>,
+    pub sanitized_payload: String,
+}
+
+fn display_text(s: &str, max: usize) -> String {
+    let mut out = String::new();
+    for ch in s.chars() {
+        if ch.is_control() || ch == '\u{feff}' {
+            continue;
+        }
+        if out.len() + ch.len_utf8() > max {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn protocol_label(s: &str) -> String {
+    let label: String = s
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .take(32)
+        .collect();
+    if label.is_empty() {
+        "unknown".into()
+    } else {
+        label
+    }
+}
+
+/// Tolerant import inspection: validate every node strictly, but report and
+/// skip unsupported/unsafe entries instead of rejecting the whole document.
+/// Never echoes credentials, passwords or private paths in skip reasons.
+pub fn inspect_import(raw: &str) -> Result<ImportReport, String> {
+    let trimmed = raw.trim().trim_start_matches('\u{feff}');
+    if trimmed.is_empty() {
+        return Err(PROFILE.into());
+    }
+    let root = if trimmed.starts_with('{') {
+        strict_json(trimmed)
+    } else {
+        clash(trimmed)
+    }
+    .ok_or(PROFILE)?;
+    let sing = root.get("outbounds").is_some();
+    let format = if sing { "sing-box" } else { "Clash" };
+    let (list, key) = if sing {
+        ("outbounds", "tag")
+    } else {
+        ("proxies", "name")
+    };
+    let items = root[list].as_array().ok_or(PROFILE)?;
+    let mut warnings = Vec::new();
+    if root.get("dns").is_some_and(|v| !v.is_null()) {
+        warnings.push("已忽略配置中的 DNS 段（Rill 暂不支持 DNS 覆写）".to_owned());
+    }
+    if ["rules", "proxy-groups", "route"]
+        .iter()
+        .any(|k| root.get(*k).is_some_and(|v| !v.is_null()))
+    {
+        warnings.push("已忽略订阅内分流规则/策略组（当前仅导入节点）".to_owned());
+    }
+    if ["port", "inbounds"]
+        .iter()
+        .any(|k| root.get(*k).is_some_and(|v| !v.is_null()))
+    {
+        warnings.push("已忽略配置中的监听端口或入站段（当前仅导入节点）".to_owned());
+    }
+    let mut accepted = Vec::new();
+    let mut skipped = Vec::new();
+    let mut clean_items = Vec::new();
+    let mut seen = HashSet::new();
+    for item in items {
+        if !item.is_object() {
+            skipped.push(SkippedNode {
+                name: String::new(),
+                protocol: "unknown".into(),
+                reason: "节点配置格式无效".into(),
+            });
+            continue;
+        }
+        let raw_name = item[key].as_str().unwrap_or("");
+        let name = display_text(raw_name, 128);
+        let protocol = protocol_label(item["type"].as_str().unwrap_or(""));
+        let ty = item["type"].as_str().unwrap_or("");
+        if !matches!(ty, "vless" | "hy2" | "hysteria2") {
+            skipped.push(SkippedNode {
+                name,
+                protocol: protocol.clone(),
+                reason: format!("暂不支持协议 {protocol}"),
+            });
+            continue;
+        }
+        let insecure = item.get("skip-cert-verify") == Some(&Value::Bool(true))
+            || item
+                .get("tls")
+                .and_then(|t| t.get("insecure"))
+                == Some(&Value::Bool(true));
+        if insecure {
+            skipped.push(SkippedNode {
+                name,
+                protocol,
+                reason: "不安全选项：不允许跳过证书校验".into(),
+            });
+            continue;
+        }
+        if raw_name.is_empty() || !valid_name(raw_name) {
+            skipped.push(SkippedNode {
+                name,
+                protocol,
+                reason: "节点名称不合法".into(),
+            });
+            continue;
+        }
+        if seen.contains(raw_name) {
+            skipped.push(SkippedNode {
+                name,
+                protocol,
+                reason: "节点名称重复，已跳过".into(),
+            });
+            continue;
+        }
+        let tls_enabled = if sing {
+            item.get("tls").and_then(|t| t.get("enabled")) == Some(&Value::Bool(true))
+        } else {
+            item.get("tls") == Some(&Value::Bool(true))
+        };
+        if ty == "vless" && !tls_enabled {
+            let loopback = item["server"]
+                .as_str()
+                .and_then(|s| s.parse::<IpAddr>().ok())
+                .is_some_and(|ip| ip.is_loopback());
+            if !loopback {
+                skipped.push(SkippedNode {
+                    name,
+                    protocol,
+                    reason: "不安全选项：非本机地址必须启用 TLS".into(),
+                });
+                continue;
+            }
+        }
+        if let Some((_, summary)) = parse_node_info(item, raw_name, sing, None) {
+            seen.insert(raw_name.to_owned());
+            accepted.push(summary);
+            clean_items.push(item.clone());
+        } else {
+            skipped.push(SkippedNode {
+                name,
+                protocol,
+                reason: "包含当前 Rill 暂不支持的传输或参数".into(),
+            });
+        }
+    }
+    let sanitized_payload = if sing {
+        json!({"outbounds": clean_items}).to_string()
+    } else {
+        json!({"proxies": clean_items}).to_string()
+    };
+    Ok(ImportReport {
+        format,
+        accepted,
+        skipped,
+        warnings,
+        sanitized_payload,
+    })
+}
+
 /// Unlike desktop selection, validate every entry and reject extra policy.
 /// Pair each node with a standalone profile suitable for private storage.
 #[allow(dead_code)]
@@ -544,6 +785,15 @@ fn clash_options<'a>(m: &'a Value, server: &'a str, hy: bool) -> Option<Transpor
 }
 
 fn parse_node(m: &Value, name: &str, sing: bool, dir: Option<&str>) -> Option<Node> {
+    parse_node_info(m, name, sing, dir).map(|(node, _)| node)
+}
+
+fn parse_node_info(
+    m: &Value,
+    name: &str,
+    sing: bool,
+    dir: Option<&str>,
+) -> Option<(Node, NodeSummary)> {
     let server = m["server"].as_str().filter(|s| host(s))?;
     let port = port(&m[if sing { "server_port" } else { "port" }])?;
     let (protocol, key, auth) = match m["type"].as_str()? {
@@ -600,11 +850,21 @@ fn parse_node(m: &Value, name: &str, sing: bool, dir: Option<&str>) -> Option<No
         args.extend(["--ws-host".into(), h.into(), "--ws-path-env".into()]);
         env.push(("RILL_WS_PATH".into(), path.into()));
     }
-    Some(Node {
+    let summary = NodeSummary {
         name: name.into(),
-        args,
-        env,
-    })
+        protocol: if hy { "Hysteria2" } else { "VLESS" },
+        udp: hy || transport.ws.is_none(),
+        tls: transport.sni.is_some(),
+        ws: transport.ws.is_some(),
+    };
+    Some((
+        Node {
+            name: name.into(),
+            args,
+            env,
+        },
+        summary,
+    ))
 }
 
 #[cfg(test)]
@@ -786,6 +1046,65 @@ mod tests {
     }
 
     #[test]
+    fn node_summaries_are_safe_and_accurate() {
+        assert_eq!(
+            list_nodes(&profile(PLAIN)).unwrap(),
+            vec![NodeSummary {
+                name: "demo".into(),
+                protocol: "VLESS",
+                udp: true,
+                tls: false,
+                ws: false,
+            }]
+        );
+        assert_eq!(
+            list_nodes(&profile(WS)).unwrap(),
+            vec![NodeSummary {
+                name: "demo".into(),
+                protocol: "VLESS",
+                udp: false,
+                tls: true,
+                ws: true,
+            }]
+        );
+        assert_eq!(
+            list_nodes(&profile(HY)).unwrap(),
+            vec![NodeSummary {
+                name: "demo".into(),
+                protocol: "Hysteria2",
+                udp: true,
+                tls: true,
+                ws: false,
+            }]
+        );
+        let rendered = format!("{:?}", list_nodes(&profile(WS)).unwrap());
+        for marker in [
+            "11111111-2222",
+            "edge.example",
+            "8443",
+            "/private",
+            "ws.example",
+        ] {
+            assert!(!rendered.contains(marker), "{marker}");
+        }
+        assert_eq!(count_nodes(PLAIN, "Clash"), 1);
+        assert_eq!(count_nodes(WS, "Clash"), 1);
+        assert_eq!(count_nodes(WS, "clash"), 1);
+        assert_eq!(
+            count_nodes("proxies: [{name: demo, type: direct}]", "Clash"),
+            0
+        );
+        assert_eq!(count_nodes("{bad", "sing-box"), 0);
+        assert_eq!(count_nodes(HY, "unknown"), 0);
+        assert_eq!(count_nodes(HY, "sing-box"), 1);
+        assert_eq!(
+            list_nodes(&profile(&WS.replace("ignored", "demo"))).unwrap_err(),
+            "Rill: ambiguous node name"
+        );
+        assert!(list_nodes(&profile(&format!("dns: {{}}\n{WS}"))).is_err());
+    }
+
+    #[test]
     fn reject_ambiguous_or_unsafe_options_without_disclosing_input() {
         for raw in [
             PLAIN.replace("127.0.0.1", "localhost"),
@@ -815,5 +1134,107 @@ mod tests {
         ] {
             assert!(matches!(pick(&raw, Some("demo")), Err(e) if e == NODE || e == PROFILE));
         }
+    }
+
+    #[test]
+    fn tolerant_import_skips_unsupported_and_unsafe_nodes() {
+        let raw = "proxies:
+  - {name: Good, type: vless, server: edge.example, port: 443, uuid: 11111111-2222-4333-8444-555555555555, tls: true, servername: tls.example}
+  - {name: Shadowsocks, type: ss, server: 192.0.2.1, port: 443, password: example}
+  - {name: BadTLS, type: vless, server: edge.example, port: 443, uuid: 11111111-2222-4333-8444-555555555555, tls: true, servername: tls.example, skip-cert-verify: true}
+  - {name: PlainPublic, type: vless, server: 192.0.2.1, port: 443, uuid: 11111111-2222-4333-8444-555555555555}
+  - {name: Good, type: vless, server: loopback.example, port: 443, uuid: 11111111-2222-4333-8444-555555555555, tls: true}
+  - {name: Vision, type: vless, server: edge.example, port: 443, uuid: 11111111-2222-4333-8444-555555555555, tls: true, flow: xtls-rprx-vision}
+rules: []
+dns:
+  enable: true
+proxy-groups: []";
+        let report = inspect_import(raw).unwrap();
+        assert_eq!(report.format, "Clash");
+        assert_eq!(report.accepted.len(), 1);
+        assert_eq!(report.accepted[0].name, "Good");
+        let reasons: Vec<_> = report
+            .skipped
+            .iter()
+            .map(|s| (s.name.as_str(), s.protocol.as_str(), s.reason.as_str()))
+            .collect();
+        assert_eq!(
+            reasons,
+            vec![
+                ("Shadowsocks", "ss", "暂不支持协议 ss"),
+                ("BadTLS", "vless", "不安全选项：不允许跳过证书校验"),
+                ("PlainPublic", "vless", "不安全选项：非本机地址必须启用 TLS"),
+                ("Good", "vless", "节点名称重复，已跳过"),
+                ("Vision", "vless", "包含当前 Rill 暂不支持的传输或参数"),
+            ]
+        );
+        assert_eq!(
+            report.warnings,
+            vec![
+                "已忽略配置中的 DNS 段（Rill 暂不支持 DNS 覆写）".to_owned(),
+                "已忽略订阅内分流规则/策略组（当前仅导入节点）".to_owned(),
+            ]
+        );
+        let skipped = format!("{:?}", report.skipped);
+        assert!(!skipped.contains("example"));
+        assert!(!skipped.contains("11111111-2222"));
+        // Sanitized payload must pass the strict subscription/selection parsers.
+        let pairs = subscription(&report.sanitized_payload).unwrap();
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(pairs[0].0.name, "Good");
+        assert!(
+            list_nodes(&json!({"format":"Clash","rawConfig":report.sanitized_payload})).is_ok()
+        );
+    }
+
+    #[test]
+    fn tolerant_import_sing_box_warnings_and_skips() {
+        let raw = serde_json::json!({
+            "inbounds": [{"type":"mixed","tag":"mixed"}],
+            "outbounds": [
+                {"tag":"ok","type":"hysteria2","server":"edge.example","server_port":443,"password":"auth-secret","tls":{"enabled":true,"server_name":"tls.example"}},
+                {"tag":"insecure","type":"hysteria2","server":"edge.example","server_port":443,"password":"auth-secret","tls":{"enabled":true,"server_name":"tls.example","insecure":true}},
+                {"tag":"trojan","type":"trojan","server":"edge.example","server_port":443,"password":"auth-secret"},
+                {"tag":"direct","type":"direct"}
+            ],
+            "route": {"rules":[]},
+            "dns": {"servers": []}
+        })
+        .to_string();
+        let report = inspect_import(&raw).unwrap();
+        assert_eq!(report.format, "sing-box");
+        assert_eq!(report.accepted.len(), 1);
+        assert_eq!(report.accepted[0].name, "ok");
+        assert_eq!(report.skipped.len(), 3);
+        assert_eq!(report.skipped[0].reason, "不安全选项：不允许跳过证书校验");
+        assert_eq!(report.skipped[1].reason, "暂不支持协议 trojan");
+        assert_eq!(report.skipped[2].reason, "暂不支持协议 direct");
+        assert_eq!(report.warnings.len(), 3);
+        assert!(report.warnings.iter().any(|w| w.contains("DNS")));
+        assert!(report.warnings.iter().any(|w| w.contains("分流规则")));
+        assert!(report.warnings.iter().any(|w| w.contains("入站")));
+        assert!(!format!("{:?}", report.skipped).contains("auth-secret"));
+        let pairs = subscription(&report.sanitized_payload).unwrap();
+        assert_eq!(pairs.len(), 1);
+        assert!(pairs[0].1.get("outbounds").is_some());
+    }
+
+    #[test]
+    fn tolerant_import_still_rejects_unsafe_documents() {
+        for raw in [
+            "a: &anchor {name: demo, type: direct}\nproxies: *anchor".to_string(),
+            "proxies: !tag [{name: demo, type: direct}]".to_string(),
+            "proxies: [{name: demo, type: direct}]\nproxies: []".to_string(),
+            r#"{"proxies":[],"proxies":[]}"#.to_string(),
+            "{}".to_string(),
+            "dns: {}\n".to_string(),
+            String::new(),
+        ] {
+            assert!(inspect_import(&raw).is_err(), "{raw}");
+        }
+        let empty = inspect_import("proxies: []").unwrap();
+        assert!(empty.accepted.is_empty());
+        assert!(empty.skipped.is_empty());
+        assert_eq!(empty.sanitized_payload, r#"{"proxies":[]}"#);
     }
 }

@@ -1,4 +1,4 @@
-use crate::{config, worker::Worker};
+use crate::{config, logs::LogBuffer, worker::Worker};
 use serde_json::{Value as V, json};
 use std::{
     net::SocketAddr,
@@ -30,6 +30,7 @@ pub(crate) struct Daemon {
     pub(crate) started: u64,
     pub(crate) restarts: u32,
     pub(crate) error: String,
+    pub(crate) logs: LogBuffer,
 }
 impl Daemon {
     pub(crate) fn public(&self) -> V {
@@ -48,8 +49,14 @@ impl Daemon {
         if self.worker.as_mut().is_some_and(Worker::exited) {
             self.worker = None;
             self.started = 0;
-            self.error = "Rill exited unexpectedly".into()
+            self.error = "Rill exited unexpectedly".into();
+            self.logs
+                .push("error", "daemon", "Rill worker exited unexpectedly");
         }
+    }
+    pub(crate) fn is_running(&mut self) -> bool {
+        self.check();
+        self.worker.is_some()
     }
     pub(crate) fn status(&mut self) -> V {
         self.check();
@@ -72,7 +79,12 @@ impl Daemon {
         self.error.clear();
         self.started = 0;
         if let Some(mut w) = self.worker.take() {
-            w.stop().await?
+            if let Err(e) = w.stop().await {
+                self.logs
+                    .push("error", "daemon", &format!("停止核心失败: {e}"));
+                return Err(e);
+            }
+            self.logs.push("info", "daemon", "Rill worker stopped");
         }
         Ok(())
     }
@@ -99,9 +111,13 @@ impl Daemon {
                 .ok_or("invalid or occupied port")
         };
         let (mixed, api) = (port("mixedPort")?, port("apiPort")?);
-        self.worker = Some(Worker::start(node, mixed, api, self.ipc).await?);
+        let worker = Worker::start(node, mixed, api, self.ipc, self.logs.clone()).await?;
+        let pid = worker.pid();
+        self.worker = Some(worker);
         self.started = now();
         self.error.clear();
+        self.logs
+            .push("info", "daemon", &format!("Rill worker started (pid {pid})"));
         Ok(())
     }
     pub(crate) async fn start(&mut self) -> Result<(), String> {
@@ -110,6 +126,8 @@ impl Daemon {
             && let Err(e) = self.launch().await
         {
             self.error = e.clone();
+            self.logs
+                .push("error", "daemon", &format!("核心启动失败: {e}"));
             return Err(e);
         }
         Ok(())
