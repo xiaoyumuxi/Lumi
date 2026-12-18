@@ -399,6 +399,10 @@ fn active_strip(ui: Ui, status: &Value, span: u16) -> View {
         .unwrap_or_else(|| "—".into());
     let mode_key = status_mode(status).to_owned();
     let mode = mode_label(&mode_key);
+    let proxy_on = status["systemProxyActive"] == true || settings["systemProxy"] == true;
+    let tun_on = status["tunActive"] == true || settings["tunMode"] == true;
+    let fake_on = status["fakeIp"] == true || settings["fakeIp"] == true;
+    let lan_on = status["allowLan"] == true || settings["allowLan"] == true;
     let profiles = ui.profiles.get();
     let active_id = status["activeProfileId"]
         .as_str()
@@ -469,25 +473,37 @@ fn active_strip(ui: Ui, status: &Value, span: u16) -> View {
                 .truncate(),
         )
         .child(
-            view()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
-                .child(meta_chip(Icon::Clock, uptime))
-                .child(meta_chip(Icon::Globe, port))
-                .child(meta_chip(
-                    Icon::Cpu,
-                    format!("v{}", if version.is_empty() { "—" } else { version }),
-                ))
-                .child(meta_chip(
-                    Icon::Layers,
-                    if profile_name.is_empty() {
-                        "未选择配置".to_owned()
-                    } else {
-                        profile_name
-                    },
-                )),
+            {
+                let mut chips = view()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(meta_chip(Icon::Clock, uptime))
+                    .child(meta_chip(Icon::Globe, port))
+                    .child(meta_chip(
+                        Icon::Cpu,
+                        format!("v{}", if version.is_empty() { "—" } else { version }),
+                    ))
+                    .child(meta_chip(
+                        Icon::Layers,
+                        if profile_name.is_empty() {
+                            "未选择配置".to_owned()
+                        } else {
+                            profile_name
+                        },
+                    ));
+                if proxy_on {
+                    chips = chips.child(badge("系统代理", Tone::Blue, false));
+                }
+                if tun_on || fake_on {
+                    chips = chips.child(badge("TUN + FakeIP", Tone::Violet, false));
+                }
+                if lan_on {
+                    chips = chips.child(badge("局域网", Tone::Amber, false));
+                }
+                chips
+            },
         )
         .child(mode_switch_row(ui, &mode_key))
         .child(
@@ -2008,6 +2024,11 @@ fn settings(ui: Ui) -> View {
                 .map(|p| format!("127.0.0.1:{p}"))
                 .unwrap_or_else(|| "—".into());
             let log = string(s, "logLevel");
+            let proxy_on = status["systemProxyActive"] == true || s["systemProxy"] == true;
+            let tun_on = status["tunActive"] == true || s["tunMode"] == true;
+            let fake_on = status["fakeIp"] == true || s["fakeIp"] == true;
+            let lan_on = status["allowLan"] == true || s["allowLan"] == true;
+            let dns_listen = string(&status, "dnsListen");
             let mut c = card()
                 .child(section_header(
                     Icon::Sliders,
@@ -2035,19 +2056,28 @@ fn settings(ui: Ui) -> View {
                 .child(detail_row("混合端口", mixed))
                 .child(detail_row("API 端口", api))
                 .child(detail_row(
-                    "TUN / 系统代理",
-                    if s["tunMode"] == true || s["systemProxy"] == true {
-                        "已开启（后续阶段提供）"
-                    } else {
-                        "关闭 · 后续阶段提供"
+                    "系统代理",
+                    if proxy_on { "已启用" } else { "已关闭" },
+                ))
+                .child(detail_row(
+                    "TUN + FakeIP",
+                    match (tun_on, fake_on) {
+                        (true, true) => "TUN 已启用 · FakeIP 已启用".to_owned(),
+                        (true, false) => "TUN 已启用 · FakeIP 未启用".to_owned(),
+                        (false, true) => "FakeIP 已启用（独立模式）".to_owned(),
+                        (false, false) => "已关闭".to_owned(),
                     },
                 ))
                 .child(detail_row(
-                    "局域网共享 / FakeIP",
-                    if s["allowLan"] == true || s["fakeIp"] == true {
-                        "已开启（后续阶段提供）"
+                    "局域网共享",
+                    if lan_on { "已启用" } else { "已关闭" },
+                ))
+                .child(detail_row(
+                    "内置 DNS 监听",
+                    if dns_listen.is_empty() {
+                        "未监听".to_owned()
                     } else {
-                        "关闭"
+                        dns_listen.to_owned()
                     },
                 ))
                 .child(detail_row(
@@ -2069,9 +2099,382 @@ fn settings(ui: Ui) -> View {
                 c = c.child(warning_box(e.to_owned()));
             }
             c.child(note(
-                "支持全局 / 规则 / 直连模式零中断热切换；TUN、系统代理、局域网共享与 FakeIP 将在后续阶段提供。",
+                "支持全局 / 规则 / 直连模式零中断热切换；系统代理、TUN + FakeIP、局域网共享与内置 DNS 可在下方卡片中控制。",
             ))
         }))
+        .child(
+            card()
+                .child(section_header(
+                    Icon::Globe,
+                    Tone::Blue,
+                    "系统代理与局域网",
+                    "systemProxy · allowLan",
+                    None,
+                ))
+                .child(dynamic(move || {
+                    let status = ui.status.get();
+                    let s = &status["settings"];
+                    let on = status["systemProxyActive"] == true || s["systemProxy"] == true;
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(180.))
+                                .gap_0p5()
+                                .child(
+                                    text("系统代理（macOS / Windows）")
+                                        .text_size(px(13.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(|| theme().foreground),
+                                )
+                                .child(note("停止内核时会自动恢复原系统代理设置")),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(badge(
+                                    if on { "已启用" } else { "已关闭" },
+                                    if on { Tone::Green } else { Tone::Slate },
+                                    false,
+                                ))
+                                .child(button(
+                                    if on { "关闭系统代理" } else { "开启系统代理" },
+                                    !on,
+                                    move || {
+                                        let next = !on;
+                                        ui.request(
+                                            "/api/v1/settings",
+                                            json!({"systemProxy": next}),
+                                            move |settings| {
+                                                ui.status
+                                                    .update(|v| v["settings"] = settings);
+                                                ui.message.set(
+                                                    if next {
+                                                        "已开启系统代理 · 停止内核将自动恢复原系统代理"
+                                                    } else {
+                                                        "已关闭系统代理"
+                                                    }
+                                                    .into(),
+                                                );
+                                            },
+                                        );
+                                    },
+                                )),
+                        )
+                }))
+                .child(dynamic(move || {
+                    let status = ui.status.get();
+                    let s = &status["settings"];
+                    let on = status["allowLan"] == true || s["allowLan"] == true;
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(180.))
+                                .gap_0p5()
+                                .child(
+                                    text("局域网共享")
+                                        .text_size(px(13.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(|| theme().foreground),
+                                )
+                                .child(note(
+                                    "仅允许局域网私网与回环设备接入，控制面 API 仍锁定 127.0.0.1",
+                                )),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(badge(
+                                    if on { "已启用" } else { "已关闭" },
+                                    if on { Tone::Green } else { Tone::Slate },
+                                    false,
+                                ))
+                                .child(button(
+                                    if on { "关闭局域网共享" } else { "开启局域网共享" },
+                                    !on,
+                                    move || {
+                                        let next = !on;
+                                        ui.request(
+                                            "/api/v1/settings",
+                                            json!({"allowLan": next}),
+                                            move |settings| {
+                                                ui.status
+                                                    .update(|v| v["settings"] = settings);
+                                                ui.message.set(
+                                                    if next {
+                                                        "已开启局域网共享 · 仅允许私网与回环设备接入"
+                                                    } else {
+                                                        "已关闭局域网共享"
+                                                    }
+                                                    .into(),
+                                                );
+                                            },
+                                        );
+                                    },
+                                )),
+                        )
+                })),
+        )
+        .child(
+            card()
+                .child(section_header(
+                    Icon::Shield,
+                    Tone::Violet,
+                    "TUN + FakeIP 与独立提权服务",
+                    "tunService",
+                    None,
+                ))
+                .child(dynamic(move || {
+                    let status = ui.status.get();
+                    let fetched = ui.tun_service.get();
+                    let service = if fetched.is_object() {
+                        fetched
+                    } else {
+                        status["tunService"].clone()
+                    };
+                    let s = &status["settings"];
+                    let platform = match string(&service, "platform") {
+                        "macos" => "macOS",
+                        "windows" => "Windows",
+                        "android" => "Android",
+                        _ => "当前平台",
+                    };
+                    let supported = service["supported"] == true;
+                    let installed = service["installed"] == true;
+                    let running = service["running"] == true;
+                    let privileged = service["privileged"] == true;
+                    let (service_label, service_tone) = if !supported {
+                        ("当前平台不支持", Tone::Red)
+                    } else if running {
+                        ("运行中", Tone::Green)
+                    } else if installed {
+                        ("已安装未运行", Tone::Amber)
+                    } else {
+                        ("未安装", Tone::Slate)
+                    };
+                    let tun_on = status["tunActive"] == true || s["tunMode"] == true;
+                    let fake_on = status["fakeIp"] == true || s["fakeIp"] == true;
+                    let message = string(&service, "message").to_owned();
+                    let install_hint = string(&service, "installHint").to_owned();
+                    let plan_open = ui.tun_plan_open.get();
+                    let plan = service["installPlan"].clone();
+                    let install_cmds = plan["commands"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    let uninstall_cmds = plan["uninstallCommands"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    let mut body = view()
+                        .gap_2p5()
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(
+                                    text(format!("平台 · {platform}"))
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(|| theme().foreground),
+                                )
+                                .child(badge(service_label, service_tone, false))
+                                .child(badge(
+                                    if privileged { "已提权" } else { "未提权" },
+                                    if privileged { Tone::Green } else { Tone::Slate },
+                                    false,
+                                )),
+                        );
+                    if !message.is_empty() {
+                        body = body.child(note(message));
+                    }
+                    if !install_hint.is_empty() {
+                        body = body.child(note(format!("安装提示 · {install_hint}")));
+                    }
+                    body = body.child(
+                        row()
+                            .child(button(
+                                if tun_on {
+                                    "关闭 TUN + FakeIP"
+                                } else {
+                                    "开启 TUN + FakeIP"
+                                },
+                                !tun_on,
+                                move || {
+                                    if tun_on {
+                                        ui.request(
+                                            "/api/v1/settings",
+                                            json!({"tunMode": false}),
+                                            move |settings| {
+                                                ui.status
+                                                    .update(|v| v["settings"] = settings);
+                                                ui.message.set("已关闭 TUN 模式".into());
+                                            },
+                                        );
+                                    } else {
+                                        ui.request(
+                                            "/api/v1/settings",
+                                            json!({"tunMode": true, "fakeIp": true}),
+                                            move |settings| {
+                                                ui.status
+                                                    .update(|v| v["settings"] = settings);
+                                                ui.message.set("已开启 TUN + FakeIP".into());
+                                            },
+                                        );
+                                    }
+                                },
+                            ))
+                            .child(button(
+                                if fake_on { "关闭 FakeIP" } else { "仅开启 FakeIP" },
+                                false,
+                                move || {
+                                    if tun_on {
+                                        ui.message
+                                            .set("TUN 模式需要保持 FakeIP 开启".into());
+                                        return;
+                                    }
+                                    let next = !fake_on;
+                                    ui.request(
+                                        "/api/v1/settings",
+                                        json!({"fakeIp": next}),
+                                        move |settings| {
+                                            ui.status.update(|v| v["settings"] = settings);
+                                            ui.message.set(
+                                                if next {
+                                                    "已开启 FakeIP"
+                                                } else {
+                                                    "已关闭 FakeIP"
+                                                }
+                                                .into(),
+                                            );
+                                        },
+                                    );
+                                },
+                            ))
+                            .child(button(
+                                if plan_open {
+                                    "收起提权服务安装命令"
+                                } else {
+                                    "查看提权服务安装命令"
+                                },
+                                false,
+                                move || ui.tun_plan_open.update(|v| *v = !*v),
+                            )),
+                    );
+                    if plan_open {
+                        if install_cmds.is_empty() && uninstall_cmds.is_empty() {
+                            body = body.child(dashed_note("当前平台没有可用的安装命令"));
+                        } else {
+                            let mut plan_view = view().gap_1p5();
+                            let title = plan["title"].as_str().unwrap_or_default();
+                            if !title.is_empty() {
+                                plan_view = plan_view.child(note(title.to_owned()));
+                            }
+                            for cmd in &install_cmds {
+                                plan_view = plan_view.child(command_line(cmd));
+                            }
+                            if !uninstall_cmds.is_empty() {
+                                plan_view = plan_view.child(note("卸载命令"));
+                                for cmd in &uninstall_cmds {
+                                    plan_view = plan_view.child(command_line(cmd));
+                                }
+                            }
+                            let copy_all = install_cmds.join("\n");
+                            plan_view = plan_view.child(button("复制安装命令", true, move || {
+                                if copy_all.is_empty() {
+                                    ui.message.set("暂无安装命令".into());
+                                } else {
+                                    ui.copy_text("安装命令", copy_all.clone());
+                                }
+                            }));
+                            body = body.child(plan_view);
+                        }
+                    }
+                    body
+                }))
+                .child(note(
+                    "开启 TUN 时会同时启用 FakeIP；仅切换 FakeIP 在未开启 TUN 时可用。",
+                )),
+        )
+        .child(
+            card()
+                .child(section_header(
+                    Icon::Terminal,
+                    Tone::Sky,
+                    "内置 DNS 与 FakeIP 参数",
+                    "dns.fakeIpRange · directServer · remoteServer · hosts",
+                    None,
+                ))
+                .child(note(
+                    "FakeIP 网段与 DNS 服务器仅作用于内置 DNS；保存后由后端校验并热应用。",
+                ))
+                .child(field(
+                    ui.dns_fake_range,
+                    "FakeIP IPv4 网段（默认 198.18.0.0/15）",
+                    false,
+                ))
+                .child(field(
+                    ui.dns_direct,
+                    "直连 DNS（默认 223.5.5.5:53）",
+                    false,
+                ))
+                .child(field(
+                    ui.dns_remote,
+                    "远程代理 DNS（默认 1.1.1.1:53）",
+                    false,
+                ))
+                .child(field(
+                    ui.dns_hosts,
+                    "自定义 Hosts（每行一条，例如 local.test=192.0.2.10）",
+                    true,
+                ))
+                .child(
+                    row()
+                        .child(button("保存 DNS 设置", true, move || {
+                            let fake_range = ui.dns_fake_range.get();
+                            let direct = ui.dns_direct.get();
+                            let remote = ui.dns_remote.get();
+                            let hosts = ui.dns_hosts.get();
+                            let body = dns_params(&fake_range, &direct, &remote, &hosts);
+                            ui.request("/api/v1/settings", body, move |settings| {
+                                ui.status.update(|v| v["settings"] = settings);
+                                ui.reset_dns_draft();
+                                ui.message.set("DNS 设置已保存".into());
+                            });
+                        }))
+                        .child(button("重置", false, move || {
+                            ui.reset_dns_draft();
+                            ui.message.set("已重置为当前 DNS 设置".into());
+                        })),
+                ),
+        )
         .child(dynamic(move || {
             let status = ui.status.get();
             let s = &status["settings"];
@@ -2365,6 +2768,48 @@ fn settings(ui: Ui) -> View {
                         })),
                 ),
         )
+}
+
+fn command_line(cmd: &str) -> View {
+    let cmd = cmd.to_owned();
+    view()
+        .rounded(px(10.))
+        .border(px(1.))
+        .border_color(|| theme().border.opacity(0.7))
+        .bg(|| token_color("surface").opacity(0.8))
+        .px_3()
+        .py_2()
+        .child(
+            text(cmd)
+                .text_size(px(11.))
+                .text_color(|| theme().foreground),
+        )
+}
+
+fn dns_params(fake_range: &str, direct: &str, remote: &str, hosts: &str) -> Value {
+    let or_default = |value: &str, fallback: &'static str| {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            fallback.to_owned()
+        } else {
+            trimmed.to_owned()
+        }
+    };
+    let hosts: Vec<String> = hosts
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect();
+    json!({
+        "dns": {
+            "override": true,
+            "fakeIpRange": or_default(fake_range, state::DEFAULT_DNS_FAKE_RANGE),
+            "directServer": or_default(direct, state::DEFAULT_DNS_DIRECT),
+            "remoteServer": or_default(remote, state::DEFAULT_DNS_REMOTE),
+            "hosts": hosts,
+        }
+    })
 }
 
 fn settings_params(

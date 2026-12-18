@@ -4,6 +4,9 @@ use std::time::Duration;
 pub(super) const DEFAULT_LOG_LEVEL: &str = "info";
 pub(super) const DEFAULT_DELAY_URL: &str = "https://www.gstatic.com/generate_204";
 pub(super) const DEFAULT_DELAY_TIMEOUT: &str = "5000";
+pub(super) const DEFAULT_DNS_FAKE_RANGE: &str = "198.18.0.0/15";
+pub(super) const DEFAULT_DNS_DIRECT: &str = "223.5.5.5:53";
+pub(super) const DEFAULT_DNS_REMOTE: &str = "1.1.1.1:53";
 
 /// Daemon settings may omit optional fields on a fresh install; fall back to
 /// the same defaults the UI shows so the draft is always saveable.
@@ -25,6 +28,47 @@ pub(super) fn settings_draft_defaults(settings: &Value) -> (String, String, Stri
         text("logLevel", DEFAULT_LOG_LEVEL),
         text("delayTestUrl", DEFAULT_DELAY_URL),
         number("delayTestTimeout", DEFAULT_DELAY_TIMEOUT),
+    )
+}
+
+/// DNS draft fields fall back to the same defaults the UI shows when the
+/// daemon omits them; hosts render one entry per line.
+pub(super) fn dns_draft_defaults(settings: &Value) -> (String, String, String, String) {
+    let dns = &settings["dns"];
+    let text = |key: &str, fallback: &str| {
+        dns[key]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(fallback)
+            .to_owned()
+    };
+    let hosts = match &dns["hosts"] {
+        Value::Array(items) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Value::Object(map) => map
+            .iter()
+            .filter_map(|(name, value)| {
+                let ip = value.as_str().map(str::to_owned).or_else(|| {
+                    value
+                        .as_array()
+                        .and_then(|items| items.first())
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })?;
+                Some(format!("{name}={ip}"))
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    };
+    (
+        text("fakeIpRange", DEFAULT_DNS_FAKE_RANGE),
+        text("directServer", DEFAULT_DNS_DIRECT),
+        text("remoteServer", DEFAULT_DNS_REMOTE),
+        hosts,
     )
 }
 
@@ -79,6 +123,13 @@ pub(super) struct Ui {
     pub delay_url: Signal<String>,
     pub delay_timeout: Signal<String>,
     pub settings_synced: Signal<bool>,
+    pub tun_service: Signal<Value>,
+    pub tun_plan_open: Signal<bool>,
+    pub dns_fake_range: Signal<String>,
+    pub dns_direct: Signal<String>,
+    pub dns_remote: Signal<String>,
+    pub dns_hosts: Signal<String>,
+    pub dns_synced: Signal<bool>,
     pub launch_at_login: Signal<bool>,
     pub notify_enabled: Signal<bool>,
     pub shortcut_toggle_core: Signal<String>,
@@ -153,6 +204,13 @@ impl Ui {
             delay_url: signal(String::new()),
             delay_timeout: signal(String::new()),
             settings_synced: signal(false),
+            tun_service: signal(Value::Null),
+            tun_plan_open: signal(false),
+            dns_fake_range: signal(String::new()),
+            dns_direct: signal(String::new()),
+            dns_remote: signal(String::new()),
+            dns_hosts: signal(String::new()),
+            dns_synced: signal(false),
             launch_at_login: signal(false),
             notify_enabled: signal(false),
             shortcut_toggle_core: signal(String::new()),
@@ -190,6 +248,7 @@ impl Ui {
         self.confirm_delete_ruleset.set(None);
         self.edit_profile_id.set(None);
         self.more_open.set(false);
+        self.tun_plan_open.set(false);
         self.tab.set(tab);
         self.message.set(String::new());
         self.refresh();
@@ -209,6 +268,7 @@ impl Ui {
         let want_logs = tab == 6 && !self.logs_paused.get_untracked();
         let want_connectivity = tab == 7 && self.conn_targets.get_untracked().is_null();
         let want_connections = tab == 5;
+        let want_tun_service = tab == 8;
         if tail && self.status.get_untracked().is_null() {
             self.status.set(json!({}));
         }
@@ -220,6 +280,7 @@ impl Ui {
                     (
                         Value,
                         Option<Result<Value, String>>,
+                        Option<Value>,
                         Option<Value>,
                         Option<Value>,
                         Option<Value>,
@@ -274,6 +335,11 @@ impl Ui {
                     } else {
                         None
                     };
+                    let tun_service = if want_tun_service {
+                        backend::get("/api/v1/tun/service").await.ok()
+                    } else {
+                        None
+                    };
                     Ok((
                         status,
                         peers,
@@ -284,6 +350,7 @@ impl Ui {
                         logs,
                         connectivity,
                         connections,
+                        tun_service,
                     ))
                 }
                 .await;
@@ -306,6 +373,7 @@ impl Ui {
                     logs,
                     connectivity,
                     connections,
+                    tun_service,
                 ) = result.unwrap_or_else(|e| {
                     (
                         json!({"readError": e.clone()}),
@@ -317,10 +385,19 @@ impl Ui {
                         None,
                         None,
                         None,
+                        None,
                     )
                 });
+                let status_tun = data["tunService"].clone();
                 if data != self.status.get() {
                     self.status.set(data);
+                }
+                if let Some(tun) = tun_service.filter(|v| v.is_object()) {
+                    if tun != self.tun_service.get() {
+                        self.tun_service.set(tun);
+                    }
+                } else if status_tun.is_object() && status_tun != self.tun_service.get() {
+                    self.tun_service.set(status_tun);
                 }
                 self.sync_settings_draft();
                 if let Some(peers) = peers {
@@ -474,11 +551,15 @@ impl Ui {
     /// Fills the settings draft from the first `status.settings` snapshot we
     /// see; fields the user already typed in are left untouched.
     pub fn sync_settings_draft(self) {
-        if self.settings_synced.get_untracked() {
-            return;
-        }
         let settings = self.status.get_untracked()["settings"].clone();
         if !settings.is_object() {
+            return;
+        }
+        if !self.dns_synced.get_untracked() {
+            self.fill_dns_draft(&settings);
+            self.dns_synced.set(true);
+        }
+        if self.settings_synced.get_untracked() {
             return;
         }
         let (log_level, delay_url, delay_timeout) = settings_draft_defaults(&settings);
@@ -504,6 +585,37 @@ impl Ui {
         self.settings_synced.set(true);
     }
 
+    /// Fills empty DNS draft fields from the daemon snapshot.
+    fn fill_dns_draft(self, settings: &Value) {
+        let (fake_range, direct, remote, hosts) = dns_draft_defaults(settings);
+        if self.dns_fake_range.get_untracked().trim().is_empty() {
+            self.dns_fake_range.set(fake_range);
+        }
+        if self.dns_direct.get_untracked().trim().is_empty() {
+            self.dns_direct.set(direct);
+        }
+        if self.dns_remote.get_untracked().trim().is_empty() {
+            self.dns_remote.set(remote);
+        }
+        if self.dns_hosts.get_untracked().trim().is_empty() {
+            self.dns_hosts.set(hosts);
+        }
+    }
+
+    /// Overwrites the DNS draft with the current daemon values.
+    pub fn reset_dns_draft(self) {
+        let settings = self.status.get_untracked()["settings"].clone();
+        if !settings.is_object() {
+            return;
+        }
+        let (fake_range, direct, remote, hosts) = dns_draft_defaults(&settings);
+        self.dns_fake_range.set(fake_range);
+        self.dns_direct.set(direct);
+        self.dns_remote.set(remote);
+        self.dns_hosts.set(hosts);
+        self.dns_synced.set(true);
+    }
+
     /// Overwrites the settings draft with the current daemon values.
     pub fn reset_settings_draft(self) {
         let settings = self.status.get_untracked()["settings"].clone();
@@ -526,6 +638,12 @@ impl Ui {
         self.log_level.set(log_level);
         self.delay_url.set(delay_url);
         self.delay_timeout.set(delay_timeout);
+        let (fake_range, direct, remote, hosts) = dns_draft_defaults(&settings);
+        self.dns_fake_range.set(fake_range);
+        self.dns_direct.set(direct);
+        self.dns_remote.set(remote);
+        self.dns_hosts.set(hosts);
+        self.dns_synced.set(true);
         self.settings_synced.set(true);
     }
 
@@ -872,6 +990,18 @@ impl Ui {
                     }
                     .into(),
                 );
+            });
+        });
+    }
+
+    pub fn copy_text(self, label: &'static str, text: String) {
+        self.owner.run(|| {
+            spawn(async move {
+                let msg = match set_clipboard_text(text).await {
+                    ClipboardWrite::Failed => "无法访问剪贴板".to_owned(),
+                    _ => format!("已复制{label}"),
+                };
+                self.message.set(msg);
             });
         });
     }
