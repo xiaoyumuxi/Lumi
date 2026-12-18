@@ -122,11 +122,62 @@ pub(crate) struct TailscaleManager {
     bin_override: Option<PathBuf>,
 }
 
+/// Persisted embedded Tailscale preferences (`tailscale.json` in the data
+/// directory). Authentication itself stays inside the helper state directory.
+fn load_config(data_dir: &Path) -> Config {
+    let mut cfg = Config::default();
+    let path = data_dir.join("tailscale.json");
+    let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        return cfg;
+    };
+    if !meta.is_file() || meta.len() > 64 * 1024 {
+        return cfg;
+    }
+    let Ok(bytes) = std::fs::read(&path) else {
+        return cfg;
+    };
+    let Ok(value) = serde_json::from_slice::<V>(&bytes) else {
+        return cfg;
+    };
+    let Ok(update) = parse_config_body(&value) else {
+        return cfg;
+    };
+    if let Some(v) = update.enabled {
+        cfg.enabled = v;
+    }
+    if let Some(v) = update.hostname {
+        cfg.hostname = v;
+    }
+    if let Some(v) = update.control_url {
+        cfg.control_url = v;
+    }
+    if let Some(v) = update.accept_routes {
+        cfg.accept_routes = v;
+    }
+    if let Some(v) = update.exit_node {
+        cfg.exit_node = v;
+    }
+    cfg
+}
+
+fn save_config(data_dir: &Path, cfg: &Config) {
+    let value = json!({
+        "enabled": cfg.enabled,
+        "hostname": cfg.hostname,
+        "controlUrl": cfg.control_url,
+        "acceptRoutes": cfg.accept_routes,
+        "exitNode": cfg.exit_node,
+    });
+    let _ = crate::engine::save(&data_dir.join("tailscale.json"), &value);
+}
+
 impl TailscaleManager {
     fn new(data_dir: PathBuf) -> Self {
+        let mut st = State::default();
+        st.config = load_config(&data_dir);
         Self {
             data_dir,
-            state: Mutex::new(State::default()),
+            state: Mutex::new(st),
             op: AsyncMutex::new(()),
             dry_run_override: None,
             bin_override: None,
@@ -323,7 +374,24 @@ impl TailscaleManager {
         Ok(())
     }
 
-    /// Stop the child: request `POST /stop` (2s cap), wait briefly for a clean
+    /// Re-apply a persisted `enabled` preference when the daemon boots.
+    pub(crate) async fn resume_if_enabled(&self) -> bool {
+        if !self.lock().config.enabled {
+            return false;
+        }
+        let _guard = self.op.lock().await;
+        if let Err(e) = self.start_process().await {
+            let cfg = {
+                let mut st = self.lock();
+                st.last_error = e;
+                st.config.enabled = false;
+                st.config.clone()
+            };
+            save_config(&self.data_dir, &cfg);
+            return false;
+        }
+        true
+    }
     /// exit, then force `kill` + `wait` so no zombie is ever left behind.
     async fn stop_process(&self) {
         let (child, control, token) = {
@@ -682,6 +750,7 @@ impl TailscaleManager {
                 st.last_error.clear();
             }
         }
+        save_config(&self.data_dir, &next);
         let mut route_changed = false;
         if !next.enabled {
             if was_running {
@@ -693,9 +762,13 @@ impl TailscaleManager {
                 self.stop_process().await;
             }
             if let Err(e) = self.start_process().await {
-                let mut st = self.lock();
-                st.config.enabled = false;
-                st.last_error = e.clone();
+                let cfg = {
+                    let mut st = self.lock();
+                    st.config.enabled = false;
+                    st.last_error = e.clone();
+                    st.config.clone()
+                };
+                save_config(&self.data_dir, &cfg);
                 return Err(e);
             }
             route_changed = true;
@@ -1583,6 +1656,31 @@ pub(crate) fn routes(shared: crate::Shared) -> Router {
 mod tests {
     use super::*;
     use std::env;
+
+    #[test]
+    fn config_persists_enabled_preference_and_ignores_corrupt_files() {
+        let dir = std::env::temp_dir().join(format!("lumi-ts-cfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!load_config(&dir).enabled);
+        let cfg = Config {
+            enabled: true,
+            hostname: "lumi-01".into(),
+            control_url: "https://control.example".into(),
+            accept_routes: false,
+            exit_node: "100.64.0.9".into(),
+        };
+        save_config(&dir, &cfg);
+        let loaded = load_config(&dir);
+        assert!(loaded.enabled);
+        assert_eq!(loaded.hostname, "lumi-01");
+        assert_eq!(loaded.control_url, "https://control.example");
+        assert!(!loaded.accept_routes);
+        assert_eq!(loaded.exit_node, "100.64.0.9");
+        std::fs::write(dir.join("tailscale.json"), "not json").unwrap();
+        assert!(!load_config(&dir).enabled);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn config_validation_rejects_invalid_values() {
