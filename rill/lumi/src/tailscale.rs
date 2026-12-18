@@ -48,6 +48,7 @@ struct Limits {
     probe: Option<Instant>,
     ping: Option<Instant>,
     login: Option<Instant>,
+    logout: Option<Instant>,
 }
 
 pub(crate) fn routes() -> Router {
@@ -55,6 +56,7 @@ pub(crate) fn routes() -> Router {
         .route("/status", get(status))
         .route("/config", patch(config))
         .route("/login", post(login))
+        .route("/logout", post(logout))
         .route("/ping", post(ping))
         .layer(DefaultBodyLimit::max(1024))
         .with_state(Arc::new(Bridge {
@@ -316,6 +318,7 @@ fn pong(bytes: &[u8]) -> Option<V> {
 enum Action {
     Status,
     Login,
+    Logout,
     Ping(String),
 }
 
@@ -343,6 +346,21 @@ async fn execute(bridge: &Bridge, session: &Session, action: Action) -> Reply {
     if matches!(action, Action::Login) {
         reserve(&mut limits.login, Duration::from_secs(5))?;
         return open_app().await;
+    }
+    if matches!(action, Action::Logout) {
+        reserve(&mut limits.logout, Duration::from_secs(5))?;
+        let path = cli().ok_or_else(|| error(StatusCode::SERVICE_UNAVAILABLE, FAILED))?;
+        let mut cmd = client(path);
+        cmd.arg("logout");
+        output(cmd, 8192, 5)
+            .await
+            .ok_or_else(|| error(StatusCode::BAD_GATEWAY, "Tailscale logout failed."))?;
+        // Drop the cached signed-in state and immediately probe the new state.
+        let mut cache = session.cache.lock().await;
+        *cache = None;
+        let value = probe().await;
+        *cache = Some((Instant::now(), value.clone()));
+        return Ok(Json(json!({"ok": true, "status": value})));
     }
     let mut cache = session.cache.lock().await;
     if cache
@@ -395,6 +413,9 @@ async fn status(State(s): State<Shared>) -> Reply {
 }
 async fn login(State(s): State<Shared>) -> Reply {
     perform(&s, Action::Login).await
+}
+async fn logout(State(s): State<Shared>) -> Reply {
+    perform(&s, Action::Logout).await
 }
 
 async fn config(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
@@ -556,5 +577,32 @@ mod tests {
             .0;
         assert_eq!(off["peers"], json!([]));
         assert!(s.session.borrow().is_none());
+    }
+
+    #[tokio::test]
+    async fn logout_requires_enabled_session_and_limits_calls() {
+        let disabled = Arc::new(Bridge {
+            session: watch::channel(None).0,
+            limits: Mutex::default(),
+        });
+        let (code, Json(body)) = logout(State(disabled.clone())).await.unwrap_err();
+        assert_eq!(code, StatusCode::CONFLICT);
+        assert_eq!(body["error"], DISABLED);
+        assert!(disabled.limits.lock().await.logout.is_none());
+
+        let s = Arc::new(Bridge {
+            session: watch::channel(None).0,
+            limits: Mutex::default(),
+        });
+        let session = Arc::new(Session {
+            cache: Mutex::new(Some((Instant::now(), fixture()))),
+        });
+        s.session.send_replace(Some(session));
+        // Test builds have no CLI: the first logout call reaches the missing
+        // client and is rate-limited for the next five seconds.
+        let (code, _) = logout(State(s.clone())).await.unwrap_err();
+        assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
+        let (code, _) = logout(State(s.clone())).await.unwrap_err();
+        assert_eq!(code, StatusCode::TOO_MANY_REQUESTS);
     }
 }
