@@ -2,22 +2,30 @@
 
 Rill 与 Lumi 同仓维护，可独立构建和测试。桌面开发启动器默认使用 [lumi-core](lumi/) 管理独立 Rill Worker；[core](core/) 只负责能力注册和生命周期。Android arm64 使用 [Rust 移动核心](mobile/)。
 
-## Rust 桌面后台（开发预览）
+## Rust 桌面后台（`lumi-core`）
 
-在仓库根目录执行 `./start.sh` 或 `./start.ps1`。默认编译 `lumi-core` 和 `rill`。不复用不兼容的后台。建议设置 `NEXA_DATA_DIR` 为独立开发目录。无配置时为 stopped，不创建直连出口。
+在仓库根目录执行 `./start.sh` 或 `./start.ps1`。默认编译 `lumi-core` 和 `rill`。不复用不兼容的后台。建议设置 `NEXA_DATA_DIR` 为独立开发目录。
 
-支持 global、回环 Mixed、VLESS/HY2 主节点及显式授权的备用出站。读取 settings.json、profiles.json；`LUMI_RILL_NODE` 可指定唯一节点，仅单项配置可以省略；多项配置未指定时拒绝启动，不按顺序改选。`LUMI_RILL_MODULE_DIR` 可指定签名模块目录。支持内联 base64 本地配置导入、激活和端口变更，变更会重启 Worker。尚不支持任意路径导入、远程订阅更新、系统代理、DNS 覆写、TUN、规则和嵌入式 Tailscale。桌面 Tailscale 页提供可选的官方系统客户端联动：每次后台启动默认关闭，开启后可查看本机与设备、复制地址、对已知设备发起单次连接测试。登录和路由由官方客户端负责，关闭联动不会断开系统网络。此适配器不承担 Rill 出站或备用节点功能。HTTP 控制只用于迁移期间兼容现有 UI，非完整旧 API。验证：在 rill/ 执行 `cargo build --locked -p lumi-core -p rill` 和 `python3 -B tools/check_lumi.py --rust --daemon target/debug/lumi-core`。
+桌面后台现已支持：
+- **入站与分流**：回环或受控局域网（`allow-lan`）Mixed / SOCKS5 / HTTP CONNECT 入站、编译型规则引擎与 `.rrs` 规则集、零重启模式切换、有序前置分流（`exitRoute`），以及显式授权的备用出站与故障策略。
+- **协议与配置**：VLESS（TLS / WSS / REALITY）、Hysteria 2（含 Salamander 混淆）、Shadowsocks（AEAD）、Trojan、VMess（AEAD）、Direct 与回环 SOCKS5（Tailscale/tsnet）出站；支持 Clash 订阅导入/更新与本地配置管理；`LUMI_RILL_NODE` 可指定唯一节点，`LUMI_RILL_MODULE_DIR` 可指定签名模块目录。
+- **系统网络与 Tailscale**：内置 DNS / FakeIP、macOS / Windows 系统代理、独立特权 TUN 助手（`lumi-tun-helper`，macOS 支持一键安装/卸载后台服务），以及内嵌用户态 Tailscale 助手（`lumi-tailscale`）和无订阅 Tailscale-only 模式；同时保留可选的官方系统客户端联动。
+- **观测与运维**：连接追踪、实时速率、批量测速、节点热切换、连通性检测、日志/指标与配置备份恢复。
 
 | 路径 | 负责内容 |
 | --- | --- |
 | [src/cli](src/cli/) · [presets](presets/) | 参数、预设和启动装配 |
-| [src/inbound](src/inbound/) | SOCKS5 与 HTTP CONNECT |
+| [src/inbound](src/inbound/) | SOCKS5、HTTP CONNECT 与 Mixed |
 | [src/forward](src/forward/) | 转发接口和 UDP 会话管理 |
-| [src/outbound](src/outbound/) | 通用模型、协议驱动、工厂和动态模块适配 |
-| [loader](loader/) · [modules](modules/) · [tools](tools/) | 验签加载、独立动态库和构建验证工具 |
+| [src/outbound](src/outbound/) | 通用模型、协议驱动（Direct / VLESS / HY2 / SS / Trojan / VMess / SOCKS5）、工厂和动态模块适配 |
+| [lumi](lumi/) | 桌面后台服务（`lumi-core`）：配置、订阅、规则集、Worker、API、系统代理、TUN 服务与 Tailscale 管理 |
+| [tun-helper](tun-helper/) | 特权 TUN 助手（`lumi-tun-helper`，含 macOS `utun` 数据面与 53 端口 DNS 转发） |
+| [mobile](mobile/) | Android arm64 静态 Rust VPN 核心 |
+| [loader](loader/) · [sdk](sdk/) · [modules](modules/) · [tools](tools/) | ABI v3 验签加载、模块 SDK、独立动态库（`direct` / `vless` / `hy2` / `ss`）和构建验证工具 |
+| [relay](relay/) | 自适应窗口转发器 |
 | [tests](tests/) | 回环、协议互通与扩展测试 |
 
-本机程序 → SOCKS5（TCP / UDP）或 HTTP CONNECT（TCP）→ Direct / VLESS / Hysteria 2。无需 sing-box、Lumi UI 或订阅文件。一次启动选择一个出站，默认监听 `127.0.0.1:1080`。入口无认证，仅允许回环地址；本机其他进程也可以使用它。
+本机程序 → SOCKS5（TCP / UDP）或 HTTP CONNECT（TCP）→ Direct / VLESS / Hysteria 2 / Shadowsocks / Trojan / VMess / 回环 SOCKS5。无需 sing-box、Lumi UI 或订阅文件即可独立运行 CLI。一次启动选择一个出站，默认监听 `127.0.0.1:1080`。入口无认证，默认仅允许回环地址。
 
 ## Android arm64（Rust）
 
@@ -97,8 +105,12 @@ cargo run --locked -- --preset presets/socks5-hy2.json --server node.example:443
 
 | 出站 | 环境变量 | 范围 |
 | --- | --- | --- |
-| `vless` | `RILL_VLESS_UUID` | 原生 TCP（默认 TLS）或 WSS（仅 TCP），无 flow；不支持 REALITY、Vision、gRPC |
-| `hy2` | `RILL_HY2_AUTH` | 标准 Hysteria 2，固定 UDP 端口，QUIC 上承载 TCP 流；不支持混淆和端口跳跃 |
+| `vless` | `RILL_VLESS_UUID` | 原生 TCP（默认 TLS）、WSS（仅 TCP）或 REALITY（`--reality-pbk`、`--reality-sid`），支持 `--flow xtls-rprx-vision` |
+| `hy2` / `hysteria2` | `RILL_HY2_AUTH` | 标准 Hysteria 2，固定 UDP 端口，QUIC 上承载 TCP/UDP 流；支持 `--obfs salamander`（密码来自 `RILL_HY2_OBFS_PASSWORD`） |
+| `ss` / `shadowsocks` | `RILL_SS_PASSWORD` | AEAD：`aes-256-gcm` / `aes-128-gcm` / `chacha20-poly1305`，支持 TCP 与 UDP |
+| `trojan` | `RILL_TROJAN_PASSWORD` | TLS 或 WSS；TLS 下支持 TCP/UDP，WebSocket 下禁用 UDP |
+| `vmess` | `RILL_VMESS_UUID` | 仅 AEAD（`auto` / `aes-128-gcm` / `chacha20-poly1305` / `none`），可选 `--tls` 或 WSS；WebSocket 下禁用 UDP |
+| `socks5` / `tailscale` | 无 | 仅限回环地址、无认证的 SOCKS5（TCP），用于连接本机 Tailscale / tsnet 入口 |
 
 ```sh
 # 在 rill/ 下，二选一
@@ -106,9 +118,9 @@ cargo run --locked -- vless --server node.example:443
 cargo run --locked -- hy2 --server node.example:443
 ```
 
-对 Clash 的 `network: ws` + `tls: true` 节点，使用 `vless --server node.example:443 --sni node.example --ws-host node.example --ws-path-env`，把 `ws-opts.path` 通过 `RILL_WS_PATH` 传入；`--ws-host` 对应 WebSocket Host，独立于 TLS 的 `servername`。公开路径也可用 `--ws-path /example`。WSS 不支持明文、UDP 或跳过证书校验。
+对 Clash 的 `network: ws` + `tls: true` 节点，使用 `vless --server node.example:443 --sni node.example --ws-host node.example --ws-path-env`，把 `ws-opts.path` 通过 `RILL_WS_PATH` 传入；`--ws-host` 对应 WebSocket Host，独立于 TLS 的 `servername`。公开路径也可用 `--ws-path /example`。
 
-两种模式默认按服务端主机名校验证书。若用 IP 连接，使用 `--sni` 指定证书对应的域名；私有 CA 可用 `--ca /path/to/ca.pem`。没有跳过证书验证的开关。VLESS 的 `--plain` 仅允许回环 IP 测试端，不可与 `--sni` 或 `--ca` 同用。
+所有 TLS 模式默认按服务端主机名校验证书。若用 IP 连接，使用 `--sni` 指定证书对应的域名；私有 CA 可用 `--ca /path/to/ca.pem`；仅在显式传入 `--insecure` 时才跳过证书校验（与 `--ca` 互斥）。VLESS 的 `--plain` 仅允许回环 IP 测试端，不可与 `--sni`、`--ca` 或 REALITY 同用。
 
 在另一个终端让应用走 SOCKS5，例如测试一个你控制的 HTTPS 服务：
 
@@ -130,11 +142,11 @@ curl --proxy socks5h://127.0.0.1:1080 --noproxy '' --max-time 20 https://service
 
 最多同时 128 个关联。Direct 和 VLESS 每关联最多 64 个目标，全局最多 512 条目标流，每流排队 8 包，超限丢包。目标流和 HY2 上游 UDP 会话空闲约 60 秒回收，控制连接关闭释放关联。
 
-## 原型边界
+## 实现边界
 
-- 宿主使用单线程 Tokio。Direct、VLESS、HY2 可使用[签名动态模块](MODULES.md)，HY2 动态会话另用一个工作线程。`--no-default-features` 去掉静态出站实现；未内置公钥和 Build ID 拒绝动态加载。
+- 宿主使用单线程 Tokio。Direct、VLESS、HY2、Shadowsocks 可使用 ABI v3 [签名动态模块](MODULES.md)（`native-direct` / `native-vless` / `native-hy2` / `native-ss --module-dir DIR`），HY2 动态会话另用一个工作线程。`--no-default-features` 去掉静态出站实现；未内置公钥和 Build ID 拒绝动态加载。
 - `cargo test --locked` 使用本地合成请求与临时证书，无需真实节点。TCP 额外做过独立 Go 协议端的回环互通测试（非公网测试，临时对端不随包分发）。
-- 桌面端可显式试接，默认发行路径未切换；没有完成内存、唤醒、吞吐和跨平台验收。后续目标见 [Rill 计划](ROADMAP.md)。
+- 桌面开发分支与 CI 已切换至 `lumi-core` + `rill`；完整跨平台吞吐、功耗与唤醒验收仍按 [Rill 计划](ROADMAP.md) 持续推进。
 
 ## 空闲连接内存复测（macOS ARM64）
 

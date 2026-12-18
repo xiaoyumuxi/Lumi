@@ -7,9 +7,17 @@
   <strong>简体中文</strong> · <a href="README.en.md">English</a>
 </p>
 
-**Lumi 是一款基于 sing-box 的跨平台代理客户端**，支持 macOS、Windows 和 Android。你可以导入 Clash 订阅或 sing-box 配置，比较节点延迟，切换代理，并查看每条连接的去向。
+**Lumi 是一款基于 [Rill Rust 网络内核](rill/README.md) 和原生 Rust 界面（[NSH](https://github.com/longbridge/nsh)）的跨平台代理客户端**，支持 macOS、Windows 和 Android。你可以导入 Clash 订阅、sing-box 配置或节点链接，按规则或模式分流流量，对比节点延迟，并实时查看每条连接的去向。
 
-> 以下为历史发行版说明。开发版已迁移至 [Rust 内核](rill/README.md)，暂不包含旧版全部功能。
+> 当前主分支已完成向 Rust 内核（Rill）与原生 UI 的迁移，不再依赖 sing-box。GitHub Releases 中截至 v0.0.7 的公开安装包仍为历史版本。
+
+## 核心特性
+
+- **多协议支持**：VLESS（TLS / WebSocket(WSS) / REALITY）、Hysteria 2（支持 Salamander 混淆）、Shadowsocks（AEAD）、Trojan、VMess（AEAD），以及 Direct 与回环 SOCKS5 出站；桌面端同时支持 HTTP CONNECT、SOCKS5 和 Mixed 本地入站及签名动态模块（ABI v3）。
+- **分流与网络栈**：内置编译型规则引擎与 `.rrs` 规则集管理，支持零重启切换路由模式、有序前置分流（`exitRoute`）、内置 DNS / FakeIP、`allow-lan`，以及 macOS / Windows 系统代理和独立特权 TUN 助手（`lumi-tun-helper`，macOS 支持一键安装/卸载后台服务）。
+- **Tailscale 集成**：内置用户态 Tailscale 助手（`lumi-tailscale`），支持无订阅的 Tailscale-only 模式（可按模式与规则走 Exit Node）及与代理共存路由，并保留可选的官方客户端联动。
+- **可观测与日常管理**：实时连接列表与速率监控、批量测速与节点热切换、连通性检测、日志与指标查看、配置备份与恢复。
+- **跨平台原生体验**：桌面端基于 `nsh` 构建原生界面（支持托盘、Dock/快捷键唤起与 Web 预览），Android arm64 使用 [Rill 移动核心](rill/mobile/)（无需 Go/gomobile）。
 
 ## 下载安装
 
@@ -25,36 +33,63 @@
 
 ## 第一次使用
 
-1. **导入配置**：准备好自己的订阅链接、节点 URI 或配置文件。在配置页粘贴链接，或导入 Clash YAML、sing-box JSON 或 `.bpf` 文件。
-2. **选择节点**：启用配置后，在代理页点击「全部测速」，按延迟排序并选择节点。
-3. **开启代理**：桌面端可在仪表盘开启系统代理或 TUN；Android 首次连接时按系统提示授权 VPN。
+1. **导入配置**：在配置页粘贴订阅链接或节点 URI，或导入 Clash YAML、sing-box JSON、`.bpf` 文件。也可以不导入订阅，直接开启 Tailscale-only 模式。
+2. **选择节点**：启用配置后，在代理页批量测速，按延迟排序并切换节点。
+3. **开启代理**：桌面端可在仪表盘开启系统代理或 TUN（macOS 可在应用内一键安装 `lumi-tun-helper` 后台服务）；Android 首次连接时按系统提示授权 VPN。
 
-想确认流量走了哪条线路？打开「连接」查看实时请求和代理链。如果网站打不开，可以先用连通性测试检查目标地址，再结合规则和日志排查。
+想确认流量走了哪条线路？打开「连接」查看实时请求和代理链。如果网站打不开，可以先用连通性检测检查目标地址，再结合规则和日志排查。
+
+## 项目结构
+
+| 目录 | 说明 |
+| --- | --- |
+| [ui/](ui/) | 基于 `longbridge/nsh` 的原生 Rust UI 与桌面壳（支持 `--target web`） |
+| [rill/](rill/) | Rill Rust 代理内核、协议实现、规则引擎、DNS/FakeIP 与连接追踪 |
+| [rill/lumi/](rill/lumi/) | 桌面后台服务（`lumi-core`），管理配置、订阅、Worker、API 与系统集成 |
+| [rill/tun-helper/](rill/tun-helper/) | 桌面特权 TUN 助手（`lumi-tun-helper`，含 macOS `utun` 数据面） |
+| [rill/modules/](rill/modules/) | 可独立构建与验签加载的动态协议模块（`direct` / `vless` / `hy2` / `ss`） |
+| [rill/mobile/](rill/mobile/) | Android arm64 静态 Rust VPN 核心 |
+| [tailscale-helper/](tailscale-helper/) | 内嵌用户态 Tailscale 助手（`lumi-tailscale`，基于 Go `tsnet`） |
+| [android/](android/) | Android 应用壳与打包脚本 |
+| [packaging/](packaging/) | 桌面端原生打包脚本、启动器、增量更新与镜像工具 |
+
+## 开发与构建
+
+### 环境依赖
+
+- Rust stable 工具链
+- [longbridge/nsh v0.10.0](https://github.com/longbridge/nsh/releases/tag/v0.10.0)（原生 UI 工具链，非同名 Shell；对照上游校验值验证下载包，解压后将 `nsh/bin` 加入 `PATH`，用 `nsh --version` 确认）
+- Go（构建 `tailscale-helper` 时需要，版本见 [tailscale-helper/go.mod](tailscale-helper/go.mod)）
+- Python 3（仅用于运行发布/增量测试脚本）
+
+### 启动桌面开发版
+
+macOS 运行 `./start.sh`（加 `--web` 可启动 Web 预览），Windows PowerShell 运行 `.\start.ps1`（加 `-Web` 可启动 Web 预览）。脚本会自动构建并启动 `lumi-core` 与 `rill`，开发数据默认保存在 `.lumi-rust-dev/`，API 和 IPC 分别监听 `127.0.0.1:9091` 和 `127.0.0.1:9092`。
+
+### 检查、测试与打包
+
+```sh
+# 静态检查与单元测试
+nsh check .
+cargo test --locked --manifest-path ui/Cargo.toml --lib
+cargo test --locked --manifest-path rill/Cargo.toml -p lumi-core
+cargo test --locked --manifest-path rill/Cargo.toml --workspace
+
+# 构建原生 UI Release
+nsh build . --release
+
+# 构建桌面测试安装包
+bash packaging/build-macos.sh --mode test        # macOS arm64 (.dmg)
+./packaging/build-windows.ps1 -Mode test         # Windows x64 (.exe)
+```
+
+Android arm64 构建见 [rill/README.md](rill/README.md) 与 [android/build-rust.sh](android/build-rust.sh)。界面无头测试不覆盖系统权限和实际网络行为。
 
 ## 版本发布
 
 发版前更新[更新日志](CHANGELOG.md)，将「未发布」改为发布日期，注明新功能、修复和升级注意事项。只为审核过的提交打标签。通过 Release Lumi 工作流传入中文说明或使用附注标签，不要用自动生成的提交对比链接代替更新日志。
 
-增量任务和镜像同步完成后，核对源仓库与公开下载页的版本、正文、安装包和校验文件。单独补写镜像的中文说明，保留校验指引，不要复制内部链接或未发布内容。
-
-## 桌面端开发
-
-当前开发分支使用 [Rill Rust 核心](rill/README.md) 和 [Rust 原生界面](ui/)，不同于下方介绍的已发布旧版本。
-
-安装 Rust stable、Python 3 和 [longbridge/nsh v0.10.0](https://github.com/longbridge/nsh/releases/tag/v0.10.0)。这里的 NSH 是原生 UI 工具链，不是同名 Shell。对照上游校验值验证下载包，解压后保留完整目录，将 `nsh/bin` 加入 `PATH`，用 `nsh --version` 确认版本。
-
-**启动**：macOS 运行 `./start.sh`，Windows PowerShell 运行 `.\start.ps1`。开发数据默认保存在 `.lumi-rust-dev/`，API 和 IPC 分别使用 `127.0.0.1:9091` 和 `127.0.0.1:9092`。
-
-**检查与构建**（Windows 上可将 `python3` 换成 `py -3`）：
-
-```sh
-nsh check .
-cargo test --locked --manifest-path ui/Cargo.toml
-nsh build . --release
-cargo test --locked --manifest-path rill/Cargo.toml --workspace
-```
-
-界面无头测试不覆盖系统权限和实际网络行为。打包与发布细节见 [CI](.github/workflows/ci.yml)、[发布工作流](.github/workflows/release.yml) 和 [发布说明](packaging/RELEASES.md)。
+增量任务和镜像同步完成后，核对源仓库与公开下载页的版本、正文、安装包和校验文件。单独补写镜像的中文说明，保留校验指引，不要复制内部链接或未发布内容。更多打包、签名、增量与镜像细节见 [CI](.github/workflows/ci.yml)、[桌面发布](.github/workflows/release.yml)、[Android 构建](.github/workflows/android.yml)、[增量任务](.github/workflows/delta.yml) 和 [发布说明](packaging/RELEASES.md)。
 
 ## 提交前检查
 
