@@ -45,6 +45,7 @@ import {
   systemProxy,
   toast,
   toggleConnection,
+  openAndroidSetup,
   tsRunning,
   tunMode,
   updateSettingsPatch,
@@ -601,12 +602,12 @@ function ToastLayer() {
 function PageContent() {
   return (
     <View class="min-w-0 flex-1 flex-col">
-      <If when={platform.os === "android" && backendMode() === "offline"}>
+      <If when={platform.os === "android" && backendMode() === "offline" && page() !== "dashboard"}>
         <View class="gap-2 border-b border-border bg-card px-4 py-3">
           <Text class="text-sm font-semibold text-foreground">尚未连接 Android VPN</Text>
-          <Text class="text-xs text-muted-foreground">首次使用请允许系统 VPN 请求。未配置时，接管的流量会暂停，直到你导入代理配置或断开 VPN。</Text>
+          <Text class="text-xs text-muted-foreground">可先导入并选好节点，连接时再授权。</Text>
           <View class="flex-row flex-wrap gap-2">
-            <Btn kind="primary" size="sm" onPress={toggleConnection}><Text class="text-sm text-primary-foreground">启动 VPN</Text></Btn>
+            <Btn kind="primary" size="sm" onPress={openAndroidSetup}><Text class="text-sm text-primary-foreground">导入订阅</Text></Btn>
             <Btn kind="outline" size="sm" onPress={() => reconnectDaemon()}><Text class="text-sm text-foreground">重新检查</Text></Btn>
           </View>
         </View>
@@ -639,7 +640,23 @@ function PageContent() {
           <Text class="text-xs text-foreground">{`警告：${daemonWarnings().join("；")}`}</Text>
         </View>
       </If>
-      <If when={page() === "dashboard"}>
+      <If when={page() === "dashboard" && platform.os === "android" && backendMode() === "offline"}>
+        <View class="flex-1 justify-center gap-5 px-5 py-4">
+          <View class="gap-2">
+            <Text class="text-xs font-semibold text-muted-foreground">LUMI  /  未连接</Text>
+            <Text class="text-2xl font-semibold text-foreground">先选节点，再连接</Text>
+            <Text class="text-sm text-muted-foreground">导入时无需开启 VPN。完成选择后，Android 才会请求连接权限。</Text>
+          </View>
+          <View class="gap-4 rounded-2xl border border-border bg-card p-4">
+            <Text class="text-base font-semibold text-foreground">01　导入订阅或配置</Text>
+            <Text class="text-sm text-muted-foreground">02　选择一个代理节点</Text>
+            <Text class="text-sm text-muted-foreground">03　确认并连接 VPN</Text>
+            <Btn kind="primary" size="md" onPress={openAndroidSetup}><Text class="text-sm font-semibold text-primary-foreground">导入订阅</Text></Btn>
+          </View>
+          <Btn kind="outline" size="md" onPress={toggleConnection}><Text class="text-sm text-foreground">用已保存的配置连接</Text></Btn>
+        </View>
+      </If>
+      <If when={page() === "dashboard" && (platform.os !== "android" || backendMode() !== "offline")}>
         <Dashboard />
       </If>
       <If when={page() === "proxies"}>

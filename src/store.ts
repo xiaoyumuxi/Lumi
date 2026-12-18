@@ -1587,6 +1587,13 @@ export function updateSettingsPatch(patch: Partial<ApiSettings>, okMsg?: string)
     });
 }
 
+export function openAndroidSetup() {
+  if (platform.os !== "android" || backendMode() === "live") return;
+  void openUrl("lumi://vpn/setup").then(({ opened }) => {
+    if (!opened) notify("请更新 Lumi 安装包后再导入", "err");
+  }).catch(() => notify("无法打开订阅向导", "err"));
+}
+
 export function toggleConnection() {
   if (platform.os === "android") {
     // On Android the management API lives inside the VPN service, even before a profile is active.

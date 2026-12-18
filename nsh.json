@@ -14,6 +14,7 @@
     ],
     "application": [
       "<service android:name=\"io.github.xiaoyumuxi.lumi.LumiVpnService\" android:exported=\"false\" android:permission=\"android.permission.BIND_VPN_SERVICE\" android:foregroundServiceType=\"systemExempted\"><intent-filter><action android:name=\"android.net.VpnService\"/></intent-filter><meta-data android:name=\"android.net.VpnService.SUPPORTS_ALWAYS_ON\" android:value=\"false\"/></service>",
+      "<activity android:name=\"io.github.xiaoyumuxi.lumi.SetupActivity\" android:exported=\"true\" android:excludeFromRecents=\"true\" android:windowSoftInputMode=\"adjustResize\" android:theme=\"@android:style/Theme.Material.NoActionBar\"><intent-filter><action android:name=\"android.intent.action.VIEW\"/><category android:name=\"android.intent.category.DEFAULT\"/><category android:name=\"android.intent.category.BROWSABLE\"/><data android:scheme=\"lumi\" android:host=\"vpn\" android:path=\"/setup\"/></intent-filter></activity>",
       "<activity android:name=\"io.github.xiaoyumuxi.lumi.VpnActivity\" android:exported=\"true\" android:excludeFromRecents=\"true\" android:taskAffinity=\"\" android:theme=\"@android:style/Theme.Material.Light.NoActionBar\"><intent-filter><action android:name=\"android.intent.action.VIEW\"/><category android:name=\"android.intent.category.DEFAULT\"/><category android:name=\"android.intent.category.BROWSABLE\"/><data android:scheme=\"lumi\" android:host=\"vpn\" android:path=\"/start\"/><data android:scheme=\"lumi\" android:host=\"vpn\" android:path=\"/stop\"/></intent-filter></activity>"
     ]
   },

@@ -3,7 +3,9 @@ import { expect, open, test } from "nsh/test";
 test("Android offline offers system VPN instead of desktop setup commands", async () => {
   const app = await open("./App.tsx", { width: 360, height: 800, platform: "android", clock: {} });
   await app.clock!.runFor(500);
-  expect(app.texts()).toContain("启动 VPN");
+  expect(app.texts()).toContain("导入订阅");
+  expect(app.texts()).toContain("用已保存的配置连接");
+  expect(app.texts()).not.toContain("启动 VPN");
   expect(app.texts().join(" ")).not.toContain("start.sh");
 });
 

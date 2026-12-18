@@ -61,12 +61,12 @@ jobs:
             unzip -t "$apk" "lib/arm64-v8a/$lib.so"
           done
           manifest=$("$bt/aapt" dump xmltree "$apk" AndroidManifest.xml)
-          for component in LumiVpnService VpnActivity; do
+          for component in LumiVpnService VpnActivity SetupActivity; do
             grep -F "io.github.xiaoyumuxi.lumi.$component" <<< "$manifest"
           done
           "$bt/dexdump" "$apk" > "$RUNNER_TEMP/lumi.dexdump"
           for cls in go/Seq lumicore/Lumicore com/longbridge/nsh/AppActivity \
-              io/github/xiaoyumuxi/lumi/{LumiVpnService,VpnActivity}; do
+              io/github/xiaoyumuxi/lumi/{LumiVpnService,VpnActivity,SetupActivity}; do
             grep -E "Class descriptor +: 'L$cls;'" "$RUNNER_TEMP/lumi.dexdump"
           done
       - uses: actions/upload-artifact@v4
