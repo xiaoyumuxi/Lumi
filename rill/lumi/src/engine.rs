@@ -76,8 +76,20 @@ impl Daemon {
         }
         Ok(())
     }
+    fn validate_routes(&self, settings: &V) -> Result<bool, String> {
+        config::validate(settings)?;
+        let routes = rill::exit_route::parse_routes(&settings["exitRoute"])?;
+        if routes
+            .iter()
+            .filter_map(|r| r.port)
+            .any(|p| [self.ipc.port(), self.listen.port()].contains(&p))
+        {
+            return Err("Exit proxy conflicts with control port".into());
+        }
+        Ok(routes.iter().any(|r| r.node.is_some()))
+    }
     async fn launch(&mut self) -> Result<(), String> {
-        config::validate(&self.settings)?;
+        self.validate_routes(&self.settings)?;
         let node = config::selected(&self.settings, &self.profiles)?;
         let port = |key: &str| {
             self.settings[key]
@@ -108,15 +120,19 @@ impl Daemon {
             next["directFallback"] = json!(false);
             next["backupNode"] = json!("");
         }
-        config::validate(&next)?;
-        if let Some(p) = next["exitRoute"]["port"].as_u64()
-            && [self.ipc.port() as u64, self.listen.port() as u64].contains(&p)
-        {
-            return Err("Exit proxy conflicts with control port".into());
+        let named = self.validate_routes(&next)?;
+        // Never rebind a trusted destination to a different subscription by name.
+        if named && next["activeProfileId"] != self.settings["activeProfileId"] {
+            return Err("Remove node routes before switching profile".into());
         }
         self.check();
         let running = self.worker.is_some();
-        if running || activate || next["autoSwitch"] == true || next["directFallback"] == true {
+        if named
+            || running
+            || activate
+            || next["autoSwitch"] == true
+            || next["directFallback"] == true
+        {
             config::selected(&next, &self.profiles)?;
         }
         if running || activate {

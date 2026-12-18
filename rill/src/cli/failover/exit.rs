@@ -102,6 +102,123 @@ mod tests {
         }
     }
 
+    fn node_plan() -> serde_json::Value {
+        json!({
+            "autoSwitch":false,"directFallback":false,"backup":null,"direct":null,
+            "exitRoute":[
+                {"node":"B","rules":["example.org"]},
+                {"port":1055,"rules":["example.org"]},
+                {"node":"B","rules":["example.net"]}
+            ],
+            "routeNodes":[{"name":"B","args":["vless","--server","127.0.0.1:1234","--plain"],
+                "env":[["RILL_VLESS_UUID","11111111-2222-4333-8444-555555555555"]]}]
+        })
+    }
+
+    #[test]
+    fn route_nodes_must_match_exactly() {
+        let mut plan = node_plan();
+        let node = plan["routeNodes"][0].clone();
+        assert!(Plan::parse(&plan.to_string(), "B").is_ok());
+        let mut with_backup = plan.clone();
+        with_backup["autoSwitch"] = json!(true);
+        with_backup["backup"] = node.clone();
+        assert!(Plan::parse(&with_backup.to_string(), "B").is_err());
+        assert!(Plan::parse(&with_backup.to_string(), "A").is_ok());
+        plan.as_object_mut().unwrap().remove("routeNodes");
+        assert!(Plan::parse(&plan.to_string(), "A").is_err());
+        for nodes in [
+            json!([]),
+            json!([node, node]),
+            json!([node,{"name":"C","args":["hy2"],"env":[]}]),
+            json!([{"name":"b","args":["hy2"],"env":[]}]),
+            json!([{"name":"B","args":["direct"],"env":[]}]),
+            json!([{"name":"B","args":["native-direct"],"env":[]}]),
+            json!([{"name":"B","args":["hy2"],"env":[],"extra":true}]),
+        ] {
+            plan["routeNodes"] = nodes;
+            assert!(Plan::parse(&plan.to_string(), "A").is_err());
+        }
+    }
+
+    #[cfg(feature = "static-vless")]
+    #[tokio::test]
+    async fn node_reuse_exclusive_failure_and_telemetry() {
+        let build = |raw: serde_json::Value| {
+            Plan::parse(&raw.to_string(), "A")
+                .unwrap()
+                .build(Duration::from_secs(1))
+        };
+        let mut invalid = node_plan();
+        invalid["routeNodes"][0]["env"] = json!([]);
+        assert!(build(invalid).is_err());
+        let mut f = build(node_plan()).unwrap();
+        assert!(f.drivers.is_empty());
+        assert!(Arc::ptr_eq(&f.routes[0].1.driver, &f.routes[2].1.driver));
+        let other = Arc::new(AtomicUsize::new(0));
+        let primary = Arc::new(Outbound::new(Probe {
+            failure: None,
+            opens: other.clone(),
+        }));
+        f.routes[1].1.driver = primary.clone();
+        f.routes[0].1.driver = Arc::new(Outbound::new(Probe {
+            failure: Some(ErrorKind::ConnectionRefused),
+            opens: Arc::default(),
+        }));
+        let attempt = || Attempt {
+            primary: &primary,
+            fallbacks: &f,
+            deadline: Duration::from_secs(1),
+            opened: OnceLock::new(),
+        };
+        let target = Target::from_address("example.org:443").unwrap();
+        assert_eq!(
+            attempt().open(&target).await.err().unwrap().kind(),
+            ErrorKind::ConnectionRefused
+        );
+        assert_eq!(f.last.name(), "");
+        attempt().open(&target).await.unwrap();
+        assert_eq!(f.last.name(), "B");
+        assert_eq!(other.load(Ordering::Relaxed), 0);
+    }
+
+    #[cfg(feature = "static-vless")]
+    #[tokio::test]
+    async fn pinned_primary_never_tries_the_fallback_chain() {
+        let mut raw = node_plan();
+        raw["autoSwitch"] = json!(true);
+        raw["backup"] = raw["routeNodes"][0].clone();
+        raw["backup"]["name"] = json!("C");
+        let deadline = Duration::from_secs(1);
+        let mut f = Plan::parse(&raw.to_string(), "B")
+            .unwrap()
+            .build(deadline)
+            .unwrap();
+        let opens = Arc::new(AtomicUsize::new(0));
+        let primary = Arc::new(Outbound::new(Probe {
+            failure: None,
+            opens: opens.clone(),
+        }));
+        f.drivers[0] = primary.clone();
+        f.routes[2].1.driver = Arc::new(Outbound::new(Probe {
+            failure: Some(ErrorKind::ConnectionRefused),
+            opens: Arc::default(),
+        }));
+        let attempt = Attempt {
+            primary: &primary,
+            fallbacks: &f,
+            deadline,
+            opened: OnceLock::new(),
+        };
+        let target = Target::from_address("example.net:443").unwrap();
+        assert_eq!(
+            attempt.open(&target).await.err().unwrap().kind(),
+            ErrorKind::ConnectionRefused
+        );
+        assert_eq!(opens.load(Ordering::Relaxed), 0);
+        assert_eq!(f.last.name(), "");
+    }
+
     fn routed(port: u16) -> Fallbacks {
         let raw = json!({
             "autoSwitch":false,"directFallback":false,"backup":null,"direct":null,
@@ -126,7 +243,7 @@ mod tests {
             })
         };
         let primary = probe();
-        fallbacks.drivers = vec![probe(), probe()];
+        fallbacks.drivers = vec![probe().into(), probe().into()];
         let attempt = || Attempt {
             primary: &primary,
             fallbacks: &fallbacks,

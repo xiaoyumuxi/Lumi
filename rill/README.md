@@ -33,11 +33,21 @@ LUMI_ANDROID_OUT="$PWD/android/out/rust" bash android/package.sh
 
 首次使用须重新导入 HTTPS 订阅、Clash / sing-box 配置或其标准 Base64 包装（最多 1 MiB）；仅支持兼容的 VLESS（含 WSS）及 Hysteria2，只保存选中节点，不读取或改写旧 Go 配置。订阅下载与节点域名引导使用系统网络；接管的 UDP/53 通过所选节点转发到 1.1.1.1:53 TCP，并非 DoH。上限为 128 条 TCP、64 条 UDP 流、32 个并发 DNS 查询。状态 API 仅供本机读取概况，不提供桌面 Mixed 监听、规则编辑、Tailscale 或后台订阅更新。
 
-## Tailscale Exit Node 前置分流（桌面 TCP）
+## 通用前置分流（桌面 TCP）
+
+按列表顺序选择第一条命中规则，指定当前订阅中的唯一节点名（VLESS / HY2，含对应签名模块），或指定本机 Tailscale SOCKS5 端口。最多 16 组，每组最多 128 个域名后缀、IP 或规范 CIDR。规则只选出站，既不参与出站内的协议处理，也不参与失败降级。域名按完整标签匹配，`example.org` 包含 `a.example.org`，不包含 `badexample.org`。
+
+`PATCH /api/v1/settings` 示例（节点须在活动配置中存在）：
+
+```json
+{"exitRoute":[{"node":"Office","rules":["docs.example.org"]},{"port":1055,"rules":["example.org","192.0.2.0/24"]}]}
+```
+
+调整顺序会改变结果；更新会重启转发。重复引用同一个订阅节点只传递一份路由驱动配置。为防止新订阅里同名节点接管流量，请先移除按节点名绑定的规则再更换配置。兼容旧的单对象端口规则；设为 `null` 关闭，空数组无效。
 
 由外部独立的用户态 Tailscale 实例选择并保持 Exit Node，提供仅监听本机的专用 SOCKS5 入口。Lumi 不修改系统默认路由，不自动启动或配置该实例。系统全局 Exit Node 不等价于专用入口，可能影响所有未命中流量。仅使用可信、独占且已验证出口的端口：SOCKS5 握手不能证明对端身份或实际公网 IP。
 
-在 Tailscale 页填本机端口和域名后缀、IP、规范 CIDR；关闭分流则恢复原节点策略。规则对所有配置生效，独立于设备联动和故障回退。命中流量只尝试专用入口；不命中才执行主/备/直连策略。仅使用客户端交付的地址，不做本地 DNS 猜测：若应用先解析成 IP，请使用网段规则或让代理接收域名。开启后拒绝全部 SOCKS UDP ASSOCIATE。未接管不经过 Lumi 的连接。
+关闭分流则恢复原节点策略。分流独立于设备联动和故障回退。命中流量只尝试指定出站；不命中才执行主/备/直连策略。仅使用客户端交付的地址，不做本地 DNS 猜测：若应用先解析成 IP，请使用网段规则或让代理接收域名。开启后拒绝全部 SOCKS UDP ASSOCIATE。未接管不经过 Lumi 的连接。
 
 ## Rust 桌面故障策略
 

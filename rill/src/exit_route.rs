@@ -6,6 +6,47 @@ const INVALID: &str = "invalid exit route";
 #[derive(Clone, Debug)]
 pub struct Rules {
     pub port: u16,
+    route: Route,
+}
+
+// Compatibility for callers that only accept the original port object.
+impl Rules {
+    pub fn parse(value: &Value) -> Result<Self, &'static str> {
+        let route = Route::parse(value)?;
+        Ok(Self {
+            port: route.port.ok_or(INVALID)?,
+            route,
+        })
+    }
+
+    pub fn matches(&self, target: &Target) -> bool {
+        self.route.matches(target)
+    }
+}
+
+pub fn parse_routes(value: &Value) -> Result<Vec<Route>, &'static str> {
+    match value {
+        Value::Null => Ok(Vec::new()),
+        Value::Object(_) => Ok(vec![Rules::parse(value)?.route]),
+        Value::Array(entries) if (1..=16).contains(&entries.len()) => {
+            entries.iter().map(Route::parse).collect()
+        }
+        _ => Err(INVALID),
+    }
+}
+
+/// Select an opaque destination before attempting any I/O.
+pub fn first_match<'a, T>(table: &'a [(Route, T)], target: &Target) -> Option<&'a T> {
+    table
+        .iter()
+        .find(|(route, _)| route.matches(target))
+        .map(|(_, dest)| dest)
+}
+
+#[derive(Clone, Debug)]
+pub struct Route {
+    pub node: Option<String>,
+    pub port: Option<u16>,
     domains: Vec<String>,
     networks: Vec<(IpAddr, u32)>,
 }
@@ -20,13 +61,46 @@ fn masked(ip: IpAddr, bits: u32) -> Option<IpAddr> {
         _ => None,
     }
 }
-impl Rules {
-    pub fn parse(value: &Value) -> Result<Self, &'static str> {
-        let port = value["port"]
-            .as_u64()
-            .and_then(|n| u16::try_from(n).ok())
-            .filter(|p| *p >= 1024)
-            .ok_or(INVALID)?;
+// Keep in sync with cli::lumi::valid_node.
+fn valid_node(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name.trim() == name
+        && name.chars().any(char::is_alphanumeric)
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || " -_.()".contains(c))
+        && !matches!(
+            name.to_ascii_lowercase().as_str(),
+            "global"
+                | "direct"
+                | "reject"
+                | "reject-drop"
+                | "pass"
+                | "compatible"
+                | "__proto__"
+                | "prototype"
+                | "constructor"
+                | "tostring"
+                | "valueof"
+                | "hasownproperty"
+        )
+}
+
+impl Route {
+    fn parse(value: &Value) -> Result<Self, &'static str> {
+        let (port, node) = match (value.get("port"), value.get("node")) {
+            (Some(port), None) => {
+                let port = port
+                    .as_u64()
+                    .and_then(|n| u16::try_from(n).ok())
+                    .filter(|p| *p >= 1024)
+                    .ok_or(INVALID)?;
+                (Some(port), None)
+            }
+            (None, Some(Value::String(name))) if valid_node(name) => (None, Some(name.clone())),
+            _ => return Err(INVALID),
+        };
         let entries = value["rules"].as_array().ok_or(INVALID)?;
         if value.as_object().map(|m| m.len()) != Some(2)
             || !(1..=128).contains(&entries.len())
@@ -36,6 +110,7 @@ impl Rules {
         }
         let mut out = Self {
             port,
+            node,
             domains: vec![],
             networks: vec![],
         };
@@ -101,6 +176,43 @@ impl Rules {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn ordered_table_and_strict_shapes() {
+        let port = json!({"port":1055,"rules":["example.org"]});
+        let node = json!({"node":"B","rules":["a.example.org","192.0.2.0/24"]});
+        assert!(parse_routes(&Value::Null).unwrap().is_empty());
+        assert_eq!(parse_routes(&port).unwrap()[0].port, Some(1055));
+        let routes = parse_routes(&json!([port, node])).unwrap();
+        assert_eq!(routes[1].node.as_deref(), Some("B"));
+        assert_eq!(routes[1].port, None);
+        let table: Vec<_> = routes.into_iter().zip([1, 2]).collect();
+        let select = |addr| first_match(&table, &Target::from_address(addr).unwrap()).copied();
+        assert_eq!(select("a.example.org:443"), Some(1));
+        assert_eq!(select("192.0.2.9:80"), Some(2));
+        assert_eq!(select("example.net:80"), None);
+        assert_eq!(
+            parse_routes(&Value::Array(vec![port.clone(); 16]))
+                .unwrap()
+                .len(),
+            16
+        );
+        for invalid in [
+            Value::Array(vec![port; 17]),
+            node,
+            json!([]),
+            json!([null]),
+            json!([{"node":"B","port":1055,"rules":["example.org"]}]),
+            json!([{"node":"B","extra":null,"rules":["example.org"]}]),
+            json!([{"node":"DIRECT","rules":["example.org"]}]),
+            json!([{"node":" B","rules":["example.org"]}]),
+            json!([{"node":"B","rules":[]}]),
+            json!([{"port":1023,"rules":["example.org"]}]),
+            json!([{"rules":["example.org"]}]),
+        ] {
+            assert!(parse_routes(&invalid).is_err(), "{invalid}");
+        }
+    }
+
     #[test]
     fn labels_and_ip_ranges() {
         let r = Rules::parse(

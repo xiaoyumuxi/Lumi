@@ -3,7 +3,7 @@ mod exit;
 
 use super::lumi::valid_node;
 use pico_args::Arguments;
-use rill::exit_route::Rules;
+use rill::exit_route::{Route, first_match, parse_routes};
 use rill::{
     Target,
     builtin::{Outbound, Registry},
@@ -12,7 +12,7 @@ use rill::{
 };
 use serde::{Deserialize, Deserializer};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io::{self, ErrorKind},
     sync::{
         Arc, OnceLock,
@@ -37,7 +37,9 @@ struct Policy {
     #[serde(deserialize_with = "nullable")]
     direct: Option<Vec<String>>,
     #[serde(default)]
-    exit_route: Option<serde_json::Value>,
+    exit_route: serde_json::Value,
+    #[serde(default)]
+    route_nodes: Vec<Backup>,
 }
 
 // Both keys must be present even when their value is null.
@@ -45,7 +47,7 @@ fn nullable<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Opti
     Option::deserialize(d)
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Backup {
     name: String,
@@ -55,7 +57,7 @@ struct Backup {
 
 pub(crate) struct Plan {
     policy: Policy,
-    exit: Option<Rules>,
+    routes: Vec<Route>,
     last: Arc<LastExit>,
 }
 
@@ -76,21 +78,25 @@ impl Plan {
             return Err(INVALID);
         }
         let mut policy: Policy = serde_json::from_str(raw).map_err(|_| INVALID)?;
-        let exit = policy
-            .exit_route
-            .take()
-            .map(|value| Rules::parse(&value))
-            .transpose()?;
+        let routes = parse_routes(&std::mem::take(&mut policy.exit_route))?;
         if policy.auto_switch != policy.backup.is_some()
             || policy.direct_fallback != policy.direct.is_some()
-            || !(policy.auto_switch || policy.direct_fallback || exit.is_some())
+            || (!policy.auto_switch && !policy.direct_fallback && routes.is_empty())
         {
             return Err(INVALID);
         }
-        let mut names = vec![String::new(), primary.to_owned()];
-        if let Some(node) = &policy.backup {
+        let mut required: HashSet<_> = routes.iter().filter_map(|r| r.node.as_deref()).collect();
+        if policy
+            .backup
+            .as_ref()
+            .is_some_and(|node| node.name == primary)
+        {
+            return Err(INVALID);
+        }
+        // A route may explicitly pin the primary name. Its supplied descriptor
+        // builds a standalone driver, never the primary's fallback chain.
+        for node in policy.backup.iter().chain(&policy.route_nodes) {
             if !valid_node(&node.name)
-                || node.name == primary
                 || !matches!(
                     node.args.first().map(String::as_str),
                     Some("vless" | "native-vless" | "hy2" | "hysteria2" | "native-hy2")
@@ -98,6 +104,22 @@ impl Plan {
             {
                 return Err(INVALID);
             }
+        }
+        for node in &policy.route_nodes {
+            if !required.remove(node.name.as_str())
+                || policy
+                    .backup
+                    .as_ref()
+                    .is_some_and(|b| b.name == node.name && b != node)
+            {
+                return Err(INVALID);
+            }
+        }
+        if !required.is_empty() {
+            return Err(INVALID);
+        }
+        let mut names = vec![String::new(), primary.to_owned()];
+        if let Some(node) = &policy.backup {
             names.push(node.name.clone());
         }
         if let Some(args) = &policy.direct {
@@ -113,12 +135,14 @@ impl Plan {
             }
             names.push("DIRECT".into());
         }
-        if exit.is_some() {
-            names.push("TAILSCALE".into());
-        }
+        names.extend(
+            routes
+                .iter()
+                .map(|r| r.node.clone().unwrap_or_else(|| "TAILSCALE".into())),
+        );
         Ok(Self {
             policy,
-            exit,
+            routes,
             last: Arc::new(LastExit {
                 names,
                 index: AtomicUsize::new(0),
@@ -133,7 +157,7 @@ impl Plan {
     pub(crate) fn build(self, deadline: Duration) -> Result<Fallbacks, &'static str> {
         let registry = Registry::builtins();
         let mut drivers = Vec::new();
-        let mut add = |args: Vec<String>, env: Vec<(String, String)>| {
+        let build = |args: Vec<String>, env: Vec<(String, String)>| {
             let mut credentials = HashMap::new();
             for (key, value) in env {
                 if value.contains('\0') || credentials.insert(key, value).is_some() {
@@ -143,33 +167,56 @@ impl Plan {
             let mut args = args.into_iter();
             let mode = args.next().ok_or(INVALID)?;
             let args = Arguments::from_vec(args.map(Into::into).collect());
-            drivers.push(
-                registry
-                    .build_with_credentials(&mode, deadline, args, credentials)
-                    .map_err(|_| INVALID)?,
-            );
-            Ok(())
+            registry
+                .build_with_credentials(&mode, deadline, args, credentials)
+                .map(Arc::new)
+                .map_err(|_| INVALID)
         };
+        let mut nodes = HashMap::new();
         if let Some(node) = self.policy.backup {
-            add(node.args, node.env)?;
+            let driver = build(node.args, node.env)?;
+            nodes.insert(node.name, driver.clone());
+            drivers.push(driver);
         }
         if let Some(args) = self.policy.direct {
-            add(args, vec![])?;
+            drivers.push(build(args, vec![])?);
+        }
+        for node in self.policy.route_nodes {
+            if let std::collections::hash_map::Entry::Vacant(entry) = nodes.entry(node.name) {
+                entry.insert(build(node.args, node.env)?);
+            }
+        }
+        let mut routes = Vec::new();
+        let first_index = self.last.names.len() - self.routes.len();
+        for (i, route) in self.routes.into_iter().enumerate() {
+            let driver = match &route.node {
+                Some(name) => nodes.get(name).ok_or(INVALID)?.clone(),
+                None => Arc::new(Outbound::new(exit::Socks(route.port.ok_or(INVALID)?))),
+            };
+            routes.push((
+                route,
+                Destination {
+                    driver,
+                    index: first_index + i,
+                },
+            ));
         }
         Ok(Fallbacks {
             drivers,
-            exit: self.exit.map(|rules| {
-                let driver = Outbound::new(exit::Socks(rules.port));
-                (rules, driver)
-            }),
+            routes,
             last: self.last,
         })
     }
 }
 
+struct Destination {
+    driver: Arc<Outbound>,
+    index: usize,
+}
+
 pub(crate) struct Fallbacks {
-    drivers: Vec<Outbound>,
-    exit: Option<(Rules, Outbound)>,
+    drivers: Vec<Arc<Outbound>>,
+    routes: Vec<(Route, Destination)>,
     last: Arc<LastExit>,
 }
 
@@ -211,20 +258,23 @@ impl Driver for Attempt<'_> {
 
     async fn open(&self, target: &Target) -> io::Result<Self::Connection> {
         // A matched route owns the entire attempt, including failures.
-        if let Some((rules, driver)) = &self.fallbacks.exit
-            && rules.matches(target)
-        {
-            let stream = timeout(self.deadline, driver.open(target)).await??;
+        if let Some(dest) = first_match(&self.fallbacks.routes, target) {
+            let stream = timeout(self.deadline, dest.driver.open(target)).await??;
             self.opened
-                .set(driver)
+                .set(&dest.driver)
                 .map_err(|_| ErrorKind::AlreadyExists)?;
-            let last = &self.fallbacks.last;
-            last.index.store(last.names.len() - 1, Ordering::Relaxed);
+            self.fallbacks
+                .last
+                .index
+                .store(dest.index, Ordering::Relaxed);
             return Ok(stream);
         }
         let end = Instant::now() + self.deadline;
         let extra = &self.fallbacks.drivers;
-        for (i, driver) in std::iter::once(self.primary).chain(extra).enumerate() {
+        for (i, driver) in std::iter::once(self.primary)
+            .chain(extra.iter().map(Arc::as_ref))
+            .enumerate()
+        {
             let left = extra.len() + 1 - i;
             let budget = end.saturating_duration_since(Instant::now()) / left as u32;
             if budget.is_zero() {
@@ -263,7 +313,7 @@ impl Driver for Attempt<'_> {
         deadline: Duration,
     ) -> io::Result<()> {
         // UDP destinations can change on every datagram, regardless of the hint.
-        if self.fallbacks.exit.is_some() {
+        if !self.fallbacks.routes.is_empty() {
             return rill::socks::reply(&mut control, 7).await;
         }
         self.primary.associate(control, hint, deadline).await
@@ -389,13 +439,14 @@ mod tests {
             let primary = probe(Some(ErrorKind::TimedOut));
             let direct = Arc::new(AtomicUsize::new(0));
             let fallbacks = Fallbacks {
-                exit: None,
+                routes: vec![],
                 drivers: vec![
-                    probe(Some(ErrorKind::ConnectionRefused)),
+                    probe(Some(ErrorKind::ConnectionRefused)).into(),
                     Outbound::new(Probe {
                         failure: None,
                         opens: direct.clone(),
-                    }),
+                    })
+                    .into(),
                 ],
                 last: Arc::new(LastExit {
                     names: ["", "A", "B", "DIRECT"].map(String::from).into(),

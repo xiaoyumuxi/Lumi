@@ -126,11 +126,13 @@ pub fn validate(settings: &Value) -> Result<(), String> {
         );
     }
     policy(settings)?;
-    if !settings["exitRoute"].is_null() {
-        let route = rill::exit_route::Rules::parse(&settings["exitRoute"])?;
+    for route in rill::exit_route::parse_routes(&settings["exitRoute"])? {
+        let Some(endpoint) = route.port else {
+            continue;
+        };
         if ["mixedPort", "apiPort"]
             .iter()
-            .any(|key| port(&settings[*key]) == Some(route.port))
+            .any(|key| port(&settings[*key]) == Some(endpoint))
         {
             return Err("Exit proxy port conflict".into());
         }
@@ -278,12 +280,24 @@ pub fn selected(settings: &Value, profiles: &[Value]) -> Result<Node, String> {
     } else {
         None
     };
-    let fallback = direct.then(|| match dir {
+    let fallback = direct.then(|| match dir.as_deref() {
         Some(path) => json!(["native-direct", "--module-dir", path]),
         None => json!(["direct"]),
     });
+    // Resolve references only from the active profile. The UI never supplies
+    // executable driver arguments, module paths, or alternate credentials.
+    let mut names = HashSet::new();
+    let mut routes = Vec::new();
+    for route in rill::exit_route::parse_routes(&settings["exitRoute"])? {
+        if let Some(name) = route.node
+            && names.insert(name.clone())
+        {
+            let n = select(settings, profiles, Some(&name), dir.as_deref())?;
+            routes.push(json!({"name":n.name,"args":n.args,"env":n.env}));
+        }
+    }
     let plan =
-        json!({"autoSwitch":switch,"directFallback":direct,"backup":alternate,"direct":fallback,"exitRoute":settings["exitRoute"]})
+        json!({"routeNodes":routes,"autoSwitch":switch,"directFallback":direct,"backup":alternate,"direct":fallback,"exitRoute":settings["exitRoute"]})
             .to_string();
     if plan.len() > 16384 {
         return Err("failover configuration too large".into());
