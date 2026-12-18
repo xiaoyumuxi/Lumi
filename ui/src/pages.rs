@@ -129,6 +129,7 @@ fn protocol_tone(protocol: &str) -> Tone {
     match protocol {
         "Hysteria2" => Tone::Violet,
         "VLESS" => Tone::Blue,
+        "Shadowsocks" => Tone::Sky,
         _ => Tone::Slate,
     }
 }

@@ -700,13 +700,31 @@ pub fn inspect_import(raw: &str) -> Result<ImportReport, String> {
         let name = display_text(raw_name, 128);
         let protocol = protocol_label(item["type"].as_str().unwrap_or(""));
         let ty = item["type"].as_str().unwrap_or("");
-        if !matches!(ty, "vless" | "hy2" | "hysteria2") {
+        if !matches!(ty, "vless" | "hy2" | "hysteria2" | "ss" | "shadowsocks") {
             skipped.push(SkippedNode {
                 name,
                 protocol: protocol.clone(),
                 reason: format!("暂不支持协议 {protocol}"),
             });
             continue;
+        }
+        if matches!(ty, "ss" | "shadowsocks") {
+            if ss_has_plugin(item) {
+                skipped.push(SkippedNode {
+                    name,
+                    protocol: protocol.clone(),
+                    reason: "暂不支持 Shadowsocks 插件".into(),
+                });
+                continue;
+            }
+            if ss_cipher(item, sing).is_none() {
+                skipped.push(SkippedNode {
+                    name,
+                    protocol: protocol.clone(),
+                    reason: "不支持的 Shadowsocks 加密方式（仅支持 AEAD）".into(),
+                });
+                continue;
+            }
         }
         let insecure = item.get("skip-cert-verify") == Some(&Value::Bool(true))
             || item
@@ -922,6 +940,24 @@ fn parse_node(m: &Value, name: &str, sing: bool, dir: Option<&str>) -> Option<No
     parse_node_info(m, name, sing, dir).map(|(node, _)| node)
 }
 
+const SS_CIPHERS: [&str; 3] = ["aes-256-gcm", "aes-128-gcm", "chacha20-poly1305"];
+
+fn ss_cipher(m: &Value, sing: bool) -> Option<String> {
+    let raw = m[if sing { "method" } else { "cipher" }].as_str()?;
+    let normalized = raw.to_ascii_lowercase();
+    SS_CIPHERS.contains(&normalized.as_str()).then_some(normalized)
+}
+
+fn ss_has_plugin(m: &Value) -> bool {
+    ["plugin", "plugin-opts", "plugin_opts"]
+        .iter()
+        .any(|key| match m.get(*key) {
+            None | Some(Value::Null) => false,
+            Some(Value::String(s)) => !s.is_empty(),
+            Some(_) => true,
+        })
+}
+
 fn parse_node_info(
     m: &Value,
     name: &str,
@@ -930,7 +966,71 @@ fn parse_node_info(
 ) -> Option<(Node, NodeSummary)> {
     let server = m["server"].as_str().filter(|s| host(s))?;
     let port = port(&m[if sing { "server_port" } else { "port" }])?;
-    let (protocol, key, auth) = match m["type"].as_str()? {
+    let endpoint = if server.contains(':') {
+        format!("[{server}]:{port}")
+    } else {
+        format!("{server}:{port}")
+    };
+    let ty = m["type"].as_str()?;
+    if matches!(ty, "ss" | "shadowsocks") {
+        let cipher = ss_cipher(m, sing)?;
+        let password = m["password"].as_str().filter(|s| text(s))?;
+        let allowed: &[&str] = if sing {
+            &[
+                "tag",
+                "type",
+                "server",
+                "server_port",
+                "method",
+                "password",
+                "plugin",
+                "plugin_opts",
+            ]
+        } else {
+            &[
+                "name",
+                "type",
+                "server",
+                "port",
+                "cipher",
+                "password",
+                "plugin",
+                "plugin-opts",
+            ]
+        };
+        if !only(m, allowed) || ss_has_plugin(m) {
+            return None;
+        }
+        let mut args = match dir {
+            Some(d) => vec![
+                "native-ss".to_string(),
+                "--module-dir".into(),
+                d.into(),
+            ],
+            None => vec!["ss".to_string()],
+        };
+        args.extend([
+            "--server".into(),
+            endpoint,
+            "--cipher".into(),
+            cipher,
+        ]);
+        return Some((
+            Node {
+                name: name.into(),
+                args,
+                env: vec![("RILL_SS_PASSWORD".into(), password.into())],
+            },
+            NodeSummary {
+                name: name.into(),
+                protocol: "Shadowsocks",
+                udp: true,
+                tls: false,
+                ws: false,
+            },
+        ));
+    }
+    let (protocol, key, auth) = match ty {
         "vless" => {
             let s = m["uuid"].as_str()?;
             let id = uuid::Uuid::parse_str(s).ok()?;
@@ -959,11 +1059,6 @@ fn parse_node_info(
             d.into(),
         ],
         None => vec![protocol.into()],
-    };
-    let endpoint = if server.contains(':') {
-        format!("[{server}]:{port}")
-    } else {
-        format!("{server}:{port}")
     };
     args.extend(["--server".into(), endpoint]);
     match transport.sni {
@@ -1347,7 +1442,7 @@ proxy-groups: []";
         assert_eq!(
             reasons,
             vec![
-                ("Shadowsocks", "ss", "暂不支持协议 ss"),
+                ("Shadowsocks", "ss", "不支持的 Shadowsocks 加密方式（仅支持 AEAD）"),
                 ("BadTLS", "vless", "不安全选项：不允许跳过证书校验"),
                 ("PlainPublic", "vless", "不安全选项：非本机地址必须启用 TLS"),
                 ("Good", "vless", "节点名称重复，已跳过"),
@@ -1422,5 +1517,255 @@ proxy-groups: []";
         assert!(empty.accepted.is_empty());
         assert!(empty.skipped.is_empty());
         assert_eq!(empty.sanitized_payload, r#"{"proxies":[]}"#);
+    }
+
+    #[test]
+    fn shadowsocks_aead_clash_and_sing_box_args_env_summaries() {
+        let mixed_case = format!("Chacha{}-Poly{}", 20, 1305);
+        for (input, normalized) in [
+            ("aes-256-gcm", "aes-256-gcm"),
+            ("AES-128-GCM", "aes-128-gcm"),
+            (mixed_case.as_str(), "chacha20-poly1305"),
+        ] {
+            let raw = format!(
+                "proxies: [{{name: ss1, type: ss, server: 192.0.2.5, port: 8388, cipher: {input}, password: ss-test-pass}}]"
+            );
+            let node = pick(&raw, Some("ss1")).unwrap();
+            assert_eq!(
+                node.args,
+                ["ss", "--server", "192.0.2.5:8388", "--cipher", normalized]
+            );
+            assert_eq!(
+                node.env,
+                vec![("RILL_SS_PASSWORD".to_string(), "ss-test-pass".to_string())]
+            );
+            assert!(!node.args.iter().any(|a| a.contains("ss-test-pass")));
+            let nodes = list_nodes(&profile(&raw)).unwrap();
+            assert_eq!(
+                nodes,
+                vec![NodeSummary {
+                    name: "ss1".into(),
+                    protocol: "Shadowsocks",
+                    udp: true,
+                    tls: false,
+                    ws: false,
+                }]
+            );
+            let rendered = format!("{nodes:?}");
+            assert!(!rendered.contains("192.0.2.5"));
+            assert!(!rendered.contains("8388"));
+            assert!(!rendered.contains("ss-test-pass"));
+            assert_eq!(count_nodes(&raw, "Clash"), 1);
+        }
+
+        let raw = "proxies: [{name: ss1, type: shadowsocks, server: edge.example, port: 8388, cipher: aes-256-gcm, password: ss-test-pass}]";
+        let s = json!({"activeProfileId":"p"});
+        let profiles = [profile(raw)];
+        let dir = if cfg!(windows) {
+            r"C:\modules"
+        } else {
+            "/modules"
+        };
+        let node = select(&s, &profiles, Some("ss1"), Some(dir)).unwrap();
+        assert_eq!(
+            node.args,
+            [
+                "native-ss",
+                "--module-dir",
+                dir,
+                "--server",
+                "edge.example:8388",
+                "--cipher",
+                "aes-256-gcm"
+            ]
+        );
+        assert_eq!(
+            node.env,
+            vec![("RILL_SS_PASSWORD".to_string(), "ss-test-pass".to_string())]
+        );
+
+        let sing = r#"{"outbounds":[{"tag":"ss1","type":"shadowsocks","server":"::1","server_port":8388,"method":"aes-128-gcm","password":"ss-test-pass"}]}"#;
+        let node = pick(sing, Some("ss1")).unwrap();
+        assert_eq!(
+            node.args,
+            ["ss", "--server", "[::1]:8388", "--cipher", "aes-128-gcm"]
+        );
+        assert_eq!(
+            node.env,
+            vec![("RILL_SS_PASSWORD".to_string(), "ss-test-pass".to_string())]
+        );
+        assert_eq!(
+            list_nodes(&profile(sing)).unwrap()[0],
+            NodeSummary {
+                name: "ss1".into(),
+                protocol: "Shadowsocks",
+                udp: true,
+                tls: false,
+                ws: false,
+            }
+        );
+
+        let clash_base = "proxies: [{name: ss1, type: ss, server: 192.0.2.5, port: 8388, cipher: aes-256-gcm, password: ss-test-pass}]";
+        for bad in [
+            clash_base.replace("aes-256-gcm", "rc4-md5"),
+            clash_base.replace("aes-256-gcm", "aes-256-cfb"),
+            clash_base.replace("aes-256-gcm", "none"),
+            clash_base.replace(", cipher: aes-256-gcm", ""),
+            clash_base.replace("ss-test-pass", "''"),
+            clash_base.replace("8388", "0"),
+            clash_base.replace("8388", "65536"),
+            clash_base.replace("192.0.2.5", "bad host!"),
+            clash_base.replace(
+                "password: ss-test-pass",
+                "password: ss-test-pass, plugin: obfs",
+            ),
+            clash_base.replace(
+                "password: ss-test-pass",
+                "password: ss-test-pass, plugin: v2ray-plugin",
+            ),
+            clash_base.replace("type: ss", "type: ss, tls: true"),
+        ] {
+            assert!(
+                matches!(pick(&bad, Some("ss1")), Err(e) if e == NODE || e == PROFILE),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn tolerant_import_shadowsocks_reports_aead_and_plugin_reasons() {
+        let raw = "proxies:
+  - {name: GoodSS, type: ss, server: 192.0.2.5, port: 8388, cipher: AES-256-GCM, password: ss-test-pass}
+  - {name: OldCipher, type: ss, server: 192.0.2.5, port: 8388, cipher: rc4-md5, password: ss-test-pass}
+  - {name: Cfb, type: shadowsocks, server: 192.0.2.5, port: 8388, cipher: aes-256-cfb, password: ss-test-pass}
+  - {name: NoneCipher, type: ss, server: 192.0.2.5, port: 8388, cipher: none, password: ss-test-pass}
+  - {name: Plugin, type: ss, server: 192.0.2.5, port: 8388, cipher: aes-256-gcm, password: ss-test-pass, plugin: obfs, plugin-opts: {mode: http}}
+  - {name: EmptyPass, type: ss, server: 192.0.2.5, port: 8388, cipher: aes-256-gcm, password: ''}";
+        let report = inspect_import(raw).unwrap();
+        assert_eq!(report.format, "Clash");
+        assert_eq!(report.accepted.len(), 1);
+        assert_eq!(report.accepted[0].name, "GoodSS");
+        assert_eq!(report.accepted[0].protocol, "Shadowsocks");
+        assert!(report.accepted[0].udp && !report.accepted[0].tls && !report.accepted[0].ws);
+        let reasons: Vec<_> = report
+            .skipped
+            .iter()
+            .map(|s| (s.name.as_str(), s.protocol.as_str(), s.reason.as_str()))
+            .collect();
+        assert_eq!(
+            reasons,
+            vec![
+                (
+                    "OldCipher",
+                    "ss",
+                    "不支持的 Shadowsocks 加密方式（仅支持 AEAD）"
+                ),
+                (
+                    "Cfb",
+                    "shadowsocks",
+                    "不支持的 Shadowsocks 加密方式（仅支持 AEAD）"
+                ),
+                (
+                    "NoneCipher",
+                    "ss",
+                    "不支持的 Shadowsocks 加密方式（仅支持 AEAD）"
+                ),
+                ("Plugin", "ss", "暂不支持 Shadowsocks 插件"),
+                ("EmptyPass", "ss", "包含当前 Rill 暂不支持的传输或参数"),
+            ]
+        );
+        let skipped = format!("{:?}", report.skipped);
+        assert!(!skipped.contains("ss-test-pass"));
+        assert!(!skipped.contains("192.0.2.5"));
+        let pairs = subscription(&report.sanitized_payload).unwrap();
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(pairs[0].0.name, "GoodSS");
+        assert_eq!(
+            pairs[0].0.args,
+            ["ss", "--server", "192.0.2.5:8388", "--cipher", "aes-256-gcm"]
+        );
+        assert_eq!(
+            pairs[0].0.env,
+            vec![("RILL_SS_PASSWORD".to_string(), "ss-test-pass".to_string())]
+        );
+
+        let sing = json!({
+            "outbounds": [
+                {"tag":"Good","type":"shadowsocks","server":"192.0.2.5","server_port":8388,"method":"aes-128-gcm","password":"ss-test-pass"},
+                {"tag":"Bad","type":"shadowsocks","server":"192.0.2.5","server_port":8388,"method":"none","password":"ss-test-pass"},
+                {"tag":"Plug","type":"shadowsocks","server":"192.0.2.5","server_port":8388,"method":"chacha20-poly1305","password":"ss-test-pass","plugin":"v2ray-plugin"}
+            ]
+        })
+        .to_string();
+        let report = inspect_import(&sing).unwrap();
+        assert_eq!(report.format, "sing-box");
+        assert_eq!(report.accepted.len(), 1);
+        assert_eq!(report.accepted[0].name, "Good");
+        let reasons: Vec<_> = report
+            .skipped
+            .iter()
+            .map(|s| (s.name.as_str(), s.reason.as_str()))
+            .collect();
+        assert_eq!(
+            reasons,
+            vec![
+                ("Bad", "不支持的 Shadowsocks 加密方式（仅支持 AEAD）"),
+                ("Plug", "暂不支持 Shadowsocks 插件"),
+            ]
+        );
+        let pairs = subscription(&report.sanitized_payload).unwrap();
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(
+            pairs[0].0.args,
+            ["ss", "--server", "192.0.2.5:8388", "--cipher", "aes-128-gcm"]
+        );
+    }
+
+    #[test]
+    fn tolerant_import_mixed_vless_hy2_and_ss_aead() {
+        let raw = "proxies:
+  - {name: V, type: vless, server: 127.0.0.1, port: 443, uuid: 11111111-2222-4333-8444-555555555555}
+  - {name: H, type: hy2, server: edge.example, port: 8443, password: hy-test-pass, sni: tls.example}
+  - {name: S, type: ss, server: 192.0.2.5, port: 8388, cipher: chacha20-poly1305, password: ss-test-pass}";
+        let report = inspect_import(raw).unwrap();
+        assert_eq!(report.format, "Clash");
+        let accepted: Vec<_> = report
+            .accepted
+            .iter()
+            .map(|n| (n.name.as_str(), n.protocol, n.udp, n.tls, n.ws))
+            .collect();
+        assert_eq!(
+            accepted,
+            vec![
+                ("V", "VLESS", true, false, false),
+                ("H", "Hysteria2", true, true, false),
+                ("S", "Shadowsocks", true, false, false),
+            ]
+        );
+        assert!(report.skipped.is_empty());
+        let pairs = subscription(&report.sanitized_payload).unwrap();
+        assert_eq!(pairs.len(), 3);
+        assert_eq!(
+            pairs[2].0.args,
+            [
+                "ss",
+                "--server",
+                "192.0.2.5:8388",
+                "--cipher",
+                "chacha20-poly1305"
+            ]
+        );
+        assert_eq!(
+            pairs[2].0.env,
+            vec![("RILL_SS_PASSWORD".to_string(), "ss-test-pass".to_string())]
+        );
+        assert_eq!(
+            list_nodes(&json!({"format":"Clash","rawConfig":report.sanitized_payload}))
+                .unwrap()
+                .iter()
+                .map(|n| n.protocol)
+                .collect::<Vec<_>>(),
+            vec!["VLESS", "Hysteria2", "Shadowsocks"]
+        );
     }
 }

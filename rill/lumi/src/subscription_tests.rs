@@ -1270,3 +1270,78 @@ fn pool_document_embeds_routing_with_only_referenced_rule_sets() {
     settings["rules"] = json!([{"type":"RULE-SET","payload":"missing","target":"REJECT"}]);
     assert!(config::pool_document(&settings, &profiles, &node, dir.path()).is_err());
 }
+
+#[tokio::test]
+async fn ss_aead_import_pool_isolation_and_public_summaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = fixture(dir.path());
+    let raw = "proxies:
+  - {name: V, type: vless, server: 127.0.0.1, port: 443, uuid: 11111111-2222-4333-8444-555555555555}
+  - {name: H, type: hy2, server: edge.example, port: 8443, password: hy-test-pass, sni: tls.example}
+  - {name: S, type: ss, server: 192.0.2.5, port: 8388, cipher: AES-256-GCM, password: ss-test-pass}";
+    let encoded = base64::engine::general_purpose::STANDARD.encode(raw);
+    let Json(imported) = import(
+        State(s.clone()),
+        Json(json!({"dataBase64": encoded, "name": "Mixed"})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(imported["nodes"], 3);
+    assert_eq!(imported["skippedCount"], 0);
+    assert!(!imported.to_string().contains("ss-test-pass"));
+    assert!(!imported.to_string().contains("192.0.2.5"));
+
+    let d = s.lock().await;
+    let id = imported["id"].as_str().unwrap().to_owned();
+    let mut profile = d.profiles.iter().find(|p| p["id"] == id).unwrap().clone();
+    assert!(profile["rawConfig"].as_str().unwrap().contains("type: ss"));
+    profile["selectedNode"] = json!("S");
+    let profiles = vec![profile];
+    let settings = json!({
+        "activeProfileId": id, "mode": "global", "mixedPort": 7890, "apiPort": 9090,
+        "systemProxy": false, "tunMode": false, "allowLan": false, "fakeIp": false
+    });
+    let nodes = config::list_nodes(&profiles[0]).unwrap();
+    assert_eq!(
+        nodes.iter().map(|n| n.protocol).collect::<Vec<_>>(),
+        vec!["VLESS", "Hysteria2", "Shadowsocks"]
+    );
+    let ss = &nodes[2];
+    assert_eq!(ss.name, "S");
+    assert!(ss.udp && !ss.tls && !ss.ws);
+    assert!(!format!("{nodes:?}").contains("ss-test-pass"));
+
+    let node = config::selected(&settings, &profiles).unwrap();
+    assert_eq!(node.name, "S");
+    assert_eq!(
+        node.args,
+        ["ss", "--server", "192.0.2.5:8388", "--cipher", "aes-256-gcm"]
+    );
+    assert_eq!(
+        node.env,
+        vec![("RILL_SS_PASSWORD".to_string(), "ss-test-pass".to_string())]
+    );
+    assert!(!node.args.iter().any(|a| a.contains("ss-test-pass")));
+
+    let pool = config::pool_document(&settings, &profiles, &node, dir.path()).unwrap();
+    assert_eq!(pool["primary"], "S");
+    assert!(pool.get("routing").is_none());
+    let pool_nodes = pool["nodes"].as_array().unwrap();
+    assert_eq!(pool_nodes.len(), 3);
+    let ss_node = pool_nodes.iter().find(|n| n["name"] == "S").unwrap();
+    assert_eq!(
+        ss_node["args"],
+        json!(["ss", "--server", "192.0.2.5:8388", "--cipher", "aes-256-gcm"])
+    );
+    assert_eq!(ss_node["env"], json!([["RILL_SS_PASSWORD", "ss-test-pass"]]));
+    for pool_node in pool_nodes {
+        let args = pool_node["args"].to_string();
+        assert!(!args.contains("ss-test-pass"));
+        assert!(!args.contains("node-hy2-secret"));
+    }
+    let h = pool_nodes.iter().find(|n| n["name"] == "H").unwrap();
+    assert_eq!(h["env"], json!([["RILL_HY2_AUTH", "hy-test-pass"]]));
+    assert!(!h.to_string().contains("ss-test-pass"));
+    let v = pool_nodes.iter().find(|n| n["name"] == "V").unwrap();
+    assert!(!v.to_string().contains("ss-test-pass"));
+}
