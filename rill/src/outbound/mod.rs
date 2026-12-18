@@ -9,8 +9,8 @@ mod native_hy2;
 pub(crate) mod socks5;
 pub(crate) mod ss;
 pub(crate) mod trojan;
-pub(crate) mod vmess;
 pub(crate) mod vless;
+pub(crate) mod vmess;
 use self::model::{BuiltinProtocol, Node, Proxy, Route, Server, Tls};
 pub use erased::{Outbound, Stream};
 use std::{collections::HashMap, fs, path::PathBuf, sync::Arc, time::Duration};
@@ -64,9 +64,7 @@ fn build_node(node: Node, ws: Option<vless::WsEndpoint>) -> Result<Outbound, &'s
             password.into_inner(),
             None,
         ),
-        Proxy::Vmess { uuid, cipher } => {
-            vmess::build(server, tls, uuid.into_inner(), cipher, None)
-        }
+        Proxy::Vmess { uuid, cipher } => vmess::build(server, tls, uuid.into_inner(), cipher, None),
         Proxy::Socks5 => socks5::build(server),
     }
 }
@@ -343,7 +341,6 @@ impl Registry {
     }
 }
 
-
 /// Shared WebSocket transport used by Trojan (WSS) and VMess (WS/WSS).
 pub(crate) mod ws {
     use futures_util::{Sink, Stream};
@@ -377,8 +374,9 @@ pub(crate) mod ws {
             let path = match (path, from_env) {
                 (None, false) if host.is_none() => return Ok(None),
                 (Some(path), false) => path,
-                (None, true) => super::credential("RILL_WS_PATH")
-                    .ok_or("missing or invalid RILL_WS_PATH")?,
+                (None, true) => {
+                    super::credential("RILL_WS_PATH").ok_or("missing or invalid RILL_WS_PATH")?
+                }
                 _ => return Err("provide exactly one of --ws-path or --ws-path-env"),
             };
             let host = host.ok_or("WSS requires --ws-host")?;

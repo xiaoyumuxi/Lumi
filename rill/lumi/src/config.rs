@@ -86,10 +86,8 @@ pub fn routing_document(
     data_dir: &Path,
     tailscale_route: Option<&TailscaleRouteConfig>,
 ) -> Result<Option<Value>, String> {
-    let mode = rill::router::RoutingMode::parse(
-        settings["mode"].as_str().unwrap_or("global"),
-    )
-    .map_err(str::to_string)?;
+    let mode = rill::router::RoutingMode::parse(settings["mode"].as_str().unwrap_or("global"))
+        .map_err(str::to_string)?;
     let user_rules = match settings.get("rules") {
         Some(value) if !value.is_null() => value.clone(),
         _ => json!([]),
@@ -247,9 +245,7 @@ pub fn validate(settings: &Value) -> Result<(), String> {
             "rules",
         ],
     ) {
-        return Err(
-            "Rill requires loopback mode without system proxy, TUN or FakeIP".into(),
-        );
+        return Err("Rill requires loopback mode without system proxy, TUN or FakeIP".into());
     }
     if !matches!(
         settings["mode"].as_str(),
@@ -348,12 +344,9 @@ fn validate_dns(dns: &Value) -> Result<(), String> {
     }
     for key in ["directServer", "remoteServer"] {
         if let Some(value) = dns.get(key) {
-            let raw = value
-                .as_str()
-                .ok_or_else(|| format!("invalid dns {key}"))?;
-            let addr: std::net::SocketAddr = raw
-                .parse()
-                .map_err(|_| format!("invalid dns {key}"))?;
+            let raw = value.as_str().ok_or_else(|| format!("invalid dns {key}"))?;
+            let addr: std::net::SocketAddr =
+                raw.parse().map_err(|_| format!("invalid dns {key}"))?;
             if addr.port() == 0 {
                 return Err(format!("invalid dns {key}"));
             }
@@ -784,7 +777,9 @@ pub fn worker_plan(
     }
     let node = selected(settings, profiles)?;
     let pool = match tailscale_route {
-        Some(route) => pool_document_with_tailscale(settings, profiles, &node, data_dir, Some(route))?,
+        Some(route) => {
+            pool_document_with_tailscale(settings, profiles, &node, data_dir, Some(route))?
+        }
         None => pool_document(settings, profiles, &node, data_dir)?,
     };
     Ok((node, pool))
@@ -805,7 +800,10 @@ fn pool_dns(settings: &Value) -> Option<Value> {
     }
     let mut out = serde_json::Map::new();
     out.insert("fakeIp".into(), json!(fake_ip || tun_mode));
-    if let Some(range) = dns.and_then(|d| d.get("fakeIpRange")).and_then(Value::as_str) {
+    if let Some(range) = dns
+        .and_then(|d| d.get("fakeIpRange"))
+        .and_then(Value::as_str)
+    {
         out.insert("fakeIpRange".into(), json!(range));
     }
     for key in ["directServer", "remoteServer"] {
@@ -1234,10 +1232,7 @@ pub fn inspect_import(raw: &str) -> Result<ImportReport, String> {
             continue;
         }
         let insecure = item.get("skip-cert-verify") == Some(&Value::Bool(true))
-            || item
-                .get("tls")
-                .and_then(|t| t.get("insecure"))
-                == Some(&Value::Bool(true));
+            || item.get("tls").and_then(|t| t.get("insecure")) == Some(&Value::Bool(true));
         if raw_name.is_empty() || !valid_name(raw_name) {
             skipped.push(SkippedNode {
                 name,
@@ -1408,11 +1403,7 @@ fn valid_short_id(s: &str) -> bool {
 }
 
 /// Parse the optional sing-box TLS object. Outer None means malformed/unsupported.
-fn sing_tls<'a>(
-    m: &'a Value,
-    server: &'a str,
-    allow_reality: bool,
-) -> Option<Option<SingTls<'a>>> {
+fn sing_tls<'a>(m: &'a Value, server: &'a str, allow_reality: bool) -> Option<Option<SingTls<'a>>> {
     let tls = match m.get("tls") {
         None | Some(Value::Null) => return Some(None),
         Some(tls) if tls.is_object() => tls,
@@ -1476,9 +1467,7 @@ fn sing_tls<'a>(
 fn sing_ws<'a>(m: &'a Value) -> Option<Option<&'a Value>> {
     match m.get("transport") {
         None | Some(Value::Null) => Some(None),
-        Some(w) if allowed(w, &["type", "path", "headers"]) && w["type"] == "ws" => {
-            Some(Some(w))
-        }
+        Some(w) if allowed(w, &["type", "path", "headers"]) && w["type"] == "ws" => Some(Some(w)),
         _ => None,
     }
 }
@@ -2048,7 +2037,9 @@ const SS_CIPHERS: [&str; 3] = ["aes-256-gcm", "aes-128-gcm", "chacha20-poly1305"
 fn ss_cipher(m: &Value, sing: bool) -> Option<String> {
     let raw = m[if sing { "method" } else { "cipher" }].as_str()?;
     let normalized = raw.to_ascii_lowercase();
-    SS_CIPHERS.contains(&normalized.as_str()).then_some(normalized)
+    SS_CIPHERS
+        .contains(&normalized.as_str())
+        .then_some(normalized)
 }
 
 fn ss_has_plugin(m: &Value) -> bool {
@@ -2105,11 +2096,7 @@ fn parse_node_info(
             return None;
         }
         let mut args = match dir {
-            Some(d) => vec![
-                "native-ss".to_string(),
-                "--module-dir".into(),
-                d.into(),
-            ],
+            Some(d) => vec!["native-ss".to_string(), "--module-dir".into(), d.into()],
             None => vec!["ss".to_string()],
         };
         args.extend(["--server".into(), endpoint, "--cipher".into(), cipher]);
@@ -2133,11 +2120,7 @@ fn parse_node_info(
             let uuid = parse_uuid(m["uuid"].as_str()?)?;
             let opts = vless_options(m, server, sing)?;
             let mut args = match dir {
-                Some(d) => vec![
-                    "native-vless".to_string(),
-                    "--module-dir".into(),
-                    d.into(),
-                ],
+                Some(d) => vec!["native-vless".to_string(), "--module-dir".into(), d.into()],
                 None => vec!["vless".to_string()],
             };
             args.extend(["--server".into(), endpoint]);
@@ -2170,7 +2153,14 @@ fn parse_node_info(
                 tls: opts.tls,
                 ws: opts.ws.is_some(),
             };
-            Some((Node { name: name.into(), args, env }, summary))
+            Some((
+                Node {
+                    name: name.into(),
+                    args,
+                    env,
+                },
+                summary,
+            ))
         }
         "hy2" | "hysteria2" => {
             let auth = hy2_password(m)?;
@@ -2204,7 +2194,14 @@ fn parse_node_info(
                 tls: true,
                 ws: false,
             };
-            Some((Node { name: name.into(), args, env }, summary))
+            Some((
+                Node {
+                    name: name.into(),
+                    args,
+                    env,
+                },
+                summary,
+            ))
         }
         "trojan" => {
             let password = m["password"].as_str().filter(|s| text(s))?;
@@ -2223,7 +2220,14 @@ fn parse_node_info(
                 tls: true,
                 ws: opts.ws.is_some(),
             };
-            Some((Node { name: name.into(), args, env }, summary))
+            Some((
+                Node {
+                    name: name.into(),
+                    args,
+                    env,
+                },
+                summary,
+            ))
         }
         "vmess" => {
             let uuid = parse_uuid(m["uuid"].as_str()?)?;
@@ -2246,7 +2250,14 @@ fn parse_node_info(
                 tls: opts.tls.is_some(),
                 ws: opts.ws.is_some(),
             };
-            Some((Node { name: name.into(), args, env }, summary))
+            Some((
+                Node {
+                    name: name.into(),
+                    args,
+                    env,
+                },
+                summary,
+            ))
         }
         _ => None,
     }
@@ -2556,7 +2567,6 @@ mod tests {
         assert!(list_nodes(&profile(&format!("dns: {{}}\n{WS}"))).is_err());
     }
 
-
     #[test]
     fn pool_nodes_builds_isolated_multi_node_pool() {
         let raw = "proxies:
@@ -2575,7 +2585,14 @@ mod tests {
             let unsafe_node = nodes.iter().find(|n| n["name"] == "Unsafe").unwrap();
             assert_eq!(
                 unsafe_node["args"],
-                json!(["vless", "--server", "edge.example:443", "--sni", "tls.example", "--insecure"])
+                json!([
+                    "vless",
+                    "--server",
+                    "edge.example:443",
+                    "--sni",
+                    "tls.example",
+                    "--insecure"
+                ])
             );
             let a = nodes.iter().find(|n| n["name"] == "A").unwrap();
             assert_eq!(
@@ -2590,7 +2607,13 @@ mod tests {
             assert_eq!(b["env"], json!([["RILL_HY2_AUTH", "node-b-auth"]]));
             assert_eq!(
                 b["args"],
-                json!(["hy2", "--server", "edge.example:8443", "--sni", "tls.example"])
+                json!([
+                    "hy2",
+                    "--server",
+                    "edge.example:8443",
+                    "--sni",
+                    "tls.example"
+                ])
             );
             // Each node only carries its own credentials.
             assert!(!a.to_string().contains("node-b-auth"));
@@ -2632,7 +2655,10 @@ mod tests {
             HY.replace("synthetic-auth", "synthetic-auth\\n"),
             HY.replace("hysteria2", "direct"),
         ] {
-            assert!(matches!(pick(&raw, Some("demo")), Err(e) if e == NODE || e == PROFILE), "{raw}");
+            assert!(
+                matches!(pick(&raw, Some("demo")), Err(e) if e == NODE || e == PROFILE),
+                "{raw}"
+            );
         }
     }
 
@@ -2652,7 +2678,11 @@ proxy-groups: []";
         let report = inspect_import(raw).unwrap();
         assert_eq!(report.format, "Clash");
         assert_eq!(
-            report.accepted.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(),
+            report
+                .accepted
+                .iter()
+                .map(|n| n.name.as_str())
+                .collect::<Vec<_>>(),
             vec!["Good", "BadTLS", "Vision"]
         );
         let reasons: Vec<_> = report
@@ -2663,7 +2693,11 @@ proxy-groups: []";
         assert_eq!(
             reasons,
             vec![
-                ("Shadowsocks", "ss", "不支持的 Shadowsocks 加密方式（仅支持 AEAD）"),
+                (
+                    "Shadowsocks",
+                    "ss",
+                    "不支持的 Shadowsocks 加密方式（仅支持 AEAD）"
+                ),
                 ("PlainPublic", "vless", "不安全选项：非本机地址必须启用 TLS"),
                 ("Good", "vless", "节点名称重复，已跳过"),
             ]
@@ -2685,7 +2719,13 @@ proxy-groups: []";
         let bad_tls = pairs.iter().find(|(n, _)| n.name == "BadTLS").unwrap();
         assert!(bad_tls.0.args.iter().any(|a| a == "--insecure"));
         let vision = pairs.iter().find(|(n, _)| n.name == "Vision").unwrap();
-        assert!(vision.0.args.windows(2).any(|w| w[0] == "--flow" && w[1] == "xtls-rprx-vision"));
+        assert!(
+            vision
+                .0
+                .args
+                .windows(2)
+                .any(|w| w[0] == "--flow" && w[1] == "xtls-rprx-vision")
+        );
         assert!(
             list_nodes(&json!({"format":"Clash","rawConfig":report.sanitized_payload})).is_ok()
         );
@@ -2708,7 +2748,11 @@ proxy-groups: []";
         let report = inspect_import(&raw).unwrap();
         assert_eq!(report.format, "sing-box");
         assert_eq!(
-            report.accepted.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(),
+            report
+                .accepted
+                .iter()
+                .map(|n| n.name.as_str())
+                .collect::<Vec<_>>(),
             vec!["ok", "insecure"]
         );
         assert_eq!(report.skipped.len(), 2);
@@ -2721,7 +2765,12 @@ proxy-groups: []";
         assert!(report.warnings.iter().any(|w| w.contains("DNS")));
         assert!(report.warnings.iter().any(|w| w.contains("分流规则")));
         assert!(report.warnings.iter().any(|w| w.contains("入站")));
-        assert!(report.warnings.iter().any(|w| w.contains("skip-cert-verify")));
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("skip-cert-verify"))
+        );
         assert!(!format!("{:?}", report.skipped).contains("auth-secret"));
         let pairs = subscription(&report.sanitized_payload).unwrap();
         assert_eq!(pairs.len(), 2);
@@ -2912,7 +2961,13 @@ proxy-groups: []";
         assert_eq!(pairs[0].0.name, "GoodSS");
         assert_eq!(
             pairs[0].0.args,
-            ["ss", "--server", "192.0.2.5:8388", "--cipher", "aes-256-gcm"]
+            [
+                "ss",
+                "--server",
+                "192.0.2.5:8388",
+                "--cipher",
+                "aes-256-gcm"
+            ]
         );
         assert_eq!(
             pairs[0].0.env,
@@ -2947,7 +3002,13 @@ proxy-groups: []";
         assert_eq!(pairs.len(), 1);
         assert_eq!(
             pairs[0].0.args,
-            ["ss", "--server", "192.0.2.5:8388", "--cipher", "aes-128-gcm"]
+            [
+                "ss",
+                "--server",
+                "192.0.2.5:8388",
+                "--cipher",
+                "aes-128-gcm"
+            ]
         );
     }
 
@@ -3097,16 +3158,34 @@ proxy-groups: []";
             .iter()
             .find(|n| n["name"] == "TAILSCALE")
             .expect("TAILSCALE outbound injected");
-        assert_eq!(tailscale["args"], json!(["socks5", "--server", "127.0.0.1:41000"]));
+        assert_eq!(
+            tailscale["args"],
+            json!(["socks5", "--server", "127.0.0.1:41000"])
+        );
         assert_eq!(tailscale["env"], json!([]));
         assert_eq!(pool["routing"]["mode"], "rule");
         let rules = pool["routing"]["rules"].as_array().unwrap();
         assert_eq!(rules.len(), 7);
-        assert_eq!(rules[0], json!({"type":"IP-CIDR","payload":"100.64.0.0/10","target":"TAILSCALE"}));
-        assert_eq!(rules[1], json!({"type":"IP-CIDR6","payload":"fd7a:115c:a1e0::/48","target":"TAILSCALE"}));
-        assert_eq!(rules[2], json!({"type":"DOMAIN-SUFFIX","payload":"ts.net","target":"TAILSCALE"}));
-        assert_eq!(rules[3], json!({"type":"IP-CIDR","payload":"192.168.10.0/24","target":"TAILSCALE"}));
-        assert_eq!(rules[4], json!({"type":"IP-CIDR6","payload":"fd00:10::/64","target":"TAILSCALE"}));
+        assert_eq!(
+            rules[0],
+            json!({"type":"IP-CIDR","payload":"100.64.0.0/10","target":"TAILSCALE"})
+        );
+        assert_eq!(
+            rules[1],
+            json!({"type":"IP-CIDR6","payload":"fd7a:115c:a1e0::/48","target":"TAILSCALE"})
+        );
+        assert_eq!(
+            rules[2],
+            json!({"type":"DOMAIN-SUFFIX","payload":"ts.net","target":"TAILSCALE"})
+        );
+        assert_eq!(
+            rules[3],
+            json!({"type":"IP-CIDR","payload":"192.168.10.0/24","target":"TAILSCALE"})
+        );
+        assert_eq!(
+            rules[4],
+            json!({"type":"IP-CIDR6","payload":"fd00:10::/64","target":"TAILSCALE"})
+        );
         assert_eq!(rules[5]["payload"], "corp.example");
         assert_eq!(rules[6]["type"], "MATCH");
 
@@ -3131,31 +3210,43 @@ proxy-groups: []";
             let rules = pool["routing"]["rules"].as_array().unwrap();
             assert_eq!(rules.len(), 4);
             assert_eq!(rules[0]["target"], "TAILSCALE");
-            assert_eq!(rules[3], json!({"type":"MATCH","payload":"","target":expected}));
+            assert_eq!(
+                rules[3],
+                json!({"type":"MATCH","payload":"","target":expected})
+            );
         }
 
         // Invalid SOCKS addresses and reserved node names are rejected.
         for addr in ["0.0.0.0:41000", "127.0.0.1:0", "127.0.0.1", "::1:41000"] {
-            let bad = TailscaleRouteConfig { socks_addr: addr.into(), subnets: vec![], exit_node: false };
-            assert!(pool_document_with_tailscale(
-                &json!({"activeProfileId":"p","mode":"global"}),
-                &profiles,
-                &node,
-                Path::new("/nonexistent-lumi-data"),
-                Some(&bad),
-            )
-            .is_err(), "expected invalid address rejection for {addr}");
+            let bad = TailscaleRouteConfig {
+                socks_addr: addr.into(),
+                subnets: vec![],
+                exit_node: false,
+            };
+            assert!(
+                pool_document_with_tailscale(
+                    &json!({"activeProfileId":"p","mode":"global"}),
+                    &profiles,
+                    &node,
+                    Path::new("/nonexistent-lumi-data"),
+                    Some(&bad),
+                )
+                .is_err(),
+                "expected invalid address rejection for {addr}"
+            );
         }
         let reserved_raw = PLAIN.replace("name: demo", "name: TAILSCALE");
         let reserved = pick(&reserved_raw, Some("TAILSCALE")).unwrap();
-        assert!(pool_document_with_tailscale(
-            &json!({"activeProfileId":"p","mode":"global"}),
-            &[profile(&reserved_raw)],
-            &reserved,
-            Path::new("/nonexistent-lumi-data"),
-            Some(&ts_empty),
-        )
-        .is_err());
+        assert!(
+            pool_document_with_tailscale(
+                &json!({"activeProfileId":"p","mode":"global"}),
+                &[profile(&reserved_raw)],
+                &reserved,
+                Path::new("/nonexistent-lumi-data"),
+                Some(&ts_empty),
+            )
+            .is_err()
+        );
 
         // Without embedded Tailscale the document matches the legacy shape.
         let pool = pool_document_with_tailscale(
@@ -3167,7 +3258,13 @@ proxy-groups: []";
         )
         .unwrap();
         assert!(pool.get("routing").is_none());
-        assert!(pool["nodes"].as_array().unwrap().iter().all(|n| n["name"] != "TAILSCALE"));
+        assert!(
+            pool["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|n| n["name"] != "TAILSCALE")
+        );
     }
 
     #[test]
@@ -3203,16 +3300,17 @@ proxy-groups: []";
         assert_eq!(rules.len(), 5);
         assert_eq!(rules[3]["payload"], "192.168.50.0/24");
         assert_eq!(rules[3]["target"], "TAILSCALE");
-        assert_eq!(rules[4], json!({"type":"MATCH","payload":"","target":"DIRECT"}));
-        let plan = rill::router::compile_routing_value(
-            routing,
-            rill::router::RoutingMode::Global,
-            false,
-        )
-        .unwrap();
+        assert_eq!(
+            rules[4],
+            json!({"type":"MATCH","payload":"","target":"DIRECT"})
+        );
+        let plan =
+            rill::router::compile_routing_value(routing, rill::router::RoutingMode::Global, false)
+                .unwrap();
         let ts_target = rill::Target::from_address("lumi.tailbcbb65.ts.net:443").unwrap();
         assert_eq!(
-            plan.evaluate(rill::router::NetProto::Tcp, &ts_target).action,
+            plan.evaluate(rill::router::NetProto::Tcp, &ts_target)
+                .action,
             rill::router::RuleAction::Outbound("TAILSCALE".into())
         );
         let other = rill::Target::from_address("example.com:443").unwrap();
@@ -3233,7 +3331,9 @@ proxy-groups: []";
 
         // Without an enabled Tailscale helper the missing profile is still an error.
         assert_eq!(
-            worker_plan(&settings, &[], dir.path(), None).err().as_deref(),
+            worker_plan(&settings, &[], dir.path(), None)
+                .err()
+                .as_deref(),
             Some(PROFILE)
         );
         // A selected profile stays in charge, even if its config is broken.
@@ -3287,18 +3387,21 @@ proxy-groups: []";
         assert_eq!(rules.len(), 6); // 3 fixed + 1 subnet + 2 user rules
         assert_eq!(rules[4]["payload"], "cn.example");
         assert_eq!(rules[5]["payload"], "blocked.example");
-        let plan = rill::router::compile_routing_value(
-            routing,
-            rill::router::RoutingMode::Global,
-            false,
-        )
-        .unwrap();
+        let plan =
+            rill::router::compile_routing_value(routing, rill::router::RoutingMode::Global, false)
+                .unwrap();
         assert_eq!(
             eval(&plan, "lumi.tailbcbb65.ts.net:443"),
             rill::router::RuleAction::Outbound("TAILSCALE".into())
         );
-        assert_eq!(eval(&plan, "www.cn.example:443"), rill::router::RuleAction::Direct);
-        assert_eq!(eval(&plan, "blocked.example:443"), rill::router::RuleAction::Reject);
+        assert_eq!(
+            eval(&plan, "www.cn.example:443"),
+            rill::router::RuleAction::Direct
+        );
+        assert_eq!(
+            eval(&plan, "blocked.example:443"),
+            rill::router::RuleAction::Reject
+        );
         assert_eq!(
             eval(&plan, "www.google.com:443"),
             rill::router::RuleAction::Outbound("GLOBAL".into())
@@ -3320,7 +3423,10 @@ proxy-groups: []";
         let (_, pool) = worker_plan(&global, &[], dir.path(), Some(&ts)).unwrap();
         let rules = pool["routing"]["rules"].as_array().unwrap();
         assert_eq!(rules.len(), 5); // 3 fixed + 1 subnet + MATCH GLOBAL
-        assert_eq!(rules[4], json!({"type":"MATCH","payload":"","target":"GLOBAL"}));
+        assert_eq!(
+            rules[4],
+            json!({"type":"MATCH","payload":"","target":"GLOBAL"})
+        );
         assert_eq!(pool["routing"]["mode"], "rule");
 
         // Direct mode: only Tailscale destinations leave via the helper.
@@ -3328,6 +3434,9 @@ proxy-groups: []";
         let (_, pool) = worker_plan(&direct, &[], dir.path(), Some(&ts)).unwrap();
         let rules = pool["routing"]["rules"].as_array().unwrap();
         assert_eq!(rules.len(), 5); // 3 fixed + 1 subnet + MATCH DIRECT
-        assert_eq!(rules[4], json!({"type":"MATCH","payload":"","target":"DIRECT"}));
+        assert_eq!(
+            rules[4],
+            json!({"type":"MATCH","payload":"","target":"DIRECT"})
+        );
     }
 }

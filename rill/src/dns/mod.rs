@@ -47,16 +47,13 @@ const DEFAULT_EXCLUDES: [&str; 6] = [
     "tailscale.io",
 ];
 static QUERY_ID: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(1);
-static DIRECT_RESOLVER: std::sync::RwLock<Option<Arc<DnsResolver>>> =
-    std::sync::RwLock::new(None);
+static DIRECT_RESOLVER: std::sync::RwLock<Option<Arc<DnsResolver>>> = std::sync::RwLock::new(None);
 
 /// Install the process-wide resolver used by DIRECT outbound dialing so
 /// domain targets are resolved against `direct_server` instead of the OS
 /// resolver (which may point back at the local DNS listener).
 pub fn install_direct_resolver(resolver: Arc<DnsResolver>) {
-    *DIRECT_RESOLVER
-        .write()
-        .unwrap_or_else(|e| e.into_inner()) = Some(resolver);
+    *DIRECT_RESOLVER.write().unwrap_or_else(|e| e.into_inner()) = Some(resolver);
 }
 
 #[cfg(test)]
@@ -249,9 +246,7 @@ fn parse_socket_addr(value: &Value, field: &str) -> Result<SocketAddr, String> {
     let text = value
         .as_str()
         .ok_or_else(|| format!("invalid dns {field}"))?;
-    let addr: SocketAddr = text
-        .parse()
-        .map_err(|_| format!("invalid dns {field}"))?;
+    let addr: SocketAddr = text.parse().map_err(|_| format!("invalid dns {field}"))?;
     if addr.port() == 0 {
         return Err(format!("invalid dns {field}"));
     }
@@ -261,7 +256,8 @@ fn parse_socket_addr(value: &Value, field: &str) -> Result<SocketAddr, String> {
 impl DnsConfig {
     /// Parse an optional `"dns"` block from the `--lumi-pool-stdin` document.
     pub fn from_pool_json(raw: &str) -> Result<Self, String> {
-        let value: Value = serde_json::from_str(raw).map_err(|_| "invalid pool JSON".to_string())?;
+        let value: Value =
+            serde_json::from_str(raw).map_err(|_| "invalid pool JSON".to_string())?;
         let object = value
             .as_object()
             .ok_or_else(|| "invalid pool JSON".to_string())?;
@@ -665,16 +661,12 @@ impl DnsResolver {
         let (parsed, action) = self.classify(query)?;
         match action {
             Action::Reply(reply) => Ok(reply),
-            Action::Direct(server) => {
-                Ok(self
-                    .exchange_direct_blocking(query, &parsed, server)
-                    .unwrap_or_else(|_| wire::build_rcode(&parsed, RCODE_SERVFAIL)))
-            }
-            Action::Proxy { server, outbound } => {
-                Ok(self
-                    .exchange_proxy_blocking(query, &parsed, server, &outbound)
-                    .unwrap_or_else(|_| wire::build_rcode(&parsed, RCODE_SERVFAIL)))
-            }
+            Action::Direct(server) => Ok(self
+                .exchange_direct_blocking(query, &parsed, server)
+                .unwrap_or_else(|_| wire::build_rcode(&parsed, RCODE_SERVFAIL))),
+            Action::Proxy { server, outbound } => Ok(self
+                .exchange_proxy_blocking(query, &parsed, server, &outbound)
+                .unwrap_or_else(|_| wire::build_rcode(&parsed, RCODE_SERVFAIL))),
         }
     }
 
@@ -775,8 +767,9 @@ impl DnsResolver {
             let remote = driver.open(&target).await?;
             let (local, mut peer) = tokio::io::duplex(8192);
             let exchange = async {
-                let len = u16::try_from(packet.len())
-                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "DNS query too large"))?;
+                let len = u16::try_from(packet.len()).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "DNS query too large")
+                })?;
                 peer.write_all(&len.to_be_bytes()).await?;
                 peer.write_all(&packet).await?;
                 peer.flush().await?;
@@ -884,7 +877,7 @@ mod tests {
     use crate::{
         outbound::Outbound,
         pool::OutboundPool,
-        router::{RulePlan, RuleSpec, RoutingMode},
+        router::{RoutingMode, RulePlan, RuleSpec},
         socks::Host,
     };
     use std::collections::HashMap;
@@ -943,7 +936,9 @@ mod tests {
                 local.read_exact(&mut query).await?;
                 let parsed = wire::parse_query(&query)?;
                 let answer = wire::build_a_response(&parsed, self.answer, 60);
-                local.write_all(&(answer.len() as u16).to_be_bytes()).await?;
+                local
+                    .write_all(&(answer.len() as u16).to_be_bytes())
+                    .await?;
                 local.write_all(&answer).await?;
                 local.flush().await?;
             }
@@ -957,10 +952,12 @@ mod tests {
         driver: Option<Arc<Outbound>>,
         direct_available: bool,
     ) -> (DnsResolver, Arc<OutboundPool>) {
-        let driver = driver.unwrap_or_else(|| Arc::new(Outbound::new(ProxyDns {
-            opened: Arc::new(std::sync::Mutex::new(Vec::new())),
-            answer: Ipv4Addr::new(9, 9, 9, 9),
-        })));
+        let driver = driver.unwrap_or_else(|| {
+            Arc::new(Outbound::new(ProxyDns {
+                opened: Arc::new(std::sync::Mutex::new(Vec::new())),
+                answer: Ipv4Addr::new(9, 9, 9, 9),
+            }))
+        });
         let pool = OutboundPool::new("node".into(), "Other", true, driver);
         let router = pool.router();
         let plan = RulePlan::compile(mode, &rules, &HashMap::new()).unwrap();
@@ -971,8 +968,8 @@ mod tests {
 
     #[test]
     fn dns_config_parses_pool_block_and_rejects_bad_input() {
-        let default = DnsConfig::from_pool_json(r#"{"primary":"A","nodes":[],"groups":[]}"#)
-            .unwrap();
+        let default =
+            DnsConfig::from_pool_json(r#"{"primary":"A","nodes":[],"groups":[]}"#).unwrap();
         assert!(default.enabled);
         assert!(default.fake_ip);
         assert_eq!(default.fake_ip_v4_cidr, "198.18.0.0/15");
@@ -980,8 +977,16 @@ mod tests {
         // `*.ts.net` gets FakeIP so Rill can route it to TAILSCALE; the
         // Tailscale control/DERP domains stay excluded from FakeIP.
         assert!(!default.fake_ip_exclude.contains(&"ts.net".to_string()));
-        assert!(default.fake_ip_exclude.contains(&"tailscale.com".to_string()));
-        assert!(default.fake_ip_exclude.contains(&"tailscale.io".to_string()));
+        assert!(
+            default
+                .fake_ip_exclude
+                .contains(&"tailscale.com".to_string())
+        );
+        assert!(
+            default
+                .fake_ip_exclude
+                .contains(&"tailscale.io".to_string())
+        );
 
         let raw = r#"{
             "primary": "A",
@@ -1012,7 +1017,11 @@ mod tests {
                 .count(),
             1
         );
-        assert!(parsed.fake_ip_exclude.contains(&"tailscale.com".to_string()));
+        assert!(
+            parsed
+                .fake_ip_exclude
+                .contains(&"tailscale.com".to_string())
+        );
         assert_eq!(parsed.direct_domains, vec!["node.example"]);
 
         for bad in [
@@ -1034,8 +1043,7 @@ mod tests {
             .hosts
             .insert("host.test".into(), vec!["127.0.0.9".parse().unwrap()]);
         let rules = vec![RuleSpec::new("DOMAIN-SUFFIX", "blocked.invalid", "REJECT")];
-        let (resolver, _) =
-            resolver_with(config, RoutingMode::Rule, rules, None, true);
+        let (resolver, _) = resolver_with(config, RoutingMode::Rule, rules, None, true);
 
         let query = make_query("host.test", TYPE_A);
         let answer = resolver.resolve_packet(&query).unwrap();
@@ -1060,8 +1068,19 @@ mod tests {
             .unwrap();
         let ip = answer_ipv4(&a);
         assert!(resolver.fake_ip().is_fake_ip(IpAddr::V4(ip)));
-        assert_eq!(resolver.fake_ip().lookup(IpAddr::V4(ip)).unwrap(), "demo.invalid");
-        assert_eq!(u32::from_be_bytes([a[a.len() - 10], a[a.len() - 9], a[a.len() - 8], a[a.len() - 7]]), 1);
+        assert_eq!(
+            resolver.fake_ip().lookup(IpAddr::V4(ip)).unwrap(),
+            "demo.invalid"
+        );
+        assert_eq!(
+            u32::from_be_bytes([
+                a[a.len() - 10],
+                a[a.len() - 9],
+                a[a.len() - 8],
+                a[a.len() - 7]
+            ]),
+            1
+        );
         let v6 = resolver
             .resolve_packet(&make_query("demo.invalid", TYPE_AAAA))
             .unwrap();
@@ -1102,7 +1121,13 @@ mod tests {
 
         // Excluded suffix is not FakeIP; in Global mode it goes through the proxy,
         // but force DIRECT mode for the upstream path here.
-        let (resolver, _) = resolver_with(resolver.config().clone(), RoutingMode::Direct, vec![], None, true);
+        let (resolver, _) = resolver_with(
+            resolver.config().clone(),
+            RoutingMode::Direct,
+            vec![],
+            None,
+            true,
+        );
         let answer = resolver
             .resolve_packet_async(&make_query("foo.local", TYPE_A))
             .await
@@ -1213,7 +1238,11 @@ mod tests {
         let ip = answer_ipv4(&buf[..n]);
         assert!(resolver.fake_ip().is_fake_ip(IpAddr::V4(ip)));
         let _ = stop.send(());
-        timeout(DNS_TIMEOUT, server).await.unwrap().unwrap().unwrap();
+        timeout(DNS_TIMEOUT, server)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
         let _ = Host::Domain("unused".into());
     }
 

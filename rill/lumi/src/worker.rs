@@ -594,7 +594,10 @@ mod tests {
         let ipc = "127.0.0.1:3".parse().unwrap();
         assert_eq!(
             endpoints(1, 2, ipc, false).unwrap(),
-            ("127.0.0.1:1".parse().unwrap(), "127.0.0.1:2".parse().unwrap())
+            (
+                "127.0.0.1:1".parse().unwrap(),
+                "127.0.0.1:2".parse().unwrap()
+            )
         );
         assert_eq!(
             endpoints(1, 2, ipc, true).unwrap(),
@@ -658,7 +661,6 @@ mod tests {
         .await
         .unwrap();
     }
-
 
     #[test]
     fn reject_arguments_that_override_worker_flags() {
@@ -752,9 +754,15 @@ mod tests {
             socket.write_all(wire.as_bytes()).await.unwrap();
         });
         let body = json!({"group": "GLOBAL", "name": "B"});
-        let reply = request_with(addr, "POST", "/internal/select", Some(&body), REQUEST_TIMEOUT)
-            .await
-            .unwrap();
+        let reply = request_with(
+            addr,
+            "POST",
+            "/internal/select",
+            Some(&body),
+            REQUEST_TIMEOUT,
+        )
+        .await
+        .unwrap();
         assert_eq!(reply["now"], "B");
         server.await.unwrap();
     }

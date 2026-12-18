@@ -61,7 +61,11 @@ pub fn validate_fakeip_range(raw: &str) -> Result<(Ipv4Addr, u8), String> {
         return Err("FakeIP 网段前缀必须在 /8 到 /32 之间".into());
     }
     // The allocator skips .0 network, .1 gateway(.2 reserved) and broadcast.
-    let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - prefix) };
+    let mask = if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix)
+    };
     let network = u32::from(addr) & mask;
     let broadcast = network | !mask;
     if (network as u64 + 3) > (broadcast as u64).saturating_sub(1) {
@@ -69,12 +73,8 @@ pub fn validate_fakeip_range(raw: &str) -> Result<(Ipv4Addr, u8), String> {
     }
     // Validate against the real rill FakeIP allocator so helper and data plane
     // accept exactly the same ranges.
-    rill::dns::FakeIpPool::from_cidrs(
-        raw.trim(),
-        rill::dns::fakeip::DEFAULT_V6_CIDR,
-        1,
-    )
-    .map_err(|e| format!("FakeIP 网段无效: {e}"))?;
+    rill::dns::FakeIpPool::from_cidrs(raw.trim(), rill::dns::fakeip::DEFAULT_V6_CIDR, 1)
+        .map_err(|e| format!("FakeIP 网段无效: {e}"))?;
     Ok((Ipv4Addr::from(network), prefix))
 }
 
@@ -634,27 +634,40 @@ mod tests {
             validate_fakeip_range("198.18.0.0/15").unwrap(),
             (Ipv4Addr::new(198, 18, 0, 0), 15)
         );
-        for bad in ["not-a-cidr", "198.18.0.0", "198.18.0.0/33", "198.18.0.0/7", "2001:db8::/32", "10.0.0.0/31", "10.0.0.0/29x"] {
+        for bad in [
+            "not-a-cidr",
+            "198.18.0.0",
+            "198.18.0.0/33",
+            "198.18.0.0/7",
+            "2001:db8::/32",
+            "10.0.0.0/31",
+            "10.0.0.0/29x",
+        ] {
             assert!(validate_fakeip_range(bad).is_err(), "{bad}");
         }
         assert!(validate_fakeip_range("10.77.0.0/29").is_ok());
-        assert_eq!(
-            fakeip_network("198.18.1.7/15").unwrap(),
-            "198.18.0.0/15"
-        );
+        assert_eq!(fakeip_network("198.18.1.7/15").unwrap(), "198.18.0.0/15");
     }
 
     #[test]
     fn http_request_parsing() {
         let raw = b"POST /start HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}";
         let (method, path, body) = parse_http_request(raw).unwrap();
-        assert_eq!((method.as_str(), path.as_str(), body.as_str()), ("POST", "/start", "{}"));
+        assert_eq!(
+            (method.as_str(), path.as_str(), body.as_str()),
+            ("POST", "/start", "{}")
+        );
 
         let get = b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n";
         let (method, path, body) = parse_http_request(get).unwrap();
-        assert_eq!((method.as_str(), path.as_str(), body.as_str()), ("GET", "/health", ""));
+        assert_eq!(
+            (method.as_str(), path.as_str(), body.as_str()),
+            ("GET", "/health", "")
+        );
 
-        assert!(parse_http_request(b"POST /start HTTP/1.1\r\nContent-Length: 10\r\n\r\n{}").is_err());
+        assert!(
+            parse_http_request(b"POST /start HTTP/1.1\r\nContent-Length: 10\r\n\r\n{}").is_err()
+        );
         assert!(parse_http_request(b"broken").is_err());
     }
 
@@ -686,18 +699,43 @@ mod tests {
         let plan = route_plan("utun7", "198.18.0.0/15", 1500).unwrap();
         assert_eq!(
             plan[0],
-            vec!["ifconfig", "utun7", "inet", "198.18.0.1", "198.18.0.2", "mtu", "1500", "up"]
+            vec![
+                "ifconfig",
+                "utun7",
+                "inet",
+                "198.18.0.1",
+                "198.18.0.2",
+                "mtu",
+                "1500",
+                "up"
+            ]
         );
         let rendered: Vec<String> = plan.iter().map(|c| c.join(" ")).collect();
-        assert!(rendered.iter().any(|c| c.contains("198.18.0.0/15") && c.contains("utun7")));
-        assert!(rendered.iter().any(|c| c.contains("100.64.0.0/10") && c.contains("utun7")));
+        assert!(
+            rendered
+                .iter()
+                .any(|c| c.contains("198.18.0.0/15") && c.contains("utun7"))
+        );
+        assert!(
+            rendered
+                .iter()
+                .any(|c| c.contains("100.64.0.0/10") && c.contains("utun7"))
+        );
         // Never take over the default route: proxy/QUIC/tailscale control stay
         // on the physical interface.
-        assert!(rendered.iter().all(|c| !c.contains("0.0.0.0/1") && !c.contains("128.0.0.0/1")));
+        assert!(
+            rendered
+                .iter()
+                .all(|c| !c.contains("0.0.0.0/1") && !c.contains("128.0.0.0/1"))
+        );
         let cleanup = route_cleanup_plan("utun7", "198.18.0.0/15").unwrap();
         let rendered_cleanup: Vec<String> = cleanup.iter().map(|c| c.join(" ")).collect();
         assert_eq!(rendered_cleanup.len(), 3);
-        assert!(rendered_cleanup.iter().all(|c| c.contains("delete") || c.contains("down")));
+        assert!(
+            rendered_cleanup
+                .iter()
+                .all(|c| c.contains("delete") || c.contains("down"))
+        );
         assert!(rendered_cleanup.iter().any(|c| c.contains("100.64.0.0/10")));
         assert!(rendered_cleanup.iter().any(|c| c.contains("198.18.0.0/15")));
         assert!(rendered_cleanup.last().unwrap().contains("utun7 down"));
@@ -708,7 +746,16 @@ mod tests {
         let custom = route_plan("utun3", "10.77.0.0/29", 1400).unwrap();
         assert_eq!(
             custom[0],
-            vec!["ifconfig", "utun3", "inet", "10.77.0.1", "10.77.0.2", "mtu", "1400", "up"]
+            vec![
+                "ifconfig",
+                "utun3",
+                "inet",
+                "10.77.0.1",
+                "10.77.0.2",
+                "mtu",
+                "1400",
+                "up"
+            ]
         );
         let rendered_custom: Vec<String> = custom.iter().map(|c| c.join(" ")).collect();
         assert!(rendered_custom.iter().any(|c| c.contains("10.77.0.0/29")));
@@ -716,18 +763,30 @@ mod tests {
         let custom_cleanup = route_cleanup_plan("utun3", "10.77.0.0/29").unwrap();
         let rendered_custom_cleanup: Vec<String> =
             custom_cleanup.iter().map(|c| c.join(" ")).collect();
-        assert!(rendered_custom_cleanup.iter().any(|c| c.contains("10.77.0.0/29")));
-        assert!(rendered_custom_cleanup.iter().any(|c| c.contains("100.64.0.0/10")));
+        assert!(
+            rendered_custom_cleanup
+                .iter()
+                .any(|c| c.contains("10.77.0.0/29"))
+        );
+        assert!(
+            rendered_custom_cleanup
+                .iter()
+                .any(|c| c.contains("100.64.0.0/10"))
+        );
     }
 
     #[test]
     fn utun_header_round_trip_and_short_packet_boundaries() {
-        let ipv4 = [0x45u8, 0, 0, 20, 0, 0, 0, 0, 64, 17, 0, 0, 10, 0, 0, 2, 198, 18, 0, 3];
+        let ipv4 = [
+            0x45u8, 0, 0, 20, 0, 0, 0, 0, 64, 17, 0, 0, 10, 0, 0, 2, 198, 18, 0, 3,
+        ];
         let framed = utun_frame(&ipv4).unwrap();
         assert_eq!(&framed[..4], &[0, 0, 0, 2]);
         assert_eq!(utun_strip_header(&framed), Some(&ipv4[..]));
 
-        let ipv6 = [0x60u8, 0, 0, 0, 0, 0, 0, 0, 64, 17, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let ipv6 = [
+            0x60u8, 0, 0, 0, 0, 0, 0, 0, 64, 17, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
         let framed6 = utun_frame(&ipv6).unwrap();
         assert_eq!(&framed6[..4], &[0, 0, 0, 30]);
         assert_eq!(utun_strip_header(&framed6), Some(&ipv6[..]));
@@ -822,7 +881,10 @@ mod tests {
         assert_eq!(answer, expected);
 
         // A second sequential query on the same TCP connection still works.
-        stream.write_all(&(query.len() as u16).to_be_bytes()).await.unwrap();
+        stream
+            .write_all(&(query.len() as u16).to_be_bytes())
+            .await
+            .unwrap();
         stream.write_all(&query).await.unwrap();
         timeout(Duration::from_secs(2), stream.read_exact(&mut len))
             .await
@@ -952,10 +1014,12 @@ mod tests {
         let win = windows_install_plan();
         let wcmd = win["commands"][0].as_str().unwrap();
         assert!(wcmd.contains("sc.exe create LumiTunService"));
-        assert!(win["uninstallCommands"][1]
-            .as_str()
-            .unwrap()
-            .contains("sc.exe delete LumiTunService"));
+        assert!(
+            win["uninstallCommands"][1]
+                .as_str()
+                .unwrap()
+                .contains("sc.exe delete LumiTunService")
+        );
     }
 
     #[test]

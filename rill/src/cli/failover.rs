@@ -415,7 +415,8 @@ impl Fallbacks {
         primary: &Outbound,
         deadline: Duration,
     ) -> io::Result<()> {
-        self.handle_tracked(socket, primary, "", deadline, None, false).await
+        self.handle_tracked(socket, primary, "", deadline, None, false)
+            .await
     }
 
     pub(crate) async fn handle_tracked(

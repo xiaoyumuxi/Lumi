@@ -2,8 +2,7 @@
 
 use ring::{
     aead::{
-        Aad, AES_128_GCM, AES_256_GCM, Algorithm, CHACHA20_POLY1305, LessSafeKey, Nonce,
-        UnboundKey,
+        AES_128_GCM, AES_256_GCM, Aad, Algorithm, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey,
     },
     agreement::{self, X25519},
     digest::{self, SHA256, SHA384},
@@ -150,12 +149,7 @@ fn hkdf_extract(hash: &'static digest::Algorithm, salt: &[u8], ikm: &[u8]) -> Ve
         .to_vec()
 }
 
-fn hkdf_expand(
-    hash: &'static digest::Algorithm,
-    prk: &[u8],
-    info: &[u8],
-    len: usize,
-) -> Vec<u8> {
+fn hkdf_expand(hash: &'static digest::Algorithm, prk: &[u8], info: &[u8], len: usize) -> Vec<u8> {
     let key = hmac::Key::new(hmac_alg(hash), prk);
     let mut out = Vec::with_capacity(len);
     let mut block = Vec::new();
@@ -488,7 +482,10 @@ async fn read_raw(tcp: &mut TcpStream) -> io::Result<Option<([u8; 5], Vec<u8>)>>
     }
     let len = u16::from_be_bytes([header[3], header[4]]) as usize;
     if len > 17_000 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "record too large"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "record too large",
+        ));
     }
     let mut payload = vec![0u8; len];
     tcp.read_exact(&mut payload).await?;
@@ -608,7 +605,10 @@ async fn reality_handle(mut tcp: TcpStream, control: ServerControl) -> io::Resul
         return Err(io::Error::new(io::ErrorKind::InvalidData, "bad auth block"));
     }
     if plain[8..16] != control.short_id {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "short id mismatch"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "short id mismatch",
+        ));
     }
 
     let rng = SystemRandom::new();
@@ -642,11 +642,7 @@ async fn reality_handle(mut tcp: TcpStream, control: ServerControl) -> io::Resul
 
     let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
     let signing_key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
-    let signer_public: [u8; 32] = signing_key
-        .public_key()
-        .as_ref()
-        .try_into()
-        .unwrap();
+    let signer_public: [u8; 32] = signing_key.public_key().as_ref().try_into().unwrap();
     let mut cert_signature = hmac::sign(
         &hmac::Key::new(hmac::HMAC_SHA512, &auth_key),
         &signer_public,
@@ -867,12 +863,18 @@ async fn reality_large_payload_flow_and_suites() {
         drop(child);
 
         // TLS_AES_256_GCM_SHA384, URL-safe unpadded key, vision flow addons.
-        let (server, pbk) =
-            spawn_reality_server(Suite::Aes256Sha384, [0xa1, 0xb2, 0, 0, 0, 0, 0, 0], false, Some("xtls-rprx-vision"))
-                .await;
+        let (server, pbk) = spawn_reality_server(
+            Suite::Aes256Sha384,
+            [0xa1, 0xb2, 0, 0, 0, 0, 0, 0],
+            false,
+            Some("xtls-rprx-vision"),
+        )
+        .await;
         let raw_key = {
             // Convert standard padded key to URL-safe unpadded.
-            pbk.trim_end_matches('=').replace('+', "-").replace('/', "_")
+            pbk.trim_end_matches('=')
+                .replace('+', "-")
+                .replace('/', "_")
         };
         let (child, local) = start(&[
             "vless",
@@ -898,7 +900,8 @@ async fn reality_large_payload_flow_and_suites() {
 
         // TLS_CHACHA20_POLY1305_SHA256.
         let (server, pbk) =
-            spawn_reality_server(Suite::Chacha20Sha256, [9, 9, 0, 0, 0, 0, 0, 0], false, None).await;
+            spawn_reality_server(Suite::Chacha20Sha256, [9, 9, 0, 0, 0, 0, 0, 0], false, None)
+                .await;
         let (child, local) = start(&[
             "vless",
             "--server",
@@ -984,7 +987,11 @@ async fn reality_rejects_bad_key_short_id_and_certificate() {
     .unwrap();
 }
 
-async fn run_output(args: &[&str], env_remove: Option<&str>, env: Option<(&str, &str)>) -> (i32, String) {
+async fn run_output(
+    args: &[&str],
+    env_remove: Option<&str>,
+    env: Option<(&str, &str)>,
+) -> (i32, String) {
     let mut cmd = command();
     if let Some(key) = env_remove {
         cmd.env_remove(key);
@@ -1005,11 +1012,21 @@ async fn run_output(args: &[&str], env_remove: Option<&str>, env: Option<(&str, 
 #[tokio::test]
 async fn reality_cli_validation() {
     timeout(LIMIT, async {
-        let base = ["vless", "--server", "127.0.0.1:443", "--sni", "example.test"];
+        let base = [
+            "vless",
+            "--server",
+            "127.0.0.1:443",
+            "--sni",
+            "example.test",
+        ];
         let cases: Vec<Vec<&str>> = vec![
             {
                 let mut a = base.to_vec();
-                a.extend(["--reality-pbk", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "--plain"]);
+                a.extend([
+                    "--reality-pbk",
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                    "--plain",
+                ]);
                 a
             },
             {
@@ -1036,12 +1053,22 @@ async fn reality_cli_validation() {
             },
             {
                 let mut a = base.to_vec();
-                a.extend(["--reality-pbk", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "--reality-sid", "zz"]);
+                a.extend([
+                    "--reality-pbk",
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                    "--reality-sid",
+                    "zz",
+                ]);
                 a
             },
             {
                 let mut a = base.to_vec();
-                a.extend(["--reality-pbk", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "--reality-sid", "abc"]);
+                a.extend([
+                    "--reality-pbk",
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                    "--reality-sid",
+                    "abc",
+                ]);
                 a
             },
             {
@@ -1076,7 +1103,11 @@ async fn reality_cli_validation() {
             ],
             {
                 let mut a = base.to_vec();
-                a.extend(["--reality-pbk", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "--flow"]);
+                a.extend([
+                    "--reality-pbk",
+                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                    "--flow",
+                ]);
                 a
             },
         ];
@@ -1103,7 +1134,15 @@ async fn reality_cli_validation() {
         .await;
         assert_eq!(code, 2);
         assert!(stderr.contains("insecure conflicts with --ca"), "{stderr}");
-        let (_child, _local) = start(&["vless", "--server", "127.0.0.1:1", "--sni", "localhost", "--insecure"]).await;
+        let (_child, _local) = start(&[
+            "vless",
+            "--server",
+            "127.0.0.1:1",
+            "--sni",
+            "localhost",
+            "--insecure",
+        ])
+        .await;
     })
     .await
     .unwrap();

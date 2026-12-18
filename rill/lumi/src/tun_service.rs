@@ -16,13 +16,10 @@ const MAC_HELPER_NAME: &str = "lumi-tun-helper";
 const WINDOWS_SERVICE: &str = "LumiTunService";
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 const WINDOWS_CONTROL_PORT: u16 = 47891;
-const UNINSTALLED_MESSAGE: &str =
-    "独立提权 TUN 服务未安装或未运行，请先在设置页按指引安装服务";
+const UNINSTALLED_MESSAGE: &str = "独立提权 TUN 服务未安装或未运行，请先在设置页按指引安装服务";
 #[allow(dead_code)]
-const NON_MACOS_INSTALL_MESSAGE: &str =
-    "当前平台暂不支持弹窗一键安装，请参考安装命令手动安装";
-const MISSING_HELPER_MESSAGE: &str =
-    "未找到内置 lumi-tun-helper 程序，请使用完整桌面安装包";
+const NON_MACOS_INSTALL_MESSAGE: &str = "当前平台暂不支持弹窗一键安装，请参考安装命令手动安装";
+const MISSING_HELPER_MESSAGE: &str = "未找到内置 lumi-tun-helper 程序，请使用完整桌面安装包";
 const INSTALL_TIMEOUT_MESSAGE: &str =
     "提权服务已安装但尚未启动，请查看 /var/log/lumi-tun-helper.log";
 
@@ -422,12 +419,7 @@ impl TunServiceClient {
         })
     }
 
-    pub fn start(
-        &self,
-        mixed_port: u16,
-        dns_port: u16,
-        fake_ip_range: &str,
-    ) -> Result<(), String> {
+    pub fn start(&self, mixed_port: u16, dns_port: u16, fake_ip_range: &str) -> Result<(), String> {
         if mixed_port == 0 || dns_port == 0 || mixed_port == dns_port {
             return Err("无效的 TUN 端口参数".into());
         }
@@ -512,8 +504,8 @@ impl Default for TunServiceClient {
 fn platform_request(method: &str, route: &str, body: Option<&Value>) -> Result<Value, String> {
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
-    let mut stream = UnixStream::connect(MAC_SOCKET)
-        .map_err(|_| UNINSTALLED_MESSAGE.to_string())?;
+    let mut stream =
+        UnixStream::connect(MAC_SOCKET).map_err(|_| UNINSTALLED_MESSAGE.to_string())?;
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(3)));
     let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(3)));
     let payload = match body {
@@ -524,7 +516,9 @@ fn platform_request(method: &str, route: &str, body: Option<&Value>) -> Result<V
         "{method} {route} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         payload.len()
     );
-    stream.write_all(head.as_bytes()).map_err(|e| e.to_string())?;
+    stream
+        .write_all(head.as_bytes())
+        .map_err(|e| e.to_string())?;
     stream.write_all(&payload).map_err(|e| e.to_string())?;
     let mut bytes = Vec::new();
     stream
@@ -553,7 +547,9 @@ fn platform_request(method: &str, route: &str, body: Option<&Value>) -> Result<V
         "{method} {route} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Lumi-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         payload.len()
     );
-    stream.write_all(head.as_bytes()).map_err(|e| e.to_string())?;
+    stream
+        .write_all(head.as_bytes())
+        .map_err(|e| e.to_string())?;
     stream.write_all(&payload).map_err(|e| e.to_string())?;
     let mut bytes = Vec::new();
     stream
@@ -597,7 +593,10 @@ mod tests {
     fn dry_run_status_and_plan() {
         let client = TunServiceClient::with_dry_run(true);
         let status = client.status();
-        assert_eq!(status["supported"], json!(cfg!(any(target_os = "macos", target_os = "windows"))));
+        assert_eq!(
+            status["supported"],
+            json!(cfg!(any(target_os = "macos", target_os = "windows")))
+        );
         assert_eq!(status["platform"], json!(platform_name()));
         assert_eq!(status["dryRun"], Value::Null); // not exposed; schema stays stable
         assert!(status["installPlan"]["title"].is_string());
@@ -608,7 +607,12 @@ mod tests {
             assert_eq!(status["installed"], json!(true));
             assert_eq!(status["running"], json!(true));
             assert_eq!(status["privileged"], json!(true));
-            assert!(!status["installPlan"]["commands"].as_array().unwrap().is_empty());
+            assert!(
+                !status["installPlan"]["commands"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty()
+            );
         }
     }
 
@@ -673,7 +677,10 @@ mod tests {
             body.len()
         );
         let err = parse_reply(raw.as_bytes()).unwrap_err();
-        assert_eq!(err, "绑定本机 DNS 转发端口 127.0.0.1:53 失败，可能被其他 DNS 服务占用");
+        assert_eq!(
+            err,
+            "绑定本机 DNS 转发端口 127.0.0.1:53 失败，可能被其他 DNS 服务占用"
+        );
         // Non-JSON / empty error bodies keep the readable status fallback.
         let plain = b"HTTP/1.1 502 Bad Gateway\r\n\r\nupstream down";
         assert!(parse_reply(plain).unwrap_err().contains("502 Bad Gateway"));
@@ -696,18 +703,12 @@ mod tests {
         );
         assert_eq!(applescript_quote(""), "\"\"");
         assert_eq!(applescript_quote("plain"), "\"plain\"");
-        assert_eq!(
-            applescript_quote("say \"hi\""),
-            "\"say \\\"hi\\\"\""
-        );
+        assert_eq!(applescript_quote("say \"hi\""), "\"say \\\"hi\\\"\"");
         assert_eq!(
             applescript_quote("C:\\path\\to\\file"),
             "\"C:\\\\path\\\\to\\\\file\""
         );
-        assert_eq!(
-            applescript_quote("a \"b\" \\ c"),
-            "\"a \\\"b\\\" \\\\ c\""
-        );
+        assert_eq!(applescript_quote("a \"b\" \\ c"), "\"a \\\"b\\\" \\\\ c\"");
         // A path containing a single quote is quoted safely in the install script.
         if cfg!(target_os = "macos") {
             let script = macos_install_script("/Applications/Lumi's App/lumi-tun-helper");
@@ -726,7 +727,10 @@ mod tests {
         );
         assert!(status.as_object().unwrap().contains_key("helperBinary"));
         let installed = client.install().unwrap();
-        assert_eq!(installed["canOneClickInstall"], status["canOneClickInstall"]);
+        assert_eq!(
+            installed["canOneClickInstall"],
+            status["canOneClickInstall"]
+        );
         if cfg!(any(target_os = "macos", target_os = "windows")) {
             client.start(7890, 5353, DEFAULT_FAKEIP_RANGE).unwrap();
             assert!(client.is_active());
@@ -749,10 +753,7 @@ mod tests {
         let status = client.status();
         assert_eq!(status["canOneClickInstall"], json!(false));
         assert_eq!(status["helperBinary"], Value::Null);
-        assert_eq!(
-            client.install().unwrap_err(),
-            NON_MACOS_INSTALL_MESSAGE
-        );
+        assert_eq!(client.install().unwrap_err(), NON_MACOS_INSTALL_MESSAGE);
         assert_eq!(client.uninstall().unwrap_err(), NON_MACOS_INSTALL_MESSAGE);
     }
 }

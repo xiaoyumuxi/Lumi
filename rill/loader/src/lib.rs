@@ -32,9 +32,9 @@ pub fn valid_module_name(name: &str) -> bool {
     !bytes.is_empty()
         && bytes.len() <= 32
         && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
-        && bytes.iter().all(|b| {
-            b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-' || *b == b'_'
-        })
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-' || *b == b'_')
 }
 
 fn library_name(name: &str) -> String {
@@ -439,8 +439,7 @@ impl StreamProtocolConfig {
             return Err(invalid("stream protocol UDP open failed"));
         }
         let written = written as usize;
-        if written > out.len() || addr_len > addr.len() || port == 0 || !matches!(kind, 1 | 2 | 3)
-        {
+        if written > out.len() || addr_len > addr.len() || port == 0 || !matches!(kind, 1 | 2 | 3) {
             return Err(invalid("invalid stream protocol UDP packet"));
         }
         out.truncate(written);
@@ -478,9 +477,8 @@ impl StreamProtocolSession {
         };
         let out_ptr = out.as_mut_ptr();
         // SAFETY: input/output are live for the call and disjoint by Rust aliasing.
-        let written = unsafe {
-            (self.fns.seal)(self.handle, in_ptr, input.len(), out_ptr, out.len())
-        };
+        let written =
+            unsafe { (self.fns.seal)(self.handle, in_ptr, input.len(), out_ptr, out.len()) };
         if written < 0 {
             return Err(invalid("stream protocol seal failed"));
         }
@@ -597,7 +595,8 @@ fn with_module<T>(
         // or null; it may not unwind across this boundary.
         let raw = unsafe { entry() };
         // SAFETY: null is rejected before dereferencing.
-        let descriptor = unsafe { raw.as_ref() }.ok_or_else(|| invalid("null module descriptor"))?;
+        let descriptor =
+            unsafe { raw.as_ref() }.ok_or_else(|| invalid("null module descriptor"))?;
         if descriptor.abi != ABI {
             return Err(invalid("invalid module ABI"));
         }

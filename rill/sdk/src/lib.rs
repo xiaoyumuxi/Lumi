@@ -110,8 +110,13 @@ pub struct StreamProtocolApi {
     pub destroy_config: unsafe fn(cfg: usize),
     /// Create one connection encryption state machine for a destination.
     /// Returns an opaque session handle, or 0 on failure.
-    pub create_session:
-        unsafe fn(cfg: usize, addr_kind: u8, addr_ptr: *const u8, addr_len: usize, port: u16) -> usize,
+    pub create_session: unsafe fn(
+        cfg: usize,
+        addr_kind: u8,
+        addr_ptr: *const u8,
+        addr_len: usize,
+        port: u16,
+    ) -> usize,
     pub destroy_session: unsafe fn(session: usize),
     /// Encode/encrypt plaintext into the caller buffer. The first call emits
     /// any handshake prologue (salt), the encoded destination header and data.

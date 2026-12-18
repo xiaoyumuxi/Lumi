@@ -1,10 +1,6 @@
 use rill::Target;
 use serde_json::{Value, json};
-use std::{
-    net::SocketAddr,
-    process::Stdio,
-    time::Duration,
-};
+use std::{net::SocketAddr, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
@@ -130,8 +126,7 @@ async fn spawn_lumi(
     let api: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_rill"));
     cmd.kill_on_drop(true);
-    cmd.env("RILL_VLESS_UUID", UUID)
-        .env("RILL_LUMI_NODE", "A");
+    cmd.env("RILL_VLESS_UUID", UUID).env("RILL_LUMI_NODE", "A");
     cmd.arg("--listen")
         .arg("127.0.0.1:0")
         .arg("--inbound")
@@ -334,12 +329,8 @@ async fn pool_stdin_hot_switch_preserves_existing_connections() {
             ]
         })
         .to_string();
-        let mut running = spawn_lumi(
-            vec![],
-            vec!["--shards".into(), "2".into()],
-            Some(pool_json),
-        )
-        .await;
+        let mut running =
+            spawn_lumi(vec![], vec!["--shards".into(), "2".into()], Some(pool_json)).await;
         let (_, health) = http(running.ipc, "GET", "/internal/health", None).await;
         assert_eq!(health["poolSize"], 2);
         assert_eq!(health["selectedNode"], "A");
@@ -567,7 +558,13 @@ async fn ipc_security_validation_api_parity_and_cli_guards() {
             assert_eq!(out.status.code(), Some(2), "{args:?}");
         }
         let mut bad_pool = Command::new(env!("CARGO_BIN_EXE_rill"))
-            .args(["--listen", "127.0.0.1:0", "--inbound", "mixed", "--lumi-pool-stdin"])
+            .args([
+                "--listen",
+                "127.0.0.1:0",
+                "--inbound",
+                "mixed",
+                "--lumi-pool-stdin",
+            ])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())

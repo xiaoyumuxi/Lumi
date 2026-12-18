@@ -143,8 +143,7 @@ impl Control {
         dns_listen: Option<SocketAddr>,
     ) -> io::Result<()> {
         let mixed_ok = local(mixed)
-            || (allow_lan
-                && (mixed.ip().is_unspecified() || rill::is_private_lan_ip(mixed.ip())));
+            || (allow_lan && (mixed.ip().is_unspecified() || rill::is_private_lan_ip(mixed.ip())));
         if protocol.name == "Other" || !mixed_ok || mixed == self.ipc || mixed == self.api {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -438,9 +437,7 @@ impl State {
                 }),
                 false,
             ),
-            (true, "GET", "/internal/connections") => {
-                ("200 OK", self.tracker.snapshot(), false)
-            }
+            (true, "GET", "/internal/connections") => ("200 OK", self.tracker.snapshot(), false),
             (true, "DELETE", "/internal/connections") => {
                 let closed = self.tracker.close_all();
                 ("200 OK", json!({"closed": closed}), false)
@@ -463,18 +460,10 @@ impl State {
                 return ("200 OK", json!({"ok": true}), true);
             }
             (true, "POST", "/internal/select") => respond_result(self.internal_select(body)),
-            (true, "POST", "/internal/delay") => {
-                respond_result(self.internal_delay(body).await)
-            }
-            (true, "POST", "/internal/delays") => {
-                respond_result(self.internal_delays(body).await)
-            }
-            (true, "POST", "/internal/mode") => {
-                respond_result(self.internal_mode(body))
-            }
-            (true, "POST", "/internal/rules") => {
-                respond_owned(self.internal_rules(body))
-            }
+            (true, "POST", "/internal/delay") => respond_result(self.internal_delay(body).await),
+            (true, "POST", "/internal/delays") => respond_result(self.internal_delays(body).await),
+            (true, "POST", "/internal/mode") => respond_result(self.internal_mode(body)),
+            (true, "POST", "/internal/rules") => respond_owned(self.internal_rules(body)),
             (true, "POST", "/internal/rules/match") => {
                 respond_owned(self.internal_rules_match(body))
             }
@@ -488,9 +477,7 @@ impl State {
                 }),
                 false,
             ),
-            (false, "PATCH", "/configs") => {
-                respond_result(self.api_patch_configs(body))
-            }
+            (false, "PATCH", "/configs") => respond_result(self.api_patch_configs(body)),
             (false, "GET", "/rules") => (
                 "200 OK",
                 json!({"mode": plan.mode.as_str(), "rules": plan.describe_rules()}),
@@ -507,11 +494,7 @@ impl State {
                 let name = &path["/proxies/".len()..];
                 match self.pool.proxy_value(name) {
                     Some(value) => ("200 OK", value, false),
-                    None => (
-                        "404 Not Found",
-                        json!({"error": "unknown proxy"}),
-                        false,
-                    ),
+                    None => ("404 Not Found", json!({"error": "unknown proxy"}), false),
                 }
             }
             (false, "PUT", path) if path.starts_with("/proxies/") => {
@@ -792,12 +775,7 @@ mod tests {
         response
     }
 
-    async fn call_with(
-        addr: SocketAddr,
-        route: &str,
-        body: Option<&str>,
-        status: u16,
-    ) -> Value {
+    async fn call_with(addr: SocketAddr, route: &str, body: Option<&str>, status: u16) -> Value {
         let raw = match body {
             Some(payload) => format!(
                 "{route} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
@@ -918,7 +896,10 @@ mod tests {
             assert_eq!(snapshot["activeCount"], 0);
             assert_eq!(snapshot["shards"], 1);
             assert_eq!(snapshot["connections"], json!([]));
-            assert_eq!(call(i, "DELETE /internal/connections", 200).await["closed"], 0);
+            assert_eq!(
+                call(i, "DELETE /internal/connections", 200).await["closed"],
+                0
+            );
             assert_eq!(
                 call(i, "DELETE /internal/connections/999", 200).await["closed"],
                 false
@@ -935,13 +916,7 @@ mod tests {
             assert_eq!(selected["ok"], true);
             assert_eq!(selected["group"], "GLOBAL");
             assert_eq!(selected["now"], "节点 A");
-            call_json(
-                i,
-                "POST /internal/select",
-                r#"{"name":"missing"}"#,
-                400,
-            )
-            .await;
+            call_json(i, "POST /internal/select", r#"{"name":"missing"}"#, 400).await;
             call_json(i, "POST /internal/select", "{}", 400).await;
 
             // Strict URL policy rejects plaintext and loopback before any dial.
@@ -980,17 +955,8 @@ mod tests {
             let api_snapshot = call(a, "GET /connections", 200).await;
             assert_eq!(api_snapshot["activeCount"], 0);
             assert_eq!(call(a, "DELETE /connections", 200).await["closed"], 0);
-            assert_eq!(
-                call(a, "DELETE /connections/1", 200).await["closed"],
-                false
-            );
-            let switched = call_json(
-                a,
-                "PUT /proxies/GLOBAL",
-                r#"{"name":"节点 A"}"#,
-                200,
-            )
-            .await;
+            assert_eq!(call(a, "DELETE /connections/1", 200).await["closed"], false);
+            let switched = call_json(a, "PUT /proxies/GLOBAL", r#"{"name":"节点 A"}"#, 200).await;
             assert_eq!(switched["now"], "节点 A");
             call_json(a, "PUT /proxies/GLOBAL", r#"{"name":"missing"}"#, 400).await;
             call(a, "GET /proxies/missing", 404).await;

@@ -154,7 +154,13 @@ mod tests {
         for ok in ["127.0.0.1", "127.8.9.10", "::1", "::ffff:127.0.0.1"] {
             assert!(loopback(ok), "{ok}");
         }
-        for bad in ["0.0.0.0", "100.64.0.1", "10.0.0.1", "example.com", "localhost"] {
+        for bad in [
+            "0.0.0.0",
+            "100.64.0.1",
+            "10.0.0.1",
+            "example.com",
+            "localhost",
+        ] {
             assert!(!loopback(bad), "{bad}");
         }
     }

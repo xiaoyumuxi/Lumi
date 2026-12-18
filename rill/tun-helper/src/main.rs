@@ -474,9 +474,18 @@ mod platform {
                     return false;
                 }
                 let lower = name.to_ascii_lowercase();
-                !["vpn", "utun", "tailscale", "wireguard", "ipsec", "ppp", "bridge", "tun"]
-                    .iter()
-                    .any(|word| lower.contains(word))
+                ![
+                    "vpn",
+                    "utun",
+                    "tailscale",
+                    "wireguard",
+                    "ipsec",
+                    "ppp",
+                    "bridge",
+                    "tun",
+                ]
+                .iter()
+                .any(|word| lower.contains(word))
             })
             .map(str::to_string)
             .collect()
@@ -488,11 +497,12 @@ mod platform {
         let keep = dup_owned(&fd)?;
         set_nonblocking(&fd)?;
         let file = File::from(fd);
-        if let Ok(out) = Command::new("/sbin/route").args(["-n", "get", "default"]).output() {
+        if let Ok(out) = Command::new("/sbin/route")
+            .args(["-n", "get", "default"])
+            .output()
+        {
             let (gateway, iface) = parse_default_route(&String::from_utf8_lossy(&out.stdout));
-            eprintln!(
-                "{HELPER_VERSION}: saved default gateway={gateway:?} interface={iface:?}"
-            );
+            eprintln!("{HELPER_VERSION}: saved default gateway={gateway:?} interface={iface:?}");
         }
         let plan = route_plan(&utun, &params.fake_ip_range, params.mtu)?;
         let mut applied: Vec<Vec<String>> = Vec::new();
@@ -718,9 +728,10 @@ mod platform {
                     {
                         return;
                     }
-                    seen.lock()
-                        .unwrap()
-                        .push(SocketAddr::new(IpAddr::from(addr), u16::from_be_bytes(port)));
+                    seen.lock().unwrap().push(SocketAddr::new(
+                        IpAddr::from(addr),
+                        u16::from_be_bytes(port),
+                    ));
                     if stream
                         .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0x1f, 0x90])
                         .await
@@ -755,7 +766,8 @@ mod platform {
                     }
                     let _ = control.write_all(&[5, 0]).await;
                     let mut req = [0u8; 10];
-                    if control.read_exact(&mut req).await.is_err() || req != [5, 3, 0, 1, 0, 0, 0, 0, 0, 0]
+                    if control.read_exact(&mut req).await.is_err()
+                        || req != [5, 3, 0, 1, 0, 0, 0, 0, 0, 0]
                     {
                         return;
                     }
@@ -797,7 +809,8 @@ mod platform {
             let seen = Arc::new(Mutex::new(Vec::new()));
             let server = tokio::spawn(mock_socks_tcp(listener, seen.clone()));
             let (file, peer) = fake_tun_pair()?;
-            let tun = unsafe { tokio::io::unix::AsyncFd::register(file) }.map_err(io::Error::from)?;
+            let tun =
+                unsafe { tokio::io::unix::AsyncFd::register(file) }.map_err(io::Error::from)?;
             let task = tokio::spawn(run_data_plane(
                 tun,
                 DataPlaneConfig {
@@ -844,10 +857,7 @@ mod platform {
                 reply.extend_from_slice(segment.payload());
             }
             assert_eq!(&reply[..5], b"hello");
-            assert_eq!(
-                *seen.lock().unwrap(),
-                vec![SocketAddr::from((fake_ip, 80))]
-            );
+            assert_eq!(*seen.lock().unwrap(), vec![SocketAddr::from((fake_ip, 80))]);
 
             task.abort();
             assert!(task.await.unwrap_err().is_cancelled());
@@ -862,7 +872,8 @@ mod platform {
             let seen = Arc::new(Mutex::new(Vec::new()));
             let server = tokio::spawn(mock_socks_udp(listener, seen.clone()));
             let (file, peer) = fake_tun_pair()?;
-            let tun = unsafe { tokio::io::unix::AsyncFd::register(file) }.map_err(io::Error::from)?;
+            let tun =
+                unsafe { tokio::io::unix::AsyncFd::register(file) }.map_err(io::Error::from)?;
             let task = tokio::spawn(run_data_plane(
                 tun,
                 DataPlaneConfig {
@@ -875,8 +886,34 @@ mod platform {
             let fake_ip = [198u8, 18, 0, 9];
             let payload = b"ping";
             let mut packet = vec![
-                0x45, 0, 0, 0, 0, 0, 0, 0, 64, 17, 0, 0, 10, 0, 0, 2, fake_ip[0], fake_ip[1],
-                fake_ip[2], fake_ip[3], 0x13, 0x88, 0x01, 0xBB, 0, 8 + payload.len() as u8, 0, 0,
+                0x45,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                64,
+                17,
+                0,
+                0,
+                10,
+                0,
+                0,
+                2,
+                fake_ip[0],
+                fake_ip[1],
+                fake_ip[2],
+                fake_ip[3],
+                0x13,
+                0x88,
+                0x01,
+                0xBB,
+                0,
+                8 + payload.len() as u8,
+                0,
+                0,
             ];
             packet.extend_from_slice(payload);
             let total = packet.len() as u16;
@@ -943,8 +980,34 @@ mod platform {
             query.extend_from_slice(&1u16.to_be_bytes());
 
             let mut packet = vec![
-                0x45, 0, 0, 0, 0, 0, 0, 0, 64, 17, 0, 0, 10, 0, 0, 2, 10, 0, 0, 1, 0x15, 0xb3,
-                0, 53, 0, 8 + query.len() as u8, 0, 0,
+                0x45,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                64,
+                17,
+                0,
+                0,
+                10,
+                0,
+                0,
+                2,
+                10,
+                0,
+                0,
+                1,
+                0x15,
+                0xb3,
+                0,
+                53,
+                0,
+                8 + query.len() as u8,
+                0,
+                0,
             ];
             packet.extend_from_slice(&query);
             let total = packet.len() as u16;
@@ -972,7 +1035,7 @@ mod platform {
 #[cfg(target_os = "windows")]
 mod platform {
     use super::*;
-    use lumi_tun_helper::{validate_fakeip_range, WINDOWS_CONTROL_PORT};
+    use lumi_tun_helper::{WINDOWS_CONTROL_PORT, validate_fakeip_range};
     use std::process::Command;
 
     pub struct ActiveTunnel {
@@ -1186,7 +1249,10 @@ async fn handle_control(
     binary: &str,
 ) -> (&'static str, serde_json::Value) {
     let Ok((method, path, body)) = parse_http_request(raw) else {
-        return ("400 Bad Request", json!({"ok": false, "error": "无效的控制请求"}));
+        return (
+            "400 Bad Request",
+            json!({"ok": false, "error": "无效的控制请求"}),
+        );
     };
     match (method.as_str(), path.as_str()) {
         ("GET", "/health") => {
@@ -1204,22 +1270,34 @@ async fn handle_control(
         }
         ("POST", "/start") => {
             let Ok(params) = StartParams::from_json(&body) else {
-                return ("400 Bad Request", json!({"ok": false, "error": "无效的启动参数"}));
+                return (
+                    "400 Bad Request",
+                    json!({"ok": false, "error": "无效的启动参数"}),
+                );
             };
             let mut guard = runtime.lock().await;
             match platform::start_tunnel(&mut guard, &params, binary).await {
                 Ok(value) => ("200 OK", value),
-                Err(error) => ("500 Internal Server Error", json!({"ok": false, "error": error})),
+                Err(error) => (
+                    "500 Internal Server Error",
+                    json!({"ok": false, "error": error}),
+                ),
             }
         }
         ("POST", "/stop") => {
             let mut guard = runtime.lock().await;
             match platform::stop_tunnel(&mut guard).await {
                 Ok(value) => ("200 OK", value),
-                Err(error) => ("500 Internal Server Error", json!({"ok": false, "error": error})),
+                Err(error) => (
+                    "500 Internal Server Error",
+                    json!({"ok": false, "error": error}),
+                ),
             }
         }
-        _ => ("404 Not Found", json!({"ok": false, "error": "unknown control route"})),
+        _ => (
+            "404 Not Found",
+            json!({"ok": false, "error": "unknown control route"}),
+        ),
     }
 }
 
@@ -1323,8 +1401,7 @@ async fn main() {
                 std::process::exit(1);
             }
             // launchd rejects system LaunchDaemons plists writable by non-root.
-            if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644))
-            {
+            if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)) {
                 eprintln!("设置 {path} 权限失败: {e}");
                 std::process::exit(1);
             }

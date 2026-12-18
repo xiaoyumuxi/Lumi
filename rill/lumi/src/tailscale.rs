@@ -309,14 +309,7 @@ impl TailscaleManager {
             (child, control, token)
         };
         if let Some(control) = control {
-            let _ = http_request(
-                control,
-                "POST",
-                "/stop",
-                &token,
-                Some("{}"),
-                STOP_TIMEOUT,
-            );
+            let _ = http_request(control, "POST", "/stop", &token, Some("{}"), STOP_TIMEOUT);
         }
         if let Some(mut child) = child {
             reap_child(&mut child, Duration::from_millis(1500));
@@ -409,14 +402,7 @@ impl TailscaleManager {
         };
         if let Some(control) = control {
             let _ = tokio::task::spawn_blocking(move || {
-                let _ = http_request(
-                    control,
-                    "POST",
-                    "/stop",
-                    &token,
-                    Some("{}"),
-                    STOP_TIMEOUT,
-                );
+                let _ = http_request(control, "POST", "/stop", &token, Some("{}"), STOP_TIMEOUT);
             })
             .await;
         }
@@ -428,12 +414,7 @@ impl TailscaleManager {
         }
     }
 
-    fn snapshot_base(
-        cfg: &Config,
-        available: bool,
-        running: bool,
-        socks: &str,
-    ) -> Map<String, V> {
+    fn snapshot_base(cfg: &Config, available: bool, running: bool, socks: &str) -> Map<String, V> {
         let mut m = Map::new();
         m.insert("provider".into(), json!("embedded"));
         m.insert("embedded".into(), json!(true));
@@ -494,7 +475,10 @@ impl TailscaleManager {
             base.insert("error".into(), json!(msg));
             base.insert("available".into(), json!(false));
             base.insert("installed".into(), json!(false));
-            base.insert("message".into(), json!("未找到内置 Tailscale 小核，无法启动"));
+            base.insert(
+                "message".into(),
+                json!("未找到内置 Tailscale 小核，无法启动"),
+            );
             return (V::Object(base), false);
         }
         if !running {
@@ -535,30 +519,20 @@ impl TailscaleManager {
             );
             base.insert("self".into(), self_obj.clone());
             base.insert("devices".into(), json!([self_obj]));
-            base.insert("message".into(), json!("内置 Tailscale 小核运行中（演练模式）"));
+            base.insert(
+                "message".into(),
+                json!("内置 Tailscale 小核运行中（演练模式）"),
+            );
             base.insert("config".into(), config_json(&cfg));
             return (V::Object(base), false);
         }
         let Some(control) = control else {
-            base.insert(
-                "message".into(),
-                json!("内置 Tailscale 小核控制通道不可用"),
-            );
+            base.insert("message".into(), json!("内置 Tailscale 小核控制通道不可用"));
             return (V::Object(base), false);
         };
         let body = match prefer {
             Some(body) => Ok(body),
-            None => {
-                control_json(
-                    control,
-                    token,
-                    "GET",
-                    "/status",
-                    None,
-                    STATUS_TIMEOUT,
-                )
-                .await
-            }
+            None => control_json(control, token, "GET", "/status", None, STATUS_TIMEOUT).await,
         };
         match body {
             Ok(body) => {
@@ -901,9 +875,7 @@ impl TailscaleManager {
         let target = target.trim();
         if target.is_empty()
             || target.len() > 256
-            || target
-                .chars()
-                .any(|c| c.is_control() || c.is_whitespace())
+            || target.chars().any(|c| c.is_control() || c.is_whitespace())
         {
             return Err("invalid ping target".into());
         }
@@ -1093,7 +1065,10 @@ fn resolve_peer_ip(status: &V, target: &str) -> Option<String> {
         }
         let ips = peer_ips(peer);
         if let Some(ip) = target_ip {
-            if ips.iter().any(|known| known.parse::<IpAddr>().ok() == Some(ip)) {
+            if ips
+                .iter()
+                .any(|known| known.parse::<IpAddr>().ok() == Some(ip))
+            {
                 return Some(ip.to_string());
             }
             continue;
@@ -1129,11 +1104,7 @@ fn valid_control_url(value: &str) -> bool {
     if value.is_empty() {
         return true;
     }
-    if value.len() > 256
-        || value
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace())
-    {
+    if value.len() > 256 || value.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return false;
     }
     let Ok(url) = reqwest::Url::parse(value) else {
@@ -1153,16 +1124,12 @@ fn valid_exit_node(value: &str) -> bool {
     if value.is_empty() {
         return true;
     }
-    if value.len() > 256
-        || value
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace())
-    {
+    if value.len() > 256 || value.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return false;
     }
-    value.chars().all(|c| {
-        c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '-' | '_' | '%' | '+')
-    })
+    value
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '-' | '_' | '%' | '+'))
 }
 
 fn parse_config_body(body: &V) -> Result<ConfigUpdate, String> {
@@ -1263,7 +1230,12 @@ fn random_token() -> String {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();
-        let seed = format!("{}:{}:{}", std::process::id(), now.as_nanos(), now.subsec_nanos());
+        let seed = format!(
+            "{}:{}:{}",
+            std::process::id(),
+            now.as_nanos(),
+            now.subsec_nanos()
+        );
         for (index, chunk) in bytes.chunks_mut(8).enumerate() {
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
             (index, &seed).hash(&mut hasher);
@@ -1489,13 +1461,12 @@ fn parse_http(buffer: &[u8]) -> Result<V, String> {
     } else {
         raw.to_vec()
     };
-    let text = String::from_utf8(body)
-        .map_err(|_| "内置 Tailscale 小核响应不是 UTF-8".to_string())?;
+    let text =
+        String::from_utf8(body).map_err(|_| "内置 Tailscale 小核响应不是 UTF-8".to_string())?;
     let value: V = if text.trim().is_empty() {
         json!({})
     } else {
-        serde_json::from_str(&text)
-            .map_err(|e| format!("内置 Tailscale 小核 JSON 无效: {e}"))?
+        serde_json::from_str(&text).map_err(|e| format!("内置 Tailscale 小核 JSON 无效: {e}"))?
     };
     if (200..300).contains(&status) {
         Ok(value)
@@ -1517,8 +1488,8 @@ fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>, String> {
             .ok_or_else(|| "chunked 响应不完整".to_string())?;
         let size_line = String::from_utf8_lossy(&data[..line_end]);
         let size_hex = size_line.split(';').next().unwrap_or("").trim();
-        let size = usize::from_str_radix(size_hex, 16)
-            .map_err(|_| "chunked 响应大小无效".to_string())?;
+        let size =
+            usize::from_str_radix(size_hex, 16).map_err(|_| "chunked 响应大小无效".to_string())?;
         data = &data[line_end + 2..];
         if size == 0 {
             break;
@@ -1722,7 +1693,10 @@ mod tests {
         assert!(parse_ping_body(&json!({"target": "  "})).is_err());
         assert!(parse_ping_body(&json!({"target": 1})).is_err());
         assert!(parse_ping_body(&json!({"target": "a", "extra": 1})).is_err());
-        assert_eq!(parse_ping_body(&json!({"target": "node.ts.net"})).unwrap(), "node.ts.net");
+        assert_eq!(
+            parse_ping_body(&json!({"target": "node.ts.net"})).unwrap(),
+            "node.ts.net"
+        );
     }
 
     #[test]
@@ -1750,11 +1724,26 @@ mod tests {
                 }
             ]
         });
-        assert_eq!(resolve_peer_ip(&status, "nas").as_deref(), Some("100.64.0.2"));
-        assert_eq!(resolve_peer_ip(&status, "NAS.TAIL.TS.NET").as_deref(), Some("100.64.0.2"));
-        assert_eq!(resolve_peer_ip(&status, "100.64.0.2").as_deref(), Some("100.64.0.2"));
-        assert_eq!(resolve_peer_ip(&status, "fd7a:115c:a1e0::2").as_deref(), Some("fd7a:115c:a1e0::2"));
-        assert_eq!(resolve_peer_ip(&status, "n1").as_deref(), Some("100.64.0.2"));
+        assert_eq!(
+            resolve_peer_ip(&status, "nas").as_deref(),
+            Some("100.64.0.2")
+        );
+        assert_eq!(
+            resolve_peer_ip(&status, "NAS.TAIL.TS.NET").as_deref(),
+            Some("100.64.0.2")
+        );
+        assert_eq!(
+            resolve_peer_ip(&status, "100.64.0.2").as_deref(),
+            Some("100.64.0.2")
+        );
+        assert_eq!(
+            resolve_peer_ip(&status, "fd7a:115c:a1e0::2").as_deref(),
+            Some("fd7a:115c:a1e0::2")
+        );
+        assert_eq!(
+            resolve_peer_ip(&status, "n1").as_deref(),
+            Some("100.64.0.2")
+        );
         assert!(resolve_peer_ip(&status, "missing").is_none());
         assert!(resolve_peer_ip(&status, "100.64.0.99").is_none());
     }

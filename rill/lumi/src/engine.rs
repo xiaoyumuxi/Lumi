@@ -1,10 +1,6 @@
 use crate::{
-    config,
-    logs::LogBuffer,
-    metrics::SpeedMeter,
-    sysproxy::SysProxyManager,
-    tun_service::TunServiceClient,
-    worker::Worker,
+    config, logs::LogBuffer, metrics::SpeedMeter, sysproxy::SysProxyManager,
+    tun_service::TunServiceClient, worker::Worker,
 };
 use serde_json::{Value as V, json};
 use std::{
@@ -130,9 +126,7 @@ impl Daemon {
                 .unwrap_or_default(),
         };
         let mode = self.settings["mode"].as_str().unwrap_or("global");
-        let rule_count = self.settings["rules"]
-            .as_array()
-            .map_or(0, Vec::len);
+        let rule_count = self.settings["rules"].as_array().map_or(0, Vec::len);
         let tun_service = self.tun_service.status();
         let system_proxy_active = self.sysproxy.is_active();
         let tun_active = self.tun_service.is_active();
@@ -151,8 +145,8 @@ impl Daemon {
         } else {
             "Stopped"
         };
-        let tailscale_only = self.worker.is_some()
-            && config::no_active_profile(&self.settings, &self.profiles);
+        let tailscale_only =
+            self.worker.is_some() && config::no_active_profile(&self.settings, &self.profiles);
         json!({"selectedNode":selected,"coreState":state,"supervisor":"lumi-rust","engine":"rill","tailscaleOnly":tailscale_only,"version":env!("CARGO_PKG_VERSION"),"mode":mode,"ruleCount":rule_count,"workerPid":self.worker.as_ref().map_or(0,Worker::pid),"startedAt":self.started,"restartCount":self.restarts,"lastError":self.error,"settings":self.public(),"activeProfileId":self.settings["activeProfileId"],"tailscaleState":tailscale_state,"tailscaleEmbedded":true,"tailscaleSocksAddr":tailscale_socks,"tailscaleExitNode":tailscale_exit_node,"goroutines":0,"memoryBytes":0,"uploadTotal":0u64,"downloadTotal":0u64,"uploadSpeed":0u64,"downloadSpeed":0u64,"activeConnections":0usize,"shards":0usize,"poolSize":0usize,"tunService":tun_service,"systemProxyActive":system_proxy_active,"tunActive":tun_active,"allowLan":allow_lan,"fakeIp":fake_ip,"dnsListen":dns_listen,"warnings":[]})
     }
     pub(crate) async fn stop(&mut self) -> Result<(), String> {
@@ -265,8 +259,11 @@ impl Daemon {
         self.speed.reset();
         self.started = now();
         self.error.clear();
-        self.logs
-            .push("info", "daemon", &format!("Rill worker started (pid {pid})"));
+        self.logs.push(
+            "info",
+            "daemon",
+            &format!("Rill worker started (pid {pid})"),
+        );
         Ok(())
     }
     pub(crate) async fn start(&mut self) -> Result<(), String> {
@@ -288,21 +285,30 @@ impl Daemon {
             return;
         }
         if let Err(e) = self.stop().await {
-            self.logs
-                .push("error", "daemon", &format!("停止核心以更新 Tailscale 分流失败: {e}"));
+            self.logs.push(
+                "error",
+                "daemon",
+                &format!("停止核心以更新 Tailscale 分流失败: {e}"),
+            );
         }
         if config::no_active_profile(&self.settings, &self.profiles)
             && self.tailscale().route_config().is_none()
         {
             // Tailscale-only worker: the embedded helper is gone, so there is
             // nothing left to serve and no profile to fall back to.
-            self.logs
-                .push("info", "daemon", "Tailscale 小核已停止，仅 Tailscale 模式随之结束");
+            self.logs.push(
+                "info",
+                "daemon",
+                "Tailscale 小核已停止，仅 Tailscale 模式随之结束",
+            );
             return;
         }
         if let Err(e) = self.start().await {
-            self.logs
-                .push("error", "daemon", &format!("重启核心应用 Tailscale 分流失败: {e}"));
+            self.logs.push(
+                "error",
+                "daemon",
+                &format!("重启核心应用 Tailscale 分流失败: {e}"),
+            );
         }
     }
     pub(crate) async fn apply(&mut self, mut next: V, activate: bool) -> Result<(), String> {

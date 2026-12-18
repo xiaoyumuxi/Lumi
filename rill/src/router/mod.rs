@@ -148,7 +148,11 @@ pub struct RuleSpec {
 }
 
 impl RuleSpec {
-    pub fn new(kind: impl Into<String>, payload: impl Into<String>, target: impl Into<String>) -> Self {
+    pub fn new(
+        kind: impl Into<String>,
+        payload: impl Into<String>,
+        target: impl Into<String>,
+    ) -> Self {
         Self {
             kind: kind.into(),
             payload: payload.into(),
@@ -332,9 +336,7 @@ fn valid_rule_set_name(name: &str) -> bool {
             .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
-pub fn parse_rule_sets_value(
-    value: &Value,
-) -> Result<HashMap<String, Arc<RuleSet>>, String> {
+pub fn parse_rule_sets_value(value: &Value) -> Result<HashMap<String, Arc<RuleSet>>, String> {
     let object = value.as_object().ok_or("ruleSets must be an object")?;
     if object.len() > MAX_RULE_SETS {
         return Err("too many rule sets".to_string());
@@ -458,13 +460,7 @@ impl RulePlan {
             Host::Domain(_) => None,
         };
         for (index, rule) in self.rules.iter().enumerate() {
-            if rule.matches(
-                network,
-                ip,
-                domain.as_deref(),
-                &target.host,
-                target.port,
-            ) {
+            if rule.matches(network, ip, domain.as_deref(), &target.host, target.port) {
                 return Decision {
                     action: rule.action.clone(),
                     rule_index: Some(index),
@@ -524,7 +520,10 @@ impl Router {
 
     /// Atomically switch mode while preserving existing rules and rule sets.
     pub fn set_mode(&self, mode: RoutingMode) {
-        let mut guard = self.inner.write().unwrap_or_else(|error| error.into_inner());
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
         if guard.mode == mode {
             return;
         }
@@ -534,7 +533,10 @@ impl Router {
     }
 
     pub fn replace_plan(&self, plan: RulePlan) {
-        let mut guard = self.inner.write().unwrap_or_else(|error| error.into_inner());
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
         *guard = Arc::new(plan);
     }
 
@@ -637,11 +639,7 @@ impl Driver for RoutedDriver {
             decision.rule_label,
         );
         let remote = driver.open(target).await?;
-        if self
-            .opened
-            .set(OpenState { driver, guard })
-            .is_err()
-        {
+        if self.opened.set(OpenState { driver, guard }).is_err() {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
         Ok(remote)
@@ -885,10 +883,7 @@ mod tests {
 
     #[test]
     fn global_and_direct_modes_skip_rules() {
-        let mut plan = plan(
-            RoutingMode::Rule,
-            &[("DOMAIN", "example.com", "REJECT")],
-        );
+        let mut plan = plan(RoutingMode::Rule, &[("DOMAIN", "example.com", "REJECT")]);
         plan.mode = RoutingMode::Global;
         let decision = plan.evaluate(NetProto::Tcp, &target("example.com:443"));
         assert_eq!(decision.action, RuleAction::Outbound("GLOBAL".into()));
@@ -976,10 +971,7 @@ mod tests {
         let set = Arc::new(RuleSet::from_bytes(&builder.compile().unwrap()).unwrap());
         let mut sets = HashMap::new();
         sets.insert("cn".to_string(), set);
-        let specs = rules(&[
-            ("RULE-SET", "cn", "DIRECT"),
-            ("MATCH", "", "Fallback"),
-        ]);
+        let specs = rules(&[("RULE-SET", "cn", "DIRECT"), ("MATCH", "", "Fallback")]);
         let plan = RulePlan::compile(RoutingMode::Rule, &specs, &sets).unwrap();
         let d = plan.evaluate(NetProto::Tcp, &target("www.set.example:80"));
         assert_eq!(d.action, RuleAction::Direct);
@@ -1049,20 +1041,17 @@ mod tests {
         }
         assert!(RulePlan::compile(RoutingMode::Rule, &many, &empty).is_err());
         // MATCH accepts a missing (null) payload via JSON.
-        let spec: RuleSpec = serde_json::from_str(
-            r#"{"type":"MATCH","payload":null,"target":"GLOBAL"}"#,
-        )
-        .unwrap();
+        let spec: RuleSpec =
+            serde_json::from_str(r#"{"type":"MATCH","payload":null,"target":"GLOBAL"}"#).unwrap();
         assert_eq!(spec.payload, "");
-        assert!(serde_json::from_str::<RuleSpec>(
-            r#"{"type":"DOMAIN","payload":"a.com","target":"DIRECT","extra":1}"#
-        )
-        .is_err());
-        // Only uppercase/known target mapping.
-        assert_eq!(
-            RuleAction::parse("direct").unwrap(),
-            RuleAction::Direct
+        assert!(
+            serde_json::from_str::<RuleSpec>(
+                r#"{"type":"DOMAIN","payload":"a.com","target":"DIRECT","extra":1}"#
+            )
+            .is_err()
         );
+        // Only uppercase/known target mapping.
+        assert_eq!(RuleAction::parse("direct").unwrap(), RuleAction::Direct);
         assert_eq!(RuleAction::parse("REJECT").unwrap(), RuleAction::Reject);
         assert_eq!(
             RuleAction::parse("HK-01").unwrap(),
@@ -1088,11 +1077,14 @@ mod tests {
         // Old snapshot is immutable and keeps its original mode and rules.
         assert_eq!(old.mode, RoutingMode::Rule);
         assert_eq!(
-            old.evaluate(NetProto::Tcp, &target("example.com:80")).action,
+            old.evaluate(NetProto::Tcp, &target("example.com:80"))
+                .action,
             RuleAction::Reject
         );
         assert_eq!(
-            after.evaluate(NetProto::Tcp, &target("example.com:80")).action,
+            after
+                .evaluate(NetProto::Tcp, &target("example.com:80"))
+                .action,
             RuleAction::Direct
         );
         // Switching back keeps rules intact.
@@ -1214,19 +1206,13 @@ mod tests {
         assert_eq!(d.action, RuleAction::Direct);
 
         // Mode-only routing keeps the default Global action.
-        let plan = compile_routing_value(
-            &json!({"mode": "direct"}),
-            RoutingMode::Global,
-            false,
-        )
-        .unwrap();
+        let plan =
+            compile_routing_value(&json!({"mode": "direct"}), RoutingMode::Global, false).unwrap();
         assert_eq!(plan.mode, RoutingMode::Direct);
         assert!(plan.rules.is_empty());
 
         // Missing rules rejected when required; unknown fields rejected.
-        assert!(
-            compile_routing_value(&json!({}), RoutingMode::Rule, true).is_err()
-        );
+        assert!(compile_routing_value(&json!({}), RoutingMode::Rule, true).is_err());
         assert!(
             compile_routing_value(
                 &json!({"rules": [], "extra": 1}),

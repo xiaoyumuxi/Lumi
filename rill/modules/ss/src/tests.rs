@@ -1,6 +1,6 @@
 use super::*;
 use crate::crypto::{
-    CHUNK_MAX, ConfigData, Cipher, TAG_LEN, increment_nonce, parse_target_header, subkey,
+    CHUNK_MAX, Cipher, ConfigData, TAG_LEN, increment_nonce, parse_target_header, subkey,
 };
 use ring::aead::{Aad, Nonce};
 use ring::rand::{SecureRandom, SystemRandom};
@@ -18,15 +18,8 @@ impl Cfg {
     }
 
     fn session(&self, kind: u8, address: &[u8], port: u16) -> Sess {
-        let handle = unsafe {
-            create_session(
-                self.handle,
-                kind,
-                address.as_ptr(),
-                address.len(),
-                port,
-            )
-        };
+        let handle =
+            unsafe { create_session(self.handle, kind, address.as_ptr(), address.len(), port) };
         assert_ne!(handle, 0, "session rejected");
         Sess { handle }
     }
@@ -171,11 +164,7 @@ fn encode_server_stream(data: &ConfigData, payload: &[u8]) -> Vec<u8> {
     for chunk in chunks {
         let mut len = (chunk.len() as u16).to_be_bytes();
         let tag = key
-            .seal_in_place_separate_tag(
-                Nonce::assume_unique_for_key(nonce),
-                Aad::empty(),
-                &mut len,
-            )
+            .seal_in_place_separate_tag(Nonce::assume_unique_for_key(nonce), Aad::empty(), &mut len)
             .unwrap();
         out.extend_from_slice(&len);
         out.extend_from_slice(tag.as_ref());
@@ -265,7 +254,10 @@ fn tcp_roundtrip_fragment_and_sticky_chunks() {
     let mut peer = cfg.session(rill_sdk::ADDR_IPV4, &[127, 0, 0, 1], 80);
     let payload = b"hello shadowsocks";
     let wire = client.seal(payload);
-    assert_eq!(wire.len(), 32 + 2 + TAG_LEN + (1 + 1 + 12 + 2) + payload.len() + TAG_LEN);
+    assert_eq!(
+        wire.len(),
+        32 + 2 + TAG_LEN + (1 + 1 + 12 + 2) + payload.len() + TAG_LEN
+    );
 
     // Byte-by-byte and mixed fragmentation, including half salt/length/payload.
     let mut plain = Vec::new();
@@ -298,7 +290,10 @@ fn tcp_roundtrip_fragment_and_sticky_chunks() {
     assert!(r > 0);
     assert_eq!(consumed, sticky.len());
     let (kind, address, port, data) = parse_target_header(&plain).unwrap();
-    assert_eq!((kind, address.as_slice(), port), (rill_sdk::ADDR_IPV4, &[192, 0, 2, 1][..], 8080));
+    assert_eq!(
+        (kind, address.as_slice(), port),
+        (rill_sdk::ADDR_IPV4, &[192, 0, 2, 1][..], 8080)
+    );
     assert_eq!(data, &b"firstsecond"[..]);
 }
 
@@ -312,13 +307,19 @@ fn large_payload_splits_into_0x3fff_chunks() {
     // Salt + (2+16) length header per chunk + payload + one tag per chunk.
     let total_plain = 1 + 16 + 2 + payload.len();
     let chunks = total_plain.div_ceil(CHUNK_MAX);
-    assert_eq!(wire.len(), 32 + total_plain + chunks * (2 + TAG_LEN + TAG_LEN));
+    assert_eq!(
+        wire.len(),
+        32 + total_plain + chunks * (2 + TAG_LEN + TAG_LEN)
+    );
 
     let (r, consumed, plain) = peer.open(&wire);
     assert_eq!(r, plain.len() as isize);
     assert_eq!(consumed, wire.len());
     let (kind, address, port, data) = parse_target_header(&plain).unwrap();
-    assert_eq!((kind, address.as_slice(), port), (rill_sdk::ADDR_IPV6, &[0x20; 16][..], 8443));
+    assert_eq!(
+        (kind, address.as_slice(), port),
+        (rill_sdk::ADDR_IPV6, &[0x20; 16][..], 8443)
+    );
     assert_eq!(data, payload.as_slice());
 
     // A second message uses the next nonce and still decrypts in sequence.

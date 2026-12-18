@@ -5,9 +5,9 @@ mod md5;
 #[cfg(test)]
 mod tests;
 
-use crypto::{CHUNK_MAX, ConfigData, Cipher, NONCE_LEN, TAG_LEN};
-use ring::aead::{Aad, LessSafeKey, Nonce};
+use crypto::{CHUNK_MAX, Cipher, ConfigData, NONCE_LEN, TAG_LEN};
 use rill_sdk::{ModuleDescriptor, ModuleEntry, StreamProtocolApi};
+use ring::aead::{Aad, LessSafeKey, Nonce};
 use std::{panic::catch_unwind, slice};
 
 struct Config {
@@ -126,12 +126,7 @@ impl Session {
         Ok(pos)
     }
 
-    fn rx_open(
-        &mut self,
-        input: &[u8],
-        out: &mut [u8],
-        consumed: &mut usize,
-    ) -> Result<usize, ()> {
+    fn rx_open(&mut self, input: &[u8], out: &mut [u8], consumed: &mut usize) -> Result<usize, ()> {
         if self.rx_poisoned {
             return Err(());
         }
@@ -247,18 +242,12 @@ impl Session {
 fn parse_config(json: &[u8]) -> Result<Config, ()> {
     let value: serde_json::Value = serde_json::from_slice(json).map_err(|_| ())?;
     let object = value.as_object().ok_or(())?;
-    if object.len() != 2
-        || !object.contains_key("cipher")
-        || !object.contains_key("password")
-    {
+    if object.len() != 2 || !object.contains_key("cipher") || !object.contains_key("password") {
         return Err(());
     }
     let cipher_name = object.get("cipher").and_then(|v| v.as_str()).ok_or(())?;
     let cipher = Cipher::parse(cipher_name).ok_or(())?;
-    let password = object
-        .get("password")
-        .and_then(|v| v.as_str())
-        .ok_or(())?;
+    let password = object.get("password").and_then(|v| v.as_str()).ok_or(())?;
     if password.is_empty() {
         return Err(());
     }
@@ -419,9 +408,7 @@ unsafe fn open(
         }
         // SAFETY: consumed_out is a caller-owned pointer for this call.
         unsafe { *consumed_out = 0 };
-        if session == 0
-            || (in_ptr.is_null() && in_len != 0)
-            || (out_ptr.is_null() && out_cap != 0)
+        if session == 0 || (in_ptr.is_null() && in_len != 0) || (out_ptr.is_null() && out_cap != 0)
         {
             return -1;
         }
@@ -491,7 +478,9 @@ unsafe fn seal_udp(
         let cipher = config.data.cipher;
         let salt_len = cipher.salt_len();
         let plain_len = header.len() + payload.len();
-        let Some(total) = salt_len.checked_add(plain_len).and_then(|n| n.checked_add(TAG_LEN))
+        let Some(total) = salt_len
+            .checked_add(plain_len)
+            .and_then(|n| n.checked_add(TAG_LEN))
         else {
             return -1;
         };

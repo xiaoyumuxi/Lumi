@@ -1,9 +1,5 @@
 //! Connection tracking and byte accounting outside `rill-relay`.
-use crate::{
-    dispatch::Driver,
-    outbound::Outbound,
-    socks::Target,
-};
+use crate::{dispatch::Driver, outbound::Outbound, socks::Target};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -433,10 +429,7 @@ impl Driver for TrackedOutbound {
     }
 
     async fn relay(&self, local: TcpStream, remote: Self::Connection) -> io::Result<()> {
-        let guard = self
-            .guard
-            .get()
-            .ok_or(io::ErrorKind::NotConnected)?;
+        let guard = self.guard.get().ok_or(io::ErrorKind::NotConnected)?;
         let counted = CountedStream::new(local, guard.counters.clone());
         let cancelled = wait_cancel(&guard.cancel);
         tokio::pin!(cancelled);
@@ -552,7 +545,10 @@ mod tests {
             .unwrap();
         drop(first);
         assert_eq!(tracker.active_count(), 1);
-        assert_eq!(tracker.snapshot()["connections"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            tracker.snapshot()["connections"].as_array().unwrap().len(),
+            1
+        );
         assert_eq!(tracker.close_all(), 1);
         tokio::time::timeout(Duration::from_secs(1), wait_cancel(&second.cancel))
             .await
@@ -574,15 +570,12 @@ mod tests {
             "default".into(),
         );
         let counters = guard.counters.clone();
-        let future = scope_udp_counters(
-            counters,
-            async {
-                crate::forward::udp::UDP_COUNTERS.with(|counters| {
-                    counters.add_upload(11);
-                    counters.add_download(22);
-                });
-            },
-        );
+        let future = scope_udp_counters(counters, async {
+            crate::forward::udp::UDP_COUNTERS.with(|counters| {
+                counters.add_upload(11);
+                counters.add_download(22);
+            });
+        });
         future.await;
         assert_eq!(guard.counters.upload(), 11);
         assert_eq!(guard.counters.download(), 22);
@@ -607,26 +600,20 @@ mod tests {
         let mut packet = vec![0, 0, 0, 1, 127, 0, 0, 1, 0x01, 0xbb];
         packet.extend_from_slice(b"hello");
         let counters = guard.counters.clone();
-        scope_udp_counters(
-            counters,
-            async {
-                let mut peer = client;
-                let (target, payload) =
-                    crate::forward::udp::accept(&mut peer, client, &packet).unwrap();
-                assert_eq!(payload, b"hello");
-                assert_eq!(peer, client);
-                crate::forward::udp::respond(&relay, client, &target, b"world!").await;
-            },
-        )
+        scope_udp_counters(counters, async {
+            let mut peer = client;
+            let (target, payload) =
+                crate::forward::udp::accept(&mut peer, client, &packet).unwrap();
+            assert_eq!(payload, b"hello");
+            assert_eq!(peer, client);
+            crate::forward::udp::respond(&relay, client, &target, b"world!").await;
+        })
         .await;
         let mut buf = [0u8; 128];
-        let (n, _) = tokio::time::timeout(
-            Duration::from_secs(1),
-            receiver.recv_from(&mut buf),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let (n, _) = tokio::time::timeout(Duration::from_secs(1), receiver.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
         assert!(n > 6);
         assert_eq!(&buf[n - 6..n], b"world!");
         assert_eq!(guard.counters.upload(), 5);

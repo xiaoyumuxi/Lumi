@@ -80,8 +80,7 @@ pub(crate) fn subkey(cipher: Cipher, master_key: &[u8], salt: &[u8]) -> Result<L
         .map_err(|_| ())?;
     let mut key = [0u8; 32];
     okm.fill(&mut key[..cipher.key_len()]).map_err(|_| ())?;
-    let unbound = UnboundKey::new(cipher.algorithm(), &key[..cipher.key_len()])
-        .map_err(|_| ())?;
+    let unbound = UnboundKey::new(cipher.algorithm(), &key[..cipher.key_len()]).map_err(|_| ())?;
     let key_guard = LessSafeKey::new(unbound);
     key.fill(0);
     Ok(key_guard)

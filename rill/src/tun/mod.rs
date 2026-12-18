@@ -4,8 +4,8 @@
 #![forbid(unsafe_code)]
 
 use crate::{
-    dns::DnsResolver,
     dispatch::Driver,
+    dns::DnsResolver,
     outbound::{Outbound, Stream},
     pool::OutboundPool,
     router::{NetProto, Router, RuleAction},
@@ -63,17 +63,24 @@ impl IpPacketInfo {
             return None;
         }
         let total = u16::from_be_bytes([packet[2], packet[3]]) as usize;
-        let end = if total == 0 { packet.len() } else { total.min(packet.len()) };
+        let end = if total == 0 {
+            packet.len()
+        } else {
+            total.min(packet.len())
+        };
         if end < ihl {
             return None;
         }
         let protocol = packet[9];
         let frag = u16::from_be_bytes([packet[6], packet[7]]);
         let fragment_offset = frag & 0x1FFF;
-        let src_ip = IpAddr::V4(Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]));
-        let dst_ip = IpAddr::V4(Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]));
-        let (src_port, dst_port) =
-            parse_ports(protocol, &packet[ihl..end], fragment_offset == 0)?;
+        let src_ip = IpAddr::V4(Ipv4Addr::new(
+            packet[12], packet[13], packet[14], packet[15],
+        ));
+        let dst_ip = IpAddr::V4(Ipv4Addr::new(
+            packet[16], packet[17], packet[18], packet[19],
+        ));
+        let (src_port, dst_port) = parse_ports(protocol, &packet[ihl..end], fragment_offset == 0)?;
         Some(Self {
             version: 4,
             protocol,
@@ -250,10 +257,7 @@ impl TunEngine {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let (target, _was_fake) = self.resolve_target(dst);
-        let decision = self
-            .router
-            .snapshot()
-            .evaluate(NetProto::Tcp, &target);
+        let decision = self.router.snapshot().evaluate(NetProto::Tcp, &target);
         let (driver, outbound_name) = match &decision.action {
             RuleAction::Reject => {
                 return Err(io::Error::new(
@@ -313,10 +317,7 @@ impl TunEngine {
             return Ok(Some((dst, answer)));
         }
         let (target, _was_fake) = self.resolve_target(dst);
-        let decision = self
-            .router
-            .snapshot()
-            .evaluate(NetProto::Udp, &target);
+        let decision = self.router.snapshot().evaluate(NetProto::Udp, &target);
         match decision.action {
             RuleAction::Reject => Ok(None),
             RuleAction::Direct => {
@@ -344,7 +345,11 @@ impl TunEngine {
                 _ => return Ok(None),
             },
         };
-        let bind = if peer.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
+        let bind = if peer.is_ipv4() {
+            "0.0.0.0:0"
+        } else {
+            "[::]:0"
+        };
         let exchange = async {
             let socket = UdpSocket::bind(bind).await?;
             socket.connect(peer).await?;
@@ -367,7 +372,7 @@ mod tests {
         dns::DnsConfig,
         outbound::Outbound,
         pool::OutboundPool,
-        router::{RulePlan, RuleSpec, RoutingMode},
+        router::{RoutingMode, RulePlan, RuleSpec},
         tracker::Tracker,
     };
     use std::{
@@ -431,11 +436,7 @@ mod tests {
         tracker: Arc<Tracker>,
     }
 
-    fn harness(
-        mode: RoutingMode,
-        rules: Vec<RuleSpec>,
-        direct_available: bool,
-    ) -> Harness {
+    fn harness(mode: RoutingMode, rules: Vec<RuleSpec>, direct_available: bool) -> Harness {
         let pool_opens = Arc::new(Mutex::new(Vec::new()));
         let pool_driver = Arc::new(Outbound::new(Recorder {
             opens: pool_opens.clone(),
@@ -449,8 +450,13 @@ mod tests {
             opens: direct_opens.clone(),
         }));
         let dns = Arc::new(
-            DnsResolver::new(DnsConfig::default(), router.clone(), pool.clone(), direct_available)
-                .unwrap(),
+            DnsResolver::new(
+                DnsConfig::default(),
+                router.clone(),
+                pool.clone(),
+                direct_available,
+            )
+            .unwrap(),
         );
         let tracker = Tracker::new(1);
         let engine = Arc::new(TunEngine::new(
@@ -478,16 +484,16 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        panic!("tracker never observed the connection: {}", tracker.snapshot());
+        panic!(
+            "tracker never observed the connection: {}",
+            tracker.snapshot()
+        );
     }
 
     fn tcp_flow(
         engine: Arc<TunEngine>,
         dst: SocketAddr,
-    ) -> (
-        DuplexStream,
-        tokio::task::JoinHandle<io::Result<()>>,
-    ) {
+    ) -> (DuplexStream, tokio::task::JoinHandle<io::Result<()>>) {
         let (client, server) = tokio::io::duplex(4096);
         let src: SocketAddr = "127.0.0.1:40000".parse().unwrap();
         let handle = tokio::spawn(async move { engine.handle_tcp(server, src, dst, 0).await });
@@ -498,8 +504,8 @@ mod tests {
     fn parses_ipv4_and_ipv6_packets() {
         // IPv4 TCP 10.0.0.2:4660 -> 198.18.0.3:443
         let mut v4 = vec![
-            0x45, 0, 0, 40, 0, 0, 0, 0, 64, 6, 0, 0, 10, 0, 0, 2, 198, 18, 0, 3, 0x12, 0x34, 0x01, 0xBB,
-            0, 0, 0, 0, 0, 0, 0, 0, 0x50, 0x02, 0, 0, 0, 0, 0, 0,
+            0x45, 0, 0, 40, 0, 0, 0, 0, 64, 6, 0, 0, 10, 0, 0, 2, 198, 18, 0, 3, 0x12, 0x34, 0x01,
+            0xBB, 0, 0, 0, 0, 0, 0, 0, 0, 0x50, 0x02, 0, 0, 0, 0, 0, 0,
         ];
         let info = IpPacketInfo::parse(&v4).unwrap();
         assert_eq!(info.version, 4);
@@ -538,9 +544,9 @@ mod tests {
     fn restore_fakeip_target() {
         let h = harness(RoutingMode::Global, vec![], true);
         let fake = h.engine.dns().fake_ip().allocate_v4("Demo.INVALID");
-        let (target, restored) =
-            h.engine
-                .resolve_target(SocketAddr::new(IpAddr::V4(fake), 443));
+        let (target, restored) = h
+            .engine
+            .resolve_target(SocketAddr::new(IpAddr::V4(fake), 443));
         assert!(restored);
         assert_eq!(target.host, Host::Domain("demo.invalid".into()));
         assert_eq!(target.port, 443);
@@ -565,7 +571,8 @@ mod tests {
         let fake = answer_ipv4(&answer);
         assert!(h.engine.dns().fake_ip().is_fake_ip(IpAddr::V4(fake)));
 
-        let (mut stream, handle) = tcp_flow(h.engine.clone(), SocketAddr::new(IpAddr::V4(fake), 443));
+        let (mut stream, handle) =
+            tcp_flow(h.engine.clone(), SocketAddr::new(IpAddr::V4(fake), 443));
         stream.write_all(b"ping").await.unwrap();
         let mut reply = [0u8; 4];
         timeout(Duration::from_secs(2), stream.read_exact(&mut reply))
@@ -581,9 +588,7 @@ mod tests {
         assert_eq!(conn["rule"], "DOMAIN-SUFFIX,demo.invalid");
         for _ in 0..200 {
             let snap = h.tracker.snapshot();
-            if snap["connections"][0]["upload"] == 4
-                && snap["connections"][0]["download"] == 4
-            {
+            if snap["connections"][0]["upload"] == 4 && snap["connections"][0]["download"] == 4 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -593,7 +598,11 @@ mod tests {
         assert_eq!(snap["connections"][0]["download"], 4);
         assert_eq!(*h.pool_opens.lock().unwrap(), vec!["demo.invalid:443"]);
         stream.shutdown().await.unwrap();
-        timeout(Duration::from_secs(2), handle).await.unwrap().unwrap().unwrap();
+        timeout(Duration::from_secs(2), handle)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
         assert_eq!(h.tracker.snapshot()["activeCount"], 0);
     }
 
@@ -641,7 +650,12 @@ mod tests {
         let (_, server) = tokio::io::duplex(64);
         let err = h
             .engine
-            .handle_tcp(server, "127.0.0.1:1".parse().unwrap(), SocketAddr::new(IpAddr::V4(fake), 443), 0)
+            .handle_tcp(
+                server,
+                "127.0.0.1:1".parse().unwrap(),
+                SocketAddr::new(IpAddr::V4(fake), 443),
+                0,
+            )
             .await
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
@@ -656,7 +670,12 @@ mod tests {
         let (_, server) = tokio::io::duplex(64);
         let err = h
             .engine
-            .handle_tcp(server, "127.0.0.1:1".parse().unwrap(), SocketAddr::new(IpAddr::V4(fake), 443), 0)
+            .handle_tcp(
+                server,
+                "127.0.0.1:1".parse().unwrap(),
+                SocketAddr::new(IpAddr::V4(fake), 443),
+                0,
+            )
             .await
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::HostUnreachable);
@@ -676,11 +695,7 @@ mod tests {
         let h = harness(RoutingMode::Direct, vec![], true);
         let (from, answer) = h
             .engine
-            .handle_udp_packet(
-                "127.0.0.1:30000".parse().unwrap(),
-                echo_addr,
-                b"pong",
-            )
+            .handle_udp_packet("127.0.0.1:30000".parse().unwrap(), echo_addr, b"pong")
             .await
             .unwrap()
             .unwrap();

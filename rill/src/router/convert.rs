@@ -3,8 +3,8 @@
 #![forbid(unsafe_code)]
 
 use super::rrs::{
-    Cidr, RrsBuilder, RuleSet, normalize_domain, normalize_keyword, parse_cidr,
-    parse_port_number, parse_port_range,
+    Cidr, RrsBuilder, RuleSet, normalize_domain, normalize_keyword, parse_cidr, parse_port_number,
+    parse_port_range,
 };
 use serde_json::Value;
 
@@ -249,12 +249,7 @@ fn strip_suffix_marker(text: &str) -> &str {
     text.strip_prefix('.').unwrap_or(text)
 }
 
-fn convert_text(
-    raw: &str,
-    builder: &mut RrsBuilder,
-    accepted: &mut usize,
-    skipped: &mut usize,
-) {
+fn convert_text(raw: &str, builder: &mut RrsBuilder, accepted: &mut usize, skipped: &mut usize) {
     for line in raw.lines() {
         let Some(line) = clean_line(line) else {
             continue;
@@ -292,8 +287,7 @@ fn clean_line(line: &str) -> Option<String> {
         s = s[..index].trim_end();
     }
     if s.len() >= 2
-        && ((s.starts_with('\'') && s.ends_with('\''))
-            || (s.starts_with('"') && s.ends_with('"')))
+        && ((s.starts_with('\'') && s.ends_with('\'')) || (s.starts_with('"') && s.ends_with('"')))
     {
         s = &s[1..s.len() - 1];
     }

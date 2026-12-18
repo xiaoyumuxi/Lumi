@@ -28,8 +28,7 @@ pub(super) fn factory(p: &mut Parameters) -> Result<Outbound, &'static str> {
     if tls.insecure && tls.ca.is_some() {
         return Err("insecure conflicts with --ca");
     }
-    let auth = super::credential("RILL_HY2_AUTH")
-        .ok_or("missing or invalid RILL_HY2_AUTH")?;
+    let auth = super::credential("RILL_HY2_AUTH").ok_or("missing or invalid RILL_HY2_AUTH")?;
     let up_mbps = p
         .args
         .opt_value_from_str("--up-mbps")

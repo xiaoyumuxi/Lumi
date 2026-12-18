@@ -1,11 +1,11 @@
 #![allow(clippy::too_many_arguments)]
 
 use futures_util::{Sink, Stream};
+use rill::pool::{OutboundPool, protocol_info};
 use ring::{
-    aead::{Aad, AES_128_GCM, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey},
+    aead::{AES_128_GCM, Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey},
     digest::{SHA256, digest},
 };
-use rill::pool::{OutboundPool, protocol_info};
 use std::{
     io::{self, Write},
     net::{Ipv4Addr, SocketAddr},
@@ -182,7 +182,10 @@ async fn udp_roundtrip(udp: &UdpSocket, target: SocketAddr, payload: &[u8]) {
     let header_len = match packet {
         [_, _, _, 1, ..] => 10,
         [_, _, _, 4, ..] => 22,
-        _ => panic!("unexpected reply header: {:?}", &packet[..packet.len().min(16)]),
+        _ => panic!(
+            "unexpected reply header: {:?}",
+            &packet[..packet.len().min(16)]
+        ),
     };
     assert!(n >= header_len);
     assert_eq!(&packet[header_len..], payload);
@@ -529,9 +532,9 @@ fn md5(data: &[u8]) -> [u8; 16] {
         0xeb86d391,
     ];
     const S: [u32; 64] = [
-        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20,
-        5, 9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
-        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
+        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
+        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
     ];
     let bit_len = (data.len() as u64).wrapping_mul(8);
     let mut message = data.to_vec();
@@ -693,8 +696,7 @@ fn keccak_f(state: &mut [u64; 25]) {
         0x8000_0000_8000_8008,
     ];
     const RHO: [u32; 24] = [
-        1, 3, 6, 10, 15, 21, 28, 36, 45, 55, 2, 14, 27, 41, 56, 8, 25, 43, 62, 18, 39, 61, 20,
-        44,
+        1, 3, 6, 10, 15, 21, 28, 36, 45, 55, 2, 14, 27, 41, 56, 8, 25, 43, 62, 18, 39, 61, 20, 44,
     ];
     for &rc in &RC {
         let mut c = [0u64; 5];
@@ -744,7 +746,8 @@ fn aes_gcm_seal(key: &[u8; 16], nonce: &[u8; 12], aad: &[u8], plain: &[u8]) -> V
 
 fn aes_gcm_open(key: &[u8; 16], nonce: &[u8; 12], aad: &[u8], ct: &[u8]) -> io::Result<Vec<u8>> {
     let key = LessSafeKey::new(
-        UnboundKey::new(&AES_128_GCM, key).map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?,
+        UnboundKey::new(&AES_128_GCM, key)
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?,
     );
     let mut buf = ct.to_vec();
     let plain = key
@@ -773,7 +776,6 @@ impl VmAlg {
             _ => Err(io::ErrorKind::InvalidData.into()),
         }
     }
-
 }
 
 struct VmCipher {
@@ -818,11 +820,7 @@ impl VmCipher {
             Some(key) => {
                 let mut out = data.to_vec();
                 let tag = key
-                    .seal_in_place_separate_tag(
-                        Self::nonce(count, iv),
-                        Aad::empty(),
-                        &mut out,
-                    )
+                    .seal_in_place_separate_tag(Self::nonce(count, iv), Aad::empty(), &mut out)
                     .map_err(|_| io::ErrorKind::InvalidData)?;
                 out.extend_from_slice(tag.as_ref());
                 Ok(out)
@@ -905,7 +903,9 @@ impl ChunkCodec {
         let mut frame = vec![0u8; len];
         rx.read_exact(&mut frame).await?;
         let cipher_len = len - pad;
-        let plain = self.cipher.open(self.count, &self.iv, &frame[..cipher_len])?;
+        let plain = self
+            .cipher
+            .open(self.count, &self.iv, &frame[..cipher_len])?;
         self.count = self.count.wrapping_add(1);
         if plain.is_empty() {
             Ok(None)
@@ -1139,10 +1139,16 @@ async fn spawn_socks5_upstream(seen: Arc<Mutex<Vec<SeenTarget>>>) -> SocketAddr 
                     port,
                 });
                 if matches!(host, MockHost::Domain(ref name) if name == "deny.test") {
-                    stream.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
+                    stream
+                        .write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0])
+                        .await
+                        .unwrap();
                     return;
                 }
-                stream.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).await.unwrap();
+                stream
+                    .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0])
+                    .await
+                    .unwrap();
                 let (mut rx, mut tx) = tokio::io::split(stream);
                 let _ = tokio::io::copy(&mut rx, &mut tx).await;
             });
@@ -1220,7 +1226,8 @@ async fn trojan_tcp_udp_tls_ws_and_failures() {
         drop(child);
 
         // --insecure explicitly allows the self-signed certificate.
-        let (child, local) = start(&["trojan", "--server", &server.to_string(), "--insecure"]).await;
+        let (child, local) =
+            start(&["trojan", "--server", &server.to_string(), "--insecure"]).await;
         let mut stream = socks_open(local, "127.0.0.1", 443).await.unwrap();
         stream.write_all(b"insecure").await.unwrap();
         let mut buf = [0u8; 8];
@@ -1229,7 +1236,14 @@ async fn trojan_tcp_udp_tls_ws_and_failures() {
         drop(child);
 
         // Default verification rejects the untrusted certificate.
-        let (child, local) = start(&["trojan", "--server", &server.to_string(), "--sni", "localhost"]).await;
+        let (child, local) = start(&[
+            "trojan",
+            "--server",
+            &server.to_string(),
+            "--sni",
+            "localhost",
+        ])
+        .await;
         assert!(socks_open(local, "127.0.0.1", 443).await.is_err());
         drop(child);
 
@@ -1339,7 +1353,13 @@ async fn trojan_vmess_socks5_cli_validation() {
         );
         assert_eq!(
             command()
-                .args(["vmess", "--server", "127.0.0.1:443", "--sni", "example.test"])
+                .args([
+                    "vmess",
+                    "--server",
+                    "127.0.0.1:443",
+                    "--sni",
+                    "example.test"
+                ])
                 .output()
                 .await
                 .unwrap()
@@ -1390,10 +1410,7 @@ async fn trojan_vmess_socks5_cli_validation() {
                 Some(2)
             );
         }
-        assert_eq!(
-            protocol_info(&["trojan".into()]),
-            ("Trojan", true)
-        );
+        assert_eq!(protocol_info(&["trojan".into()]), ("Trojan", true));
         assert_eq!(
             protocol_info(&["trojan".into(), "--ws-host".into(), "edge.test".into()]),
             ("Trojan", false)
@@ -1403,14 +1420,8 @@ async fn trojan_vmess_socks5_cli_validation() {
             protocol_info(&["vmess".into(), "--ws-host".into(), "edge.test".into()]),
             ("VMess", false)
         );
-        assert_eq!(
-            protocol_info(&["socks5".into()]),
-            ("Tailscale", false)
-        );
-        assert_eq!(
-            protocol_info(&["tailscale".into()]),
-            ("Tailscale", false)
-        );
+        assert_eq!(protocol_info(&["socks5".into()]), ("Tailscale", false));
+        assert_eq!(protocol_info(&["tailscale".into()]), ("Tailscale", false));
     })
     .await
     .unwrap();
@@ -1422,14 +1433,8 @@ async fn vmess_tcp_udp_ciphers_tls_ws_and_failures() {
         let uuid = Uuid::parse_str(TEST_UUID).unwrap();
         let server = spawn_vmess_server(None, None, uuid).await;
         for cipher in ["aes-128-gcm", "chacha20-poly1305", "none"] {
-            let (child, local) = start(&[
-                "vmess",
-                "--server",
-                &server.to_string(),
-                "--cipher",
-                cipher,
-            ])
-            .await;
+            let (child, local) =
+                start(&["vmess", "--server", &server.to_string(), "--cipher", cipher]).await;
             let mut stream = socks_open(local, "93.184.216.34", 443).await.unwrap();
             let payload: Vec<u8> = (0..200_000u32)
                 .map(|i| ((i * 37 + cipher.len() as u32) % 253) as u8)
@@ -1496,8 +1501,7 @@ async fn vmess_tcp_udp_ciphers_tls_ws_and_failures() {
         drop(child);
 
         // WSS transport.
-        let wss_server = spawn_vmess_server(Some(cfg), Some(("/vmess", "edge.test")), uuid)
-        .await;
+        let wss_server = spawn_vmess_server(Some(cfg), Some(("/vmess", "edge.test")), uuid).await;
         let (child, local) = start(&[
             "vmess",
             "--server",
@@ -1529,7 +1533,13 @@ async fn vmess_tcp_udp_ciphers_tls_ws_and_failures() {
         let (child, local) = start_command(
             wrong,
             "SOCKS5",
-            &["vmess", "--server", &server.to_string(), "--cipher", "aes-128-gcm"],
+            &[
+                "vmess",
+                "--server",
+                &server.to_string(),
+                "--cipher",
+                "aes-128-gcm",
+            ],
         )
         .await;
         if let Ok(mut stream) = socks_open(local, "example.test", 443).await {

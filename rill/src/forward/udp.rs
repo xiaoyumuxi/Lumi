@@ -22,10 +22,7 @@ pub(crate) async fn scope_allow_lan<F: Future>(allow_lan: bool, future: F) -> F:
     INBOUND_ALLOW_LAN.scope(allow_lan, future).await
 }
 
-pub(crate) async fn scope_udp<F: Future>(
-    counters: Arc<ConnCounters>,
-    future: F,
-) -> F::Output {
+pub(crate) async fn scope_udp<F: Future>(counters: Arc<ConnCounters>, future: F) -> F::Output {
     UDP_COUNTERS.scope(counters, future).await
 }
 
@@ -40,8 +37,7 @@ pub(crate) const BUFFER: usize = 65536;
 fn source(peer: SocketAddr, hint: Target) -> Option<SocketAddr> {
     let Host::Ip(ip) = hint.host else { return None };
     let allow_lan = allow_lan_enabled();
-    if !crate::is_allowed_client(peer.ip(), allow_lan)
-        || (!ip.is_unspecified() && ip != peer.ip())
+    if !crate::is_allowed_client(peer.ip(), allow_lan) || (!ip.is_unspecified() && ip != peer.ip())
     {
         return None;
     }

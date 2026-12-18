@@ -61,10 +61,7 @@ fn check_option_boundaries(p: &Parameters) -> Result<(), &'static str> {
 fn parse_options(p: &mut Parameters) -> Result<(String, String, String), &'static str> {
     check_option_boundaries(p)?;
     let server = p.server()?;
-    let cipher: String = p
-        .args
-        .value_from_str("--cipher")
-        .map_err(|_| invalid())?;
+    let cipher: String = p.args.value_from_str("--cipher").map_err(|_| invalid())?;
     validate_cipher(&cipher)?;
     let password = credential("RILL_SS_PASSWORD")
         .filter(|value| !value.is_empty())
@@ -165,7 +162,10 @@ fn host_from_parts(kind: u8, address: &[u8]) -> io::Result<Host> {
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad ss domain"))?;
             Ok(Host::Domain(name.to_owned()))
         }
-        _ => Err(io::Error::new(io::ErrorKind::InvalidData, "bad ss address kind")),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bad ss address kind",
+        )),
     }
 }
 
@@ -225,9 +225,7 @@ impl Driver for Ss {
     async fn open(&self, target: &Target) -> io::Result<SsStream> {
         let (kind, address) = target_parts(target)?;
         let stream = TcpStream::connect(&self.server).await?;
-        let session = self
-            .config
-            .create_session(kind, &address, target.port)?;
+        let session = self.config.create_session(kind, &address, target.port)?;
         Ok(SsStream::new(stream, session))
     }
 
@@ -324,9 +322,7 @@ impl AsyncRead for SsStream {
         loop {
             if this.decrypted_start < this.decrypted_end {
                 let take = (this.decrypted_end - this.decrypted_start).min(buf.remaining());
-                buf.put_slice(
-                    &this.read_out[this.decrypted_start..this.decrypted_start + take],
-                );
+                buf.put_slice(&this.read_out[this.decrypted_start..this.decrypted_start + take]);
                 this.decrypted_start += take;
                 if this.decrypted_start == this.decrypted_end {
                     this.decrypted_start = 0;

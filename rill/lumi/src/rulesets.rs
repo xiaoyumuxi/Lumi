@@ -1,6 +1,8 @@
 //! Persistent `.rrs` rule-set storage under `<data_dir>/rulesets/<name>.rrs`.
 //! Names are strictly validated so callers can never escape the directory.
-use rill::router::{MAX_RRS_BYTES, RuleSet, RuleSpec, convert_to_rrs, decode_base64, encode_base64};
+use rill::router::{
+    MAX_RRS_BYTES, RuleSet, RuleSpec, convert_to_rrs, decode_base64, encode_base64,
+};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
@@ -142,9 +144,7 @@ pub fn delete(data_dir: &Path, name: &str) -> Result<(), String> {
     let path = rule_set_path(data_dir, name)?;
     match fs::remove_file(&path) {
         Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            Err("rule set not found".into())
-        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Err("rule set not found".into()),
         Err(_) => Err("cannot delete rule set".into()),
     }
 }
@@ -177,8 +177,8 @@ pub fn load_referenced(
         if bytes.len() > MAX_RRS_BYTES {
             return Err(format!("rule set too large: {name}"));
         }
-        let set =
-            RuleSet::from_bytes(&bytes).map_err(|error| format!("invalid rule set {name}: {error}"))?;
+        let set = RuleSet::from_bytes(&bytes)
+            .map_err(|error| format!("invalid rule set {name}: {error}"))?;
         encoded.insert(name.clone(), Value::String(encode_base64(&bytes)));
         sets.insert(name, Arc::new(set));
     }
@@ -259,7 +259,9 @@ DST-PORT,443-445
         assert!(sets.contains_key("blocked"));
         let b64 = encoded["blocked"].as_str().unwrap();
         assert_eq!(
-            RuleSet::from_bytes(&decode_base64(b64).unwrap()).unwrap().stats(),
+            RuleSet::from_bytes(&decode_base64(b64).unwrap())
+                .unwrap()
+                .stats(),
             RuleSet::from_bytes(&fs::read(dir.path().join("rulesets/blocked.rrs")).unwrap())
                 .unwrap()
                 .stats()
@@ -275,7 +277,10 @@ DST-PORT,443-445
         delete(dir.path(), "blocked").unwrap();
         assert!(!dir.path().join("rulesets/blocked.rrs").exists());
         assert!(load_referenced(dir.path(), &rules).is_err());
-        assert_eq!(delete(dir.path(), "blocked").unwrap_err(), "rule set not found");
+        assert_eq!(
+            delete(dir.path(), "blocked").unwrap_err(),
+            "rule set not found"
+        );
     }
 
     #[test]

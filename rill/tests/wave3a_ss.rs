@@ -1,19 +1,19 @@
 #![cfg(feature = "static-ss")]
 
+use rill::pool::OutboundPool;
 use ring::{
     aead::{self, Aad, LessSafeKey, Nonce, UnboundKey},
     hkdf::{self, HKDF_SHA1_FOR_LEGACY_USE_ONLY},
     rand::{SecureRandom, SystemRandom},
 };
-use rill::pool::OutboundPool;
 use std::{
     io,
     io::Write,
     net::{IpAddr, SocketAddr},
     process::Stdio,
     sync::{
-        atomic::{AtomicUsize, Ordering},
         Arc,
+        atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -74,9 +74,9 @@ fn md5(data: &[u8]) -> [u8; 16] {
         0xeb86d391,
     ];
     const S: [u32; 64] = [
-        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20,
-        5, 9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
-        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
+        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
+        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
     ];
     let mut state = [0x67452301u32, 0xefcdab89, 0x98badcfe, 0x10325476];
     let bit_len = (data.len() as u64).wrapping_mul(8);
@@ -166,7 +166,11 @@ fn bump(nonce: &mut [u8; 12]) -> io::Result<()> {
 fn seal_frame(key: &LessSafeKey, nonce: &mut [u8; 12], plaintext: &[u8]) -> io::Result<Vec<u8>> {
     let mut length = (plaintext.len() as u16).to_be_bytes();
     let tag = key
-        .seal_in_place_separate_tag(Nonce::assume_unique_for_key(*nonce), Aad::empty(), &mut length)
+        .seal_in_place_separate_tag(
+            Nonce::assume_unique_for_key(*nonce),
+            Aad::empty(),
+            &mut length,
+        )
         .map_err(|_| bad())?;
     let mut out = Vec::with_capacity(2 + 16 + plaintext.len() + 16);
     out.extend_from_slice(&length);
@@ -175,14 +179,21 @@ fn seal_frame(key: &LessSafeKey, nonce: &mut [u8; 12], plaintext: &[u8]) -> io::
     let start = out.len();
     out.extend_from_slice(plaintext);
     let tag = key
-        .seal_in_place_separate_tag(Nonce::assume_unique_for_key(*nonce), Aad::empty(), &mut out[start..])
+        .seal_in_place_separate_tag(
+            Nonce::assume_unique_for_key(*nonce),
+            Aad::empty(),
+            &mut out[start..],
+        )
         .map_err(|_| bad())?;
     out.extend_from_slice(tag.as_ref());
     bump(nonce)?;
     Ok(out)
 }
 
-async fn read_full_or_eof<R: AsyncRead + Unpin>(reader: &mut R, buf: &mut [u8]) -> io::Result<bool> {
+async fn read_full_or_eof<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    buf: &mut [u8],
+) -> io::Result<bool> {
     let mut offset = 0;
     while offset < buf.len() {
         let n = reader.read(&mut buf[offset..]).await?;
@@ -366,7 +377,9 @@ async fn spawn_ss_server(
             let Ok(upstream) = UdpSocket::bind(LOCAL).await else {
                 continue;
             };
-            if upstream.connect(target_addr).await.is_err() || upstream.send(&payload).await.is_err() {
+            if upstream.connect(target_addr).await.is_err()
+                || upstream.send(&payload).await.is_err()
+            {
                 continue;
             }
             let mut reply = vec![0u8; 65536];
@@ -386,8 +399,15 @@ async fn spawn_ss_server(
             let master = master.clone();
             let stats = tcp_stats.clone();
             tokio::spawn(async move {
-                let _ = handle_tcp(socket, spec, master, override_target, tamper_response, stats)
-                    .await;
+                let _ = handle_tcp(
+                    socket,
+                    spec,
+                    master,
+                    override_target,
+                    tamper_response,
+                    stats,
+                )
+                .await;
             });
         }
     });
@@ -910,11 +930,19 @@ async fn cli_rejects_missing_password_and_bad_options() {
             "--cipher".to_string(),
             "aes-256-gcm".to_string(),
         ];
-        let output = rill_command(Some("pw")).args(&native).output().await.unwrap();
+        let output = rill_command(Some("pw"))
+            .args(&native)
+            .output()
+            .await
+            .unwrap();
         assert_eq!(output.status.code(), Some(2));
 
         native.extend(["--module-dir".to_string(), "does-not-exist".to_string()]);
-        let output = rill_command(Some("pw")).args(&native).output().await.unwrap();
+        let output = rill_command(Some("pw"))
+            .args(&native)
+            .output()
+            .await
+            .unwrap();
         assert_eq!(output.status.code(), Some(2));
     })
     .await

@@ -21,7 +21,11 @@ pub const TARGETS: &[(&str, &str, &str)] = &[
     ("primevideo", "Prime Video", "https://www.primevideo.com/"),
     ("spotify", "Spotify", "https://www.spotify.com/"),
     ("tiktok", "TikTok", "https://www.tiktok.com/"),
-    ("youtube-premium", "YouTube Premium", "https://www.youtube.com/premium"),
+    (
+        "youtube-premium",
+        "YouTube Premium",
+        "https://www.youtube.com/premium",
+    ),
     ("github", "GitHub", "https://github.com/"),
     ("google", "Google", "https://www.google.com/"),
 ];

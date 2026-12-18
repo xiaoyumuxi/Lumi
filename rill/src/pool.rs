@@ -169,13 +169,13 @@ pub fn protocol_info(args: &[String]) -> (&'static str, bool) {
 }
 
 /// Build one outbound from a node descriptor using an isolated credential set.
-pub fn build_node(
-    args: &[String],
-    env: &[(String, String)],
-) -> Result<Outbound, &'static str> {
+pub fn build_node(args: &[String], env: &[(String, String)]) -> Result<Outbound, &'static str> {
     let mut credentials = HashMap::new();
     for (key, value) in env {
-        if key.is_empty() || value.contains('\0') || credentials.insert(key.clone(), value.clone()).is_some() {
+        if key.is_empty()
+            || value.contains('\0')
+            || credentials.insert(key.clone(), value.clone()).is_some()
+        {
             return Err("invalid node credentials");
         }
     }
@@ -215,9 +215,14 @@ struct GroupSpec {
 impl<'de> Deserialize<'de> for PoolSpec {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let value = Value::deserialize(d)?;
-        let object = value.as_object().ok_or_else(|| serde::de::Error::custom("pool must be an object"))?;
+        let object = value
+            .as_object()
+            .ok_or_else(|| serde::de::Error::custom("pool must be an object"))?;
         for key in object.keys() {
-            if !matches!(key.as_str(), "primary" | "nodes" | "groups" | "routing" | "dns") {
+            if !matches!(
+                key.as_str(),
+                "primary" | "nodes" | "groups" | "routing" | "dns"
+            ) {
                 return Err(serde::de::Error::custom("unknown pool field"));
             }
         }
@@ -258,13 +263,18 @@ impl<'de> Deserialize<'de> for PoolSpec {
 }
 
 fn parse_env(value: Option<&Value>) -> Result<Vec<(String, String)>, &'static str> {
-    let Some(value) = value else { return Ok(Vec::new()) };
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
     match value {
         Value::Null => Ok(Vec::new()),
         Value::Array(items) => {
             let mut out = Vec::with_capacity(items.len());
             for item in items {
-                let pair = item.as_array().filter(|p| p.len() == 2).ok_or("invalid env")?;
+                let pair = item
+                    .as_array()
+                    .filter(|p| p.len() == 2)
+                    .ok_or("invalid env")?;
                 let key = pair[0].as_str().ok_or("invalid env")?;
                 let value = pair[1].as_str().ok_or("invalid env")?;
                 out.push((key.to_string(), value.to_string()));
@@ -489,9 +499,7 @@ impl OutboundPool {
             let kind = GroupKind::parse(&group.kind)?;
             let mut members = Vec::new();
             for member in group.all {
-                if loaded_names.iter().any(|name| name == &member)
-                    && !members.contains(&member)
-                {
+                if loaded_names.iter().any(|name| name == &member) && !members.contains(&member) {
                     members.push(member);
                 }
             }
@@ -910,10 +918,7 @@ impl OutboundPool {
         let response = self
             .probe_delays_inner(Some(all.clone()), url, timeout_ms, allow_loopback, ca)
             .await;
-        let results = response["results"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
+        let results = response["results"].as_array().cloned().unwrap_or_default();
         let mut chosen: Option<String> = None;
         match kind {
             GroupKind::Selector => {}
@@ -988,11 +993,7 @@ fn parse_probe_url(url: &str, allow_loopback: bool) -> Result<ProbeUrl, &'static
         return Err(invalid);
     }
     let rest = &url[8..];
-    if rest.is_empty()
-        || rest
-            .bytes()
-            .any(|b| b <= 0x20 || b == 0x7f || b == b'\\')
-    {
+    if rest.is_empty() || rest.bytes().any(|b| b <= 0x20 || b == 0x7f || b == b'\\') {
         return Err(invalid);
     }
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
@@ -1035,9 +1036,7 @@ fn parse_probe_url(url: &str, allow_loopback: bool) -> Result<ProbeUrl, &'static
     } else {
         let (host, port) = match authority.rsplit_once(':') {
             Some((host, raw)) => {
-                if host.contains(':')
-                    || raw.is_empty()
-                    || !raw.bytes().all(|b| b.is_ascii_digit())
+                if host.contains(':') || raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit())
                 {
                     return Err(invalid);
                 }
@@ -1064,8 +1063,8 @@ fn parse_probe_url(url: &str, allow_loopback: bool) -> Result<ProbeUrl, &'static
         return Err(invalid);
     }
 
-    let is_localhost = host.eq_ignore_ascii_case("localhost")
-        || host.to_ascii_lowercase().ends_with(".localhost");
+    let is_localhost =
+        host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost");
     let ip: Option<IpAddr> = host.parse().ok();
     if is_localhost {
         if !allow_loopback {
@@ -1127,7 +1126,8 @@ fn is_non_public_ip(ip: IpAddr) -> bool {
                 || (s[0] & 0xffc0) == 0xfe80
                 || (s[0] & 0xff00) == 0xff00
                 || (s[0] == 0x2001 && s[1] == 0x0db8)
-                || v6.to_ipv4_mapped()
+                || v6
+                    .to_ipv4_mapped()
                     .is_some_and(|v4| is_non_public_ip(IpAddr::V4(v4)))
         }
     }
@@ -1162,11 +1162,10 @@ fn tls_config(ca: Option<&Path>) -> Result<Arc<ClientConfig>, &'static str> {
         return Ok(strict_tls_config());
     };
     #[allow(deprecated)]
-    let builder = ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .expect("ring supports TLS 1.3");
+    let builder =
+        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("ring supports TLS 1.3");
     let (roots, _) = crate::outbound::trust(Some(path.to_path_buf()))?;
     Ok(Arc::new(
         builder.with_root_certificates(roots).with_no_client_auth(),
@@ -1184,8 +1183,8 @@ async fn probe_once(
         .await
         .map_err(|error| format!("open failed: {error}"))?;
     let connector = TlsConnector::from(tls_config(ca)?);
-    let server_name = ServerName::try_from(parsed.host.clone())
-        .map_err(|_| "invalid server name".to_string())?;
+    let server_name =
+        ServerName::try_from(parsed.host.clone()).map_err(|_| "invalid server name".to_string())?;
     // Run the driver's own framing relay over a duplex stream, then perform
     // TLS on the other side. Protocols with response headers (VLESS) strip
     // them before the TLS handshake sees any bytes.
@@ -1302,14 +1301,13 @@ mod tests {
         let cert = key.cert.der().clone();
         let private = PrivatePkcs8KeyDer::from(key.signing_key.serialize_der()).into();
         #[allow(deprecated)]
-        let config = ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert], private)
-        .unwrap();
+        let config =
+            ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert], private)
+                .unwrap();
         let acceptor = TlsAcceptor::from(Arc::new(config));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1326,10 +1324,7 @@ mod tests {
                     let mut buf = vec![0u8; 2048];
                     let n = tls.read(&mut buf).await.unwrap_or(0);
                     let request = String::from_utf8_lossy(&buf[..n]);
-                    assert!(
-                        request.starts_with("HEAD /probe HTTP/1.1\r\n"),
-                        "{request}"
-                    );
+                    assert!(request.starts_with("HEAD /probe HTTP/1.1\r\n"), "{request}");
                     if !delay.is_zero() {
                         tokio::time::sleep(delay).await;
                     }
@@ -1363,8 +1358,8 @@ mod tests {
                     if client.read_exact(&mut head).await.is_err() {
                         return;
                     }
-                    let uuid = uuid::Uuid::parse_str("11111111-1111-1111-1111-111111111111")
-                        .unwrap();
+                    let uuid =
+                        uuid::Uuid::parse_str("11111111-1111-1111-1111-111111111111").unwrap();
                     if head[0] != 0
                         || head[1..17] != *uuid.as_bytes()
                         || head[17] != 0
@@ -1429,7 +1424,8 @@ mod tests {
         let (name, old) = pool.active();
         assert_eq!(name, "A");
         let b = direct_driver();
-        pool.add_node("B".into(), b.clone(), "Other", false).unwrap();
+        pool.add_node("B".into(), b.clone(), "Other", false)
+            .unwrap();
         assert_eq!(pool.size(), 2);
         assert_eq!(pool.select("GLOBAL", "B").unwrap(), "B");
         let (name, current) = pool.active();
@@ -1439,7 +1435,10 @@ mod tests {
         assert!(!Arc::ptr_eq(&old, &current));
         assert_eq!(pool.active_name(), "B");
         assert_eq!(pool.proxies_value()["GLOBAL"]["now"], "B");
-        assert_eq!(pool.select("GLOBAL", "missing").unwrap_err(), "unknown node");
+        assert_eq!(
+            pool.select("GLOBAL", "missing").unwrap_err(),
+            "unknown node"
+        );
         assert_eq!(pool.select("missing", "B").unwrap_err(), "unknown group");
     }
 

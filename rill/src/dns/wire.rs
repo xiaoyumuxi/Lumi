@@ -47,7 +47,9 @@ fn read_name(packet: &[u8], start: usize) -> io::Result<(String, usize)> {
     let mut jumps = 0usize;
     let mut visited: Vec<usize> = Vec::with_capacity(4);
     loop {
-        let byte = *packet.get(pos).ok_or_else(|| invalid("DNS name out of bounds"))?;
+        let byte = *packet
+            .get(pos)
+            .ok_or_else(|| invalid("DNS name out of bounds"))?;
         match byte & 0xC0 {
             0x00 => {
                 let len = byte as usize;

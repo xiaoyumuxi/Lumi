@@ -17,8 +17,7 @@
 
 use ring::{
     aead::{
-        Aad, AES_128_GCM, AES_256_GCM, Algorithm, CHACHA20_POLY1305, LessSafeKey, Nonce,
-        UnboundKey,
+        AES_128_GCM, AES_256_GCM, Aad, Algorithm, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey,
     },
     digest::{self, SHA256, SHA384},
     hmac,
@@ -442,12 +441,7 @@ fn hkdf_extract(hash: &'static digest::Algorithm, salt: &[u8], ikm: &[u8]) -> Ve
     hmac::sign(&key, ikm).as_ref().to_vec()
 }
 
-fn hkdf_expand(
-    hash: &'static digest::Algorithm,
-    prk: &[u8],
-    info: &[u8],
-    len: usize,
-) -> Vec<u8> {
+fn hkdf_expand(hash: &'static digest::Algorithm, prk: &[u8], info: &[u8], len: usize) -> Vec<u8> {
     let key = hmac::Key::new(hmac_alg_for(hash), prk);
     let mut out = Vec::with_capacity(len);
     let mut block: Vec<u8> = Vec::new();
@@ -931,7 +925,8 @@ pub(crate) async fn connect(
     let prk = hkdf_extract(&SHA256, &random[..20], &reality_shared);
     let auth_key = hkdf_expand(&SHA256, &prk, b"REALITY", 32);
 
-    let (mut client_hello, session_offset) = build_client_hello(server_name, &client_public, &random);
+    let (mut client_hello, session_offset) =
+        build_client_hello(server_name, &client_public, &random);
     let aad = client_hello.clone();
     let mut auth_plain = Vec::with_capacity(16);
     auth_plain.extend_from_slice(&[1, 8, 24, 0]);
@@ -1036,10 +1031,13 @@ pub(crate) async fn connect(
                     if stage != 2 {
                         return Err(invalid_data("reality: unexpected CertificateVerify"));
                     }
-                    let pubkey = cert_pubkey.ok_or_else(|| invalid_data("reality: missing certificate"))?;
+                    let pubkey =
+                        cert_pubkey.ok_or_else(|| invalid_data("reality: missing certificate"))?;
                     let (scheme, sig) = parse_certificate_verify(&message[4..])?;
                     if scheme != 0x0807 {
-                        return Err(invalid_data("reality: unsupported CertificateVerify scheme"));
+                        return Err(invalid_data(
+                            "reality: unsupported CertificateVerify scheme",
+                        ));
                     }
                     let mut content = Vec::with_capacity(64 + 34 + 1 + hash_len);
                     content.extend_from_slice(&[0x20u8; 64]);
@@ -1249,10 +1247,7 @@ impl AsyncWrite for RealityStream {
         ready!(self.flush_pending(cx))?;
         let me = &mut *self;
         let n = data.len().min(16 * 1024);
-        let record = me
-            .write_cipher
-            .seal_record(23, &data[..n])
-            .map_err(|e| e)?;
+        let record = me.write_cipher.seal_record(23, &data[..n]).map_err(|e| e)?;
         me.pending_out = record;
         me.out_pos = 0;
         match me.flush_pending(cx) {

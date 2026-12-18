@@ -49,12 +49,11 @@ pub(super) fn native_factory(p: &mut Parameters) -> Result<Outbound, &'static st
     let Route::Remote {
         server,
         tls,
-        proxy:
-            Proxy::Vless {
-                uuid,
-                reality,
-                flow,
-            },
+        proxy: Proxy::Vless {
+            uuid,
+            reality,
+            flow,
+        },
     } = node.route
     else {
         return Err("invalid VLESS node");
@@ -305,8 +304,12 @@ where
 {
     type Connection = S;
     async fn open(&self, target: &Target) -> io::Result<S> {
-        self.dial(self.codec.header(self.id, target, 1, self.flow.as_deref())?, false)
-            .await
+        self.dial(
+            self.codec
+                .header(self.id, target, 1, self.flow.as_deref())?,
+            false,
+        )
+        .await
     }
     async fn relay(&self, local: TcpStream, remote: S) -> io::Result<()> {
         relay(&self.codec, local, remote).await
@@ -332,7 +335,12 @@ where
             async move {
                 let stream = timeout(
                     deadline,
-                    driver.dial(driver.codec.header(driver.id, &flow.dst, 2, driver.flow.as_deref())?, true),
+                    driver.dial(
+                        driver
+                            .codec
+                            .header(driver.id, &flow.dst, 2, driver.flow.as_deref())?,
+                        true,
+                    ),
                 )
                 .await??;
                 framed(
@@ -423,7 +431,8 @@ impl Codec {
                 match flow {
                     Some(flow) => {
                         let value = flow.as_bytes();
-                        let len = u8::try_from(value.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
+                        let len =
+                            u8::try_from(value.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
                         // VLESS Addons protobuf: field 1 (flow) = tag 0x0a, length, string.
                         header.push(2 + len);
                         header.push(0x0a);

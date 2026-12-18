@@ -1,10 +1,10 @@
 //! Shared SOCKS entry point. The caller selects a driver once, not per packet.
+pub use crate::is_allowed_client;
 use crate::{
     dns::DnsResolver,
     forward::udp::scope_allow_lan,
     socks::{self, Request, Target},
 };
-pub use crate::is_allowed_client;
 use std::{io, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -63,10 +63,7 @@ impl<D> RestoreDriver<D> {
 impl<D: Driver> Driver for RestoreDriver<D> {
     type Connection = D::Connection;
 
-    fn open(
-        &self,
-        target: &Target,
-    ) -> impl Future<Output = io::Result<Self::Connection>> + Send {
+    fn open(&self, target: &Target) -> impl Future<Output = io::Result<Self::Connection>> + Send {
         async move {
             let restored = self.dns.restore_target(target);
             self.inner.open(&restored).await
@@ -155,14 +152,10 @@ mod tests {
         dns::{DnsConfig, DnsResolver},
         outbound::Outbound,
         pool::OutboundPool,
-        router::{NetProto, RuleAction, RulePlan, RuleSpec, Router, RoutingMode},
+        router::{NetProto, Router, RoutingMode, RuleAction, RulePlan, RuleSpec},
         socks::Host,
     };
-    use std::{
-        collections::HashMap,
-        sync::Mutex as StdMutex,
-        time::Duration,
-    };
+    use std::{collections::HashMap, sync::Mutex as StdMutex, time::Duration};
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt, DuplexStream},
         net::TcpListener,
@@ -214,11 +207,8 @@ mod tests {
 
     #[tokio::test]
     async fn socks5_fakeip_target_is_restored_to_domain_for_routing() {
-        let (dns, router) = resolver_with_rules(vec![RuleSpec::new(
-            "DOMAIN-SUFFIX",
-            "ts.net",
-            "TAILSCALE",
-        )]);
+        let (dns, router) =
+            resolver_with_rules(vec![RuleSpec::new("DOMAIN-SUFFIX", "ts.net", "TAILSCALE")]);
         let fake = dns.fake_ip().allocate_v4("edge.tailnet.ts.net");
         let opened = Arc::new(StdMutex::new(Vec::new()));
         let driver = RestoreDriver::new(
@@ -261,9 +251,7 @@ mod tests {
             }]
         );
         // And rule evaluation on the restored target matches `*.ts.net`.
-        let decision = router
-            .snapshot()
-            .evaluate(NetProto::Tcp, &targets[0]);
+        let decision = router.snapshot().evaluate(NetProto::Tcp, &targets[0]);
         assert_eq!(decision.action, RuleAction::Outbound("TAILSCALE".into()));
         assert_eq!(decision.rule_label, "DOMAIN-SUFFIX,ts.net");
 

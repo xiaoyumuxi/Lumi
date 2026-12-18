@@ -33,17 +33,11 @@ pub struct Restored {
 }
 
 fn valid_id(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 128
-        && !s.trim().is_empty()
-        && !s.chars().any(char::is_control)
+    !s.is_empty() && s.len() <= 128 && !s.trim().is_empty() && !s.chars().any(char::is_control)
 }
 
 fn valid_name(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 128
-        && !s.trim().is_empty()
-        && !s.chars().any(char::is_control)
+    !s.is_empty() && s.len() <= 128 && !s.trim().is_empty() && !s.chars().any(char::is_control)
 }
 
 /// Strictly validate an imported backup without touching any live state.
@@ -85,9 +79,7 @@ pub fn validate_import(body: &V) -> Result<Restored, String> {
             .ok_or_else(|| "备份中的配置文件缺少有效名称".to_string())?;
         let format = profile["format"]
             .as_str()
-            .filter(|s| {
-                s.eq_ignore_ascii_case("clash") || s.eq_ignore_ascii_case("sing-box")
-            })
+            .filter(|s| s.eq_ignore_ascii_case("clash") || s.eq_ignore_ascii_case("sing-box"))
             .ok_or_else(|| "备份中的配置文件缺少有效格式".to_string())?;
         let raw = profile["rawConfig"]
             .as_str()

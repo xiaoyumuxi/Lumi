@@ -9,12 +9,13 @@ use cli::preset;
 
 use rill::{
     core::{Registry, Runtime},
+    dispatch,
     dns::{DnsConfig, DnsResolver},
-    dispatch, http,
+    http,
     pool::OutboundPool,
     reactor::{ConnHandler, ShardPool},
     router::{RoutedDriver, RoutingMode},
-    tracker::{TrackContext, Tracker, TrackedOutbound},
+    tracker::{TrackContext, TrackedOutbound, Tracker},
 };
 use std::{io, net::SocketAddr, pin::Pin, sync::Arc, time::Duration};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -237,11 +238,7 @@ fn assemble(
             }
             (listen, deadline, protocol, pool)
         } else {
-            let cli_name: Option<String> = args
-                .clone()
-                .opt_value_from_str("--name")
-                .ok()
-                .flatten();
+            let cli_name: Option<String> = args.clone().opt_value_from_str("--name").ok().flatten();
             let (listen, driver, deadline, protocol) = cli::parse_lan(args, allow_lan)?;
             if enabled && protocol.name == "Other" {
                 return Err("invalid Lumi primary".into());
@@ -294,25 +291,22 @@ fn assemble(
             dns,
         }))
     })?;
-    let mut register = |id: &str,
-                        label: &'static str,
-                        accept: fn(TcpStream, Arc<Route>, usize) -> Task| {
-        graph.register(id, &["outbound"], move |deps| {
-            Ok(Endpoint {
-                label,
-                accept,
-                route: Arc::clone(deps.get("outbound")?),
+    let mut register =
+        |id: &str, label: &'static str, accept: fn(TcpStream, Arc<Route>, usize) -> Task| {
+            graph.register(id, &["outbound"], move |deps| {
+                Ok(Endpoint {
+                    label,
+                    accept,
+                    route: Arc::clone(deps.get("outbound")?),
+                })
             })
-        })
-    };
+        };
     register("inbound.socks5", "SOCKS5", |s, r, shard| {
         Box::pin(async move {
             let router = r.pool.router();
             if router.mode() == RoutingMode::Global {
-                let tracked = dispatch::RestoreDriver::new(
-                    tracked_for(&s, &r, shard),
-                    r.dns.clone(),
-                );
+                let tracked =
+                    dispatch::RestoreDriver::new(tracked_for(&s, &r, shard), r.dns.clone());
                 dispatch::handle_with_lan(s, &tracked, r.deadline, r.allow_lan).await
             } else {
                 let source = s
@@ -339,10 +333,8 @@ fn assemble(
         Box::pin(async move {
             let router = r.pool.router();
             if router.mode() == RoutingMode::Global {
-                let tracked = dispatch::RestoreDriver::new(
-                    tracked_for(&s, &r, shard),
-                    r.dns.clone(),
-                );
+                let tracked =
+                    dispatch::RestoreDriver::new(tracked_for(&s, &r, shard), r.dns.clone());
                 http::handle_with_lan(s, &tracked, r.deadline, r.allow_lan).await
             } else {
                 let source = s
@@ -410,10 +402,8 @@ fn assemble(
             Box::pin(async move {
                 let router = r.pool.router();
                 if router.mode() == RoutingMode::Global {
-                    let tracked = dispatch::RestoreDriver::new(
-                    tracked_for(&s, &r, shard),
-                    r.dns.clone(),
-                );
+                    let tracked =
+                        dispatch::RestoreDriver::new(tracked_for(&s, &r, shard), r.dns.clone());
                     rill::mixed::handle_with_lan(s, &tracked, r.deadline, r.allow_lan).await
                 } else {
                     let source = s
@@ -590,11 +580,7 @@ async fn main() -> io::Result<()> {
         .map_err(|e| io::Error::other(e.to_string()))?;
     let dns_binding = match dns_listen {
         Some(addr) => match UdpSocket::bind(addr).await {
-            Ok(socket) => Some((
-                socket,
-                endpoint.route.dns.clone(),
-                endpoint.route.allow_lan,
-            )),
+            Ok(socket) => Some((socket, endpoint.route.dns.clone(), endpoint.route.allow_lan)),
             Err(error) => {
                 runtime.shutdown();
                 return Err(error);

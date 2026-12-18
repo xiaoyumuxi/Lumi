@@ -22,7 +22,6 @@ impl Range {
     fn count(&self) -> u128 {
         self.last.saturating_sub(self.first).saturating_add(1)
     }
-
 }
 
 struct Lru {
@@ -39,7 +38,11 @@ struct Lru {
 impl Lru {
     fn new(range: Range, capacity: usize) -> Self {
         let count = range.count();
-        let usable = if count > usize::MAX as u128 { usize::MAX } else { count as usize };
+        let usable = if count > usize::MAX as u128 {
+            usize::MAX
+        } else {
+            count as usize
+        };
         let capacity = capacity.clamp(1, usable.max(1));
         Self {
             capacity,
@@ -179,13 +182,7 @@ fn parse_v4_cidr(raw: &str) -> Result<(range::V4Range, Range), String> {
         first: first as u128,
         last: last as u128,
     };
-    Ok((
-        range::V4Range {
-            network,
-            broadcast,
-        },
-        range,
-    ))
+    Ok((range::V4Range { network, broadcast }, range))
 }
 
 fn parse_v6_cidr(raw: &str) -> Result<(range::V6Range, Range), String> {
@@ -211,13 +208,7 @@ fn parse_v6_cidr(raw: &str) -> Result<(range::V6Range, Range), String> {
         return Err("IPv6 CIDR has no usable FakeIP addresses".to_string());
     }
     let range = Range { first, last: end };
-    Ok((
-        range::V6Range {
-            network,
-            end,
-        },
-        range,
-    ))
+    Ok((range::V6Range { network, end }, range))
 }
 
 mod range {

@@ -57,7 +57,9 @@ async fn preview_and_select_validate_the_entire_list() {
     let sing = subscription::preview(SING).unwrap();
     assert_eq!(sing["names"], json!(["C"]));
     assert_eq!(
-        subscription::nodes(sing["payload"].as_str().unwrap()).unwrap().len(),
+        subscription::nodes(sing["payload"].as_str().unwrap())
+            .unwrap()
+            .len(),
         1
     );
 
@@ -67,10 +69,12 @@ async fn preview_and_select_validate_the_entire_list() {
         .0;
     assert_eq!(dup["names"], json!(["B"]));
     assert_eq!(dup["skipped"][0]["reason"], json!("节点名称重复，已跳过"));
-    let direct = preview(Json(json!({"input": CLASH.replace("name: A", "name: DIRECT")})))
-        .await
-        .unwrap()
-        .0;
+    let direct = preview(Json(
+        json!({"input": CLASH.replace("name: A", "name: DIRECT")}),
+    ))
+    .await
+    .unwrap()
+    .0;
     assert_eq!(direct["names"], json!(["B"]));
     assert_eq!(direct["skipped"][0]["name"], json!("DIRECT"));
     assert_eq!(direct["skipped"][0]["reason"], json!("节点名称不合法"));
@@ -219,7 +223,11 @@ async fn nodes_endpoint_lists_and_switches_without_leaking() {
         d.settings["activeProfileId"] = json!("active");
         d.settings["backupNode"] = json!("B");
         d.settings["autoSwitch"] = json!(true);
-        save(&dir.path().join("profiles.json"), &V::Array(d.profiles.clone())).unwrap();
+        save(
+            &dir.path().join("profiles.json"),
+            &V::Array(d.profiles.clone()),
+        )
+        .unwrap();
     }
     let Json(nodes) = nodes_list(State(s.clone())).await;
     public(&nodes);
@@ -245,10 +253,7 @@ async fn nodes_endpoint_lists_and_switches_without_leaking() {
     assert_eq!(settings["backupNode"], "");
     assert_eq!(settings["autoSwitch"], false);
     assert_eq!(
-        profiles
-            .iter()
-            .find(|p| p["id"] == "active")
-            .unwrap()["selectedNode"],
+        profiles.iter().find(|p| p["id"] == "active").unwrap()["selectedNode"],
         "B"
     );
     let (code, _) = nodes_select(State(s.clone()), Json(json!({"name":"missing"})))
@@ -279,7 +284,11 @@ async fn profile_raw_patch_and_delete() {
             "id":"p1","kind":"local","name":"One","format":"Clash",
             "nodes":2,"rawConfig":CLASH,"selectedNode":"A"
         }));
-        save(&dir.path().join("profiles.json"), &V::Array(d.profiles.clone())).unwrap();
+        save(
+            &dir.path().join("profiles.json"),
+            &V::Array(d.profiles.clone()),
+        )
+        .unwrap();
     }
     let Json(raw) = raw_profile(State(s.clone()), RoutePath("p1".into()))
         .await
@@ -325,9 +334,13 @@ async fn profile_raw_patch_and_delete() {
             .unwrap_err();
         assert_eq!(code, StatusCode::BAD_REQUEST);
     }
-    let (_, _) = patch_profile(State(s.clone()), RoutePath("missing".into()), Json(json!({"name":"X"})))
-        .await
-        .unwrap_err();
+    let (_, _) = patch_profile(
+        State(s.clone()),
+        RoutePath("missing".into()),
+        Json(json!({"name":"X"})),
+    )
+    .await
+    .unwrap_err();
 
     // Active profile: rawConfig replacement that drops the selected node must roll back.
     {
@@ -338,7 +351,11 @@ async fn profile_raw_patch_and_delete() {
         p["nodes"] = json!(2);
         p["selectedNode"] = json!("A");
         d.settings["activeProfileId"] = json!("p1");
-        save(&dir.path().join("profiles.json"), &V::Array(d.profiles.clone())).unwrap();
+        save(
+            &dir.path().join("profiles.json"),
+            &V::Array(d.profiles.clone()),
+        )
+        .unwrap();
     }
     let (code, _) = patch_profile(
         State(s.clone()),
@@ -422,7 +439,11 @@ async fn remote_profile_summary_and_update_guards() {
             "nodes":2,"rawConfig":CLASH,"selectedNode":"A",
             "url":"http://subscribe.example/a"
         }));
-        save(&dir.path().join("profiles.json"), &V::Array(d.profiles.clone())).unwrap();
+        save(
+            &dir.path().join("profiles.json"),
+            &V::Array(d.profiles.clone()),
+        )
+        .unwrap();
     }
     let listed = {
         let d = s.lock().await;
@@ -682,10 +703,9 @@ async fn logs_endpoints_query_filter_and_clear() {
     assert_eq!(entries[0]["id"], 2);
     assert_eq!(page["lastId"], 3);
 
-    let Json(limited) =
-        logs_get(State(s.clone()), request("/api/v1/logs?after=0&limit=1"))
-            .await
-            .unwrap();
+    let Json(limited) = logs_get(State(s.clone()), request("/api/v1/logs?after=0&limit=1"))
+        .await
+        .unwrap();
     assert_eq!(limited["entries"].as_array().unwrap().len(), 1);
     assert_eq!(limited["entries"][0]["message"], "first linesecond");
 
@@ -720,10 +740,9 @@ async fn connectivity_and_delay_report_stopped_without_worker() {
         assert!(target["url"].as_str().unwrap().starts_with("https://"));
     }
 
-    let Json(stopped) =
-        connectivity_probe(State(s.clone()), Json(json!({"id": "google"})))
-            .await
-            .unwrap();
+    let Json(stopped) = connectivity_probe(State(s.clone()), Json(json!({"id": "google"})))
+        .await
+        .unwrap();
     assert_eq!(stopped["id"], "google");
     assert_eq!(stopped["url"], "https://www.google.com/");
     assert_eq!(stopped["status"], "stopped");
@@ -759,7 +778,9 @@ async fn connectivity_and_delay_report_stopped_without_worker() {
         assert_eq!(code, StatusCode::BAD_REQUEST);
     }
 
-    let (code, Json(error)) = node_delay(State(s.clone()), Bytes::new()).await.unwrap_err();
+    let (code, Json(error)) = node_delay(State(s.clone()), Bytes::new())
+        .await
+        .unwrap_err();
     assert_eq!(code, StatusCode::CONFLICT);
     assert_eq!(error["error"], "核心未运行");
 }
@@ -779,11 +800,18 @@ async fn backup_export_and_import_roundtrip_and_validation() {
         d.settings["autoSwitch"] = json!(false);
         d.settings["directFallback"] = json!(false);
         d.settings["backupNode"] = json!("");
-        save(&dir.path().join("profiles.json"), &V::Array(d.profiles.clone())).unwrap();
+        save(
+            &dir.path().join("profiles.json"),
+            &V::Array(d.profiles.clone()),
+        )
+        .unwrap();
         save(&dir.path().join("settings.json"), &d.settings).unwrap();
     }
     let response = backup_export(State(s.clone())).await;
-    assert_eq!(response.headers().get(header::CACHE_CONTROL).unwrap(), "no-store");
+    assert_eq!(
+        response.headers().get(header::CACHE_CONTROL).unwrap(),
+        "no-store"
+    );
     let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
         .await
         .unwrap();
@@ -801,7 +829,11 @@ async fn backup_export_and_import_roundtrip_and_validation() {
         let mut d = s.lock().await;
         d.profiles.clear();
         d.settings["activeProfileId"] = json!("");
-        save(&dir.path().join("profiles.json"), &V::Array(d.profiles.clone())).unwrap();
+        save(
+            &dir.path().join("profiles.json"),
+            &V::Array(d.profiles.clone()),
+        )
+        .unwrap();
         save(&dir.path().join("settings.json"), &d.settings).unwrap();
     }
     for bad in [
@@ -812,7 +844,9 @@ async fn backup_export_and_import_roundtrip_and_validation() {
         json!({"schema": 1, "app": "Lumi", "settings": exported["settings"], "profiles": [{"id": "x"}]}),
         json!({"schema": 1, "app": "Lumi", "settings": exported["settings"], "profiles": [{"id": "p1", "name": "A", "format": "Clash", "rawConfig": "proxies: [{name: A, type: direct}]"}]}),
     ] {
-        let (code, _) = backup_import(State(s.clone()), Json(bad)).await.unwrap_err();
+        let (code, _) = backup_import(State(s.clone()), Json(bad))
+            .await
+            .unwrap_err();
         assert_eq!(code, StatusCode::BAD_REQUEST);
     }
     let (stored_settings, stored_profiles) = config::load(dir.path()).unwrap();
@@ -821,7 +855,9 @@ async fn backup_export_and_import_roundtrip_and_validation() {
 
     let mut tampered = exported.clone();
     tampered["settings"]["webdav"] = json!({"url": "https://private-marker"});
-    let Json(restored) = backup_import(State(s.clone()), Json(tampered)).await.unwrap();
+    let Json(restored) = backup_import(State(s.clone()), Json(tampered))
+        .await
+        .unwrap();
     assert_eq!(restored["restoredProfiles"], 1);
     assert_eq!(restored["status"]["activeProfileId"], "p1");
     let (stored_settings, stored_profiles) = config::load(dir.path()).unwrap();
@@ -880,8 +916,8 @@ rules: []";
     assert_eq!(node.name, expected);
 
     // A document with no usable nodes is still rejected.
-    let none = base64::engine::general_purpose::STANDARD
-        .encode("proxies: [{name: A, type: direct}]");
+    let none =
+        base64::engine::general_purpose::STANDARD.encode("proxies: [{name: A, type: direct}]");
     let (code, _) = import(
         State(s.clone()),
         Json(json!({"dataBase64": none, "name": "Nothing"})),
@@ -890,9 +926,12 @@ rules: []";
     .unwrap_err();
     assert_eq!(code, StatusCode::BAD_REQUEST);
     let bad = base64::engine::general_purpose::STANDARD.encode("not: [valid");
-    let (code, _) = import(State(s.clone()), Json(json!({"dataBase64": bad, "name": "Bad"})))
-        .await
-        .unwrap_err();
+    let (code, _) = import(
+        State(s.clone()),
+        Json(json!({"dataBase64": bad, "name": "Bad"})),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(code, StatusCode::BAD_REQUEST);
 }
 
@@ -924,7 +963,9 @@ async fn connections_and_batch_delays_report_stopped_without_worker() {
         assert_eq!(code, StatusCode::BAD_REQUEST, "{bad}");
     }
 
-    let (code, Json(error)) = nodes_delays(State(s.clone()), Bytes::new()).await.unwrap_err();
+    let (code, Json(error)) = nodes_delays(State(s.clone()), Bytes::new())
+        .await
+        .unwrap_err();
     assert_eq!(code, StatusCode::CONFLICT);
     assert_eq!(error["error"], "核心未运行");
     let (code, Json(error)) = nodes_delays(State(s.clone()), Bytes::from_static(b"{}"))
@@ -1203,10 +1244,9 @@ IP-CIDR,192.0.2.0/24,no-resolve
     assert_eq!(code, StatusCode::NOT_FOUND);
 
     // Unreferenced sets delete at once.
-    let Json(deleted_extra) =
-        rulesets_delete(State(s.clone()), RoutePath("extra".into()))
-            .await
-            .unwrap();
+    let Json(deleted_extra) = rulesets_delete(State(s.clone()), RoutePath("extra".into()))
+        .await
+        .unwrap();
     assert_eq!(deleted_extra["deleted"], "extra");
 
     // Clearing rules removes the reference guard.
@@ -1252,12 +1292,9 @@ fn pool_document_embeds_routing_with_only_referenced_rule_sets() {
     assert_eq!(routing["rules"].as_array().unwrap().len(), 1);
     assert!(routing["ruleSets"]["blocked"].is_string());
     assert!(routing["ruleSets"].get("unused").is_none());
-    let plan = rill::router::compile_routing_value(
-        routing,
-        rill::router::RoutingMode::Global,
-        false,
-    )
-    .unwrap();
+    let plan =
+        rill::router::compile_routing_value(routing, rill::router::RoutingMode::Global, false)
+            .unwrap();
     let target = rill::Target::from_address("blocked.invalid:443").unwrap();
     assert_eq!(
         plan.evaluate(rill::router::NetProto::Tcp, &target).action,
@@ -1318,7 +1355,13 @@ async fn ss_aead_import_pool_isolation_and_public_summaries() {
     assert_eq!(node.name, "S");
     assert_eq!(
         node.args,
-        ["ss", "--server", "192.0.2.5:8388", "--cipher", "aes-256-gcm"]
+        [
+            "ss",
+            "--server",
+            "192.0.2.5:8388",
+            "--cipher",
+            "aes-256-gcm"
+        ]
     );
     assert_eq!(
         node.env,
@@ -1334,9 +1377,18 @@ async fn ss_aead_import_pool_isolation_and_public_summaries() {
     let ss_node = pool_nodes.iter().find(|n| n["name"] == "S").unwrap();
     assert_eq!(
         ss_node["args"],
-        json!(["ss", "--server", "192.0.2.5:8388", "--cipher", "aes-256-gcm"])
+        json!([
+            "ss",
+            "--server",
+            "192.0.2.5:8388",
+            "--cipher",
+            "aes-256-gcm"
+        ])
     );
-    assert_eq!(ss_node["env"], json!([["RILL_SS_PASSWORD", "ss-test-pass"]]));
+    assert_eq!(
+        ss_node["env"],
+        json!([["RILL_SS_PASSWORD", "ss-test-pass"]])
+    );
     for pool_node in pool_nodes {
         let args = pool_node["args"].to_string();
         assert!(!args.contains("ss-test-pass"));
@@ -1470,7 +1522,12 @@ async fn wave5b_clash_airport_all_protocols_reality_obfs_insecure() {
     // Sanitized payload passes strict subscription parsing.
     let pairs = config::subscription(&report.sanitized_payload).unwrap();
     assert_eq!(pairs.len(), 5);
-    let idx = |name: &str| pairs.iter().position(|(node, _)| node.name == name).unwrap();
+    let idx = |name: &str| {
+        pairs
+            .iter()
+            .position(|(node, _)| node.name == name)
+            .unwrap()
+    };
 
     let reality = &pairs[idx("🇭🇰 香港01 | 专线")].0;
     assert_eq!(
@@ -1512,7 +1569,10 @@ async fn wave5b_clash_airport_all_protocols_reality_obfs_insecure() {
     assert_eq!(
         trojan.env,
         vec![
-            ("RILL_TROJAN_PASSWORD".to_string(), "trojan-secret-pass".to_string()),
+            (
+                "RILL_TROJAN_PASSWORD".to_string(),
+                "trojan-secret-pass".to_string()
+            ),
             ("RILL_WS_PATH".to_string(), "/ws?ed=2048".to_string()),
         ]
     );
@@ -1673,7 +1733,10 @@ async fn wave5b_sing_box_all_protocols_reality_obfs_insecure() {
             ("S-HY2", "Hysteria2", true, false),
         ]
     );
-    assert_eq!(report.skipped[0].reason, "暂不支持旧版非 AEAD VMess（alterId > 0）");
+    assert_eq!(
+        report.skipped[0].reason,
+        "暂不支持旧版非 AEAD VMess（alterId > 0）"
+    );
     assert_eq!(report.skipped[1].reason, "暂不支持协议 direct");
     assert!(report.warnings.iter().any(|w| w.contains("分流规则")));
     assert!(
@@ -1683,7 +1746,12 @@ async fn wave5b_sing_box_all_protocols_reality_obfs_insecure() {
             .any(|w| w == "部分节点启用了跳过证书校验（skip-cert-verify）")
     );
     let pairs = config::subscription(&report.sanitized_payload).unwrap();
-    let idx = |name: &str| pairs.iter().position(|(node, _)| node.name == name).unwrap();
+    let idx = |name: &str| {
+        pairs
+            .iter()
+            .position(|(node, _)| node.name == name)
+            .unwrap()
+    };
     assert_eq!(
         pairs[idx("S-Reality")].0.args,
         vec![

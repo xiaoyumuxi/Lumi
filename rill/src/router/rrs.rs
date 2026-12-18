@@ -171,20 +171,13 @@ pub(crate) fn normalize_domain(raw: &str) -> Result<String, &'static str> {
     for ch in raw.chars() {
         if ch.is_ascii_uppercase() {
             lower.push(ch.to_ascii_lowercase());
-        } else if ch.is_ascii_lowercase()
-            || ch.is_ascii_digit()
-            || matches!(ch, '-' | '_' | '.')
-        {
+        } else if ch.is_ascii_lowercase() || ch.is_ascii_digit() || matches!(ch, '-' | '_' | '.') {
             lower.push(ch);
         } else {
             return Err("invalid domain");
         }
     }
-    if lower.starts_with('.')
-        || lower.ends_with('.')
-        || lower.contains("..")
-        || lower.is_empty()
-    {
+    if lower.starts_with('.') || lower.ends_with('.') || lower.contains("..") || lower.is_empty() {
         return Err("invalid domain");
     }
     Ok(lower)
@@ -354,9 +347,7 @@ impl RrsBuilder {
         ];
         let mut total = HEADER_LEN + CHECKSUM_LEN;
         for (data, _) in &sections {
-            total = total
-                .checked_add(data.len())
-                .ok_or("rule set too large")?;
+            total = total.checked_add(data.len()).ok_or("rule set too large")?;
         }
         if total > MAX_RRS_BYTES {
             return Err("rule set too large");
@@ -664,7 +655,9 @@ impl RuleSet {
     }
 
     fn matches_port(&self, port: u16) -> bool {
-        let index = self.port_ranges.partition_point(|&(start, _)| start <= port);
+        let index = self
+            .port_ranges
+            .partition_point(|&(start, _)| start <= port);
         index > 0 && port <= self.port_ranges[index - 1].1
     }
 
@@ -769,8 +762,7 @@ pub fn decode_base64(raw: &str) -> Result<Vec<u8>, &'static str> {
 
 /// Encode bytes as standard padded base64.
 pub fn encode_base64(data: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
         let b0 = chunk[0] as u32;
@@ -864,7 +856,12 @@ mod tests {
         let mut builder = RrsBuilder::new();
         builder.add_domain_suffix("example.com").unwrap();
         let set = RuleSet::from_bytes(&builder.compile().unwrap()).unwrap();
-        for host in ["example.com", "www.example.com", "a.b.example.com", "WWW.Example.COM"] {
+        for host in [
+            "example.com",
+            "www.example.com",
+            "a.b.example.com",
+            "WWW.Example.COM",
+        ] {
             assert!(set.matches(&domain(host), 80), "{host}");
         }
         for host in [
@@ -993,7 +990,9 @@ mod tests {
     #[test]
     fn builder_validation() {
         let mut builder = RrsBuilder::new();
-        for bad in ["", ".a.com", "a.com.", "a..b", "a b", "a/ b", "ä.com", "-.com"] {
+        for bad in [
+            "", ".a.com", "a.com.", "a..b", "a b", "a/ b", "ä.com", "-.com",
+        ] {
             if bad == "-.com" {
                 // Leading hyphen is permitted by the validator.
                 continue;
@@ -1003,7 +1002,14 @@ mod tests {
         assert!(builder.add_domain_suffix("").is_err());
         assert!(builder.add_domain_keyword("").is_err());
         assert!(builder.add_domain_keyword("has space").is_err());
-        for bad in ["", "10.0.0.0/33", "2001:db8::/129", "10.0.0.0/8/8", "nope", "1.2.3.4/+8"] {
+        for bad in [
+            "",
+            "10.0.0.0/33",
+            "2001:db8::/129",
+            "10.0.0.0/8/8",
+            "nope",
+            "1.2.3.4/+8",
+        ] {
             assert!(builder.add_ip_cidr(bad).is_err(), "{bad}");
         }
         assert!(builder.add_port(0).is_err());
@@ -1013,10 +1019,7 @@ mod tests {
         assert!(parse_port_range("443-").is_err());
         assert!(parse_port_range("443-444-445").is_err());
         assert_eq!(parse_cidr("0.0.0.0/0").unwrap(), Cidr::V4(0, u32::MAX));
-        assert_eq!(
-            parse_cidr("::/0").unwrap(),
-            Cidr::V6(0, u128::MAX)
-        );
+        assert_eq!(parse_cidr("::/0").unwrap(), Cidr::V6(0, u128::MAX));
         let v4: Ipv4Addr = "10.1.2.3".parse().unwrap();
         assert_eq!(
             parse_cidr("10.1.2.3/32").unwrap(),
@@ -1026,7 +1029,14 @@ mod tests {
 
     #[test]
     fn base64_roundtrip_and_validation() {
-        for data in [&b""[..], b"a", b"ab", b"abc", b"hello world!", &[0u8, 255, 128, 42]] {
+        for data in [
+            &b""[..],
+            b"a",
+            b"ab",
+            b"abc",
+            b"hello world!",
+            &[0u8, 255, 128, 42],
+        ] {
             let encoded = encode_base64(data);
             assert_eq!(decode_base64(&encoded).unwrap(), data);
             assert_eq!(decode_base64(&encoded.trim_end_matches('=')).unwrap(), data);

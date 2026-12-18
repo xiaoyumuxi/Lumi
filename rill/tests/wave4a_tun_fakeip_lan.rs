@@ -7,13 +7,11 @@ use rill::{
     dispatch::Driver,
     dns::{
         DnsConfig, DnsResolver, FakeIpPool,
-        wire::{
-            self, RCODE_NXDOMAIN, TYPE_A, TYPE_AAAA, TYPE_HTTPS,
-        },
+        wire::{self, RCODE_NXDOMAIN, TYPE_A, TYPE_AAAA, TYPE_HTTPS},
     },
     is_allowed_client, is_private_lan_ip,
     pool::OutboundPool,
-    router::{RulePlan, RuleSpec, RoutingMode},
+    router::{RoutingMode, RulePlan, RuleSpec},
     tracker::Tracker,
     tun::TunEngine,
 };
@@ -97,11 +95,7 @@ fn dns_wire_builders_and_pointer_loop_defense() {
     assert_eq!(query.qname, "demo.invalid");
     let a = wire::build_a_response(&query, Ipv4Addr::new(198, 18, 0, 3), 1);
     assert!(a.ends_with(&[198, 18, 0, 3]));
-    let aaaa = wire::build_aaaa_response(
-        &query,
-        "fc00:198:18::9".parse::<Ipv6Addr>().unwrap(),
-        1,
-    );
+    let aaaa = wire::build_aaaa_response(&query, "fc00:198:18::9".parse::<Ipv6Addr>().unwrap(), 1);
     assert_eq!(u16::from_be_bytes([aaaa[6], aaaa[7]]), 1);
     let nx = wire::build_rcode(&query, RCODE_NXDOMAIN);
     assert_eq!(nx[3] & 0x0F, RCODE_NXDOMAIN);
@@ -274,7 +268,10 @@ async fn fakeip_restores_domain_and_rules_route_direct_reject_node() {
     assert_eq!(from, dns_dst);
     let fake = answer_ipv4(&a_answer);
     assert_eq!(&fake.octets()[..2], &[198, 18]);
-    assert_eq!(engine.dns().fake_ip().lookup(IpAddr::V4(fake)).unwrap(), "demo.invalid");
+    assert_eq!(
+        engine.dns().fake_ip().lookup(IpAddr::V4(fake)).unwrap(),
+        "demo.invalid"
+    );
     let (_, again) = engine
         .handle_udp_packet(src, dns_dst, &dns_query("demo.invalid", TYPE_A))
         .await
@@ -315,8 +312,7 @@ async fn fakeip_restores_domain_and_rules_route_direct_reject_node() {
     assert_eq!(&echoed, b"hello");
     for _ in 0..200 {
         let snapshot = tracker.snapshot();
-        if snapshot["connections"][0]["upload"] == 5
-            && snapshot["connections"][0]["download"] == 5
+        if snapshot["connections"][0]["upload"] == 5 && snapshot["connections"][0]["download"] == 5
         {
             break;
         }
@@ -331,7 +327,11 @@ async fn fakeip_restores_domain_and_rules_route_direct_reject_node() {
     assert_eq!(conn["download"], 5);
     assert_eq!(*pool_opens.lock().unwrap(), vec!["demo.invalid:443"]);
     stream.shutdown().await.unwrap();
-    timeout(Duration::from_secs(2), handle).await.unwrap().unwrap().unwrap();
+    timeout(Duration::from_secs(2), handle)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 
     // 3) DIRECT rule restores the domain and uses the direct driver.
     let direct_fake = engine.dns().fake_ip().allocate_v4("direct.invalid");
@@ -340,12 +340,7 @@ async fn fakeip_restores_domain_and_rules_route_direct_reject_node() {
         let engine = engine.clone();
         async move {
             engine
-                .handle_tcp(
-                    server,
-                    src,
-                    SocketAddr::new(IpAddr::V4(direct_fake), 80),
-                    0,
-                )
+                .handle_tcp(server, src, SocketAddr::new(IpAddr::V4(direct_fake), 80), 0)
                 .await
         }
     });
@@ -359,7 +354,11 @@ async fn fakeip_restores_domain_and_rules_route_direct_reject_node() {
     assert_eq!(*direct_opens.lock().unwrap(), vec!["direct.invalid:80"]);
     assert_eq!(*pool_opens.lock().unwrap(), vec!["demo.invalid:443"]);
     direct_stream.shutdown().await.unwrap();
-    timeout(Duration::from_secs(2), handle).await.unwrap().unwrap().unwrap();
+    timeout(Duration::from_secs(2), handle)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 
     // 4) REJECT blocks DNS with NXDOMAIN and TCP with PermissionDenied.
     let (_, nx) = engine
@@ -441,7 +440,10 @@ async fn dns_listen_udp_serves_hosts_fakeip_and_reject() {
     }
     let mut reader = BufReader::new(child.stderr.take().unwrap());
     let mixed_line = read_line(&mut reader).await;
-    assert!(mixed_line.starts_with("Mixed listening on "), "{mixed_line}");
+    assert!(
+        mixed_line.starts_with("Mixed listening on "),
+        "{mixed_line}"
+    );
     let dns_line = read_line(&mut reader).await;
     let dns_addr: SocketAddr = dns_line
         .strip_prefix("DNS listening on ")
@@ -488,12 +490,7 @@ async fn http_request(addr: SocketAddr, method: &str, path: &str) -> (u16, Value
                 stream.read_to_end(&mut raw).await.unwrap();
                 let text = String::from_utf8(raw).unwrap();
                 let (head, body) = text.split_once("\r\n\r\n").unwrap();
-                let status: u16 = head
-                    .split_whitespace()
-                    .nth(1)
-                    .unwrap()
-                    .parse()
-                    .unwrap();
+                let status: u16 = head.split_whitespace().nth(1).unwrap().parse().unwrap();
                 let value: Value = serde_json::from_str(body).unwrap();
                 return (status, value);
             }
@@ -619,8 +616,7 @@ async fn allow_lan_configs_health_and_loopback_only_control() {
     .to_string();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_rill"));
     cmd.kill_on_drop(true);
-    cmd.env("RILL_VLESS_UUID", UUID)
-        .env("RILL_LUMI_NODE", "A");
+    cmd.env("RILL_VLESS_UUID", UUID).env("RILL_LUMI_NODE", "A");
     cmd.arg("--listen")
         .arg("0.0.0.0:0")
         .arg("--inbound")

@@ -32,8 +32,9 @@ pub fn resolve_shards(value: Option<&str>) -> Result<usize, &'static str> {
     Ok(count)
 }
 
-pub type ConnHandler =
-    Arc<dyn Fn(TcpStream, usize) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send>> + Send + Sync>;
+pub type ConnHandler = Arc<
+    dyn Fn(TcpStream, usize) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send>> + Send + Sync,
+>;
 
 const QUEUE: usize = 256;
 
@@ -248,11 +249,7 @@ impl ShardPool {
         if let Ok(mut senders) = self.senders.lock() {
             senders.clear();
         }
-        let handles = self
-            .threads
-            .lock()
-            .ok()
-            .and_then(|mut guard| guard.take());
+        let handles = self.threads.lock().ok().and_then(|mut guard| guard.take());
         if let Some(handles) = handles {
             let join = tokio::task::spawn_blocking(move || {
                 for handle in handles {
@@ -424,7 +421,9 @@ mod tests {
             assert!(shard.parse::<usize>().unwrap() < 4);
         }
         assert_eq!(threads.len(), 4);
-        timeout(Duration::from_secs(2), pool.shutdown()).await.unwrap();
+        timeout(Duration::from_secs(2), pool.shutdown())
+            .await
+            .unwrap();
         assert_eq!(pool.active_total(), 0);
     }
 

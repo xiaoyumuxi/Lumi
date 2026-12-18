@@ -1,6 +1,7 @@
 use crate::{
-    Daemon, Shared, backup, config, connectivity, metrics, rulesets, subscription,
+    Daemon, Shared, backup, config, connectivity,
     engine::{now, save},
+    metrics, rulesets, subscription,
 };
 use axum::{
     Json, Router,
@@ -83,8 +84,8 @@ async fn import(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
             (nodes, raw.clone(), report)
         }
         _ => {
-            let report = config::inspect_import(&raw)
-                .map_err(|_| bad("invalid profile configuration"))?;
+            let report =
+                config::inspect_import(&raw).map_err(|_| bad("invalid profile configuration"))?;
             if report.accepted.is_empty() {
                 return Err(bad("no valid nodes"));
             }
@@ -249,7 +250,12 @@ async fn update_profile(State(s): State<Shared>, RoutePath(id): RoutePath<String
     let running = d.worker.is_some();
     let old = d.profiles[idx].clone();
     let old_selected = old["selectedNode"].as_str().map(str::to_owned);
-    if active && running && old_selected.as_ref().is_some_and(|s| !names.contains(s.as_str())) {
+    if active
+        && running
+        && old_selected
+            .as_ref()
+            .is_some_and(|s| !names.contains(s.as_str()))
+    {
         return Err(bad(
             "selected node no longer exists in subscription; select a node again",
         ));
@@ -355,8 +361,8 @@ async fn patch_profile(
             "Clash"
         };
         let candidate = json!({"format": format, "rawConfig": raw});
-        let nodes = config::list_nodes(&candidate)
-            .map_err(|_| bad("invalid profile configuration"))?;
+        let nodes =
+            config::list_nodes(&candidate).map_err(|_| bad("invalid profile configuration"))?;
         if nodes.is_empty() {
             return Err(bad("no valid nodes"));
         }
@@ -373,7 +379,8 @@ async fn patch_profile(
         d.profiles[idx] = old;
         return Err(bad(e));
     }
-    if active && raw_changed
+    if active
+        && raw_changed
         && let Err(e) = config::selected(&d.settings, &d.profiles)
     {
         d.profiles[idx] = old;
@@ -444,7 +451,10 @@ async fn nodes_list(State(s): State<Shared>) -> Json<V> {
         "directFallback": d.settings["directFallback"] == true,
         "nodes": []
     });
-    let Some(id) = d.settings["activeProfileId"].as_str().filter(|s| !s.is_empty()) else {
+    let Some(id) = d.settings["activeProfileId"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+    else {
         return Json(empty);
     };
     let Some(p) = d.profiles.iter().find(|p| p["id"] == id) else {
@@ -492,8 +502,8 @@ async fn nodes_select(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
     let mut next = old.clone();
     next["selectedNode"] = json!(name);
     let mut settings = old_settings.clone();
-    let backup_conflict = settings["autoSwitch"] == true
-        && settings["backupNode"].as_str() == Some(name.as_str());
+    let backup_conflict =
+        settings["autoSwitch"] == true && settings["backupNode"].as_str() == Some(name.as_str());
     if settings["backupNode"].as_str() == Some(name.as_str()) {
         settings["autoSwitch"] = json!(false);
         settings["backupNode"] = json!("");
@@ -534,11 +544,8 @@ async fn nodes_select(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
                 return Ok(Json(d.status()));
             }
             Err(e) => {
-                d.logs.push(
-                    "warn",
-                    "daemon",
-                    &format!("热切换节点失败，回退重启: {e}"),
-                );
+                d.logs
+                    .push("warn", "daemon", &format!("热切换节点失败，回退重启: {e}"));
             }
         }
     }
@@ -586,8 +593,7 @@ fn route_target(entry: &V) -> (String, &'static str) {
 }
 
 fn primary_node(d: &Daemon) -> String {
-    if config::no_active_profile(&d.settings, &d.profiles)
-        && d.tailscale().route_config().is_some()
+    if config::no_active_profile(&d.settings, &d.profiles) && d.tailscale().route_config().is_some()
     {
         return "TAILSCALE".into();
     }
@@ -619,10 +625,7 @@ fn settings_rule_specs(settings: &V) -> Result<Vec<rill::router::RuleSpec>, Stri
 /// Compile `settings["mode"]` + `settings["rules"]` with the referenced `.rrs`
 /// sets on disk, returning the in-memory plan and the compact worker routing
 /// document (`{"mode","rules","ruleSets"}`).
-fn compiled_routing(
-    dir: &Path,
-    settings: &V,
-) -> Result<(rill::router::RulePlan, V), String> {
+fn compiled_routing(dir: &Path, settings: &V) -> Result<(rill::router::RulePlan, V), String> {
     let mode = settings_mode(settings)?;
     let specs = settings_rule_specs(settings)?;
     let (sets, encoded) = rulesets::load_referenced(dir, &specs)?;
@@ -692,7 +695,8 @@ fn exit_route_rows(d: &Daemon) -> Result<Vec<V>, String> {
 async fn rules_list(State(s): State<Shared>) -> Reply {
     let d = s.lock().await;
     let ts_route = d.tailscale().route_config();
-    let (plan, _) = compiled_routing_for(&d.dir, &d.settings, &d.profiles, ts_route.as_ref()).map_err(bad)?;
+    let (plan, _) =
+        compiled_routing_for(&d.dir, &d.settings, &d.profiles, ts_route.as_ref()).map_err(bad)?;
     let mode = settings_mode(&d.settings).map_err(bad)?;
     Ok(Json(json!({
         "mode": mode.as_str(),
@@ -704,7 +708,12 @@ async fn rules_list(State(s): State<Shared>) -> Reply {
 
 fn parse_target(query: &str) -> Option<rill::Target> {
     use rill::{Host, Target};
-    let ip_target = |ip: IpAddr, port: u16| (port != 0).then_some(Target { host: Host::Ip(ip), port });
+    let ip_target = |ip: IpAddr, port: u16| {
+        (port != 0).then_some(Target {
+            host: Host::Ip(ip),
+            port,
+        })
+    };
     if let Some(rest) = query.strip_prefix('[') {
         let (host, tail) = rest.split_once(']')?;
         let ip: IpAddr = host.parse().ok()?;
@@ -739,7 +748,9 @@ fn parse_target(query: &str) -> Option<rill::Target> {
     if !host
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
-        || host.split('.').any(|label| label.is_empty() || label.len() > 63)
+        || host
+            .split('.')
+            .any(|label| label.is_empty() || label.len() > 63)
     {
         return None;
     }
@@ -765,17 +776,14 @@ async fn rules_match(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
     };
     let d = s.lock().await;
     let ts_route = d.tailscale().route_config();
-    let (plan, _) = compiled_routing_for(&d.dir, &d.settings, &d.profiles, ts_route.as_ref()).map_err(bad)?;
+    let (plan, _) =
+        compiled_routing_for(&d.dir, &d.settings, &d.profiles, ts_route.as_ref()).map_err(bad)?;
     let mode = settings_mode(&d.settings).map_err(bad)?;
     let decision = plan.evaluate(network, &target);
     let matched = decision.rule_index.is_some();
     let (target_name, target_kind, policy) = match &decision.action {
-        rill::router::RuleAction::Direct => {
-            ("DIRECT".to_owned(), "direct", "直接连接".to_owned())
-        }
-        rill::router::RuleAction::Reject => {
-            ("REJECT".to_owned(), "reject", "拒绝连接".to_owned())
-        }
+        rill::router::RuleAction::Direct => ("DIRECT".to_owned(), "direct", "直接连接".to_owned()),
+        rill::router::RuleAction::Reject => ("REJECT".to_owned(), "reject", "拒绝连接".to_owned()),
         rill::router::RuleAction::Outbound(name) if matched && name != "GLOBAL" => {
             (name.clone(), "node", "仅走指定出口，失败即断开".to_owned())
         }
@@ -852,12 +860,7 @@ async fn save_rules(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
             && let Ok((_, old_routing)) =
                 compiled_routing_for(&d.dir, &prev, &d.profiles, ts_route.as_ref())
         {
-            let _ = d
-                .worker
-                .as_ref()
-                .unwrap()
-                .update_rules(old_routing)
-                .await;
+            let _ = d.worker.as_ref().unwrap().update_rules(old_routing).await;
         }
         return Err(bad(e));
     }
@@ -879,9 +882,7 @@ async fn set_mode(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
         .get("mode")
         .and_then(V::as_str)
         .ok_or_else(|| bad("mode required"))?;
-    let mode = rill::router::RoutingMode::parse(raw)
-        .map_err(bad)?
-        .as_str();
+    let mode = rill::router::RoutingMode::parse(raw).map_err(bad)?.as_str();
     let mut d = s.lock().await;
     let mut next = d.settings.clone();
     next["mode"] = json!(mode);
@@ -979,18 +980,15 @@ async fn rulesets_create(State(s): State<Shared>, Json(body): Json<V>) -> Reply 
     };
     let d = s.lock().await;
     let summary = match (source, encoded) {
-        (Some(source), None) => {
-            rulesets::save_from_source(&d.dir, name, source).map_err(bad)?
-        }
-        (None, Some(encoded)) => {
-            rulesets::save_from_base64(&d.dir, name, encoded).map_err(bad)?
-        }
+        (Some(source), None) => rulesets::save_from_source(&d.dir, name, source).map_err(bad)?,
+        (None, Some(encoded)) => rulesets::save_from_base64(&d.dir, name, encoded).map_err(bad)?,
         _ => return Err(bad("provide exactly one of source or rrsBase64")),
     };
     if rules_reference_set(&d.settings, name) && d.worker.is_some() {
         let ts_route = d.tailscale().route_config();
         let (_, routing) =
-            compiled_routing_for(&d.dir, &d.settings, &d.profiles, ts_route.as_ref()).map_err(bad)?;
+            compiled_routing_for(&d.dir, &d.settings, &d.profiles, ts_route.as_ref())
+                .map_err(bad)?;
         let result = d.worker.as_ref().unwrap().update_rules(routing).await;
         if let Err(e) = result {
             return Err(bad(e));
@@ -1001,10 +999,7 @@ async fn rulesets_create(State(s): State<Shared>, Json(body): Json<V>) -> Reply 
     Ok(Json(summary))
 }
 
-async fn rulesets_delete(
-    State(s): State<Shared>,
-    RoutePath(name): RoutePath<String>,
-) -> Reply {
+async fn rulesets_delete(State(s): State<Shared>, RoutePath(name): RoutePath<String>) -> Reply {
     if !rulesets::valid_name(&name) {
         return Err(bad("invalid rule set name"));
     }
@@ -1048,10 +1043,7 @@ async fn store(d: &mut Daemon, p: V, activate: bool) -> Result<(), (StatusCode, 
     }
     Ok(())
 }
-fn merge_settings_patch(
-    obj: &serde_json::Map<String, V>,
-    next: &mut V,
-) -> Result<(), String> {
+fn merge_settings_patch(obj: &serde_json::Map<String, V>, next: &mut V) -> Result<(), String> {
     for (k, v) in obj {
         if !matches!(
             k.as_str(),
@@ -1113,8 +1105,9 @@ async fn patch(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
                 return Err(bad(e));
             }
             let prev = d.settings.clone();
-            let old_routing =
-                compiled_routing_for(&d.dir, &prev, &d.profiles, ts_route.as_ref()).ok().map(|(_, r)| r);
+            let old_routing = compiled_routing_for(&d.dir, &prev, &d.profiles, ts_route.as_ref())
+                .ok()
+                .map(|(_, r)| r);
             let old_mode = prev["mode"].as_str().unwrap_or("global").to_owned();
             d.settings = next;
             if let Err(e) = save(&d.dir.join("settings.json"), &d.settings) {
@@ -1199,8 +1192,8 @@ async fn tun_service_install(State(s): State<Shared>, body: Bytes) -> Reply {
     let enable_tun = if body.iter().all(u8::is_ascii_whitespace) {
         false
     } else {
-        let value: V = serde_json::from_slice(&body)
-            .map_err(|e| bad(format!("请求体不是有效 JSON: {e}")))?;
+        let value: V =
+            serde_json::from_slice(&body).map_err(|e| bad(format!("请求体不是有效 JSON: {e}")))?;
         let obj = value.as_object().ok_or_else(|| bad("object required"))?;
         match obj.get("enableTun") {
             None | Some(V::Null) => false,
@@ -1216,8 +1209,7 @@ async fn tun_service_install(State(s): State<Shared>, body: Bytes) -> Reply {
     .map_err(|e| bad(format!("安装独立提权 TUN 服务任务失败: {e}")))?
     .map_err(bad)?;
     let mut d = s.lock().await;
-    d.logs
-        .push("info", "daemon", "安装独立提权 TUN 服务成功");
+    d.logs.push("info", "daemon", "安装独立提权 TUN 服务成功");
     if enable_tun {
         let mut next = d.settings.clone();
         let patch = json!({"tunMode": true, "fakeIp": true});
@@ -1263,8 +1255,7 @@ async fn tun_service_uninstall(State(s): State<Shared>) -> Reply {
     .map_err(bad)?;
     let mut d = s.lock().await;
     d.tun_service.clear_state();
-    d.logs
-        .push("info", "daemon", "卸载独立提权 TUN 服务成功");
+    d.logs.push("info", "daemon", "卸载独立提权 TUN 服务成功");
     Ok(Json(json!({
         "ok": true,
         "tunService": d.tun_service.status(),
@@ -1303,12 +1294,24 @@ async fn status(State(s): State<Shared>) -> Json<V> {
                 st["downloadTotal"] = json!(download);
                 st["uploadSpeed"] = json!(upload_speed);
                 st["downloadSpeed"] = json!(download_speed);
-                st["activeConnections"] = json!(health["activeConnections"]
-                    .as_u64()
-                    .unwrap_or(0)
-                    .min(usize::MAX as u64) as usize);
-                st["shards"] = json!(health["shards"].as_u64().unwrap_or(0).min(usize::MAX as u64) as usize);
-                st["poolSize"] = json!(health["poolSize"].as_u64().unwrap_or(0).min(usize::MAX as u64) as usize);
+                st["activeConnections"] = json!(
+                    health["activeConnections"]
+                        .as_u64()
+                        .unwrap_or(0)
+                        .min(usize::MAX as u64) as usize
+                );
+                st["shards"] = json!(
+                    health["shards"]
+                        .as_u64()
+                        .unwrap_or(0)
+                        .min(usize::MAX as u64) as usize
+                );
+                st["poolSize"] = json!(
+                    health["poolSize"]
+                        .as_u64()
+                        .unwrap_or(0)
+                        .min(usize::MAX as u64) as usize
+                );
                 for key in ["allowLan", "dnsListen"] {
                     if let Some(value) = health.get(key) {
                         st[key] = value.clone();
@@ -1425,14 +1428,14 @@ async fn connectivity_probe(State(s): State<Shared>, Json(body): Json<V>) -> Rep
 }
 
 fn core_stopped() -> (StatusCode, Json<V>) {
-    (
-        StatusCode::CONFLICT,
-        Json(json!({"error": "核心未运行"})),
-    )
+    (StatusCode::CONFLICT, Json(json!({"error": "核心未运行"})))
 }
 
 fn invalid_body() -> (StatusCode, Json<V>) {
-    (StatusCode::BAD_REQUEST, Json(json!({"error": "invalid request body"})))
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({"error": "invalid request body"})),
+    )
 }
 
 /// Accept an optional JSON object body (UI callers may omit it entirely).
@@ -1458,9 +1461,7 @@ fn requested_timeout(body: &V) -> Result<Option<u64>, (StatusCode, Json<V>)> {
     match body.get("timeoutMs") {
         None | Some(V::Null) => Ok(None),
         Some(value) => {
-            let ms = value
-                .as_u64()
-                .ok_or_else(|| bad("invalid timeoutMs"))?;
+            let ms = value.as_u64().ok_or_else(|| bad("invalid timeoutMs"))?;
             if !(1..=120_000).contains(&ms) {
                 return Err(bad("invalid timeoutMs"));
             }
@@ -1613,10 +1614,7 @@ async fn connections_close_all(State(s): State<Shared>) -> Reply {
     result.map(Json).map_err(bad)
 }
 
-async fn connection_close(
-    State(s): State<Shared>,
-    RoutePath(id): RoutePath<String>,
-) -> Reply {
+async fn connection_close(State(s): State<Shared>, RoutePath(id): RoutePath<String>) -> Reply {
     if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
         return Err(bad("invalid connection id"));
     }
@@ -1760,11 +1758,8 @@ mod patch_tests {
         assert_eq!(next["tunMode"], json!(true));
         assert_eq!(next["fakeIp"], json!(true));
         // Explicitly disabling FakeIP while enabling TUN is rejected.
-        let err = patch_settings(
-            base.clone(),
-            json!({"tunMode": true, "fakeIp": false}),
-        )
-        .unwrap_err();
+        let err =
+            patch_settings(base.clone(), json!({"tunMode": true, "fakeIp": false})).unwrap_err();
         assert_eq!(err, "TUN 模式必须与 FakeIP 一同启用");
         // Unsupported keys are rejected before validation.
         assert_eq!(

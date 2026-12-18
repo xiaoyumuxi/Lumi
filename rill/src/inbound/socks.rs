@@ -32,7 +32,6 @@ impl Target {
     }
 }
 
-
 pub fn check_inbound(socket: &TcpStream, allow_lan: bool) -> io::Result<()> {
     let local = socket.local_addr()?;
     let peer = socket.peer_addr()?;

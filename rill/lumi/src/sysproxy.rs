@@ -48,8 +48,17 @@ pub fn parse_network_services(output: &str) -> Vec<String> {
             }
             let lower = name.to_ascii_lowercase();
             ![
-                "vpn", "utun", "tun", "tailscale", "wireguard", "ipsec", "ppp", "ikev2", "l2tp",
-                "bridge", "zerotier",
+                "vpn",
+                "utun",
+                "tun",
+                "tailscale",
+                "wireguard",
+                "ipsec",
+                "ppp",
+                "ikev2",
+                "l2tp",
+                "bridge",
+                "zerotier",
             ]
             .iter()
             .any(|word| lower.contains(word))
@@ -221,38 +230,18 @@ mod platform {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
-    fn apply_kind(
-        service: &str,
-        kind: Kind,
-        server: &str,
-        port: u16,
-    ) -> Result<(), String> {
+    fn apply_kind(service: &str, kind: Kind, server: &str, port: u16) -> Result<(), String> {
         match kind {
             Kind::Http => {
-                run(&[
-                    "-setwebproxy",
-                    service,
-                    server,
-                    &port.to_string(),
-                ])?;
+                run(&["-setwebproxy", service, server, &port.to_string()])?;
                 run(&["-setwebproxystate", service, "on"])
             }
             Kind::Https => {
-                run(&[
-                    "-setsecurewebproxy",
-                    service,
-                    server,
-                    &port.to_string(),
-                ])?;
+                run(&["-setsecurewebproxy", service, server, &port.to_string()])?;
                 run(&["-setsecurewebproxystate", service, "on"])
             }
             Kind::Socks => {
-                run(&[
-                    "-setsocksfirewallproxy",
-                    service,
-                    server,
-                    &port.to_string(),
-                ])?;
+                run(&["-setsocksfirewallproxy", service, server, &port.to_string()])?;
                 run(&["-setsocksfirewallproxystate", service, "on"])
             }
         }

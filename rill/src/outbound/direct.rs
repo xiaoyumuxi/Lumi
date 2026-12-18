@@ -129,8 +129,7 @@ where
                         Err(e) => last_error = Some(e),
                     }
                 }
-                Err(last_error
-                    .unwrap_or_else(|| io::Error::from(io::ErrorKind::AddrNotAvailable)))
+                Err(last_error.unwrap_or_else(|| io::Error::from(io::ErrorKind::AddrNotAvailable)))
             })
             .await??;
             direct(socket, flow.relay, flow.client, flow.queue).await
@@ -179,7 +178,7 @@ mod tests {
         dns::{DnsConfig, DnsResolver, TYPE_A, wire},
         outbound::Outbound,
         pool::OutboundPool,
-        router::{RulePlan, RoutingMode},
+        router::{RoutingMode, RulePlan},
     };
     use std::{
         collections::HashMap,
@@ -224,9 +223,11 @@ mod tests {
                         ("direct.test", TYPE_A) => {
                             wire::build_a_response(&query, std::net::Ipv4Addr::LOCALHOST, 60)
                         }
-                        ("loop.test", TYPE_A) => {
-                            wire::build_a_response(&query, std::net::Ipv4Addr::new(198, 18, 0, 33), 60)
-                        }
+                        ("loop.test", TYPE_A) => wire::build_a_response(
+                            &query,
+                            std::net::Ipv4Addr::new(198, 18, 0, 33),
+                            60,
+                        ),
                         _ => wire::build_empty_noerror(&query),
                     };
                     let _ = dns_server.send_to(&answer, from).await;

@@ -130,9 +130,7 @@ async fn spawn_tcp_echo() -> (SocketAddr, Arc<AtomicUsize>, tokio::task::JoinHan
     (addr, accepts, handle)
 }
 
-async fn spawn_udp_echo(
-    exclude: &[u16],
-) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+async fn spawn_udp_echo(exclude: &[u16]) -> (SocketAddr, tokio::task::JoinHandle<()>) {
     loop {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = socket.local_addr().unwrap();
@@ -210,8 +208,7 @@ async fn spawn_lumi(pool_json: String, extra: Vec<String>) -> Running {
     let api: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_rill"));
     cmd.kill_on_drop(true);
-    cmd.env("RILL_VLESS_UUID", UUID)
-        .env("RILL_LUMI_NODE", "A");
+    cmd.env("RILL_VLESS_UUID", UUID).env("RILL_LUMI_NODE", "A");
     cmd.arg("--listen")
         .arg("127.0.0.1:0")
         .arg("--inbound")
@@ -329,15 +326,16 @@ async fn echo_roundtrip(stream: &mut TcpStream, payload: &[u8]) {
     assert_eq!(reply, payload);
 }
 
-async fn socks_udp_associate(
-    proxy: SocketAddr,
-) -> (TcpStream, SocketAddr, UdpSocket) {
+async fn socks_udp_associate(proxy: SocketAddr) -> (TcpStream, SocketAddr, UdpSocket) {
     let mut stream = TcpStream::connect(proxy).await.unwrap();
     stream.write_all(&[5, 1, 0]).await.unwrap();
     let mut greeting = [0u8; 2];
     stream.read_exact(&mut greeting).await.unwrap();
     assert_eq!(greeting, [5, 0]);
-    stream.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
+    stream
+        .write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
+        .await
+        .unwrap();
     let mut head = [0u8; 4];
     stream.read_exact(&mut head).await.unwrap();
     assert_eq!(head[0], 5);
@@ -360,13 +358,13 @@ fn udp_packet(target: &str, payload: &[u8]) -> Vec<u8> {
 async fn connections(ipc: SocketAddr) -> Vec<Value> {
     let (status, snapshot) = http(ipc, "GET", "/internal/connections", None).await;
     assert_eq!(status, 200);
-    snapshot["connections"].as_array().cloned().unwrap_or_default()
+    snapshot["connections"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
 }
 
-async fn wait_for_new_connection(
-    ipc: SocketAddr,
-    known: &[u64],
-) -> Value {
+async fn wait_for_new_connection(ipc: SocketAddr, known: &[u64]) -> Value {
     timeout(Duration::from_secs(3), async {
         loop {
             let entries = connections(ipc).await;
@@ -400,7 +398,11 @@ async fn http_connect_status(proxy: SocketAddr, target: &str) -> String {
         .await
         .unwrap()
         .unwrap();
-    String::from_utf8_lossy(&buf[..n]).lines().next().unwrap().to_string()
+    String::from_utf8_lossy(&buf[..n])
+        .lines()
+        .next()
+        .unwrap()
+        .to_string()
 }
 
 fn pool_document(vless_addr: SocketAddr, rules: Value, rule_sets: Option<Value>) -> String {
@@ -431,13 +433,15 @@ async fn rule_mode_tcp_udp_match_rule_set_and_hot_mode_switch() {
     timeout(Duration::from_secs(25), async {
         let (vless_addr, vless_server) = spawn_vless_echo().await;
         let (tcp_addr, tcp_accepts, tcp_server) = spawn_tcp_echo().await;
-        let (udp_echo_addr, udp_echo_server) =
-            spawn_udp_echo(&[tcp_addr.port()]).await;
+        let (udp_echo_addr, udp_echo_server) = spawn_udp_echo(&[tcp_addr.port()]).await;
         let (udp_reject_addr, reject_hits, reject_server) =
             spawn_udp_sink(&[tcp_addr.port(), udp_echo_addr.port()]).await;
-        let (udp_node_addr, node_hits, node_server) =
-            spawn_udp_sink(&[tcp_addr.port(), udp_echo_addr.port(), udp_reject_addr.port()])
-                .await;
+        let (udp_node_addr, node_hits, node_server) = spawn_udp_sink(&[
+            tcp_addr.port(),
+            udp_echo_addr.port(),
+            udp_reject_addr.port(),
+        ])
+        .await;
 
         // RRS rule set: exact domain set.test + IPv4 127.0.0.1/32.
         let mut builder = RrsBuilder::new();
@@ -544,19 +548,14 @@ async fn rule_mode_tcp_udp_match_rule_set_and_hot_mode_switch() {
             r#"{"target":"example.com:443","network":"icmp"}"#,
             r#"{}"#,
         ] {
-            let (status, _) = http(
-                running.ipc,
-                "POST",
-                "/internal/rules/match",
-                Some(bad),
-            )
-            .await;
+            let (status, _) = http(running.ipc, "POST", "/internal/rules/match", Some(bad)).await;
             assert_eq!(status, 400, "{bad}");
         }
 
         // TCP: domain DIRECT.
         let known = known_ids(running.ipc).await;
-        let mut direct_before = socks_connect(running.proxy, &format!("localhost:{}", tcp_addr.port())).await;
+        let mut direct_before =
+            socks_connect(running.proxy, &format!("localhost:{}", tcp_addr.port())).await;
         echo_roundtrip(&mut direct_before, b"via-domain-direct").await;
         let entry = wait_for_new_connection(running.ipc, &known).await;
         assert_eq!(entry["network"], "tcp");
@@ -621,10 +620,7 @@ async fn rule_mode_tcp_udp_match_rule_set_and_hot_mode_switch() {
         let entry = wait_for_new_connection(running.ipc, &known).await;
         assert_eq!(entry["network"], "udp");
         assert_eq!(entry["outbound"], "DIRECT");
-        assert_eq!(
-            entry["rule"],
-            format!("DST-PORT,{}", udp_echo_addr.port())
-        );
+        assert_eq!(entry["rule"], format!("DST-PORT,{}", udp_echo_addr.port()));
         assert_eq!(entry["upload"], 9);
         assert_eq!(entry["download"], 9);
 
@@ -633,12 +629,9 @@ async fn rule_mode_tcp_udp_match_rule_set_and_hot_mode_switch() {
             .await
             .unwrap();
         assert!(
-            timeout(
-                Duration::from_millis(400),
-                udp.recv_from(&mut buf)
-            )
-            .await
-            .is_err(),
+            timeout(Duration::from_millis(400), udp.recv_from(&mut buf))
+                .await
+                .is_err(),
             "rejected UDP target responded"
         );
         assert_eq!(reject_hits.load(Ordering::SeqCst), 0);
@@ -648,12 +641,9 @@ async fn rule_mode_tcp_udp_match_rule_set_and_hot_mode_switch() {
             .await
             .unwrap();
         assert!(
-            timeout(
-                Duration::from_millis(400),
-                udp.recv_from(&mut buf)
-            )
-            .await
-            .is_err(),
+            timeout(Duration::from_millis(400), udp.recv_from(&mut buf))
+                .await
+                .is_err(),
             "proxied UDP target must not leak direct"
         );
         assert_eq!(node_hits.load(Ordering::SeqCst), 0);
@@ -747,7 +737,14 @@ async fn rule_mode_tcp_udp_match_rule_set_and_hot_mode_switch() {
         assert_eq!(entry["rule"], "DOMAIN,localhost");
 
         drop(control);
-        drop((via_set, via_node, http_stream, direct_mode, global_conn, rule_again));
+        drop((
+            via_set,
+            via_node,
+            http_stream,
+            direct_mode,
+            global_conn,
+            rule_again,
+        ));
         let exit = running.shutdown().await;
         assert!(exit.success());
         vless_server.abort();
@@ -807,11 +804,8 @@ async fn hot_rule_updates_rule_sets_api_configs_and_fail_closed() {
         echo_roundtrip(&mut live, b"live-after-update").await;
 
         let accepts_before = tcp_accepts.load(Ordering::SeqCst);
-        let (_, code) = socks_connect_code(
-            running.proxy,
-            &format!("localhost:{}", tcp_addr.port()),
-        )
-        .await;
+        let (_, code) =
+            socks_connect_code(running.proxy, &format!("localhost:{}", tcp_addr.port())).await;
         assert_eq!(code, 4, "missing outbound must be HostUnreachable");
         sleep(Duration::from_millis(50)).await;
         assert_eq!(
@@ -920,13 +914,7 @@ async fn hot_rule_updates_rule_sets_api_configs_and_fail_closed() {
             assert_eq!(status, 400, "{bad}");
         }
         echo_roundtrip(&mut live, b"live-during-direct").await;
-        let (status, _) = http(
-            running.api,
-            "PATCH",
-            "/configs",
-            Some(r#"{"mode":"rule"}"#),
-        )
-        .await;
+        let (status, _) = http(running.api, "PATCH", "/configs", Some(r#"{"mode":"rule"}"#)).await;
         assert_eq!(status, 200);
 
         // Tracker cancellation works for routed connections too.
