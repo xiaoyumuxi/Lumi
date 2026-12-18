@@ -57,7 +57,7 @@ pub fn validate_fakeip_range(raw: &str) -> Result<(Ipv4Addr, u8), String> {
     let prefix: u8 = prefix
         .parse()
         .map_err(|_| "FakeIP 网段前缀无效".to_string())?;
-    if prefix > 32 || prefix < 8 {
+    if !(8..=32).contains(&prefix) {
         return Err("FakeIP 网段前缀必须在 /8 到 /32 之间".into());
     }
     // The allocator skips .0 network, .1 gateway(.2 reserved) and broadcast.

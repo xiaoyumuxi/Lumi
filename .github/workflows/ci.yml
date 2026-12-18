@@ -84,6 +84,20 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: ./packaging/build-windows.ps1 -Mode test
+      - name: Verify update archive layout
+        shell: bash
+        run: |
+          set -euo pipefail
+          zips=(packaging/out/*.update.zip)
+          test "${#zips[@]}" -eq 1
+          zip="${zips[0]}"
+          test -s "$zip"
+          unzip -t "$zip" >/dev/null
+          if unzip -Z1 "$zip" | grep -E '^(\./|/)'; then
+            echo "Unexpected leading ./ or / in $zip" >&2
+            exit 1
+          fi
+          echo "Verified update archive: $zip ($(wc -c < "$zip" | tr -d ' ') bytes)"
       - uses: actions/upload-artifact@v4
         with:
           name: Lumi-${{ matrix.platform }}-test

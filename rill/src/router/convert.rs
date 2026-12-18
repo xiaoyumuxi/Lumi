@@ -215,7 +215,7 @@ fn convert_json(
                 .as_array()
                 .ok_or_else(|| "invalid port_range field".to_string())?;
             for entry in list {
-                let parsed = entry.as_str().and_then(|text| parse_range_entry(text));
+                let parsed = entry.as_str().and_then(parse_range_entry);
                 let Some((start, end)) = parsed else {
                     *skipped += 1;
                     continue;

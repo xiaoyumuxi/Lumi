@@ -72,6 +72,7 @@ impl Default for Config {
     }
 }
 
+#[derive(Default)]
 struct State {
     config: Config,
     token: String,
@@ -83,23 +84,6 @@ struct State {
     dry_listener: Option<TcpListener>,
     advertised_subnets: Vec<String>,
     last_error: String,
-}
-
-impl Default for State {
-    fn default() -> Self {
-        Self {
-            config: Config::default(),
-            token: String::new(),
-            child: None,
-            control: None,
-            socks: None,
-            running: false,
-            dry_logged_in: false,
-            dry_listener: None,
-            advertised_subnets: Vec::new(),
-            last_error: String::new(),
-        }
-    }
 }
 
 type Registry = Mutex<HashMap<PathBuf, Arc<TailscaleManager>>>;
@@ -173,8 +157,10 @@ fn save_config(data_dir: &Path, cfg: &Config) {
 
 impl TailscaleManager {
     fn new(data_dir: PathBuf) -> Self {
-        let mut st = State::default();
-        st.config = load_config(&data_dir);
+        let st = State {
+            config: load_config(&data_dir),
+            ..Default::default()
+        };
         Self {
             data_dir,
             state: Mutex::new(st),
@@ -216,28 +202,28 @@ impl TailscaleManager {
                 return Some(path);
             }
         }
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe.parent() {
-                let sibling = dir.join(BIN_NAME);
-                if sibling.is_file() {
-                    return Some(sibling);
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            let sibling = dir.join(BIN_NAME);
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+            if let Some(parent) = dir.parent() {
+                let parent_bin = parent.join(BIN_NAME);
+                if parent_bin.is_file() {
+                    return Some(parent_bin);
                 }
-                if let Some(parent) = dir.parent() {
-                    let parent_bin = parent.join(BIN_NAME);
-                    if parent_bin.is_file() {
-                        return Some(parent_bin);
-                    }
-                    if let Some(repo) = parent.parent() {
-                        for candidate in [
-                            repo.join("target").join(BIN_NAME),
-                            repo.join("target").join("debug").join(BIN_NAME),
-                            repo.join("target").join("release").join(BIN_NAME),
-                            repo.join("tailscale-helper").join(BIN_NAME),
-                            repo.join("tailscale-helper").join("bin").join(BIN_NAME),
-                        ] {
-                            if candidate.is_file() {
-                                return Some(candidate);
-                            }
+                if let Some(repo) = parent.parent() {
+                    for candidate in [
+                        repo.join("target").join(BIN_NAME),
+                        repo.join("target").join("debug").join(BIN_NAME),
+                        repo.join("target").join("release").join(BIN_NAME),
+                        repo.join("tailscale-helper").join(BIN_NAME),
+                        repo.join("tailscale-helper").join("bin").join(BIN_NAME),
+                    ] {
+                        if candidate.is_file() {
+                            return Some(candidate);
                         }
                     }
                 }
@@ -262,19 +248,16 @@ impl TailscaleManager {
     }
 
     fn prune_locked(st: &mut State) {
-        if let Some(child) = st.child.as_mut() {
-            match child.try_wait() {
-                Ok(Some(_)) => {
-                    st.child = None;
-                    st.control = None;
-                    st.socks = None;
-                    st.running = false;
-                    st.advertised_subnets.clear();
-                    if st.last_error.is_empty() {
-                        st.last_error = "内置 Tailscale 小核已退出".into();
-                    }
-                }
-                _ => {}
+        if let Some(child) = st.child.as_mut()
+            && let Ok(Some(_)) = child.try_wait()
+        {
+            st.child = None;
+            st.control = None;
+            st.socks = None;
+            st.running = false;
+            st.advertised_subnets.clear();
+            if st.last_error.is_empty() {
+                st.last_error = "内置 Tailscale 小核已退出".into();
             }
         }
     }
@@ -773,9 +756,8 @@ impl TailscaleManager {
                         PREFS_TIMEOUT,
                     )
                     .await
-                    .map_err(|e| {
+                    .inspect_err(|e| {
                         self.lock().last_error = e.clone();
-                        e
                     })?;
                     route_changed = true;
                 }
@@ -828,9 +810,8 @@ impl TailscaleManager {
             LOGIN_TIMEOUT,
         )
         .await
-        .map_err(|e| {
+        .inspect_err(|e| {
             self.lock().last_error = e.clone();
-            e
         })?;
         let (status, subnets_changed) = self.status_with(Some(body)).await;
         Ok((status, route_changed || subnets_changed))
@@ -1078,10 +1059,8 @@ fn resolve_peer_ip(status: &V, target: &str) -> Option<String> {
                 .as_str()
                 .is_some_and(|value| !value.is_empty() && value.to_ascii_lowercase() == lowered)
         });
-        if matched {
-            if let Some(ip) = ips.iter().find(|ip| ip.parse::<IpAddr>().is_ok()) {
-                return Some(ip.clone());
-            }
+        if matched && let Some(ip) = ips.iter().find(|ip| ip.parse::<IpAddr>().is_ok()) {
+            return Some(ip.clone());
         }
     }
     None
@@ -1220,10 +1199,10 @@ fn parse_ping_body(body: &V) -> Result<String, String> {
 fn random_token() -> String {
     let mut bytes = [0u8; 32];
     let mut filled = false;
-    if let Ok(mut file) = File::open("/dev/urandom") {
-        if file.read_exact(&mut bytes).is_ok() {
-            filled = true;
-        }
+    if let Ok(mut file) = File::open("/dev/urandom")
+        && file.read_exact(&mut bytes).is_ok()
+    {
+        filled = true;
     }
     if !filled {
         use std::hash::{Hash, Hasher};
@@ -1447,12 +1426,11 @@ fn parse_http(buffer: &[u8]) -> Result<V, String> {
         .ok_or_else(|| "内置 Tailscale 小核状态行无效".to_string())?;
     let mut chunked = false;
     for line in lines {
-        if let Some((name, value)) = line.split_once(':') {
-            if name.eq_ignore_ascii_case("transfer-encoding")
-                && value.to_ascii_lowercase().contains("chunked")
-            {
-                chunked = true;
-            }
+        if let Some((name, value)) = line.split_once(':')
+            && name.eq_ignore_ascii_case("transfer-encoding")
+            && value.to_ascii_lowercase().contains("chunked")
+        {
+            chunked = true;
         }
     }
     let raw = &buffer[split + 4..];

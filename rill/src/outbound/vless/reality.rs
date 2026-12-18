@@ -66,7 +66,7 @@ pub(crate) fn parse_public_key(input: &str) -> Option<[u8; 32]> {
 
 /// Decode a 0..=8 byte REALITY short id given as hex. Missing bytes are zero.
 pub(crate) fn parse_short_id(input: &str) -> Option<[u8; 8]> {
-    if input.len() > 16 || input.len() % 2 != 0 {
+    if input.len() > 16 || !input.len().is_multiple_of(2) {
         return None;
     }
     let bytes = input.as_bytes();
@@ -110,7 +110,7 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
     if pad > 2 || raw[..end].contains(&b'=') {
         return None;
     }
-    if end % 4 == 1 || (pad > 0 && (end + pad) % 4 != 0) {
+    if end % 4 == 1 || (pad > 0 && !(end + pad).is_multiple_of(4)) {
         return None;
     }
     let mut out = Vec::with_capacity(end * 3 / 4);
@@ -291,7 +291,7 @@ mod x25519 {
             i128::from(t[3]),
             i128::from(t[4]),
         ]);
-        let mask = MASK as i64;
+        let mask = MASK;
         // q = 1 when t >= p, else 0
         let q0 = (t[0] + 19) >> 51;
         let q1 = (t[1] + q0) >> 51;
@@ -314,12 +314,12 @@ mod x25519 {
             let value = (*limb as u64) << bit;
             let bytes = value.to_le_bytes();
             let mut carry = 0u16;
-            for j in 0..8 {
+            for (j, &byte) in bytes.iter().enumerate() {
                 let pos = byte_offset + j;
                 if pos >= 32 {
                     break;
                 }
-                let sum = u16::from(out[pos]) + u16::from(bytes[j]) + carry;
+                let sum = u16::from(out[pos]) + u16::from(byte) + carry;
                 out[pos] = sum as u8;
                 carry = sum >> 8;
             }
@@ -1247,12 +1247,11 @@ impl AsyncWrite for RealityStream {
         ready!(self.flush_pending(cx))?;
         let me = &mut *self;
         let n = data.len().min(16 * 1024);
-        let record = me.write_cipher.seal_record(23, &data[..n]).map_err(|e| e)?;
+        let record = me.write_cipher.seal_record(23, &data[..n])?;
         me.pending_out = record;
         me.out_pos = 0;
-        match me.flush_pending(cx) {
-            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-            _ => {}
+        if let Poll::Ready(Err(e)) = me.flush_pending(cx) {
+            return Poll::Ready(Err(e));
         }
         Poll::Ready(Ok(n))
     }

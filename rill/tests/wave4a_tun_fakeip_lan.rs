@@ -199,6 +199,7 @@ impl Driver for EchoDriver {
     }
 }
 
+#[allow(clippy::type_complexity)]
 fn build_engine(
     rules: Vec<RuleSpec>,
     direct_available: bool,

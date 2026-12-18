@@ -122,7 +122,7 @@ impl ShardPool {
                     for handle in threads {
                         let _ = handle.join();
                     }
-                    return Err(io::Error::new(io::ErrorKind::Other, error.to_string()));
+                    return Err(io::Error::other(error.to_string()));
                 }
             };
             senders.push(Some(tx));
@@ -267,11 +267,11 @@ impl Drop for ShardPool {
         if let Ok(mut senders) = self.senders.lock() {
             senders.clear();
         }
-        if let Ok(mut guard) = self.threads.lock() {
-            if let Some(handles) = guard.take() {
-                for handle in handles {
-                    let _ = handle.join();
-                }
+        if let Ok(mut guard) = self.threads.lock()
+            && let Some(handles) = guard.take()
+        {
+            for handle in handles {
+                let _ = handle.join();
             }
         }
     }
@@ -305,10 +305,10 @@ async fn shard_loop(
                 active.fetch_sub(1, Ordering::Relaxed);
                 total.fetch_sub(1, Ordering::Relaxed);
                 wake(&capacity);
-                if let Err(error) = result {
-                    if !error.is_cancelled() {
-                        eprintln!("connection task terminated unexpectedly");
-                    }
+                if let Err(error) = result
+                    && !error.is_cancelled()
+                {
+                    eprintln!("connection task terminated unexpectedly");
                 }
             }
             message = rx.recv(), if rx_open => {

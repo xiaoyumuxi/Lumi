@@ -96,11 +96,11 @@ impl Lru {
             return;
         }
         // Defensive fallback if the heap was somehow emptied unexpectedly.
-        if let Some(domain) = self.entries.keys().next().cloned() {
-            if let Some((ip, _)) = self.entries.remove(&domain) {
-                self.reverse.remove(&ip);
-                self.free.push_back(ip);
-            }
+        if let Some(domain) = self.entries.keys().next().cloned()
+            && let Some((ip, _)) = self.entries.remove(&domain)
+        {
+            self.reverse.remove(&ip);
+            self.free.push_back(ip);
         }
     }
 

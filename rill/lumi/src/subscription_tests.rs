@@ -1051,7 +1051,7 @@ async fn real_worker_hot_switch_connections_and_batch_delays() {
 
     let Json(conns) = connections_get(State(s.clone())).await.unwrap();
     assert_eq!(conns["activeCount"], 0);
-    assert_eq!(conns["shards"].as_u64().unwrap() >= 1, true);
+    assert!(conns["shards"].as_u64().unwrap() >= 1);
     assert_eq!(conns["connections"], json!([]));
     let Json(closed) = connections_close_all(State(s.clone())).await.unwrap();
     assert_eq!(closed["closed"], 0);

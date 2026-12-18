@@ -259,6 +259,7 @@ mod platform {
         replies: mpsc::Sender<UdpMsg>,
     ) -> io::Result<()> {
         let mut tasks: JoinSet<()> = JoinSet::new();
+        #[allow(clippy::type_complexity)]
         let flows: Arc<Mutex<HashMap<(SocketAddr, SocketAddr), mpsc::Sender<Vec<u8>>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let flow_permits = Arc::new(Semaphore::new(MAX_UDP_FLOWS));
@@ -1189,7 +1190,7 @@ fn set_socket_group_staff(listen: &str) {
         if libc::geteuid() != 0 {
             return;
         }
-        let group = libc::getgrnam(b"staff\0".as_ptr().cast());
+        let group = libc::getgrnam(c"staff".as_ptr());
         let gid = if group.is_null() { 20 } else { (*group).gr_gid };
         let Ok(c_path) = std::ffi::CString::new(listen) else {
             return;

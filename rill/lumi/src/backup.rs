@@ -149,16 +149,17 @@ pub async fn restore(d: &mut Daemon, body: &V) -> Result<V, RestoreError> {
         }
         return Err(RestoreError::Failed(error));
     }
-    if was_running && !restored.active_profile.is_empty() {
-        if let Err(error) = d.start().await {
-            d.settings = old_settings;
-            d.profiles = old_profiles;
-            let _ = write(&d.settings, &d.profiles);
-            if was_running {
-                let _ = d.start().await;
-            }
-            return Err(RestoreError::Failed(error));
+    if was_running
+        && !restored.active_profile.is_empty()
+        && let Err(error) = d.start().await
+    {
+        d.settings = old_settings;
+        d.profiles = old_profiles;
+        let _ = write(&d.settings, &d.profiles);
+        if was_running {
+            let _ = d.start().await;
         }
+        return Err(RestoreError::Failed(error));
     }
     let count = d.profiles.len();
     Ok(json!({"restoredProfiles": count, "status": d.status()}))

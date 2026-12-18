@@ -272,8 +272,10 @@ mod tests {
         let router = pool.router();
         let plan = RulePlan::compile(RoutingMode::Rule, &[], &HashMap::new()).unwrap();
         router.replace_plan(plan);
-        let mut config = DnsConfig::default();
-        config.direct_server = dns_addr;
+        let config = DnsConfig {
+            direct_server: dns_addr,
+            ..Default::default()
+        };
         let resolver = DnsResolver::new(config, router, pool, true).unwrap();
         dns::install_test_direct_resolver(Arc::new(resolver));
 

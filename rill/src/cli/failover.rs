@@ -157,6 +157,7 @@ impl Plan {
         self.last.clone()
     }
 
+    #[allow(clippy::type_complexity)]
     pub(crate) fn pool_nodes(&self) -> Vec<(String, Vec<String>, Vec<(String, String)>)> {
         let mut nodes: Vec<(String, Vec<String>, Vec<(String, String)>)> = Vec::new();
         for node in self.policy.backup.iter().chain(&self.policy.route_nodes) {

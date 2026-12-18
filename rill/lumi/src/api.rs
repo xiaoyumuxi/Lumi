@@ -846,8 +846,8 @@ async fn save_rules(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
     let (plan, routing) =
         compiled_routing_for(&d.dir, &next, &d.profiles, ts_route.as_ref()).map_err(bad)?;
     d.check();
-    if d.worker.is_some() {
-        let result = d.worker.as_ref().unwrap().update_rules(routing).await;
+    if let Some(worker) = &d.worker {
+        let result = worker.update_rules(routing).await;
         if let Err(e) = result {
             return Err(bad(e));
         }
@@ -921,8 +921,8 @@ async fn set_mode(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
         d.settings = next;
         if let Err(e) = save(&d.dir.join("settings.json"), &d.settings) {
             d.settings["mode"] = json!(old);
-            if d.worker.is_some() {
-                let _ = d.worker.as_ref().unwrap().set_mode(&old).await;
+            if let Some(worker) = &d.worker {
+                let _ = worker.set_mode(&old).await;
             }
             return Err(bad(e));
         }
@@ -989,9 +989,11 @@ async fn rulesets_create(State(s): State<Shared>, Json(body): Json<V>) -> Reply 
         let (_, routing) =
             compiled_routing_for(&d.dir, &d.settings, &d.profiles, ts_route.as_ref())
                 .map_err(bad)?;
-        let result = d.worker.as_ref().unwrap().update_rules(routing).await;
-        if let Err(e) = result {
-            return Err(bad(e));
+        if let Some(worker) = &d.worker {
+            let result = worker.update_rules(routing).await;
+            if let Err(e) = result {
+                return Err(bad(e));
+            }
         }
         d.logs
             .push("info", "daemon", &format!("热更新规则集: {name}"));
@@ -1114,8 +1116,8 @@ async fn patch(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
                 d.settings = prev;
                 if let Some(old) = old_routing {
                     let _ = d.worker.as_ref().unwrap().update_rules(old).await;
-                } else if d.worker.is_some() {
-                    let _ = d.worker.as_ref().unwrap().set_mode(&old_mode).await;
+                } else if let Some(worker) = &d.worker {
+                    let _ = worker.set_mode(&old_mode).await;
                 }
                 return Err(bad(e));
             }
@@ -1227,11 +1229,11 @@ async fn tun_service_install(State(s): State<Shared>, body: Bytes) -> Reply {
 async fn tun_service_uninstall(State(s): State<Shared>) -> Reply {
     let dry_run = {
         let mut d = s.lock().await;
-        if d.tun_service.is_active() {
-            if let Err(e) = d.tun_service.stop() {
-                d.logs
-                    .push("error", "daemon", &format!("停止独立 TUN 服务失败: {e}"));
-            }
+        if d.tun_service.is_active()
+            && let Err(e) = d.tun_service.stop()
+        {
+            d.logs
+                .push("error", "daemon", &format!("停止独立 TUN 服务失败: {e}"));
         }
         if d.settings["tunMode"] == true {
             let prev = d.settings.clone();
@@ -1470,6 +1472,7 @@ fn requested_timeout(body: &V) -> Result<Option<u64>, (StatusCode, Json<V>)> {
     }
 }
 
+#[allow(clippy::type_complexity)]
 fn resolve_probe_target(
     d: &Daemon,
     body: &V,

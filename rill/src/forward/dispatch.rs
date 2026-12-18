@@ -60,6 +60,7 @@ impl<D> RestoreDriver<D> {
     }
 }
 
+#[allow(clippy::manual_async_fn)]
 impl<D: Driver> Driver for RestoreDriver<D> {
     type Connection = D::Connection;
 

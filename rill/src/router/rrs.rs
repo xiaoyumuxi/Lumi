@@ -391,10 +391,7 @@ fn encode_strings(items: &[String]) -> Result<Vec<u8>, &'static str> {
     Ok(out)
 }
 
-fn merge_ranges<T: Copy + Ord>(mut ranges: Vec<(T, T)>) -> Vec<(T, T)>
-where
-    T: NextValue,
-{
+fn merge_ranges<T: Copy + Ord + NextValue>(mut ranges: Vec<(T, T)>) -> Vec<(T, T)> {
     ranges.sort_unstable();
     let mut merged: Vec<(T, T)> = Vec::with_capacity(ranges.len());
     for (start, end) in ranges {
@@ -535,7 +532,7 @@ impl RuleSet {
         }
         let mut ipv4_ranges = Vec::with_capacity(v4_count);
         let mut prev_end: Option<u32> = None;
-        for chunk in bytes[start..end].chunks_exact(8) {
+        for chunk in bytes[start..end].as_chunks::<8>().0 {
             let a = u32::from_le_bytes(chunk[0..4].try_into().unwrap());
             let b = u32::from_le_bytes(chunk[4..8].try_into().unwrap());
             if a > b || prev_end.is_some_and(|prev| a <= prev) {
@@ -555,7 +552,7 @@ impl RuleSet {
         }
         let mut ipv6_ranges = Vec::with_capacity(v6_count);
         let mut prev_end: Option<u128> = None;
-        for chunk in bytes[start..end].chunks_exact(32) {
+        for chunk in bytes[start..end].as_chunks::<32>().0 {
             let a = u128::from_le_bytes(chunk[0..16].try_into().unwrap());
             let b = u128::from_le_bytes(chunk[16..32].try_into().unwrap());
             if a > b || prev_end.is_some_and(|prev| a <= prev) {
@@ -575,7 +572,7 @@ impl RuleSet {
         }
         let mut port_ranges = Vec::with_capacity(port_count);
         let mut prev_end: Option<u16> = None;
-        for chunk in bytes[start..end].chunks_exact(4) {
+        for chunk in bytes[start..end].as_chunks::<4>().0 {
             let a = u16::from_le_bytes(chunk[0..2].try_into().unwrap());
             let b = u16::from_le_bytes(chunk[2..4].try_into().unwrap());
             if a == 0 || a > b || prev_end.is_some_and(|prev| a <= prev) {
@@ -691,10 +688,10 @@ fn parse_string_section(
         if !valid(text) {
             return Err(invalid);
         }
-        if let Some(prev) = &previous {
-            if prev.as_str() >= text {
-                return Err(invalid);
-            }
+        if let Some(prev) = &previous
+            && prev.as_str() >= text
+        {
+            return Err(invalid);
         }
         position += len;
         let owned = text.to_string();
@@ -1039,7 +1036,7 @@ mod tests {
         ] {
             let encoded = encode_base64(data);
             assert_eq!(decode_base64(&encoded).unwrap(), data);
-            assert_eq!(decode_base64(&encoded.trim_end_matches('=')).unwrap(), data);
+            assert_eq!(decode_base64(encoded.trim_end_matches('=')).unwrap(), data);
         }
         assert!(decode_base64("!!").is_err());
         assert!(decode_base64("A").is_err());

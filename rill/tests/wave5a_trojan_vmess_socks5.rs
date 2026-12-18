@@ -544,9 +544,9 @@ fn md5(data: &[u8]) -> [u8; 16] {
     }
     message.extend_from_slice(&bit_len.to_le_bytes());
     let mut state = [0x67452301u32, 0xefcdab89, 0x98badcfe, 0x10325476];
-    for block in message.chunks_exact(64) {
+    for block in message.as_chunks::<64>().0 {
         let mut words = [0u32; 16];
-        for (index, chunk) in block.chunks_exact(4).enumerate() {
+        for (index, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
             words[index] = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         }
         let [mut a, mut b, mut c, mut d] = state;
@@ -713,10 +713,10 @@ fn keccak_f(state: &mut [u64; 25]) {
         b[0] = state[0];
         let mut x = 1usize;
         let mut y = 0usize;
-        for i in 0..24 {
+        for &rho in &RHO {
             let nx = y;
             let ny = (2 * x + 3 * y) % 5;
-            b[nx + 5 * ny] = state[x + 5 * y].rotate_left(RHO[i]);
+            b[nx + 5 * ny] = state[x + 5 * y].rotate_left(rho);
             x = nx;
             y = ny;
         }

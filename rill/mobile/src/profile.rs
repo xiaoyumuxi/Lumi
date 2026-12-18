@@ -113,17 +113,31 @@ mod tests {
     #[test]
     fn rejects_ambiguous_or_unsupported_profiles() {
         let dir = tempfile::tempdir().unwrap();
-        for raw in [
-            CLASH.replace("name: B", "name: A"),
-            CLASH.replace("type: hy2", "type: direct"),
-            CLASH.replace("network: ws", "network: grpc"),
-            CLASH.replace("tls: true", "tls: false"),
-            CLASH.replace("tls: true", "tls: true\n    skip-cert-verify: true"),
-            format!("{CLASH}\nrules: []"),
+        let dup = CLASH.replace("name: B", "name: A");
+        let dup_preview: Value = serde_json::from_str(&preview(&dup).unwrap()).unwrap();
+        assert_eq!(dup_preview["names"], json!(["A"]));
+        assert_eq!(dup_preview["skipped"].as_array().unwrap().len(), 1);
+        assert!(select(dir.path(), &dup, "A").is_err());
+
+        for (raw, kept, dropped) in [
+            (CLASH.replace("type: hy2", "type: direct"), "B", "A"),
+            (CLASH.replace("network: ws", "network: grpc"), "A", "B"),
+            (CLASH.replace("tls: true", "tls: false"), "A", "B"),
         ] {
-            assert!(preview(&raw).is_err());
-            assert!(select(dir.path(), &raw, "A").is_err());
+            let result: Value = serde_json::from_str(&preview(&raw).unwrap()).unwrap();
+            assert_eq!(result["names"], json!([kept]));
+            assert_eq!(result["skipped"].as_array().unwrap().len(), 1);
+            assert!(select(dir.path(), &raw, dropped).is_err());
         }
+
+        let insecure = CLASH.replace("tls: true", "tls: true\n    skip-cert-verify: true");
+        let insecure_preview: Value = serde_json::from_str(&preview(&insecure).unwrap()).unwrap();
+        assert_eq!(insecure_preview["names"], json!(["A", "B"]));
+        assert!(!insecure_preview["warnings"].as_array().unwrap().is_empty());
+
+        let with_rules = format!("{CLASH}\nrules: []");
+        assert!(preview(&with_rules).is_ok());
+        assert!(select(dir.path(), &with_rules, "A").is_err());
         assert!(!dir.path().join(FILE).exists());
     }
 

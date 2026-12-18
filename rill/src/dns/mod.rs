@@ -1114,9 +1114,11 @@ mod tests {
                 let _ = server.send_to(&answer, from).await;
             }
         });
-        let mut config = DnsConfig::default();
-        config.direct_server = addr;
-        config.remote_server = addr;
+        let config = DnsConfig {
+            direct_server: addr,
+            remote_server: addr,
+            ..Default::default()
+        };
         let (resolver, _) = resolver_with(config, RoutingMode::Global, vec![], None, true);
 
         // Excluded suffix is not FakeIP; in Global mode it goes through the proxy,
@@ -1151,10 +1153,12 @@ mod tests {
                 let _ = server.send_to(&answer, from).await;
             }
         });
-        let mut config = DnsConfig::default();
-        config.direct_server = addr;
-        config.remote_server = addr;
-        config.direct_domains = vec!["node.example".to_string()];
+        let config = DnsConfig {
+            direct_server: addr,
+            remote_server: addr,
+            direct_domains: vec!["node.example".to_string()],
+            ..Default::default()
+        };
         let (resolver, _) = resolver_with(config, RoutingMode::Global, vec![], None, true);
         // A proxy server hostname must bypass the tunnel's own remote DNS
         // path and be answered by the direct upstream instead.
@@ -1279,8 +1283,10 @@ mod tests {
                 }
             })
         };
-        let mut config = DnsConfig::default();
-        config.direct_server = server_addr;
+        let config = DnsConfig {
+            direct_server: server_addr,
+            ..Default::default()
+        };
         let (resolver, _pool) = resolver_with(config, RoutingMode::Rule, vec![], None, true);
 
         let ips = resolver.resolve_direct_ips("ok.test").await.unwrap();

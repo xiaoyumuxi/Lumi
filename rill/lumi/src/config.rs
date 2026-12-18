@@ -1399,7 +1399,7 @@ fn valid_reality_key(s: &str) -> bool {
 }
 
 fn valid_short_id(s: &str) -> bool {
-    s.len() <= 16 && s.len() % 2 == 0 && s.bytes().all(|b| b.is_ascii_hexdigit())
+    s.len() <= 16 && s.len().is_multiple_of(2) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// Parse the optional sing-box TLS object. Outer None means malformed/unsupported.
@@ -1464,7 +1464,7 @@ fn sing_tls<'a>(m: &'a Value, server: &'a str, allow_reality: bool) -> Option<Op
     }))
 }
 
-fn sing_ws<'a>(m: &'a Value) -> Option<Option<&'a Value>> {
+fn sing_ws(m: &Value) -> Option<Option<&Value>> {
     match m.get("transport") {
         None | Some(Value::Null) => Some(None),
         Some(w) if allowed(w, &["type", "path", "headers"]) && w["type"] == "ws" => Some(Some(w)),
@@ -1520,7 +1520,7 @@ fn parse_uuid(s: &str) -> Option<&str> {
     (id != uuid::Uuid::nil() && id.to_string().eq_ignore_ascii_case(s)).then_some(s)
 }
 
-fn ws_value<'a>(m: &'a Value, sing: bool) -> Option<Option<&'a Value>> {
+fn ws_value(m: &Value, sing: bool) -> Option<Option<&Value>> {
     if sing {
         return sing_ws(m);
     }
@@ -1646,10 +1646,10 @@ fn vless_options<'a>(m: &'a Value, server: &'a str, sing: bool) -> Option<VlessO
             _ => return None,
         };
         let tls_on = tls.is_some();
-        if let Some(flow) = flow {
-            if flow != "xtls-rprx-vision" || !tls_on {
-                return None;
-            }
+        if let Some(flow) = flow
+            && (flow != "xtls-rprx-vision" || !tls_on)
+        {
+            return None;
         }
         if ws.is_some() && !tls_on {
             return None;
@@ -1698,10 +1698,10 @@ fn vless_options<'a>(m: &'a Value, server: &'a str, sing: bool) -> Option<VlessO
         Some(Value::String(s)) => Some(s.as_str()),
         _ => return None,
     };
-    if let Some(flow) = flow {
-        if flow != "xtls-rprx-vision" || !tls_on {
-            return None;
-        }
+    if let Some(flow) = flow
+        && (flow != "xtls-rprx-vision" || !tls_on)
+    {
+        return None;
     }
     if ws.is_some() && !tls_on {
         return None;

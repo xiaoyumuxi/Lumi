@@ -334,7 +334,7 @@ impl StreamProtocolConfig {
         address: &[u8],
         port: u16,
     ) -> io::Result<StreamProtocolSession> {
-        if port == 0 || !matches!(kind, 1 | 2 | 3) {
+        if port == 0 || !matches!(kind, 1..=3) {
             return Err(invalid("invalid stream protocol target"));
         }
         let ptr = if address.is_empty() {
@@ -361,7 +361,7 @@ impl StreamProtocolConfig {
         port: u16,
         payload: &[u8],
     ) -> io::Result<Vec<u8>> {
-        if port == 0 || !matches!(kind, 1 | 2 | 3) {
+        if port == 0 || !matches!(kind, 1..=3) {
             return Err(invalid("invalid stream protocol target"));
         }
         let seal = self
@@ -439,7 +439,7 @@ impl StreamProtocolConfig {
             return Err(invalid("stream protocol UDP open failed"));
         }
         let written = written as usize;
-        if written > out.len() || addr_len > addr.len() || port == 0 || !matches!(kind, 1 | 2 | 3) {
+        if written > out.len() || addr_len > addr.len() || port == 0 || !matches!(kind, 1..=3) {
             return Err(invalid("invalid stream protocol UDP packet"));
         }
         out.truncate(written);
@@ -618,7 +618,7 @@ fn with_module<T>(
 
 /// Check alignment/null and borrow an immutable vtable stored in a resident image.
 fn api_table<T>(ptr: *const core::ffi::c_void) -> io::Result<&'static T> {
-    if ptr.is_null() || (ptr as usize) % core::mem::align_of::<T>() != 0 {
+    if ptr.is_null() || !(ptr as usize).is_multiple_of(core::mem::align_of::<T>()) {
         return Err(invalid("invalid module API"));
     }
     // SAFETY: the authenticated module guarantees a valid immutable static table

@@ -163,13 +163,8 @@ async fn spawn_udp_sink(
         let counter = count.clone();
         let handle = tokio::spawn(async move {
             let mut buf = [0u8; 4096];
-            loop {
-                match socket.recv_from(&mut buf).await {
-                    Ok(_) => {
-                        counter.fetch_add(1, Ordering::SeqCst);
-                    }
-                    Err(_) => break,
-                }
+            while socket.recv_from(&mut buf).await.is_ok() {
+                counter.fetch_add(1, Ordering::SeqCst);
             }
         });
         return (addr, count, handle);

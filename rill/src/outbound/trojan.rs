@@ -156,6 +156,7 @@ impl Driver for Trojan {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 enum Conn {
     Tls(TlsStream<TcpStream>),
     Ws(super::ws::Binary<TlsStream<TcpStream>>),
@@ -212,14 +213,9 @@ async fn framed(
     let (mut rx, mut tx) = split(stream);
     let (packet_tx, mut packet_rx) = mpsc::channel::<Vec<u8>>(64);
     let reader = tokio::spawn(async move {
-        loop {
-            match read_packet(&mut rx).await {
-                Ok(packet) => {
-                    if packet_tx.send(packet).await.is_err() {
-                        break;
-                    }
-                }
-                Err(_) => break,
+        while let Ok(packet) = read_packet(&mut rx).await {
+            if packet_tx.send(packet).await.is_err() {
+                break;
             }
         }
     });
@@ -355,10 +351,10 @@ fn sha224(data: &[u8]) -> [u8; 28] {
     }
     message.extend_from_slice(&bit_len.to_be_bytes());
 
-    for block in message.chunks_exact(64) {
+    for block in message.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
-        for (i, word) in block.chunks_exact(4).enumerate() {
-            w[i] = u32::from_be_bytes(word.try_into().expect("four bytes"));
+        for (i, word) in block.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*word);
         }
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);

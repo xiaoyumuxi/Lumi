@@ -632,10 +632,10 @@ impl OutboundPool {
         if let Some(entry) = state.nodes.get(&state.primary) {
             return (state.primary.clone(), entry.driver.clone());
         }
-        if let Some(name) = state.order.first() {
-            if let Some(entry) = state.nodes.get(name) {
-                return (name.clone(), entry.driver.clone());
-            }
+        if let Some(name) = state.order.first()
+            && let Some(entry) = state.nodes.get(name)
+        {
+            return (name.clone(), entry.driver.clone());
         }
         let (name, entry) = state
             .nodes
@@ -1070,10 +1070,11 @@ fn parse_probe_url(url: &str, allow_loopback: bool) -> Result<ProbeUrl, &'static
         if !allow_loopback {
             return Err("invalid url");
         }
-    } else if let Some(ip) = ip {
-        if is_non_public_ip(ip) && !(allow_loopback && ip.is_loopback()) {
-            return Err("invalid url");
-        }
+    } else if let Some(ip) = ip
+        && is_non_public_ip(ip)
+        && !(allow_loopback && ip.is_loopback())
+    {
+        return Err("invalid url");
     }
 
     let target = Target {

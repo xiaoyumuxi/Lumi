@@ -431,6 +431,7 @@ async fn frame_udp(
     result
 }
 
+#[allow(clippy::large_enum_variant)]
 enum VmessConn {
     Tcp(TcpStream),
     Tls(TlsStream<TcpStream>),
@@ -815,6 +816,7 @@ impl AsyncWrite for VmessStream {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_request(
     cmd_key: &[u8; 16],
     security: u8,
@@ -1261,10 +1263,10 @@ fn md5(data: &[u8]) -> [u8; 16] {
     let mut b0 = 0xefcd_ab89u32;
     let mut c0 = 0x98ba_dcfeu32;
     let mut d0 = 0x1032_5476u32;
-    for block in message.chunks_exact(64) {
+    for block in message.as_chunks::<64>().0 {
         let mut m = [0u32; 16];
-        for (i, word) in block.chunks_exact(4).enumerate() {
-            m[i] = u32::from_le_bytes(word.try_into().expect("four bytes"));
+        for (i, word) in block.as_chunks::<4>().0.iter().enumerate() {
+            m[i] = u32::from_le_bytes(*word);
         }
         let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
         for i in 0..64 {
@@ -1477,10 +1479,10 @@ fn keccak_f(state: &mut [u64; 25]) {
         b[0] = state[0];
         let mut x = 1usize;
         let mut y = 0usize;
-        for i in 0..24 {
+        for &rho in &RHO {
             let nx = y;
             let ny = (2 * x + 3 * y) % 5;
-            b[nx + 5 * ny] = state[x + 5 * y].rotate_left(RHO[i]);
+            b[nx + 5 * ny] = state[x + 5 * y].rotate_left(rho);
             x = nx;
             y = ny;
         }

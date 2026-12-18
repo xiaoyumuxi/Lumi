@@ -456,9 +456,7 @@ impl State {
                     ),
                 }
             }
-            (true, "POST", "/internal/shutdown") => {
-                return ("200 OK", json!({"ok": true}), true);
-            }
+            (true, "POST", "/internal/shutdown") => ("200 OK", json!({"ok": true}), true),
             (true, "POST", "/internal/select") => respond_result(self.internal_select(body)),
             (true, "POST", "/internal/delay") => respond_result(self.internal_delay(body).await),
             (true, "POST", "/internal/delays") => respond_result(self.internal_delays(body).await),
