@@ -634,6 +634,23 @@ fn compiled_routing(
     Ok((plan, routing))
 }
 
+/// Compile routing including the embedded Tailscale coexistence outbound and
+/// its high-priority split rules when the helper is running.
+fn compiled_routing_for(
+    dir: &Path,
+    settings: &V,
+    tailscale_route: Option<&config::TailscaleRouteConfig>,
+) -> Result<(rill::router::RulePlan, V), String> {
+    let Some(route) = tailscale_route else {
+        return compiled_routing(dir, settings);
+    };
+    let mode = settings_mode(settings)?;
+    let routing = config::routing_document(settings, dir, Some(route))?
+        .ok_or_else(|| "Rill: missing Tailscale routing document".to_string())?;
+    let plan = rill::router::compile_routing_value(&routing, mode, true)?;
+    Ok((plan, routing))
+}
+
 fn exit_route_rows(d: &Daemon) -> Result<Vec<V>, String> {
     rill::exit_route::parse_routes(&d.settings["exitRoute"])?;
     let entries = route_entries(&d.settings["exitRoute"]);
@@ -668,9 +685,11 @@ fn exit_route_rows(d: &Daemon) -> Result<Vec<V>, String> {
 
 async fn rules_list(State(s): State<Shared>) -> Reply {
     let d = s.lock().await;
-    let (plan, _) = compiled_routing(&d.dir, &d.settings).map_err(bad)?;
+    let ts_route = d.tailscale().route_config();
+    let (plan, _) = compiled_routing_for(&d.dir, &d.settings, ts_route.as_ref()).map_err(bad)?;
+    let mode = settings_mode(&d.settings).map_err(bad)?;
     Ok(Json(json!({
-        "mode": plan.mode.as_str(),
+        "mode": mode.as_str(),
         "rules": plan.describe_rules(),
         "ruleSets": rulesets::list(&d.dir),
         "tailscaleRoutes": exit_route_rows(&d).map_err(bad)?,
@@ -739,7 +758,9 @@ async fn rules_match(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
         Some(_) => return Err(bad("invalid network")),
     };
     let d = s.lock().await;
-    let (plan, _) = compiled_routing(&d.dir, &d.settings).map_err(bad)?;
+    let ts_route = d.tailscale().route_config();
+    let (plan, _) = compiled_routing_for(&d.dir, &d.settings, ts_route.as_ref()).map_err(bad)?;
+    let mode = settings_mode(&d.settings).map_err(bad)?;
     let decision = plan.evaluate(network, &target);
     let matched = decision.rule_index.is_some();
     let (target_name, target_kind, policy) = match &decision.action {
@@ -768,7 +789,7 @@ async fn rules_match(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
     Ok(Json(json!({
         "query": query,
         "network": network.as_str(),
-        "mode": plan.mode.as_str(),
+        "mode": mode.as_str(),
         "matched": matched,
         "ruleIndex": decision.rule_index,
         "rule": decision.rule_label,
@@ -797,7 +818,9 @@ async fn save_rules(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
     next["mode"] = json!(mode.as_str());
     next["rules"] = rules.clone();
     config::validate(&next).map_err(bad)?;
-    let (plan, routing) = compiled_routing(&d.dir, &next).map_err(bad)?;
+    let ts_route = d.tailscale().route_config();
+    let (plan, routing) =
+        compiled_routing_for(&d.dir, &next, ts_route.as_ref()).map_err(bad)?;
     d.check();
     if d.worker.is_some() {
         let result = d.worker.as_ref().unwrap().update_rules(routing).await;
@@ -810,7 +833,8 @@ async fn save_rules(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
     if let Err(e) = save(&d.dir.join("settings.json"), &d.settings) {
         d.settings = prev.clone();
         if d.worker.is_some()
-            && let Ok((_, old_routing)) = compiled_routing(&d.dir, &prev)
+            && let Ok((_, old_routing)) =
+                compiled_routing_for(&d.dir, &prev, ts_route.as_ref())
         {
             let _ = d
                 .worker
@@ -827,7 +851,7 @@ async fn save_rules(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
         &format!("更新分流规则: {} 条", plan.rules.len()),
     );
     Ok(Json(json!({
-        "mode": plan.mode.as_str(),
+        "mode": mode.as_str(),
         "rules": plan.describe_rules(),
         "ruleCount": plan.rules.len(),
     })))
@@ -847,7 +871,31 @@ async fn set_mode(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
     next["mode"] = json!(mode);
     config::validate(&next).map_err(bad)?;
     d.check();
+    let ts_route = d.tailscale().route_config();
     if d.worker.is_some() {
+        if ts_route.is_some() {
+            let (_, routing) =
+                compiled_routing_for(&d.dir, &next, ts_route.as_ref()).map_err(bad)?;
+            let result = d.worker.as_ref().unwrap().update_rules(routing).await;
+            if let Err(e) = result {
+                return Err(bad(e));
+            }
+            let old = d.settings["mode"].as_str().unwrap_or("global").to_owned();
+            d.settings = next;
+            if let Err(e) = save(&d.dir.join("settings.json"), &d.settings) {
+                d.settings["mode"] = json!(old);
+                if d.worker.is_some()
+                    && let Ok((_, old_routing)) =
+                        compiled_routing_for(&d.dir, &d.settings, ts_route.as_ref())
+                {
+                    let _ = d.worker.as_ref().unwrap().update_rules(old_routing).await;
+                }
+                return Err(bad(e));
+            }
+            d.logs
+                .push("info", "daemon", &format!("切换运行模式: {mode}"));
+            return Ok(Json(d.status()));
+        }
         let result = d.worker.as_ref().unwrap().set_mode(mode).await;
         if let Err(e) = result {
             return Err(bad(e));
@@ -924,7 +972,9 @@ async fn rulesets_create(State(s): State<Shared>, Json(body): Json<V>) -> Reply 
         _ => return Err(bad("provide exactly one of source or rrsBase64")),
     };
     if rules_reference_set(&d.settings, name) && d.worker.is_some() {
-        let (_, routing) = compiled_routing(&d.dir, &d.settings).map_err(bad)?;
+        let ts_route = d.tailscale().route_config();
+        let (_, routing) =
+            compiled_routing_for(&d.dir, &d.settings, ts_route.as_ref()).map_err(bad)?;
         let result = d.worker.as_ref().unwrap().update_rules(routing).await;
         if let Err(e) = result {
             return Err(bad(e));
@@ -1028,8 +1078,9 @@ async fn patch(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
         .all(|key| matches!(key.as_str(), "mode" | "rules"));
     let has_rules = obj.contains_key("rules");
     let has_mode = obj.contains_key("mode");
-    let compiled = if has_rules {
-        Some(compiled_routing(&d.dir, &next).map_err(bad)?)
+    let ts_route = d.tailscale().route_config();
+    let compiled = if has_rules || (has_mode && ts_route.is_some()) {
+        Some(compiled_routing_for(&d.dir, &next, ts_route.as_ref()).map_err(bad)?)
     } else {
         None
     };
@@ -1046,7 +1097,8 @@ async fn patch(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
                 return Err(bad(e));
             }
             let prev = d.settings.clone();
-            let old_routing = compiled_routing(&d.dir, &prev).ok().map(|(_, r)| r);
+            let old_routing =
+                compiled_routing_for(&d.dir, &prev, ts_route.as_ref()).ok().map(|(_, r)| r);
             let old_mode = prev["mode"].as_str().unwrap_or("global").to_owned();
             d.settings = next;
             if let Err(e) = save(&d.dir.join("settings.json"), &d.settings) {
@@ -1063,11 +1115,13 @@ async fn patch(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
                 d.logs
                     .push("info", "daemon", &format!("切换运行模式: {mode}"));
             }
-            d.logs.push(
-                "info",
-                "daemon",
-                &format!("更新分流规则: {} 条", plan.rules.len()),
-            );
+            if has_rules {
+                d.logs.push(
+                    "info",
+                    "daemon",
+                    &format!("更新分流规则: {} 条", plan.rules.len()),
+                );
+            }
             return Ok(Json(d.public()));
         }
         let mode = next["mode"].as_str().unwrap_or("global").to_owned();
@@ -1573,8 +1627,8 @@ pub(crate) fn app(s: Shared, addr: SocketAddr) -> Router {
  .route("/tun/service",get(tun_service_status).post(tun_service_status))
  .route("/tun/service/plan",post(tun_service_plan))
  .route("/configs",get(configs_get))
- .with_state(s)
- .nest("/tailscale", crate::tailscale::routes());
+ .with_state(s.clone())
+ .nest("/tailscale", crate::tailscale::routes(s));
     Router::new()
         .nest("/api/v1", api)
         .fallback(|| async {

@@ -1348,3 +1348,417 @@ async fn ss_aead_import_pool_isolation_and_public_summaries() {
     let v = pool_nodes.iter().find(|n| n["name"] == "V").unwrap();
     assert!(!v.to_string().contains("ss-test-pass"));
 }
+
+#[tokio::test]
+async fn wave5b_clash_airport_all_protocols_reality_obfs_insecure() {
+    let uuid = "11111111-2222-4333-8444-555555555555";
+    let pbk = base64::engine::general_purpose::STANDARD.encode([7u8; 32]);
+    let raw = format!(
+        r#"proxies:
+  - name: "🇭🇰 香港01 | 专线"
+    type: vless
+    server: edge.example
+    port: 443
+    uuid: {uuid}
+    tls: true
+    servername: sni.example
+    flow: xtls-rprx-vision
+    reality-opts:
+      public-key: {pbk}
+      short-id: "01ab"
+    client-fingerprint: chrome
+    alpn: [h2, http/1.1]
+    udp: true
+  - name: "🇯🇵 Trojan WS"
+    type: trojan
+    server: trojan.example
+    port: 443
+    password: trojan-secret-pass
+    sni: tls.example
+    skip-cert-verify: true
+    network: ws
+    ws-opts:
+      path: /ws?ed=2048
+      headers:
+        Host: ws.example
+    udp: true
+  - name: "🇸🇬 VMess AEAD"
+    type: vmess
+    server: vmess.example
+    port: 443
+    uuid: {uuid}
+    alterId: 0
+    cipher: auto
+    tls: true
+    servername: vmess.example
+    network: ws
+    ws-opts:
+      path: /vm
+      headers:
+        Host: vm-ws.example
+    tfo: true
+  - name: "🇺🇸 HY2 Salamander"
+    type: hy2
+    server: hy2.example
+    ports: "20000-30000"
+    password: hy2-secret-pass
+    sni: hy2.example
+    obfs: salamander
+    obfs-password: obfs-pass-1234
+    up: "100 Mbps"
+    down: 250
+    skip-cert-verify: true
+  - name: "🇬🇧 Legacy VMess"
+    type: vmess
+    server: old.example
+    port: 443
+    uuid: {uuid}
+    alterId: 64
+    cipher: auto
+  - name: "🇩🇪 SS UDP"
+    type: ss
+    server: ss.example
+    port: 8388
+    cipher: aes-256-gcm
+    password: ss-secret-pass
+    udp: true
+    tfo: true
+    mptcp: false
+  - name: "🇫🇷 Unsupported"
+    type: wireguard
+    server: wg.example
+    port: 51820
+"#
+    );
+    let report = config::inspect_import(&raw).unwrap();
+    assert_eq!(
+        report
+            .accepted
+            .iter()
+            .map(|n| (n.name.as_str(), n.protocol, n.tls, n.ws, n.udp))
+            .collect::<Vec<_>>(),
+        vec![
+            ("🇭🇰 香港01 | 专线", "VLESS", true, false, true),
+            ("🇯🇵 Trojan WS", "Trojan", true, true, false),
+            ("🇸🇬 VMess AEAD", "VMess", true, true, false),
+            ("🇺🇸 HY2 Salamander", "Hysteria2", true, false, true),
+            ("🇩🇪 SS UDP", "Shadowsocks", false, false, true),
+        ]
+    );
+    assert_eq!(report.skipped.len(), 2);
+    assert_eq!(
+        report.skipped[0].reason,
+        "暂不支持旧版非 AEAD VMess（alterId > 0）"
+    );
+    assert_eq!(report.skipped[1].reason, "暂不支持协议 wireguard");
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w == "部分节点启用了跳过证书校验（skip-cert-verify）")
+    );
+    let public = format!("{:?}{:?}", report.accepted, report.skipped);
+    for secret in [
+        "trojan-secret-pass",
+        "hy2-secret-pass",
+        "obfs-pass-1234",
+        "ss-secret-pass",
+        "11111111-2222",
+    ] {
+        assert!(!public.contains(secret), "{secret}");
+    }
+    // Sanitized payload passes strict subscription parsing.
+    let pairs = config::subscription(&report.sanitized_payload).unwrap();
+    assert_eq!(pairs.len(), 5);
+    let idx = |name: &str| pairs.iter().position(|(node, _)| node.name == name).unwrap();
+
+    let reality = &pairs[idx("🇭🇰 香港01 | 专线")].0;
+    assert_eq!(
+        reality.args,
+        vec![
+            "vless",
+            "--server",
+            "edge.example:443",
+            "--sni",
+            "sni.example",
+            "--flow",
+            "xtls-rprx-vision",
+            "--reality-pbk",
+            pbk.as_str(),
+            "--reality-sid",
+            "01ab",
+        ]
+    );
+    assert_eq!(
+        reality.env,
+        vec![("RILL_VLESS_UUID".to_string(), uuid.to_string())]
+    );
+
+    let trojan = &pairs[idx("🇯🇵 Trojan WS")].0;
+    assert_eq!(
+        trojan.args,
+        vec![
+            "trojan",
+            "--server",
+            "trojan.example:443",
+            "--sni",
+            "tls.example",
+            "--insecure",
+            "--ws-host",
+            "ws.example",
+            "--ws-path-env",
+        ]
+    );
+    assert_eq!(
+        trojan.env,
+        vec![
+            ("RILL_TROJAN_PASSWORD".to_string(), "trojan-secret-pass".to_string()),
+            ("RILL_WS_PATH".to_string(), "/ws?ed=2048".to_string()),
+        ]
+    );
+
+    let vmess = &pairs[idx("🇸🇬 VMess AEAD")].0;
+    assert_eq!(
+        vmess.args,
+        vec![
+            "vmess",
+            "--server",
+            "vmess.example:443",
+            "--tls",
+            "--sni",
+            "vmess.example",
+            "--cipher",
+            "auto",
+            "--ws-host",
+            "vm-ws.example",
+            "--ws-path-env",
+        ]
+    );
+    assert_eq!(
+        vmess.env,
+        vec![
+            ("RILL_VMESS_UUID".to_string(), uuid.to_string()),
+            ("RILL_WS_PATH".to_string(), "/vm".to_string()),
+        ]
+    );
+
+    let hy2 = &pairs[idx("🇺🇸 HY2 Salamander")].0;
+    assert_eq!(
+        hy2.args,
+        vec![
+            "hy2",
+            "--server",
+            "hy2.example:20000",
+            "--sni",
+            "hy2.example",
+            "--insecure",
+            "--obfs",
+            "salamander",
+            "--up-mbps",
+            "100",
+            "--down-mbps",
+            "250",
+        ]
+    );
+    assert_eq!(
+        hy2.env,
+        vec![
+            ("RILL_HY2_AUTH".to_string(), "hy2-secret-pass".to_string()),
+            (
+                "RILL_HY2_OBFS_PASSWORD".to_string(),
+                "obfs-pass-1234".to_string()
+            ),
+        ]
+    );
+    let ss = &pairs[idx("🇩🇪 SS UDP")].0;
+    assert_eq!(
+        ss.args,
+        vec![
+            "ss",
+            "--server",
+            "ss.example:8388",
+            "--cipher",
+            "aes-256-gcm",
+        ]
+    );
+    for node in [reality, trojan, vmess, hy2, ss] {
+        let args = node.args.join(" ");
+        for secret in [
+            uuid,
+            "trojan-secret-pass",
+            "hy2-secret-pass",
+            "obfs-pass-1234",
+            "ss-secret-pass",
+        ] {
+            assert!(!args.contains(secret), "{args}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn wave5b_sing_box_all_protocols_reality_obfs_insecure() {
+    let uuid = "11111111-2222-4333-8444-555555555555";
+    let pbk = base64::engine::general_purpose::STANDARD.encode([9u8; 32]);
+    let raw = serde_json::json!({
+        "outbounds": [
+            {
+                "tag": "S-Reality",
+                "type": "vless",
+                "server": "edge.example",
+                "server_port": 443,
+                "uuid": uuid,
+                "flow": "xtls-rprx-vision",
+                "packet_encoding": "xudp",
+                "domain_strategy": "prefer_ipv4",
+                "tls": {
+                    "enabled": true,
+                    "server_name": "sni.example",
+                    "reality": {"enabled": true, "public_key": pbk, "short_id": "ab"}
+                }
+            },
+            {
+                "tag": "S-Trojan",
+                "type": "trojan",
+                "server": "trojan.example",
+                "server_port": 8443,
+                "password": "sing-trojan-pass",
+                "tls": {"enabled": true, "server_name": "trojan-tls.example", "insecure": true}
+            },
+            {
+                "tag": "S-VMess",
+                "type": "vmess",
+                "server": "vmess.example",
+                "server_port": 80,
+                "uuid": uuid,
+                "security": "chacha20-poly1305",
+                "alter_id": 0,
+                "transport": {"type": "ws", "path": "/sm", "headers": {"Host": "vm-ws.example"}}
+            },
+            {
+                "tag": "S-HY2",
+                "type": "hysteria2",
+                "server": "hy2.example",
+                "server_port": 443,
+                "password": "sing-hy2-pass",
+                "obfs": {"type": "salamander", "password": "sing-obfs-1234"},
+                "up_mbps": 50,
+                "down_mbps": 80,
+                "tls": {"enabled": true, "server_name": "hy2.example", "insecure": true}
+            },
+            {
+                "tag": "S-Legacy",
+                "type": "vmess",
+                "server": "old.example",
+                "server_port": 443,
+                "uuid": uuid,
+                "alter_id": 4
+            },
+            {"tag": "S-Direct", "type": "direct"}
+        ],
+        "route": {"rules": []}
+    })
+    .to_string();
+    let report = config::inspect_import(&raw).unwrap();
+    assert_eq!(report.format, "sing-box");
+    assert_eq!(
+        report
+            .accepted
+            .iter()
+            .map(|n| (n.name.as_str(), n.protocol, n.tls, n.ws))
+            .collect::<Vec<_>>(),
+        vec![
+            ("S-Reality", "VLESS", true, false),
+            ("S-Trojan", "Trojan", true, false),
+            ("S-VMess", "VMess", false, true),
+            ("S-HY2", "Hysteria2", true, false),
+        ]
+    );
+    assert_eq!(report.skipped[0].reason, "暂不支持旧版非 AEAD VMess（alterId > 0）");
+    assert_eq!(report.skipped[1].reason, "暂不支持协议 direct");
+    assert!(report.warnings.iter().any(|w| w.contains("分流规则")));
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w == "部分节点启用了跳过证书校验（skip-cert-verify）")
+    );
+    let pairs = config::subscription(&report.sanitized_payload).unwrap();
+    let idx = |name: &str| pairs.iter().position(|(node, _)| node.name == name).unwrap();
+    assert_eq!(
+        pairs[idx("S-Reality")].0.args,
+        vec![
+            "vless",
+            "--server",
+            "edge.example:443",
+            "--sni",
+            "sni.example",
+            "--flow",
+            "xtls-rprx-vision",
+            "--reality-pbk",
+            pbk.as_str(),
+            "--reality-sid",
+            "ab",
+        ]
+    );
+    let trojan = &pairs[idx("S-Trojan")].0;
+    assert_eq!(
+        trojan.args,
+        vec![
+            "trojan",
+            "--server",
+            "trojan.example:8443",
+            "--sni",
+            "trojan-tls.example",
+            "--insecure",
+        ]
+    );
+    let vmess = &pairs[idx("S-VMess")].0;
+    assert_eq!(
+        vmess.args,
+        vec![
+            "vmess",
+            "--server",
+            "vmess.example:80",
+            "--cipher",
+            "chacha20-poly1305",
+            "--ws-host",
+            "vm-ws.example",
+            "--ws-path-env",
+        ]
+    );
+    assert!(!vmess.args.iter().any(|a| a == "--tls"));
+    let hy2 = &pairs[idx("S-HY2")].0;
+    assert_eq!(
+        hy2.args,
+        vec![
+            "hy2",
+            "--server",
+            "hy2.example:443",
+            "--sni",
+            "hy2.example",
+            "--insecure",
+            "--obfs",
+            "salamander",
+            "--up-mbps",
+            "50",
+            "--down-mbps",
+            "80",
+        ]
+    );
+    assert_eq!(
+        hy2.env,
+        vec![
+            ("RILL_HY2_AUTH".to_string(), "sing-hy2-pass".to_string()),
+            (
+                "RILL_HY2_OBFS_PASSWORD".to_string(),
+                "sing-obfs-1234".to_string()
+            ),
+        ]
+    );
+    for node in [trojan, vmess, hy2] {
+        let args = node.args.join(" ");
+        for secret in [uuid, "sing-trojan-pass", "sing-hy2-pass", "sing-obfs-1234"] {
+            assert!(!args.contains(secret), "{args}");
+        }
+    }
+}

@@ -10,6 +10,7 @@ use serde_json::{Value as V, json};
 use std::{
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -81,6 +82,9 @@ pub(crate) struct Daemon {
     pub(crate) dns_listen: Option<SocketAddr>,
 }
 impl Daemon {
+    pub(crate) fn tailscale(&self) -> Arc<crate::tailscale::TailscaleManager> {
+        crate::tailscale::manager_for(&self.dir)
+    }
     pub(crate) fn public(&self) -> V {
         let mut st = self.settings.clone();
         st["engine"] = json!("rill");
@@ -135,7 +139,16 @@ impl Daemon {
         let allow_lan = self.settings["allowLan"] == true;
         let fake_ip = self.settings["fakeIp"] == true;
         let dns_listen = self.dns_listen.map(|addr| addr.to_string());
-        json!({"selectedNode":selected,"coreState":state,"supervisor":"lumi-rust","engine":"rill","version":env!("CARGO_PKG_VERSION"),"mode":mode,"ruleCount":rule_count,"workerPid":self.worker.as_ref().map_or(0,Worker::pid),"startedAt":self.started,"restartCount":self.restarts,"lastError":self.error,"settings":self.public(),"activeProfileId":self.settings["activeProfileId"],"tailscaleState":"Stopped","goroutines":0,"memoryBytes":0,"uploadTotal":0u64,"downloadTotal":0u64,"uploadSpeed":0u64,"downloadSpeed":0u64,"activeConnections":0usize,"shards":0usize,"poolSize":0usize,"tunService":tun_service,"systemProxyActive":system_proxy_active,"tunActive":tun_active,"allowLan":allow_lan,"fakeIp":fake_ip,"dnsListen":dns_listen,"warnings":[]})
+        let tailscale_route = self.tailscale().route_config();
+        let tailscale_socks = tailscale_route
+            .as_ref()
+            .map(|route| route.socks_addr.clone());
+        let tailscale_state = if tailscale_socks.is_some() {
+            "Running"
+        } else {
+            "Stopped"
+        };
+        json!({"selectedNode":selected,"coreState":state,"supervisor":"lumi-rust","engine":"rill","version":env!("CARGO_PKG_VERSION"),"mode":mode,"ruleCount":rule_count,"workerPid":self.worker.as_ref().map_or(0,Worker::pid),"startedAt":self.started,"restartCount":self.restarts,"lastError":self.error,"settings":self.public(),"activeProfileId":self.settings["activeProfileId"],"tailscaleState":tailscale_state,"tailscaleEmbedded":true,"tailscaleSocksAddr":tailscale_socks,"goroutines":0,"memoryBytes":0,"uploadTotal":0u64,"downloadTotal":0u64,"uploadSpeed":0u64,"downloadSpeed":0u64,"activeConnections":0usize,"shards":0usize,"poolSize":0usize,"tunService":tun_service,"systemProxyActive":system_proxy_active,"tunActive":tun_active,"allowLan":allow_lan,"fakeIp":fake_ip,"dnsListen":dns_listen,"warnings":[]})
     }
     pub(crate) async fn stop(&mut self) -> Result<(), String> {
         self.error.clear();
@@ -180,7 +193,17 @@ impl Daemon {
     async fn launch(&mut self) -> Result<(), String> {
         self.validate_routes(&self.settings)?;
         let node = config::selected(&self.settings, &self.profiles)?;
-        let pool = config::pool_document(&self.settings, &self.profiles, &node, &self.dir)?;
+        let tailscale_route = self.tailscale().route_config();
+        let pool = match tailscale_route.as_ref() {
+            Some(route) => config::pool_document_with_tailscale(
+                &self.settings,
+                &self.profiles,
+                &node,
+                &self.dir,
+                Some(route),
+            )?,
+            None => config::pool_document(&self.settings, &self.profiles, &node, &self.dir)?,
+        };
         let port = |key: &str| {
             self.settings[key]
                 .as_u64()
@@ -258,6 +281,21 @@ impl Daemon {
         }
         Ok(())
     }
+    /// Rebuild the Rill worker pool/routing after the embedded Tailscale
+    /// helper starts, stops or changes its advertised subnet routes.
+    pub(crate) async fn refresh_after_tailscale_change(&mut self) {
+        if self.worker.is_none() {
+            return;
+        }
+        if let Err(e) = self.stop().await {
+            self.logs
+                .push("error", "daemon", &format!("停止核心以更新 Tailscale 分流失败: {e}"));
+        }
+        if let Err(e) = self.start().await {
+            self.logs
+                .push("error", "daemon", &format!("重启核心应用 Tailscale 分流失败: {e}"));
+        }
+    }
     pub(crate) async fn apply(&mut self, mut next: V, activate: bool) -> Result<(), String> {
         if next["activeProfileId"] != self.settings["activeProfileId"] {
             next["autoSwitch"] = json!(false);
@@ -319,7 +357,11 @@ impl Daemon {
 
 impl Drop for Daemon {
     fn drop(&mut self) {
+        // Drop the worker first (kill_on_drop), then stop the embedded
+        // Tailscale child so no orphan process is left behind on shutdown.
+        let _ = self.worker.take();
         let _ = self.sysproxy.clear();
         let _ = self.tun_service.stop();
+        self.tailscale().shutdown_blocking();
     }
 }

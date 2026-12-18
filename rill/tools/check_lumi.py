@@ -487,6 +487,62 @@ def check_network_stack(control, mixed, ipc, clash, dns_port):
           'TUN+FakeIP invariant, real DNS hosts + FakeIP, clean restore')
 
 
+
+def check_tailscale(control):
+    disabled_msg = '内置 Tailscale 小核就绪，开启后可直接与 VPN 规则分流共存（无需官方客户端）'
+    status = call(control, '/api/v1/tailscale/status')
+    require(status['enabled'] is False and status['embedded'] is True and status['installed'] is True
+            and status['available'] is True and status['running'] is False
+            and status['backendState'] == 'Stopped' and status['message'] == disabled_msg,
+            'embedded Tailscale disabled status mismatch')
+    call(control, '/api/v1/tailscale/config', 'PATCH', {'hostname': '-bad'}, 400)
+    call(control, '/api/v1/tailscale/config', 'PATCH', {'controlUrl': 'ftp://bad.example'}, 400)
+    call(control, '/api/v1/tailscale/config', 'PATCH', {'unknown': True}, 400)
+    call(control, '/api/v1/tailscale/ping', 'POST', {'target': ''}, 400)
+    call(control, '/api/v1/tailscale/config', 'PATCH', {'exitNode': 'bad value'}, 400)
+
+    running = call(control, '/api/v1/tailscale/config', 'PATCH', {'enabled': True})
+    socks = running.get('socksAddr', '')
+    require(running['enabled'] is True and running['embedded'] is True and running['running'] is True
+            and running['backendState'] == 'Running' and running['loggedIn'] is True
+            and socks.startswith(HOST + ':') and running.get('magicDnsSuffix') == 'dry-run.ts.net'
+            and '100.64.0.1' in running.get('tailscaleIPs', []), 'embedded Tailscale dry-run start failed')
+    host = call(control, '/api/v1/status')
+    require(host.get('tailscaleEmbedded') is True and host.get('tailscaleSocksAddr') == socks
+            and host.get('coreState') == 'running', 'daemon status missing embedded Tailscale fields')
+
+    ts_rule = call(control, '/api/v1/rules/match', 'POST', {'query': '100.64.0.2'})
+    require(ts_rule.get('target') == 'TAILSCALE' and ts_rule.get('matched') is True,
+            'tailnet IPv4 split rule not highest priority')
+    ts_name = call(control, '/api/v1/rules/match', 'POST', {'query': 'peer.tail.ts.net'})
+    require(ts_name.get('target') == 'TAILSCALE', 'ts.net split rule missing')
+    pinged = call(control, '/api/v1/tailscale/ping', 'POST', {'target': '100.64.0.1'})
+    require(pinged.get('ok') is True and pinged.get('ip') == '100.64.0.1'
+            and pinged.get('latencyMs', 0) > 0 and pinged.get('direct') is True
+            and isinstance(pinged.get('path'), str), 'embedded Tailscale ping failed')
+    logged_in = call(control, '/api/v1/tailscale/login', 'POST', {})
+    require(logged_in.get('loggedIn') is True and logged_in.get('running') is True,
+            'embedded Tailscale login failed')
+    updated = call(control, '/api/v1/tailscale/config', 'PATCH',
+                   {'acceptRoutes': False, 'hostname': 'lumi-check', 'exitNode': '100.64.0.9'})
+    require(updated.get('hostname') == 'lumi-check' and updated.get('acceptRoutes') is False
+            and updated.get('exitNode') == '100.64.0.9', 'embedded Tailscale prefs update failed')
+    logged_out = call(control, '/api/v1/tailscale/logout', 'POST', {})
+    require(logged_out.get('ok') is True and logged_out['status']['loggedIn'] is False,
+            'embedded Tailscale logout failed')
+
+    stopped = call(control, '/api/v1/tailscale/config', 'PATCH', {'enabled': False})
+    require(stopped['enabled'] is False and stopped['running'] is False
+            and stopped['backendState'] == 'Stopped' and stopped['message'] == disabled_msg,
+            'embedded Tailscale stop failed')
+    after = call(control, '/api/v1/status')
+    require(after.get('tailscaleEmbedded') is True and after.get('tailscaleSocksAddr') is None
+            and after.get('coreState') == 'running', 'daemon status not refreshed after Tailscale stop')
+    plain = call(control, '/api/v1/rules/match', 'POST', {'query': '100.64.0.2'})
+    require(plain.get('target') != 'TAILSCALE', 'Tailscale split rule leaked after stop')
+    print('PASS embedded Tailscale: disabled status, dry-run toggle, SOCKS collision, high-priority split rules, ping, prefs, logout, port/rule cleanup')
+
+
 def check(args, folder):
     user = uuid.uuid4()
     with contextlib.ExitStack() as stack:
@@ -513,7 +569,7 @@ def check(args, folder):
         for name, obj in [('settings', settings), ('profiles', [profile])]:
             (folder / (name + '.json')).write_text(json.dumps(obj), encoding='utf-8')
         env = {k: v for k, v in os.environ.items() if not k.startswith(('LUMI_RILL_', 'RILL_'))}
-        env.update(LUMI_RILL_DNS_LISTEN=f'{HOST}:{dns_port}', LUMI_RILL_BIN=str(args.rill.resolve()), LUMI_RILL_NODE=NODE, NO_PROXY=HOST, no_proxy=HOST, LUMI_SYSPROXY_DRY_RUN='1', LUMI_TUN_DRY_RUN='1')
+        env.update(LUMI_RILL_DNS_LISTEN=f'{HOST}:{dns_port}', LUMI_RILL_BIN=str(args.rill.resolve()), LUMI_RILL_NODE=NODE, NO_PROXY=HOST, no_proxy=HOST, LUMI_SYSPROXY_DRY_RUN='1', LUMI_TUN_DRY_RUN='1', LUMI_TAILSCALE_DRY_RUN='1')
         if args.module_dir:
             env['LUMI_RILL_MODULE_DIR'] = str(args.module_dir.resolve())
         for sock in sockets[1:]:
@@ -613,6 +669,7 @@ def check(args, folder):
             call(control, '/api/v1/settings', 'PATCH', {'autoSwitch': False, 'directFallback': False, 'backupNode': ''})
             check_hot_switch_and_connections(control, mixed, listener, backup, user, backup_user, folder)
             check_rules_and_rulesets(control, mixed)
+            check_tailscale(control)
             listener.close()
             no_direct(mixed)
             check_policy(control, mixed, backup, backup_user, folder, imported)
