@@ -699,9 +699,16 @@ pub fn tailscale_only_plan(
     if !tailscale_socks_valid(&tailscale_route.socks_addr) {
         return Err("Rill: invalid Tailscale route configuration".into());
     }
+    // Rill rejects an unknown primary protocol, so the loopback Tailscale
+    // outbound is the primary. Every non-Tailscale flow still resolves to
+    // DIRECT through the routing rules instead of the primary.
     let node = Node {
-        name: "Lumi-Direct".into(),
-        args: vec!["direct".into()],
+        name: TAILSCALE_OUTBOUND.into(),
+        args: vec![
+            "socks5".into(),
+            "--server".into(),
+            tailscale_route.socks_addr.clone(),
+        ],
         env: Vec::new(),
     };
     let routing = routing_document(
@@ -712,14 +719,7 @@ pub fn tailscale_only_plan(
     .ok_or("Rill: invalid Tailscale route configuration")?;
     let mut pool = json!({
         "primary": &node.name,
-        "nodes": [
-            {"name": &node.name, "args": &node.args, "env": &node.env},
-            {
-                "name": TAILSCALE_OUTBOUND,
-                "args": ["socks5", "--server", tailscale_route.socks_addr],
-                "env": [],
-            },
-        ],
+        "nodes": [{"name": &node.name, "args": &node.args, "env": &node.env}],
         "routing": routing,
     });
     if let Some(dns) = pool_dns(settings) {
@@ -2989,16 +2989,16 @@ proxy-groups: []";
             "rules": [{"type":"DOMAIN","payload":"blocked.example","target":"REJECT"}]
         });
         let (node, pool) = worker_plan(&settings, &[], dir.path(), Some(&ts)).unwrap();
-        assert_eq!(node.name, "Lumi-Direct");
-        assert_eq!(node.args, ["direct"]);
-        assert_eq!(pool["primary"], "Lumi-Direct");
+        assert_eq!(node.name, "TAILSCALE");
+        assert_eq!(node.args, ["socks5", "--server", "127.0.0.1:63294"]);
+        assert_eq!(pool["primary"], "TAILSCALE");
         let names: Vec<_> = pool["nodes"]
             .as_array()
             .unwrap()
             .iter()
             .map(|n| n["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, ["Lumi-Direct", "TAILSCALE"]);
+        assert_eq!(names, ["TAILSCALE"]);
         let routing = &pool["routing"];
         assert_eq!(routing["mode"], "rule");
         let rules = routing["rules"].as_array().unwrap();
