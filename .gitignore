@@ -5,12 +5,17 @@
 !/rill/
 !/rill/ROADMAP.md
 !/rill/Cargo.toml
-!/rill/Cargo.lock
+!/rill/mobile/
+!/rill/mobile/Cargo.toml
+!/rill/mobile/Cargo.lock
+!/rill/mobile/src/
+!/rill/mobile/src/*.rs
 !/rill/lumi/
 !/rill/lumi/Cargo.toml
 !/rill/lumi/src/
 !/rill/lumi/src/*.rs
 !/rill/README.md
+!/rill/Cargo.lock
 !/rill/presets/
 !/rill/presets/socks5-direct.json
 !/rill/presets/http-direct.json
@@ -73,6 +78,7 @@
 !/android/src/*.kt
 !/android/package.sh
 !/core/build-android.sh
+!/android/build-rust.sh
 !/core/lumicore.go
 !/packaging/
 !/packaging/*.py

@@ -1,0 +1,35 @@
+[workspace]
+
+[package]
+name = "lumi-mobile"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rill = { path = "..", default-features = false, features = ["static-vless", "static-hy2"] }
+rill-relay = { path = "../relay" }
+jni = "0.21"
+tokio = { version = "1", features = ["full"] }
+netstack-smoltcp = "=0.2.5"
+futures-util = { version = "0.3", features = ["sink"] }
+libc = "0.2"
+serde_json = "1"
+serde_yaml_ng = "0.10"
+uuid = "1"
+pico-args = "0.5"
+tempfile = "3"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+base64 = "0.22"
+axum = { version = "0.8", default-features = false, features = ["tokio", "http1", "json"] }
+
+[profile.release]
+strip = true
+opt-level = 3
+lto = "thin"
+
+[profile.dev]
+debug = 0

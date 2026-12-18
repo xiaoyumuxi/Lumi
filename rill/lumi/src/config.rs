@@ -374,6 +374,40 @@ fn select(
     Err(NODE.into())
 }
 
+/// Unlike desktop selection, validate every entry and reject extra policy.
+/// Pair each node with a standalone profile suitable for private storage.
+#[allow(dead_code)]
+pub fn subscription(raw: &str) -> Result<Vec<(Node, Value)>, String> {
+    let root = if raw.trim_start().starts_with('{') {
+        strict_json(raw)
+    } else {
+        clash(raw)
+    }
+    .ok_or(PROFILE)?;
+    let sing = root.get("outbounds").is_some();
+    let (list, key) = if sing {
+        ("outbounds", "tag")
+    } else {
+        ("proxies", "name")
+    };
+    let items = root[list].as_array().ok_or(PROFILE)?;
+    if items.is_empty() || !only(&root, &[list]) {
+        return Err(PROFILE.into());
+    }
+    let mut seen = HashSet::new();
+    items
+        .iter()
+        .map(|item| {
+            let name = item[key].as_str().filter(|s| valid_name(s)).ok_or(NODE)?;
+            if !seen.insert(name) {
+                return Err("Rill: ambiguous node name".into());
+            }
+            let node = parse_node(item, name, sing, None).ok_or(NODE)?;
+            Ok((node, json!({(list): [item]})))
+        })
+        .collect()
+}
+
 struct Transport<'a> {
     sni: Option<&'a str>,
     ws: Option<&'a Value>,
