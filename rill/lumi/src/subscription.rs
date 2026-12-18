@@ -7,6 +7,9 @@ pub(crate) const LIMIT: usize = 1 << 20;
 pub(crate) const INVALID: &str = "Rill: invalid or unsupported subscription";
 const FETCH: &str = "Rill: cannot download HTTPS subscription";
 const USERINFO: &str = "subscription-userinfo";
+// Many subscription providers gate requests by client User-Agent and answer
+// the default library UA with an error page; present a Clash-compatible one.
+const USER_AGENT: &str = "clash-verge/v2.0.3";
 pub(crate) fn allowed(url: &Url) -> bool {
     url.scheme() == "https"
         && url.host().is_some()
@@ -94,7 +97,12 @@ pub fn fetch_remote(link: &str) -> Result<(String, UserInfo), String> {
             }
         }))
         .build()
-        .and_then(|client| client.get(url).send())
+        .and_then(|client| {
+            client
+                .get(url)
+                .header(reqwest::header::USER_AGENT, USER_AGENT)
+                .send()
+        })
         .map_err(|_| FETCH)?;
     if !response.status().is_success()
         || response.content_length().is_some_and(|n| n > LIMIT as u64)
