@@ -12,6 +12,7 @@ pub mod exit_route;
 pub mod outbound;
 pub mod pool;
 pub mod reactor;
+pub mod router;
 pub mod tracker;
 
 pub use forward::dispatch;

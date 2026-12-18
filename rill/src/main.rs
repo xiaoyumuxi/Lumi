@@ -12,6 +12,7 @@ use rill::{
     dispatch, http,
     pool::OutboundPool,
     reactor::{ConnHandler, ShardPool},
+    router::{RoutedDriver, RoutingMode},
     tracker::{TrackContext, Tracker, TrackedOutbound},
 };
 use std::{io, net::SocketAddr, pin::Pin, sync::Arc, time::Duration};
@@ -84,6 +85,39 @@ struct Route {
     deadline: Duration,
     tracker: Arc<Tracker>,
     shards: usize,
+    direct: Arc<rill::outbound::Outbound>,
+    direct_available: bool,
+}
+
+/// Placeholder used when built-in Direct is not compiled in. It fails closed
+/// instead of silently leaking traffic through another path.
+struct NoDirect;
+
+impl dispatch::Driver for NoDirect {
+    type Connection = tokio::io::DuplexStream;
+
+    async fn open(&self, _: &rill::Target) -> io::Result<Self::Connection> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "direct outbound unavailable",
+        ))
+    }
+
+    async fn associate(
+        &self,
+        mut control: TcpStream,
+        _: rill::Target,
+        _: Duration,
+    ) -> io::Result<()> {
+        rill::socks::reply(&mut control, 7).await
+    }
+}
+
+fn build_shared_direct() -> (Arc<rill::outbound::Outbound>, bool) {
+    match rill::pool::build_node(&["direct".to_string()], &[]) {
+        Ok(driver) => (Arc::new(driver), true),
+        Err(_) => (Arc::new(rill::builtin::Outbound::new(NoDirect)), false),
+    }
 }
 type Task = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
 struct Endpoint {
@@ -196,6 +230,7 @@ fn assemble(
             (listen, deadline, protocol, pool)
         };
         let fallbacks = plan.map(|p| p.build(deadline)).transpose()?;
+        let (direct, direct_available) = build_shared_direct();
         Ok(Arc::new(Route {
             listen,
             pool,
@@ -204,6 +239,8 @@ fn assemble(
             deadline,
             tracker,
             shards,
+            direct,
+            direct_available,
         }))
     })?;
     let mut register = |id: &str,
@@ -219,19 +256,72 @@ fn assemble(
     };
     register("inbound.socks5", "SOCKS5", |s, r, shard| {
         Box::pin(async move {
-            let tracked = tracked_for(&s, &r, shard);
-            dispatch::handle(s, &tracked, r.deadline).await
+            let router = r.pool.router();
+            if router.mode() == RoutingMode::Global {
+                let tracked = tracked_for(&s, &r, shard);
+                dispatch::handle(s, &tracked, r.deadline).await
+            } else {
+                let source = s
+                    .peer_addr()
+                    .map(|addr| addr.to_string())
+                    .unwrap_or_default();
+                let routed = RoutedDriver::new_checked(
+                    router,
+                    r.pool.clone(),
+                    r.direct.clone(),
+                    r.direct_available,
+                    r.tracker.clone(),
+                    shard,
+                    source,
+                );
+                dispatch::handle(s, &routed, r.deadline).await
+            }
         })
     })?;
     register("inbound.http", "HTTP CONNECT", |s, r, shard| {
         Box::pin(async move {
-            let tracked = tracked_for(&s, &r, shard);
-            http::handle(s, &tracked, r.deadline).await
+            let router = r.pool.router();
+            if router.mode() == RoutingMode::Global {
+                let tracked = tracked_for(&s, &r, shard);
+                http::handle(s, &tracked, r.deadline).await
+            } else {
+                let source = s
+                    .peer_addr()
+                    .map(|addr| addr.to_string())
+                    .unwrap_or_default();
+                let routed = RoutedDriver::new_checked(
+                    router,
+                    r.pool.clone(),
+                    r.direct.clone(),
+                    r.direct_available,
+                    r.tracker.clone(),
+                    shard,
+                    source,
+                );
+                http::handle(s, &routed, r.deadline).await
+            }
         })
     })?;
     if enabled {
         register("inbound.mixed", "Mixed", |s, r, shard| {
             Box::pin(async move {
+                let router = r.pool.router();
+                if router.mode() != RoutingMode::Global {
+                    let source = s
+                        .peer_addr()
+                        .map(|addr| addr.to_string())
+                        .unwrap_or_default();
+                    let routed = RoutedDriver::new_checked(
+                        router,
+                        r.pool.clone(),
+                        r.direct.clone(),
+                        r.direct_available,
+                        r.tracker.clone(),
+                        shard,
+                        source,
+                    );
+                    return rill::mixed::handle(s, &routed, r.deadline).await;
+                }
                 let source = s
                     .peer_addr()
                     .map(|addr| addr.to_string())
@@ -252,8 +342,26 @@ fn assemble(
     } else {
         register("inbound.mixed", "Mixed", |s, r, shard| {
             Box::pin(async move {
-                let tracked = tracked_for(&s, &r, shard);
-                rill::mixed::handle(s, &tracked, r.deadline).await
+                let router = r.pool.router();
+                if router.mode() == RoutingMode::Global {
+                    let tracked = tracked_for(&s, &r, shard);
+                    rill::mixed::handle(s, &tracked, r.deadline).await
+                } else {
+                    let source = s
+                        .peer_addr()
+                        .map(|addr| addr.to_string())
+                        .unwrap_or_default();
+                    let routed = RoutedDriver::new_checked(
+                        router,
+                        r.pool.clone(),
+                        r.direct.clone(),
+                        r.direct_available,
+                        r.tracker.clone(),
+                        shard,
+                        source,
+                    );
+                    rill::mixed::handle(s, &routed, r.deadline).await
+                }
             })
         })?;
     }

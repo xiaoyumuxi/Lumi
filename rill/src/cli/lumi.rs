@@ -3,6 +3,7 @@ use super::failover::{LastExit, Plan};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use rill::{
     pool::{DEFAULT_DELAY_TIMEOUT_MS, DEFAULT_DELAY_URL, OutboundPool},
+    router::{NetProto, RoutingMode, compile_routing_value},
     tracker::Tracker,
 };
 use serde_json::{Value, json};
@@ -23,6 +24,7 @@ use tokio::{
 
 const MAX_HEAD: usize = 8192;
 const MAX_BODY: usize = 64 * 1024;
+const MAX_RULES_BODY: usize = 4 * 1024 * 1024;
 const MAX_CLIENTS: usize = 16;
 const DEADLINE: Duration = Duration::from_secs(3);
 const MAX_PROBE_TIMEOUT_MS: u64 = 120_000;
@@ -160,6 +162,13 @@ struct State {
 }
 
 fn respond_result(result: Result<Value, &'static str>) -> (&'static str, Value, bool) {
+    match result {
+        Ok(value) => ("200 OK", value, false),
+        Err(error) => ("400 Bad Request", json!({"error": error}), false),
+    }
+}
+
+fn respond_owned(result: Result<Value, String>) -> (&'static str, Value, bool) {
     match result {
         Ok(value) => ("200 OK", value, false),
         Err(error) => ("400 Bad Request", json!({"error": error}), false),
@@ -314,10 +323,76 @@ impl State {
         Ok(self.pool.probe_delays(names, url, timeout_ms).await)
     }
 
+    fn internal_mode(&self, body: &[u8]) -> Result<Value, &'static str> {
+        let value = json_body(body)?;
+        let raw = value
+            .get("mode")
+            .and_then(Value::as_str)
+            .ok_or("invalid mode")?;
+        let mode = RoutingMode::parse(raw)?;
+        self.pool.router().set_mode(mode);
+        Ok(json!({"ok": true, "mode": mode.as_str()}))
+    }
+
+    fn internal_rules(&self, body: &[u8]) -> Result<Value, String> {
+        let value = json_body(body).map_err(str::to_string)?;
+        let router = self.pool.router();
+        let plan = compile_routing_value(&value, router.mode(), true)?;
+        let mode = plan.mode.as_str();
+        let count = plan.rules.len();
+        router.replace_plan(plan);
+        Ok(json!({"ok": true, "mode": mode, "ruleCount": count}))
+    }
+
+    fn internal_rules_match(&self, body: &[u8]) -> Result<Value, String> {
+        let value = json_body(body).map_err(str::to_string)?;
+        let target_text = value
+            .get("target")
+            .and_then(Value::as_str)
+            .ok_or("invalid target")?;
+        let target = rill::Target::from_address(target_text).ok_or("invalid target")?;
+        let network = match value.get("network") {
+            None | Some(Value::Null) => NetProto::Tcp,
+            Some(Value::String(text)) => NetProto::parse(text).map_err(str::to_string)?,
+            Some(_) => return Err("invalid network".to_string()),
+        };
+        let plan = self.pool.router().snapshot();
+        let decision = plan.evaluate(network, &target);
+        let resolved = match &decision.action {
+            rill::router::RuleAction::Direct => Some("DIRECT".to_string()),
+            rill::router::RuleAction::Reject => None,
+            rill::router::RuleAction::Outbound(name) => {
+                self.pool.resolve(name).map(|(resolved, _)| resolved)
+            }
+        };
+        Ok(json!({
+            "mode": plan.mode.as_str(),
+            "matched": decision.rule_index.is_some(),
+            "ruleIndex": decision.rule_index,
+            "rule": decision.rule_label,
+            "action": decision.action.label(),
+            "target": target.address(),
+            "resolvedOutbound": resolved,
+        }))
+    }
+
+    fn api_patch_configs(&self, body: &[u8]) -> Result<Value, &'static str> {
+        let value = json_body(body)?;
+        let raw = value
+            .get("mode")
+            .and_then(Value::as_str)
+            .ok_or("invalid mode")?;
+        let mode = RoutingMode::parse(raw)?;
+        self.pool.router().set_mode(mode);
+        Ok(json!({"ok": true, "mode": mode.as_str()}))
+    }
+
     async fn route(&self, internal: bool, req: Request) -> (&'static str, Value, bool) {
         let method = req.method.as_str();
         let path = req.path.as_str();
         let body = req.body.as_slice();
+        let router = self.pool.router();
+        let plan = router.snapshot();
         match (internal, method, path) {
             (true, "GET", "/internal/health") => (
                 "200 OK",
@@ -333,6 +408,8 @@ impl State {
                     "activeConnections": self.tracker.active_count(),
                     "selectedNode": self.pool.active_name(),
                     "poolSize": self.pool.size(),
+                    "mode": plan.mode.as_str(),
+                    "ruleCount": plan.rules.len(),
                 }),
                 false,
             ),
@@ -367,10 +444,31 @@ impl State {
             (true, "POST", "/internal/delays") => {
                 respond_result(self.internal_delays(body).await)
             }
+            (true, "POST", "/internal/mode") => {
+                respond_result(self.internal_mode(body))
+            }
+            (true, "POST", "/internal/rules") => {
+                respond_owned(self.internal_rules(body))
+            }
+            (true, "POST", "/internal/rules/match") => {
+                respond_owned(self.internal_rules_match(body))
+            }
             (false, "GET", "/version") => ("200 OK", json!({"version": VERSION}), false),
             (false, "GET", "/configs") => (
                 "200 OK",
-                json!({"mode":"global","mixed-port":self.mixed.port(),"allow-lan":false}),
+                json!({
+                    "mode": plan.mode.as_str(),
+                    "mixed-port": self.mixed.port(),
+                    "allow-lan": false,
+                }),
+                false,
+            ),
+            (false, "PATCH", "/configs") => {
+                respond_result(self.api_patch_configs(body))
+            }
+            (false, "GET", "/rules") => (
+                "200 OK",
+                json!({"mode": plan.mode.as_str(), "rules": plan.describe_rules()}),
                 false,
             ),
             (false, "GET", "/proxies") => {
@@ -558,7 +656,12 @@ fn parse_head(head: &str, host: &str) -> Result<(Request, usize), &'static str> 
     {
         return Err(BAD);
     }
-    if len > MAX_BODY {
+    let limit = if path == "/internal/rules" {
+        MAX_RULES_BODY
+    } else {
+        MAX_BODY
+    };
+    if len > limit {
         return Err("413 Payload Too Large");
     }
     Ok((
@@ -765,7 +868,7 @@ mod tests {
             call(i, "GET /version", 501).await;
             assert_eq!(call(a, "GET /connections", 200).await["activeCount"], 0);
             call(a, "PUT /proxies/GLOBAL", 400).await;
-            call(a, "PATCH /configs", 501).await;
+            call(a, "PATCH /configs", 400).await;
             assert_eq!(call(a, "GET /proxies/GLOBAL", 200).await["now"], "节点 A");
             assert_eq!(call(a, "GET /version", 200).await["version"], VERSION);
         })

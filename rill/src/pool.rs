@@ -173,6 +173,7 @@ struct PoolSpec {
     primary: String,
     nodes: Vec<NodeSpec>,
     groups: Vec<GroupSpec>,
+    routing: Option<Value>,
 }
 
 struct NodeSpec {
@@ -193,7 +194,7 @@ impl<'de> Deserialize<'de> for PoolSpec {
         let value = Value::deserialize(d)?;
         let object = value.as_object().ok_or_else(|| serde::de::Error::custom("pool must be an object"))?;
         for key in object.keys() {
-            if !matches!(key.as_str(), "primary" | "nodes" | "groups") {
+            if !matches!(key.as_str(), "primary" | "nodes" | "groups" | "routing") {
                 return Err(serde::de::Error::custom("unknown pool field"));
             }
         }
@@ -219,10 +220,16 @@ impl<'de> Deserialize<'de> for PoolSpec {
                 groups.push(parse_group_spec(group).map_err(serde::de::Error::custom)?);
             }
         }
+        let routing = match object.get("routing") {
+            None | Some(Value::Null) => None,
+            Some(value) if value.is_object() => Some(value.clone()),
+            Some(_) => return Err(serde::de::Error::custom("invalid routing")),
+        };
         Ok(Self {
             primary,
             nodes,
             groups,
+            routing,
         })
     }
 }
@@ -330,12 +337,14 @@ fn parse_group_spec(value: &Value) -> Result<GroupSpec, &'static str> {
 
 pub struct OutboundPool {
     state: Arc<RwLock<PoolState>>,
+    router: crate::router::Router,
 }
 
 impl Clone for OutboundPool {
     fn clone(&self) -> Self {
         Self {
             state: self.state.clone(),
+            router: self.router.clone(),
         }
     }
 }
@@ -374,6 +383,7 @@ impl OutboundPool {
                 groups,
                 group_order: vec!["GLOBAL".to_string()],
             })),
+            router: crate::router::Router::default(),
         })
     }
 
@@ -485,7 +495,45 @@ impl OutboundPool {
                 },
             );
         }
+        if let Some(routing) = spec.routing {
+            let plan = crate::router::compile_routing_value(
+                &routing,
+                crate::router::RoutingMode::Global,
+                false,
+            )
+            .map_err(|_| "invalid routing")?;
+            pool.router.replace_plan(plan);
+        }
         Ok(pool)
+    }
+
+    /// Access the shared routing plan controller.
+    pub fn router(&self) -> crate::router::Router {
+        self.router.clone()
+    }
+
+    /// Resolve a rule target name: policy groups map to their currently
+    /// selected node, while direct node names resolve to themselves.
+    pub fn resolve(&self, name: &str) -> Option<(String, Arc<Outbound>)> {
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(group) = state.groups.get(name) {
+            let mut current = group.now.clone();
+            for _ in 0..4 {
+                if let Some(entry) = state.nodes.get(&current) {
+                    return Some((current, entry.driver.clone()));
+                }
+                if let Some(next) = state.groups.get(&current) {
+                    current = next.now.clone();
+                    continue;
+                }
+                break;
+            }
+            return None;
+        }
+        state
+            .nodes
+            .get(name)
+            .map(|entry| (entry.name.clone(), entry.driver.clone()))
     }
 
     pub fn add_node(

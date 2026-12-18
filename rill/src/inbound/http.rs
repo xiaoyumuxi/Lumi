@@ -25,6 +25,9 @@ pub async fn handle(
     };
     let remote = match timeout(deadline, driver.open(&target)).await {
         Ok(Ok(stream)) => stream,
+        Ok(Err(err)) if err.kind() == io::ErrorKind::PermissionDenied => {
+            return reject(&mut socket, "403 Forbidden").await;
+        }
         Ok(Err(err)) if err.kind() != io::ErrorKind::TimedOut => {
             return reject(&mut socket, "502 Bad Gateway").await;
         }
