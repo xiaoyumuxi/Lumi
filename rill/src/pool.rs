@@ -1,0 +1,1622 @@
+//! Outbound pool: multiple loaded outbounds, atomic hot switching, policy
+//! groups, and direct per-node delay probes.
+use crate::{
+    dispatch::Driver,
+    outbound::Outbound,
+    socks::{Host, Target},
+    tracker::now_ms,
+};
+use futures_util::{StreamExt, stream::FuturesUnordered};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use std::{
+    collections::{HashMap, VecDeque},
+    net::IpAddr,
+    path::Path,
+    sync::{Arc, OnceLock, RwLock},
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    sync::Semaphore,
+    time::timeout,
+};
+use tokio_rustls::{
+    TlsConnector,
+    rustls::{self, ClientConfig, pki_types::ServerName},
+};
+
+pub const DEFAULT_DELAY_URL: &str = "https://www.gstatic.com/generate_204";
+pub const DEFAULT_DELAY_TIMEOUT_MS: u64 = 5000;
+const MAX_HISTORY: usize = 5;
+const PROBE_CONCURRENCY: usize = 8;
+const MAX_POOL_JSON: usize = 2 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupKind {
+    Selector,
+    UrlTest,
+    Fallback,
+}
+
+impl GroupKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Selector => "Selector",
+            Self::UrlTest => "UrlTest",
+            Self::Fallback => "Fallback",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self, &'static str> {
+        let normalized: String = value
+            .chars()
+            .filter(|c| *c != '-' && *c != '_')
+            .flat_map(char::to_lowercase)
+            .collect();
+        match normalized.as_str() {
+            "selector" | "select" => Ok(Self::Selector),
+            "urltest" => Ok(Self::UrlTest),
+            "fallback" => Ok(Self::Fallback),
+            _ => Err("invalid group kind"),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct DelaySample {
+    pub time_ms: u64,
+    pub delay_ms: u64,
+    pub ok: bool,
+    pub http_status: Option<u16>,
+}
+
+impl DelaySample {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "timeMs": self.time_ms,
+            "delayMs": self.delay_ms,
+            "ok": self.ok,
+            "httpStatus": self.http_status,
+        })
+    }
+}
+
+pub struct PoolEntry {
+    pub name: String,
+    pub protocol: &'static str,
+    pub udp: bool,
+    pub driver: Arc<Outbound>,
+    pub history: VecDeque<DelaySample>,
+}
+
+pub struct GroupEntry {
+    pub name: String,
+    pub kind: GroupKind,
+    pub now: String,
+    pub all: Vec<String>,
+}
+
+pub struct PoolState {
+    primary: String,
+    nodes: HashMap<String, PoolEntry>,
+    order: Vec<String>,
+    groups: HashMap<String, GroupEntry>,
+    group_order: Vec<String>,
+}
+
+/// Clash-like node name validation, matching the Lumi control plane.
+pub fn valid_node_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name.trim() == name
+        && name.chars().any(char::is_alphanumeric)
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || " -_.()".contains(c))
+        && !matches!(
+            name.to_ascii_lowercase().as_str(),
+            "global"
+                | "direct"
+                | "reject"
+                | "reject-drop"
+                | "pass"
+                | "compatible"
+                | "__proto__"
+                | "prototype"
+                | "constructor"
+                | "tostring"
+                | "valueof"
+                | "hasownproperty"
+        )
+}
+
+/// Derive display protocol metadata from a node's CLI-style arguments.
+pub fn protocol_info(args: &[String]) -> (&'static str, bool) {
+    match args.first().map(String::as_str) {
+        Some("vless" | "native-vless") => (
+            "VLESS",
+            !args
+                .iter()
+                .any(|a| a == "--ws-host" || a.starts_with("--ws-host=")),
+        ),
+        Some("hysteria2" | "hy2" | "native-hy2") => ("Hysteria2", true),
+        _ => ("Other", false),
+    }
+}
+
+/// Build one outbound from a node descriptor using an isolated credential set.
+pub fn build_node(
+    args: &[String],
+    env: &[(String, String)],
+) -> Result<Outbound, &'static str> {
+    let mut credentials = HashMap::new();
+    for (key, value) in env {
+        if key.is_empty() || value.contains('\0') || credentials.insert(key.clone(), value.clone()).is_some() {
+            return Err("invalid node credentials");
+        }
+    }
+    let mut iter = args.iter().cloned();
+    let mode = iter.next().ok_or("missing node mode")?;
+    let mut pargs = pico_args::Arguments::from_vec(iter.map(Into::into).collect());
+    let timeout_ms: Option<u64> = pargs
+        .opt_value_from_str("--timeout-ms")
+        .map_err(|_| "invalid arguments")?;
+    let timeout = timeout_ms
+        .map(Duration::from_millis)
+        .unwrap_or(crate::model::DEFAULT_TIMEOUT);
+    let registry = crate::builtin::Registry::builtins();
+    registry.build_with_credentials(&mode, timeout, pargs, credentials)
+}
+
+struct PoolSpec {
+    primary: String,
+    nodes: Vec<NodeSpec>,
+    groups: Vec<GroupSpec>,
+}
+
+struct NodeSpec {
+    name: String,
+    args: Vec<String>,
+    env: Vec<(String, String)>,
+}
+
+struct GroupSpec {
+    name: String,
+    kind: String,
+    all: Vec<String>,
+    now: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for PoolSpec {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(d)?;
+        let object = value.as_object().ok_or_else(|| serde::de::Error::custom("pool must be an object"))?;
+        for key in object.keys() {
+            if !matches!(key.as_str(), "primary" | "nodes" | "groups") {
+                return Err(serde::de::Error::custom("unknown pool field"));
+            }
+        }
+        let primary = object
+            .get("primary")
+            .and_then(Value::as_str)
+            .ok_or_else(|| serde::de::Error::custom("missing primary"))?
+            .to_string();
+        let nodes_value = object
+            .get("nodes")
+            .and_then(Value::as_array)
+            .ok_or_else(|| serde::de::Error::custom("missing nodes"))?;
+        let mut nodes = Vec::with_capacity(nodes_value.len());
+        for node in nodes_value {
+            nodes.push(parse_node_spec(node).map_err(serde::de::Error::custom)?);
+        }
+        let mut groups = Vec::new();
+        if let Some(groups_value) = object.get("groups") {
+            let groups_array = groups_value
+                .as_array()
+                .ok_or_else(|| serde::de::Error::custom("groups must be an array"))?;
+            for group in groups_array {
+                groups.push(parse_group_spec(group).map_err(serde::de::Error::custom)?);
+            }
+        }
+        Ok(Self {
+            primary,
+            nodes,
+            groups,
+        })
+    }
+}
+
+fn parse_env(value: Option<&Value>) -> Result<Vec<(String, String)>, &'static str> {
+    let Some(value) = value else { return Ok(Vec::new()) };
+    match value {
+        Value::Null => Ok(Vec::new()),
+        Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let pair = item.as_array().filter(|p| p.len() == 2).ok_or("invalid env")?;
+                let key = pair[0].as_str().ok_or("invalid env")?;
+                let value = pair[1].as_str().ok_or("invalid env")?;
+                out.push((key.to_string(), value.to_string()));
+            }
+            Ok(out)
+        }
+        Value::Object(map) => {
+            let mut out = Vec::with_capacity(map.len());
+            for (key, value) in map {
+                let value = value.as_str().ok_or("invalid env")?;
+                out.push((key.clone(), value.to_string()));
+            }
+            Ok(out)
+        }
+        _ => Err("invalid env"),
+    }
+}
+
+fn parse_node_spec(value: &Value) -> Result<NodeSpec, &'static str> {
+    let object = value.as_object().ok_or("invalid node")?;
+    for key in object.keys() {
+        if !matches!(key.as_str(), "name" | "args" | "env") {
+            return Err("unknown node field");
+        }
+    }
+    let name = object
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or("invalid node name")?
+        .to_string();
+    if !valid_node_name(&name) {
+        return Err("invalid node name");
+    }
+    let args = object
+        .get("args")
+        .and_then(Value::as_array)
+        .ok_or("invalid node args")?
+        .iter()
+        .map(|arg| arg.as_str().map(str::to_string).ok_or("invalid node args"))
+        .collect::<Result<Vec<_>, _>>()?;
+    if args.is_empty() {
+        return Err("invalid node args");
+    }
+    let env = parse_env(object.get("env"))?;
+    Ok(NodeSpec { name, args, env })
+}
+
+fn parse_group_spec(value: &Value) -> Result<GroupSpec, &'static str> {
+    let object = value.as_object().ok_or("invalid group")?;
+    for key in object.keys() {
+        if !matches!(key.as_str(), "name" | "kind" | "all" | "now") {
+            return Err("unknown group field");
+        }
+    }
+    let name = object
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or("invalid group name")?
+        .to_string();
+    if !valid_node_name(&name) {
+        return Err("invalid group name");
+    }
+    let kind = object
+        .get("kind")
+        .and_then(Value::as_str)
+        .ok_or("invalid group kind")?
+        .to_string();
+    GroupKind::parse(&kind)?;
+    let all = object
+        .get("all")
+        .and_then(Value::as_array)
+        .ok_or("invalid group members")?
+        .iter()
+        .map(|member| {
+            member
+                .as_str()
+                .map(str::to_string)
+                .ok_or("invalid group members")
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let now = match object.get("now") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(name)) => Some(name.clone()),
+        _ => return Err("invalid group now"),
+    };
+    Ok(GroupSpec {
+        name,
+        kind,
+        all,
+        now,
+    })
+}
+
+pub struct OutboundPool {
+    state: Arc<RwLock<PoolState>>,
+}
+
+impl Clone for OutboundPool {
+    fn clone(&self) -> Self {
+        Self {
+            state: self.state.clone(),
+        }
+    }
+}
+
+impl OutboundPool {
+    pub fn new(
+        primary: String,
+        protocol: &'static str,
+        udp: bool,
+        driver: Arc<Outbound>,
+    ) -> Arc<Self> {
+        let entry = PoolEntry {
+            name: primary.clone(),
+            protocol,
+            udp,
+            driver,
+            history: VecDeque::new(),
+        };
+        let mut nodes = HashMap::new();
+        nodes.insert(primary.clone(), entry);
+        let mut groups = HashMap::new();
+        groups.insert(
+            "GLOBAL".to_string(),
+            GroupEntry {
+                name: "GLOBAL".to_string(),
+                kind: GroupKind::Selector,
+                now: primary.clone(),
+                all: vec![primary.clone()],
+            },
+        );
+        Arc::new(Self {
+            state: Arc::new(RwLock::new(PoolState {
+                order: vec![primary.clone()],
+                primary,
+                nodes,
+                groups,
+                group_order: vec!["GLOBAL".to_string()],
+            })),
+        })
+    }
+
+    /// Construct a pool from the bounded `--lumi-pool-stdin` document.
+    pub fn from_json(raw: &str) -> Result<Arc<Self>, &'static str> {
+        if raw.len() > MAX_POOL_JSON {
+            return Err("pool document too large");
+        }
+        let spec: PoolSpec = serde_json::from_str(raw).map_err(|_| "invalid pool JSON")?;
+        if spec.nodes.is_empty() || !valid_node_name(&spec.primary) {
+            return Err("invalid pool primary");
+        }
+        let mut seen = std::collections::HashSet::new();
+        for node in &spec.nodes {
+            if !seen.insert(node.name.clone()) {
+                return Err("duplicate pool node");
+            }
+        }
+        if !seen.contains(&spec.primary) {
+            return Err("primary node not in pool");
+        }
+
+        let mut built: Vec<(String, &'static str, bool, Arc<Outbound>)> = Vec::new();
+        let mut primary_built = false;
+        for node in &spec.nodes {
+            let is_primary = node.name == spec.primary;
+            match build_node(&node.args, &node.env) {
+                Ok(driver) => {
+                    let (protocol, udp) = protocol_info(&node.args);
+                    if is_primary {
+                        primary_built = true;
+                    }
+                    built.push((node.name.clone(), protocol, udp, Arc::new(driver)));
+                }
+                Err(error) => {
+                    if is_primary {
+                        return Err("invalid primary node");
+                    }
+                    eprintln!("pool node skipped: {error}");
+                }
+            }
+        }
+        if !primary_built {
+            return Err("invalid primary node");
+        }
+
+        let primary_driver = built
+            .iter()
+            .find(|(name, ..)| name == &spec.primary)
+            .map(|(_, protocol, udp, driver)| (*protocol, *udp, driver.clone()))
+            .ok_or("invalid primary node")?;
+        let pool = Self::new(
+            spec.primary.clone(),
+            primary_driver.0,
+            primary_driver.1,
+            primary_driver.2,
+        );
+
+        let mut loaded_names = vec![spec.primary.clone()];
+        for (name, protocol, udp, driver) in built {
+            if name == spec.primary {
+                continue;
+            }
+            pool.add_node(name.clone(), driver, protocol, udp)?;
+            loaded_names.push(name);
+        }
+        {
+            let mut state = pool.state.write().unwrap_or_else(|e| e.into_inner());
+            state.order = loaded_names.clone();
+            if let Some(global) = state.groups.get_mut("GLOBAL") {
+                global.all = loaded_names.clone();
+                global.now = spec.primary.clone();
+            }
+        }
+
+        for group in spec.groups {
+            if group.name == "GLOBAL" {
+                continue;
+            }
+            let kind = GroupKind::parse(&group.kind)?;
+            let mut members = Vec::new();
+            for member in group.all {
+                if loaded_names.iter().any(|name| name == &member)
+                    && !members.contains(&member)
+                {
+                    members.push(member);
+                }
+            }
+            if members.is_empty() {
+                return Err("empty pool group");
+            }
+            let now = match group.now {
+                Some(now) if members.contains(&now) => now,
+                Some(_) => return Err("invalid group now"),
+                None => members[0].clone(),
+            };
+            let mut state = pool.state.write().unwrap_or_else(|e| e.into_inner());
+            if state.groups.contains_key(&group.name) || state.nodes.contains_key(&group.name) {
+                return Err("duplicate pool group");
+            }
+            state.group_order.push(group.name.clone());
+            state.groups.insert(
+                group.name.clone(),
+                GroupEntry {
+                    name: group.name,
+                    kind,
+                    now,
+                    all: members,
+                },
+            );
+        }
+        Ok(pool)
+    }
+
+    pub fn add_node(
+        &self,
+        name: String,
+        driver: Arc<Outbound>,
+        protocol: &'static str,
+        udp: bool,
+    ) -> Result<(), &'static str> {
+        if !valid_node_name(&name) {
+            return Err("invalid node name");
+        }
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        if state.nodes.contains_key(&name) || state.groups.contains_key(&name) {
+            return Err("duplicate node");
+        }
+        state.nodes.insert(
+            name.clone(),
+            PoolEntry {
+                name: name.clone(),
+                protocol,
+                udp,
+                driver,
+                history: VecDeque::new(),
+            },
+        );
+        state.order.push(name.clone());
+        if let Some(global) = state.groups.get_mut("GLOBAL") {
+            global.all.push(name);
+        }
+        Ok(())
+    }
+
+    pub fn size(&self) -> usize {
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        state.nodes.len()
+    }
+
+    pub fn active_name(&self) -> String {
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        state.primary.clone()
+    }
+
+    pub fn primary_protocol(&self) -> &'static str {
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        state
+            .nodes
+            .get(&state.primary)
+            .map(|entry| entry.protocol)
+            .unwrap_or("Other")
+    }
+
+    pub fn primary_udp(&self) -> bool {
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        state
+            .nodes
+            .get(&state.primary)
+            .map(|entry| entry.udp)
+            .unwrap_or(false)
+    }
+
+    /// Snapshot the selected outbound once per new connection.
+    pub fn active(&self) -> (String, Arc<Outbound>) {
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = state.nodes.get(&state.primary) {
+            return (state.primary.clone(), entry.driver.clone());
+        }
+        if let Some(name) = state.order.first() {
+            if let Some(entry) = state.nodes.get(name) {
+                return (name.clone(), entry.driver.clone());
+            }
+        }
+        let (name, entry) = state
+            .nodes
+            .iter()
+            .next()
+            .expect("pool always contains at least one node");
+        (name.clone(), entry.driver.clone())
+    }
+
+    pub fn node_names(&self) -> Vec<String> {
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        if state.order.is_empty() {
+            state.nodes.keys().cloned().collect()
+        } else {
+            state.order.clone()
+        }
+    }
+
+    /// Atomically switch a group's selected node. Established connections keep
+    /// the `Arc<Outbound>` they already snapshotted.
+    pub fn select(&self, group: &str, name: &str) -> Result<String, &'static str> {
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        if !state.nodes.contains_key(name) {
+            return Err("unknown node");
+        }
+        let is_global = group == "GLOBAL";
+        {
+            let entry = state.groups.get_mut(group).ok_or("unknown group")?;
+            if !entry.all.iter().any(|member| member == name) {
+                return Err("node not in group");
+            }
+            entry.now = name.to_string();
+        }
+        if is_global {
+            state.primary = name.to_string();
+        }
+        Ok(name.to_string())
+    }
+
+    fn group_json(group: &GroupEntry) -> Value {
+        json!({
+            "name": group.name,
+            "type": group.kind.as_str(),
+            "now": group.now,
+            "all": group.all,
+        })
+    }
+
+    fn node_json(entry: &PoolEntry) -> Value {
+        let history: Vec<Value> = entry.history.iter().map(DelaySample::to_json).collect();
+        json!({
+            "name": entry.name,
+            "type": entry.protocol,
+            "udp": entry.udp,
+            "history": history,
+        })
+    }
+
+    pub fn proxies_value(&self) -> Value {
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let mut map = Map::new();
+        for name in &state.group_order {
+            if let Some(group) = state.groups.get(name) {
+                map.insert(name.clone(), Self::group_json(group));
+            }
+        }
+        let order: Vec<String> = if state.order.is_empty() {
+            state.nodes.keys().cloned().collect()
+        } else {
+            state.order.clone()
+        };
+        for name in order {
+            if let Some(entry) = state.nodes.get(&name) {
+                map.insert(name.clone(), Self::node_json(entry));
+            }
+        }
+        Value::Object(map)
+    }
+
+    pub fn proxy_value(&self, name: &str) -> Option<Value> {
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(group) = state.groups.get(name) {
+            return Some(Self::group_json(group));
+        }
+        state.nodes.get(name).map(Self::node_json)
+    }
+
+    fn record(&self, name: &str, sample: DelaySample) {
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = state.nodes.get_mut(name) {
+            entry.history.push_back(sample);
+            while entry.history.len() > MAX_HISTORY {
+                entry.history.pop_front();
+            }
+        }
+    }
+
+    /// Probe one node directly, without changing GLOBAL selection.
+    pub async fn probe_delay(
+        &self,
+        name: &str,
+        url: &str,
+        timeout_ms: u64,
+    ) -> Result<Value, &'static str> {
+        self.probe_delay_inner(name, url, timeout_ms, false, None)
+            .await
+    }
+
+    #[cfg(test)]
+    pub async fn probe_delay_with_policy(
+        &self,
+        name: &str,
+        url: &str,
+        timeout_ms: u64,
+        allow_loopback: bool,
+        ca: Option<&Path>,
+    ) -> Result<Value, &'static str> {
+        self.probe_delay_inner(name, url, timeout_ms, allow_loopback, ca)
+            .await
+    }
+
+    async fn probe_delay_inner(
+        &self,
+        name: &str,
+        url: &str,
+        timeout_ms: u64,
+        allow_loopback: bool,
+        ca: Option<&Path>,
+    ) -> Result<Value, &'static str> {
+        let driver = {
+            let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+            state
+                .nodes
+                .get(name)
+                .map(|entry| entry.driver.clone())
+                .ok_or("unknown node")?
+        };
+        let parsed = parse_probe_url(url, allow_loopback)?;
+        if timeout_ms == 0 {
+            return Err("invalid timeout");
+        }
+        let result = timeout(
+            Duration::from_millis(timeout_ms),
+            probe_once(driver, parsed, ca),
+        )
+        .await;
+        let (ok, delay_ms, status, error) = match result {
+            Ok(Ok((delay_ms, status))) => (true, delay_ms, Some(status), None),
+            Ok(Err(message)) => (false, 0, None, Some(message)),
+            Err(_) => (false, 0, None, Some("timeout".to_string())),
+        };
+        self.record(
+            name,
+            DelaySample {
+                time_ms: now_ms(),
+                delay_ms,
+                ok,
+                http_status: status,
+            },
+        );
+        Ok(json!({
+            "node": name,
+            "ok": ok,
+            "delayMs": delay_ms,
+            "httpStatus": status,
+            "error": error,
+        }))
+    }
+
+    pub async fn probe_delays(
+        &self,
+        names: Option<Vec<String>>,
+        url: &str,
+        timeout_ms: u64,
+    ) -> Value {
+        self.probe_delays_inner(names, url, timeout_ms, false, None)
+            .await
+    }
+
+    #[cfg(test)]
+    async fn probe_delays_with_policy(
+        &self,
+        names: Option<Vec<String>>,
+        url: &str,
+        timeout_ms: u64,
+        allow_loopback: bool,
+        ca: Option<&Path>,
+    ) -> Value {
+        self.probe_delays_inner(names, url, timeout_ms, allow_loopback, ca)
+            .await
+    }
+
+    async fn probe_delays_inner(
+        &self,
+        names: Option<Vec<String>>,
+        url: &str,
+        timeout_ms: u64,
+        allow_loopback: bool,
+        ca: Option<&Path>,
+    ) -> Value {
+        let list = match names {
+            Some(names) if !names.is_empty() => names,
+            _ => self.node_names(),
+        };
+        let semaphore = Arc::new(Semaphore::new(PROBE_CONCURRENCY));
+        let mut futures = FuturesUnordered::new();
+        for (index, name) in list.into_iter().enumerate() {
+            let semaphore = semaphore.clone();
+            let url = url.to_string();
+            futures.push(async move {
+                let _permit = semaphore.acquire_owned().await;
+                let value = match self
+                    .probe_delay_inner(&name, &url, timeout_ms, allow_loopback, ca)
+                    .await
+                {
+                    Ok(value) => value,
+                    Err(error) => json!({
+                        "node": name,
+                        "ok": false,
+                        "delayMs": 0,
+                        "httpStatus": null,
+                        "error": error,
+                    }),
+                };
+                (index, value)
+            });
+        }
+        let mut results = Vec::new();
+        while let Some(item) = futures.next().await {
+            results.push(item);
+        }
+        results.sort_by_key(|(index, _)| *index);
+        json!({
+            "results": results.into_iter().map(|(_, value)| value).collect::<Vec<_>>(),
+        })
+    }
+
+    /// Explicit policy-group test/optimisation. Never runs in the background.
+    pub async fn test_group(
+        &self,
+        group: &str,
+        url: &str,
+        timeout_ms: u64,
+    ) -> Result<Value, &'static str> {
+        self.test_group_inner(group, url, timeout_ms, false, None)
+            .await
+    }
+
+    #[cfg(test)]
+    pub async fn test_group_with_policy(
+        &self,
+        group: &str,
+        url: &str,
+        timeout_ms: u64,
+        allow_loopback: bool,
+        ca: Option<&Path>,
+    ) -> Result<Value, &'static str> {
+        self.test_group_inner(group, url, timeout_ms, allow_loopback, ca)
+            .await
+    }
+
+    async fn test_group_inner(
+        &self,
+        group: &str,
+        url: &str,
+        timeout_ms: u64,
+        allow_loopback: bool,
+        ca: Option<&Path>,
+    ) -> Result<Value, &'static str> {
+        let (name, kind, all, current) = {
+            let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+            let entry = state.groups.get(group).ok_or("unknown group")?;
+            (
+                entry.name.clone(),
+                entry.kind,
+                entry.all.clone(),
+                entry.now.clone(),
+            )
+        };
+        let response = self
+            .probe_delays_inner(Some(all.clone()), url, timeout_ms, allow_loopback, ca)
+            .await;
+        let results = response["results"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let mut chosen: Option<String> = None;
+        match kind {
+            GroupKind::Selector => {}
+            GroupKind::UrlTest => {
+                let mut best: Option<(u64, String)> = None;
+                for item in &results {
+                    if item["ok"] == Value::Bool(true) {
+                        let delay = item["delayMs"].as_u64().unwrap_or(u64::MAX);
+                        let node = item["node"].as_str().unwrap_or("");
+                        let better = match &best {
+                            None => true,
+                            Some((best_delay, _)) => delay < *best_delay,
+                        };
+                        if better {
+                            best = Some((delay, node.to_string()));
+                        }
+                    }
+                }
+                chosen = best.map(|(_, node)| node);
+            }
+            GroupKind::Fallback => {
+                for member in &all {
+                    let available = results.iter().any(|item| {
+                        item["node"].as_str() == Some(member.as_str())
+                            && item["ok"] == Value::Bool(true)
+                    });
+                    if available {
+                        chosen = Some(member.clone());
+                        break;
+                    }
+                }
+            }
+        }
+        let now = if let Some(selected) = &chosen {
+            let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+            if state.nodes.contains_key(selected) {
+                if let Some(entry) = state.groups.get_mut(group) {
+                    entry.now = selected.clone();
+                }
+                if group == "GLOBAL" {
+                    state.primary = selected.clone();
+                }
+            }
+            selected.clone()
+        } else {
+            current
+        };
+        Ok(json!({
+            "group": name,
+            "kind": kind.as_str(),
+            "now": now,
+            "selected": chosen,
+            "results": results,
+        }))
+    }
+}
+
+struct ProbeUrl {
+    target: Target,
+    host: String,
+    host_header: String,
+    path: String,
+}
+
+fn parse_probe_url(url: &str, allow_loopback: bool) -> Result<ProbeUrl, &'static str> {
+    let invalid = "invalid url";
+    if url.len() > 2048 || !url.is_ascii() {
+        return Err(invalid);
+    }
+    let prefix = url.get(..8).ok_or(invalid)?;
+    if !prefix.eq_ignore_ascii_case("https://") {
+        return Err(invalid);
+    }
+    let rest = &url[8..];
+    if rest.is_empty()
+        || rest
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || b == b'\\')
+    {
+        return Err(invalid);
+    }
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    let remainder = &rest[end..];
+    if authority.is_empty() || authority.contains('@') {
+        return Err(invalid);
+    }
+    if remainder.contains('#') {
+        return Err(invalid);
+    }
+    let path = if remainder.is_empty() {
+        "/".to_string()
+    } else if remainder.starts_with('?') {
+        format!("/{remainder}")
+    } else {
+        remainder.to_string()
+    };
+    if path.is_empty() || !path.starts_with('/') {
+        return Err(invalid);
+    }
+
+    let (host, port) = if let Some(inner) = authority.strip_prefix('[') {
+        let close = inner.find(']').ok_or(invalid)?;
+        let host = &inner[..close];
+        if host.is_empty() || host.contains('%') {
+            return Err(invalid);
+        }
+        let rest = &inner[close + 1..];
+        let port = if rest.is_empty() {
+            443
+        } else {
+            let raw = rest.strip_prefix(':').ok_or(invalid)?;
+            if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(invalid);
+            }
+            raw.parse::<u16>().map_err(|_| invalid)?
+        };
+        (host.to_string(), port)
+    } else {
+        let (host, port) = match authority.rsplit_once(':') {
+            Some((host, raw)) => {
+                if host.contains(':')
+                    || raw.is_empty()
+                    || !raw.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return Err(invalid);
+                }
+                (host, raw.parse::<u16>().map_err(|_| invalid)?)
+            }
+            None => (authority, 443),
+        };
+        if host.is_empty() {
+            return Err(invalid);
+        }
+        (host.to_string(), port)
+    };
+    if port == 0 {
+        return Err(invalid);
+    }
+    if host.len() > 253
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.' || b == b':')
+    {
+        return Err(invalid);
+    }
+
+    let is_localhost = host.eq_ignore_ascii_case("localhost")
+        || host.to_ascii_lowercase().ends_with(".localhost");
+    let ip: Option<IpAddr> = host.parse().ok();
+    if is_localhost {
+        if !allow_loopback {
+            return Err("invalid url");
+        }
+    } else if let Some(ip) = ip {
+        if is_non_public_ip(ip) && !(allow_loopback && ip.is_loopback()) {
+            return Err("invalid url");
+        }
+    }
+
+    let target = Target {
+        host: match ip {
+            Some(ip) => Host::Ip(ip),
+            None => Host::Domain(host.clone()),
+        },
+        port,
+    };
+    let display_host = if host.contains(':') && ip.is_some() {
+        format!("[{host}]")
+    } else {
+        host.clone()
+    };
+    let host_header = if port == 443 {
+        display_host
+    } else {
+        format!("{display_host}:{port}")
+    };
+    Ok(ProbeUrl {
+        target,
+        host,
+        host_header,
+        path,
+    })
+}
+
+fn is_non_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            o[0] == 0
+                || o[0] == 10
+                || o[0] == 127
+                || (o[0] == 169 && o[1] == 254)
+                || (o[0] == 172 && (16..=31).contains(&o[1]))
+                || (o[0] == 192 && o[1] == 168)
+                || (o[0] == 100 && (64..=127).contains(&o[1]))
+                || o[0] >= 224
+                || (o[0] == 192 && o[1] == 0 && o[2] == 2)
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+                || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+                || (o[0] == 203 && o[1] == 0 && o[2] == 113)
+        }
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || (s[0] & 0xfe00) == 0xfc00
+                || (s[0] & 0xffc0) == 0xfe80
+                || (s[0] & 0xff00) == 0xff00
+                || (s[0] == 0x2001 && s[1] == 0x0db8)
+                || v6.to_ipv4_mapped()
+                    .is_some_and(|v4| is_non_public_ip(IpAddr::V4(v4)))
+        }
+    }
+}
+
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn strict_tls_config() -> Arc<ClientConfig> {
+    static STRICT: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+    STRICT
+        .get_or_init(|| {
+            #[allow(deprecated)]
+            let builder = ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .expect("ring supports TLS 1.3");
+            let (roots, _) = crate::outbound::trust(None).expect("webpki roots");
+            Arc::new(builder.with_root_certificates(roots).with_no_client_auth())
+        })
+        .clone()
+}
+
+fn tls_config(ca: Option<&Path>) -> Result<Arc<ClientConfig>, &'static str> {
+    let Some(path) = ca else {
+        return Ok(strict_tls_config());
+    };
+    #[allow(deprecated)]
+    let builder = ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("ring supports TLS 1.3");
+    let (roots, _) = crate::outbound::trust(Some(path.to_path_buf()))?;
+    Ok(Arc::new(
+        builder.with_root_certificates(roots).with_no_client_auth(),
+    ))
+}
+
+async fn probe_once(
+    driver: Arc<Outbound>,
+    parsed: ProbeUrl,
+    ca: Option<&Path>,
+) -> Result<(u64, u16), String> {
+    let start = Instant::now();
+    let remote = driver
+        .open(&parsed.target)
+        .await
+        .map_err(|error| format!("open failed: {error}"))?;
+    let connector = TlsConnector::from(tls_config(ca)?);
+    let server_name = ServerName::try_from(parsed.host.clone())
+        .map_err(|_| "invalid server name".to_string())?;
+    // Run the driver's own framing relay over a duplex stream, then perform
+    // TLS on the other side. Protocols with response headers (VLESS) strip
+    // them before the TLS handshake sees any bytes.
+    let (client_side, proxy_side) = tokio::io::duplex(16 * 1024);
+    let relay_driver = driver.clone();
+    let mut relay = AbortOnDrop(tokio::spawn(async move {
+        relay_driver.relay_duplex(proxy_side, remote).await
+    }));
+    let probe = async move {
+        let mut tls = connector
+            .connect(server_name, client_side)
+            .await
+            .map_err(|error| format!("tls failed: {error}"))?;
+        let request = format!(
+            "HEAD {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+            parsed.path, parsed.host_header
+        );
+        tls.write_all(request.as_bytes())
+            .await
+            .map_err(|error| format!("write failed: {error}"))?;
+        tls.flush()
+            .await
+            .map_err(|error| format!("flush failed: {error}"))?;
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            let n = tls
+                .read(&mut chunk)
+                .await
+                .map_err(|error| format!("read failed: {error}"))?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if buf.windows(2).any(|window| window == b"\r\n") || buf.len() >= 8192 {
+                break;
+            }
+        }
+        let line_end = buf
+            .windows(2)
+            .position(|window| window == b"\r\n")
+            .ok_or_else(|| "invalid http response".to_string())?;
+        let line = std::str::from_utf8(&buf[..line_end])
+            .map_err(|_| "invalid http response".to_string())?;
+        let mut parts = line.split_whitespace();
+        let version = parts.next().unwrap_or("");
+        if !version.starts_with("HTTP/") {
+            return Err("invalid http response".to_string());
+        }
+        let status = parts
+            .next()
+            .and_then(|raw| raw.parse::<u16>().ok())
+            .filter(|code| (100..=999).contains(code))
+            .ok_or_else(|| "invalid http response".to_string())?;
+        let delay_ms = start.elapsed().as_millis() as u64;
+        Ok::<(u64, u16), String>((delay_ms, status))
+    };
+    tokio::pin!(probe);
+    let outcome = tokio::select! {
+        biased;
+        result = &mut probe => result,
+        result = &mut relay.0 => match result {
+            Ok(Ok(())) => Err("relay closed before response".to_string()),
+            Ok(Err(error)) => Err(format!("relay failed: {error}")),
+            Err(error) => Err(format!("relay failed: {error}")),
+        },
+    };
+    relay.0.abort();
+    outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::Write as _,
+        net::SocketAddr,
+        sync::atomic::{AtomicBool, Ordering as AtomicOrdering},
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+    use tokio_rustls::rustls::ServerConfig;
+    use tokio_rustls::rustls::pki_types::PrivatePkcs8KeyDer;
+
+    fn direct_driver() -> Arc<Outbound> {
+        let driver = crate::builtin::Registry::builtins()
+            .build(
+                "direct",
+                None,
+                Duration::from_secs(1),
+                pico_args::Arguments::from_vec(vec![]),
+            )
+            .unwrap();
+        Arc::new(driver)
+    }
+
+    fn direct_pool() -> Arc<OutboundPool> {
+        OutboundPool::new("A".into(), "Other", false, direct_driver())
+    }
+
+    async fn spawn_tls_http(
+        status: &'static str,
+        delay: Duration,
+    ) -> (
+        SocketAddr,
+        tempfile::NamedTempFile,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let key = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let mut ca = tempfile::NamedTempFile::new().unwrap();
+        ca.write_all(key.cert.pem().as_bytes()).unwrap();
+        ca.flush().unwrap();
+        let cert = key.cert.der().clone();
+        let private = PrivatePkcs8KeyDer::from(key.signing_key.serialize_der()).into();
+        #[allow(deprecated)]
+        let config = ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], private)
+        .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    let mut buf = vec![0u8; 2048];
+                    let n = tls.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..n]);
+                    assert!(
+                        request.starts_with("HEAD /probe HTTP/1.1\r\n"),
+                        "{request}"
+                    );
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    let _ = tls
+                        .write_all(
+                            format!("HTTP/1.1 {status}\r\nConnection: close\r\n\r\n").as_bytes(),
+                        )
+                        .await;
+                    let _ = tls.shutdown().await;
+                });
+            }
+        });
+        (addr, ca, handle)
+    }
+
+    async fn spawn_vless_forwarder(
+        target: SocketAddr,
+    ) -> (SocketAddr, Arc<AtomicBool>, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let validated = Arc::new(AtomicBool::new(false));
+        let flag = validated.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut client, _)) = listener.accept().await else {
+                    break;
+                };
+                let flag = flag.clone();
+                tokio::spawn(async move {
+                    let mut head = [0u8; 22];
+                    if client.read_exact(&mut head).await.is_err() {
+                        return;
+                    }
+                    let uuid = uuid::Uuid::parse_str("11111111-1111-1111-1111-111111111111")
+                        .unwrap();
+                    if head[0] != 0
+                        || head[1..17] != *uuid.as_bytes()
+                        || head[17] != 0
+                        || head[18] != 1
+                    {
+                        return;
+                    }
+                    let port = u16::from_be_bytes([head[19], head[20]]);
+                    let host = match head[21] {
+                        1 => {
+                            let mut ip = [0u8; 4];
+                            if client.read_exact(&mut ip).await.is_err() {
+                                return;
+                            }
+                            std::net::Ipv4Addr::from(ip).to_string()
+                        }
+                        2 => {
+                            let mut len = [0u8; 1];
+                            if client.read_exact(&mut len).await.is_err() {
+                                return;
+                            }
+                            let mut name = vec![0u8; usize::from(len[0])];
+                            if client.read_exact(&mut name).await.is_err() {
+                                return;
+                            }
+                            String::from_utf8(name).unwrap_or_default()
+                        }
+                        _ => return,
+                    };
+                    if port != target.port() || host != "localhost" {
+                        return;
+                    }
+                    flag.store(true, AtomicOrdering::SeqCst);
+                    let Ok(upstream) = tokio::net::TcpStream::connect(target).await else {
+                        return;
+                    };
+                    // VLESS response header must be stripped by relay_stream before TLS.
+                    if client.write_all(&[0, 0]).await.is_err() {
+                        return;
+                    }
+                    let (mut cr, mut cw) = tokio::io::split(client);
+                    let (mut ur, mut uw) = tokio::io::split(upstream);
+                    let _ = tokio::join!(
+                        async {
+                            let _ = tokio::io::copy(&mut cr, &mut uw).await;
+                            let _ = uw.shutdown().await;
+                        },
+                        async {
+                            let _ = tokio::io::copy(&mut ur, &mut cw).await;
+                            let _ = cw.shutdown().await;
+                        },
+                    );
+                });
+            }
+        });
+        (addr, validated, handle)
+    }
+
+    #[test]
+    fn hot_switch_updates_active_and_keeps_old_driver() {
+        let pool = direct_pool();
+        let (name, old) = pool.active();
+        assert_eq!(name, "A");
+        let b = direct_driver();
+        pool.add_node("B".into(), b.clone(), "Other", false).unwrap();
+        assert_eq!(pool.size(), 2);
+        assert_eq!(pool.select("GLOBAL", "B").unwrap(), "B");
+        let (name, current) = pool.active();
+        assert_eq!(name, "B");
+        assert!(Arc::ptr_eq(&current, &b));
+        // The existing connection's snapshot remains a valid, distinct driver.
+        assert!(!Arc::ptr_eq(&old, &current));
+        assert_eq!(pool.active_name(), "B");
+        assert_eq!(pool.proxies_value()["GLOBAL"]["now"], "B");
+        assert_eq!(pool.select("GLOBAL", "missing").unwrap_err(), "unknown node");
+        assert_eq!(pool.select("missing", "B").unwrap_err(), "unknown group");
+    }
+
+    #[test]
+    fn pool_json_nodes_groups_and_validation() {
+        let raw = json!({
+            "primary": "A",
+            "nodes": [
+                {"name": "A", "args": ["direct"], "env": []},
+                {"name": "B", "args": ["direct"]},
+                {"name": "Broken", "args": ["vless", "--server", "bad"]}
+            ],
+            "groups": [
+                {"name": "Auto", "kind": "UrlTest", "all": ["A", "B"]},
+                {"name": "Backup", "kind": "fallback", "all": ["B", "A"], "now": "B"}
+            ]
+        })
+        .to_string();
+        let pool = OutboundPool::from_json(&raw).unwrap();
+        assert_eq!(pool.size(), 2);
+        let proxies = pool.proxies_value();
+        assert_eq!(proxies["GLOBAL"]["all"], json!(["A", "B"]));
+        assert_eq!(proxies["Auto"]["type"], "UrlTest");
+        assert_eq!(proxies["Backup"]["type"], "Fallback");
+        assert_eq!(proxies["Backup"]["now"], "B");
+        assert_eq!(pool.select("Backup", "A").unwrap(), "A");
+        assert_eq!(pool.active_name(), "A");
+        assert_eq!(pool.select("Auto", "B").unwrap(), "B");
+        assert_eq!(pool.active_name(), "A");
+
+        let bad_primary = json!({
+            "primary": "A",
+            "nodes": [{"name": "A", "args": ["vless", "--server", "bad"]}]
+        })
+        .to_string();
+        assert!(OutboundPool::from_json(&bad_primary).is_err());
+        let missing_primary = json!({
+            "primary": "C",
+            "nodes": [{"name": "A", "args": ["direct"]}]
+        })
+        .to_string();
+        assert!(OutboundPool::from_json(&missing_primary).is_err());
+        let duplicate = json!({
+            "primary": "A",
+            "nodes": [
+                {"name": "A", "args": ["direct"]},
+                {"name": "A", "args": ["direct"]}
+            ]
+        })
+        .to_string();
+        assert!(OutboundPool::from_json(&duplicate).is_err());
+    }
+
+    #[tokio::test]
+    async fn strict_url_policy_rejects_unsafe_targets() {
+        let pool = direct_pool();
+        for url in [
+            "http://example.com/",
+            "ftp://example.com/",
+            "https://user@example.com/",
+            "https://localhost/",
+            "https://sub.localhost/",
+            "https://127.0.0.1/",
+            "https://10.0.0.1/",
+            "https://192.168.1.1/",
+            "https://169.254.169.254/",
+            "https://[::1]/",
+            "https://[fe80::1]/",
+            "https://example.com:0/",
+            "https://example.com/#frag",
+            "https://example.com/ bad",
+            "",
+        ] {
+            assert_eq!(
+                pool.probe_delay("A", url, 500).await.unwrap_err(),
+                "invalid url",
+                "{url}"
+            );
+        }
+        assert_eq!(
+            pool.probe_delay("missing", "https://example.com/", 500)
+                .await
+                .unwrap_err(),
+            "unknown node"
+        );
+        assert_eq!(
+            pool.probe_delay("A", "https://example.com/", 0)
+                .await
+                .unwrap_err(),
+            "invalid timeout"
+        );
+        // allow_loopback bypasses only the loopback restriction, not the scheme.
+        assert_eq!(
+            pool.probe_delay_with_policy("A", "http://127.0.0.1/", 500, true, None)
+                .await
+                .unwrap_err(),
+            "invalid url"
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let value = pool
+            .probe_delay_with_policy("A", &format!("https://127.0.0.1:{port}/"), 500, true, None)
+            .await
+            .unwrap();
+        assert_eq!(value["ok"], false);
+        assert!(value["error"].is_string());
+    }
+
+    #[tokio::test]
+    async fn direct_probe_records_history_and_never_switches_global() {
+        let (addr, ca, server) = spawn_tls_http("204 No Content", Duration::ZERO).await;
+        let pool = direct_pool();
+        let url = format!("https://localhost:{}/probe", addr.port());
+        let value = pool
+            .probe_delay_with_policy("A", &url, 2000, true, Some(ca.path()))
+            .await
+            .unwrap();
+        assert_eq!(value["node"], "A");
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["httpStatus"], 204);
+        assert!(value["delayMs"].is_u64());
+        assert_eq!(value["error"], Value::Null);
+        let proxies = pool.proxies_value();
+        assert_eq!(proxies["A"]["history"].as_array().unwrap().len(), 1);
+        assert_eq!(proxies["A"]["history"][0]["httpStatus"], 204);
+        assert_eq!(proxies["A"]["history"][0]["ok"], true);
+        assert_eq!(pool.active_name(), "A");
+
+        // Strict policy rejects the same loopback target.
+        assert_eq!(
+            pool.probe_delay("A", &url, 2000).await.unwrap_err(),
+            "invalid url"
+        );
+
+        // History is bounded to the newest five samples.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        for _ in 0..6 {
+            let _ = pool
+                .probe_delay_with_policy(
+                    "A",
+                    &format!("https://localhost:{port}/"),
+                    500,
+                    true,
+                    Some(ca.path()),
+                )
+                .await
+                .unwrap();
+        }
+        let proxies = pool.proxies_value();
+        assert_eq!(proxies["A"]["history"].as_array().unwrap().len(), 5);
+        assert_eq!(proxies["A"]["history"][4]["ok"], false);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn policy_groups_select_lowest_and_first_available() {
+        let (addr, ca, server) = spawn_tls_http("204 No Content", Duration::ZERO).await;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let raw = json!({
+            "primary": "A",
+            "nodes": [
+                {"name": "A", "args": ["direct"]},
+                {"name": "B", "args": ["direct"]},
+                {
+                    "name": "Dead",
+                    "args": ["vless", "--server", format!("127.0.0.1:{closed_port}"), "--plain"],
+                    "env": [["RILL_VLESS_UUID", "11111111-1111-1111-1111-111111111111"]]
+                }
+            ],
+            "groups": [
+                {"name": "Auto", "kind": "UrlTest", "all": ["Dead", "A", "B"]},
+                {"name": "Backup", "kind": "Fallback", "all": ["Dead", "A", "B"], "now": "Dead"},
+                {"name": "Pick", "kind": "Selector", "all": ["A", "B"], "now": "B"}
+            ]
+        })
+        .to_string();
+        let pool = OutboundPool::from_json(&raw).unwrap();
+        assert_eq!(pool.size(), 3);
+        let url = format!("https://localhost:{}/probe", addr.port());
+
+        let auto = pool
+            .test_group_with_policy("Auto", &url, 2000, true, Some(ca.path()))
+            .await
+            .unwrap();
+        let selected = auto["selected"].as_str().unwrap();
+        assert!(selected == "A" || selected == "B");
+        assert_eq!(auto["now"], selected);
+        assert_eq!(pool.proxies_value()["Auto"]["now"], selected);
+        assert_eq!(pool.active_name(), "A");
+
+        let backup = pool
+            .test_group_with_policy("Backup", &url, 2000, true, Some(ca.path()))
+            .await
+            .unwrap();
+        assert_eq!(backup["selected"], "A");
+        assert_eq!(backup["now"], "A");
+        assert_eq!(pool.proxies_value()["Backup"]["now"], "A");
+
+        let pick = pool
+            .test_group_with_policy("Pick", &url, 2000, true, Some(ca.path()))
+            .await
+            .unwrap();
+        assert_eq!(pick["selected"], Value::Null);
+        assert_eq!(pick["now"], "B");
+        assert_eq!(
+            pool.test_group("Missing", &url, 2000).await.unwrap_err(),
+            "unknown group"
+        );
+        let delays = pool
+            .probe_delays_with_policy(Some(vec!["Dead".into()]), &url, 2000, true, Some(ca.path()))
+            .await;
+        assert_eq!(delays["results"][0]["ok"], false);
+        assert_eq!(delays["results"][0]["node"], "Dead");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn vless_probe_strips_response_header_before_tls() {
+        let (https_addr, ca, server) = spawn_tls_http("204 No Content", Duration::ZERO).await;
+        let (vless_addr, validated, forwarder) = spawn_vless_forwarder(https_addr).await;
+        let mut credentials = HashMap::new();
+        credentials.insert(
+            "RILL_VLESS_UUID".to_string(),
+            "11111111-1111-1111-1111-111111111111".to_string(),
+        );
+        let args = pico_args::Arguments::from_vec(vec![
+            std::ffi::OsString::from("--server"),
+            vless_addr.to_string().into(),
+            "--plain".into(),
+        ]);
+        let driver = crate::outbound::Registry::builtins()
+            .build_with_credentials("vless", Duration::from_secs(2), args, credentials)
+            .unwrap();
+        let pool = OutboundPool::new("V".into(), "VLESS", true, Arc::new(driver));
+        let url = format!("https://localhost:{}/probe", https_addr.port());
+        let value = pool
+            .probe_delay_with_policy("V", &url, 3000, true, Some(ca.path()))
+            .await
+            .unwrap();
+        assert_eq!(value["ok"], true, "{value}");
+        assert_eq!(value["httpStatus"], 204);
+        assert!(validated.load(AtomicOrdering::SeqCst));
+        forwarder.abort();
+        server.abort();
+    }
+}

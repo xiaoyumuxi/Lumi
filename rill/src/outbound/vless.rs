@@ -200,6 +200,13 @@ where
     async fn relay(&self, local: TcpStream, remote: S) -> io::Result<()> {
         relay(&self.codec, local, remote).await
     }
+    fn relay_stream<L: AsyncRead + AsyncWrite + Unpin + Send>(
+        &self,
+        local: L,
+        remote: S,
+    ) -> impl Future<Output = io::Result<()>> + Send {
+        relay(&self.codec, local, remote)
+    }
     async fn associate(
         &self,
         mut control: TcpStream,
@@ -340,7 +347,11 @@ pub async fn read_packet(rx: &mut (impl AsyncRead + Unpin)) -> io::Result<Vec<u8
 
 // A VLESS peer may not send its header until the target sends data.
 // Upload must proceed independently, including the client's first payload.
-async fn relay(codec: &Codec, local: impl Stream, remote: impl Stream) -> io::Result<()> {
+async fn relay(
+    codec: &Codec,
+    local: impl AsyncRead + AsyncWrite + Unpin + Send,
+    remote: impl AsyncRead + AsyncWrite + Unpin + Send,
+) -> io::Result<()> {
     let (src, dst) = split(local);
     let (mut rx, tx) = split(remote);
     tokio::try_join!(rill_relay::pump(src, tx), async {

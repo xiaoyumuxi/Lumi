@@ -1,4 +1,5 @@
 use crate::socks::{self, Host, Target};
+use crate::tracker::ConnCounters;
 use std::{collections::HashMap, io, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -7,6 +8,17 @@ use tokio::{
     task::JoinSet,
     time::timeout,
 };
+
+tokio::task_local! {
+    pub(crate) static UDP_COUNTERS: Arc<ConnCounters>;
+}
+
+pub(crate) async fn scope_udp<F: Future>(
+    counters: Arc<ConnCounters>,
+    future: F,
+) -> F::Output {
+    UDP_COUNTERS.scope(counters, future).await
+}
 
 static ASSOCIATIONS: Semaphore = Semaphore::const_new(128);
 static FLOWS: Semaphore = Semaphore::const_new(512);
@@ -38,6 +50,7 @@ pub(crate) fn accept<'a>(
     let parsed = socks::datagram(packet)?;
     // A malformed or fragmented datagram cannot claim an unspecified port.
     client.set_port(from.port());
+    let _ = UDP_COUNTERS.try_with(|counters| counters.add_upload(parsed.1.len() as u64));
     Some(parsed)
 }
 
@@ -64,16 +77,23 @@ pub async fn serve<F: Future<Output = io::Result<()>> + Send>(
     // Dropping the relay future also drops its JoinSet (aborting dials and
     // workers), or the upstream session, even during upstream setup.
     let mut control = [0];
-    tokio::select! {
+    let result = tokio::select! {
         biased;
         result = socket.read(&mut control) => result.map(|_| ()),
         result = run(relay, client) => result,
+    };
+    // Let aborted workers drop their relay socket before the control socket
+    // closes, so the association's UDP port is released immediately.
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
     }
+    result
 }
 
 pub(crate) async fn respond(relay: &UdpSocket, client: SocketAddr, src: &Target, data: &[u8]) {
     // Oversized packets and local send errors are datagram losses, not
     // reasons to tear down a stream or the SOCKS association.
+    let _ = UDP_COUNTERS.try_with(|counters| counters.add_download(data.len() as u64));
     let packet = src.packet([0; 3], data);
     let _ = timeout(Duration::from_secs(1), relay.send_to(&packet, client)).await;
 }
@@ -144,9 +164,13 @@ async fn fixed_targets<F: Future<Output = io::Result<()>> + Send + 'static>(
             dst,
             queue: rx,
         });
+        let counters = UDP_COUNTERS.try_with(Clone::clone).ok();
         workers.spawn(async move {
             let _permit = permit;
-            work.await
+            match counters {
+                Some(counters) => UDP_COUNTERS.scope(counters, work).await,
+                None => work.await,
+            }
         });
     }
 }

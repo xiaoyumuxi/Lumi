@@ -1,6 +1,10 @@
 //! Opt-in Lumi development bridge. One request per socket, no routing changes.
 use super::failover::{LastExit, Plan};
 use futures_util::{StreamExt, stream::FuturesUnordered};
+use rill::{
+    pool::{DEFAULT_DELAY_TIMEOUT_MS, DEFAULT_DELAY_URL, OutboundPool},
+    tracker::Tracker,
+};
 use serde_json::{Value, json};
 use std::{
     io,
@@ -18,9 +22,10 @@ use tokio::{
 };
 
 const MAX_HEAD: usize = 8192;
-const MAX_BODY: usize = 1024;
+const MAX_BODY: usize = 64 * 1024;
 const MAX_CLIENTS: usize = 16;
 const DEADLINE: Duration = Duration::from_secs(3);
+const MAX_PROBE_TIMEOUT_MS: u64 = 120_000;
 const VERSION: &str = concat!("rill/", env!("CARGO_PKG_VERSION"));
 
 #[derive(Clone, Copy)]
@@ -32,6 +37,7 @@ pub(crate) struct Protocol {
 pub(crate) struct Control {
     ipc: SocketAddr,
     api: SocketAddr,
+    #[allow(dead_code)]
     node: String,
     pub(crate) plan: Option<Plan>,
     last: Option<Arc<LastExit>>,
@@ -117,6 +123,9 @@ impl Control {
         mixed: SocketAddr,
         active: Arc<AtomicUsize>,
         protocol: Protocol,
+        tracker: Arc<Tracker>,
+        pool: Arc<OutboundPool>,
+        shards: usize,
     ) -> io::Result<()> {
         if protocol.name == "Other" || !local(mixed) || mixed == self.ipc || mixed == self.api {
             return Err(io::Error::new(
@@ -129,10 +138,11 @@ impl Control {
         State {
             mixed,
             active,
-            node: self.node,
             last: self.last,
-            protocol,
             started: Instant::now(),
+            tracker,
+            pool,
+            shards,
         }
         .serve(ipc, api)
         .await
@@ -140,12 +150,49 @@ impl Control {
 }
 
 struct State {
-    protocol: Protocol,
     mixed: SocketAddr,
     active: Arc<AtomicUsize>,
-    node: String,
     started: Instant,
     last: Option<Arc<LastExit>>,
+    tracker: Arc<Tracker>,
+    pool: Arc<OutboundPool>,
+    shards: usize,
+}
+
+fn respond_result(result: Result<Value, &'static str>) -> (&'static str, Value, bool) {
+    match result {
+        Ok(value) => ("200 OK", value, false),
+        Err(error) => ("400 Bad Request", json!({"error": error}), false),
+    }
+}
+
+fn json_body(body: &[u8]) -> Result<Value, &'static str> {
+    let value: Value = serde_json::from_slice(body).map_err(|_| "invalid JSON")?;
+    if !value.is_object() {
+        return Err("invalid JSON");
+    }
+    Ok(value)
+}
+
+fn parse_timeout(body: &Value) -> Result<u64, &'static str> {
+    match body.get("timeoutMs") {
+        None | Some(Value::Null) => Ok(DEFAULT_DELAY_TIMEOUT_MS),
+        Some(value) => {
+            let ms = value.as_u64().ok_or("invalid timeoutMs")?;
+            if !(1..=MAX_PROBE_TIMEOUT_MS).contains(&ms) {
+                return Err("invalid timeoutMs");
+            }
+            Ok(ms)
+        }
+    }
+}
+
+fn parse_url(body: &Value) -> Result<&str, &'static str> {
+    match body.get("url") {
+        None | Some(Value::Null) => Ok(DEFAULT_DELAY_URL),
+        Some(Value::String(url)) => Ok(url.as_str()),
+        _ => Err("invalid url"),
+    }
 }
 
 impl State {
@@ -156,7 +203,7 @@ impl State {
             let (accepted, internal) = tokio::select! {
                 biased;
                 result = clients.next(), if !clients.is_empty() => {
-                    if matches!(result, Some(Ok(Ok(true)))) { return Ok(()); }
+                    if matches!(result, Some(Ok(true))) { return Ok(()); }
                     continue;
                 }
                 result = ipc.accept() => (result, true),
@@ -167,65 +214,246 @@ impl State {
                 other => other?,
             };
             if local(peer) && clients.len() < MAX_CLIENTS {
-                clients.push(timeout(DEADLINE, self.handle(stream, internal)));
+                clients.push(self.handle(stream, internal));
             }
         }
     }
 
     async fn handle(&self, mut stream: TcpStream, internal: bool) -> io::Result<bool> {
         let host = stream.local_addr()?.to_string();
-        let (status, data, stop) = match request(&mut stream, &host).await {
-            Ok(req) => self.route(internal, req),
-            Err(status) => (status, json!({"error":status}), false),
+        let req = match timeout(DEADLINE, request(&mut stream, &host)).await {
+            Ok(Ok(req)) => req,
+            Ok(Err(status)) => {
+                let data = json!({"error": status});
+                let _ = timeout(DEADLINE, send(&mut stream, status, &data)).await;
+                if status == "413 Payload Too Large" {
+                    // Drain a bounded prefix so closing does not reset the
+                    // connection before the client reads the response.
+                    let _ = timeout(Duration::from_millis(100), async {
+                        let mut sink = [0u8; 4096];
+                        let mut total = 0usize;
+                        while total < 128 * 1024 {
+                            match stream.read(&mut sink).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => total += n,
+                            }
+                        }
+                    })
+                    .await;
+                }
+                return Ok(false);
+            }
+            Err(_) => return Ok(false),
         };
-        let body = data.to_string();
-        let response = format!(
-            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n{body}",
-            body.len()
-        );
-        stream.write_all(response.as_bytes()).await?;
-        stream.shutdown().await?;
-        Ok(stop)
+        let deadline = request_deadline(internal, &req);
+        let exchange = async {
+            let (status, data, stop) = self.route(internal, req).await;
+            send(&mut stream, status, &data).await?;
+            Ok::<bool, io::Error>(stop)
+        };
+        match timeout(deadline, exchange).await {
+            Ok(result) => result,
+            Err(_) => Err(io::ErrorKind::TimedOut.into()),
+        }
     }
 
-    fn route(&self, internal: bool, req: Request) -> (&'static str, Value, bool) {
-        let node = || json!({"name":self.node,"type":self.protocol.name,"udp":self.protocol.udp,"history":[]});
-        let group = || json!({"name":"GLOBAL","type":"Selector","now":self.node,"all":[self.node]});
-        let body = match (internal, req.method.as_str(), req.path.as_str()) {
-            (true, "GET", "/internal/health") => json!({
-                "ok":true,"version":VERSION,"pid":std::process::id(),
-                "uptimeMs":self.started.elapsed().as_millis(),
-                "activeInboundTasks":self.active.load(Ordering::Relaxed),
-            }),
-            (true, "POST", "/internal/shutdown") => return ("200 OK", json!({"ok":true}), true),
-            (false, "GET", "/version") => json!({"version":VERSION}),
-            (false, "GET", "/configs") => {
-                json!({"mode":"global","mixed-port":self.mixed.port(),"allow-lan":false})
+    fn internal_select(&self, body: &[u8]) -> Result<Value, &'static str> {
+        let value = json_body(body)?;
+        let group = match value.get("group") {
+            None | Some(Value::Null) => "GLOBAL",
+            Some(Value::String(group)) => group.as_str(),
+            _ => return Err("invalid group"),
+        };
+        let name = value
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or("invalid name")?;
+        let now = self.pool.select(group, name)?;
+        Ok(json!({"ok": true, "group": group, "now": now}))
+    }
+
+    fn api_select(&self, group: &str, body: &[u8]) -> Result<Value, &'static str> {
+        let value = json_body(body)?;
+        let name = value
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or("invalid name")?;
+        let now = self.pool.select(group, name)?;
+        Ok(json!({"ok": true, "group": group, "now": now}))
+    }
+
+    async fn internal_delay(&self, body: &[u8]) -> Result<Value, &'static str> {
+        let value = json_body(body)?;
+        let name = value
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or("invalid name")?;
+        let url = parse_url(&value)?;
+        let timeout_ms = parse_timeout(&value)?;
+        self.pool.probe_delay(name, url, timeout_ms).await
+    }
+
+    async fn internal_delays(&self, body: &[u8]) -> Result<Value, &'static str> {
+        let value = json_body(body)?;
+        let names = match value.get("names") {
+            None | Some(Value::Null) => None,
+            Some(Value::Array(items)) => {
+                if items.len() > 256 {
+                    return Err("too many names");
+                }
+                let mut names = Vec::with_capacity(items.len());
+                for item in items {
+                    names.push(item.as_str().ok_or("invalid names")?.to_string());
+                }
+                Some(names)
             }
+            _ => return Err("invalid names"),
+        };
+        let url = parse_url(&value)?;
+        let timeout_ms = parse_timeout(&value)?;
+        Ok(self.pool.probe_delays(names, url, timeout_ms).await)
+    }
+
+    async fn route(&self, internal: bool, req: Request) -> (&'static str, Value, bool) {
+        let method = req.method.as_str();
+        let path = req.path.as_str();
+        let body = req.body.as_slice();
+        match (internal, method, path) {
+            (true, "GET", "/internal/health") => (
+                "200 OK",
+                json!({
+                    "ok": true,
+                    "version": VERSION,
+                    "pid": std::process::id(),
+                    "uptimeMs": self.started.elapsed().as_millis(),
+                    "activeInboundTasks": self.active.load(Ordering::Relaxed),
+                    "shards": self.shards,
+                    "uploadTotal": self.tracker.upload_total(),
+                    "downloadTotal": self.tracker.download_total(),
+                    "activeConnections": self.tracker.active_count(),
+                    "selectedNode": self.pool.active_name(),
+                    "poolSize": self.pool.size(),
+                }),
+                false,
+            ),
+            (true, "GET", "/internal/connections") => {
+                ("200 OK", self.tracker.snapshot(), false)
+            }
+            (true, "DELETE", "/internal/connections") => {
+                let closed = self.tracker.close_all();
+                ("200 OK", json!({"closed": closed}), false)
+            }
+            (true, "DELETE", path) if path.starts_with("/internal/connections/") => {
+                let raw = &path["/internal/connections/".len()..];
+                match raw.parse::<u64>() {
+                    Ok(id) => {
+                        let closed = self.tracker.close(id);
+                        ("200 OK", json!({"closed": closed}), false)
+                    }
+                    Err(_) => (
+                        "400 Bad Request",
+                        json!({"error": "invalid connection id"}),
+                        false,
+                    ),
+                }
+            }
+            (true, "POST", "/internal/shutdown") => {
+                return ("200 OK", json!({"ok": true}), true);
+            }
+            (true, "POST", "/internal/select") => respond_result(self.internal_select(body)),
+            (true, "POST", "/internal/delay") => {
+                respond_result(self.internal_delay(body).await)
+            }
+            (true, "POST", "/internal/delays") => {
+                respond_result(self.internal_delays(body).await)
+            }
+            (false, "GET", "/version") => ("200 OK", json!({"version": VERSION}), false),
+            (false, "GET", "/configs") => (
+                "200 OK",
+                json!({"mode":"global","mixed-port":self.mixed.port(),"allow-lan":false}),
+                false,
+            ),
             (false, "GET", "/proxies") => {
-                let mut body = json!({"proxies":{"GLOBAL":group(),(self.node.clone()):node()}});
+                let mut body = json!({"proxies": self.pool.proxies_value()});
                 if let Some(last) = &self.last {
                     body["lastTcpExit"] = json!(last.name());
                 }
-                body
+                ("200 OK", body, false)
             }
-            (false, "GET", "/proxies/GLOBAL") => group(),
-            (false, "GET", p) if p.strip_prefix("/proxies/") == Some(&self.node) => node(),
-            _ => {
-                return (
-                    "501 Not Implemented",
-                    json!({"error":"unsupported by Rill"}),
-                    false,
-                );
+            (false, "GET", path) if path.starts_with("/proxies/") => {
+                let name = &path["/proxies/".len()..];
+                match self.pool.proxy_value(name) {
+                    Some(value) => ("200 OK", value, false),
+                    None => (
+                        "404 Not Found",
+                        json!({"error": "unknown proxy"}),
+                        false,
+                    ),
+                }
             }
-        };
-        ("200 OK", body, false)
+            (false, "PUT", path) if path.starts_with("/proxies/") => {
+                let group = &path["/proxies/".len()..];
+                respond_result(self.api_select(group, body))
+            }
+            (false, "GET", "/connections") => ("200 OK", self.tracker.snapshot(), false),
+            (false, "DELETE", "/connections") => {
+                let closed = self.tracker.close_all();
+                ("200 OK", json!({"closed": closed}), false)
+            }
+            (false, "DELETE", path) if path.starts_with("/connections/") => {
+                let raw = &path["/connections/".len()..];
+                match raw.parse::<u64>() {
+                    Ok(id) => {
+                        let closed = self.tracker.close(id);
+                        ("200 OK", json!({"closed": closed}), false)
+                    }
+                    Err(_) => (
+                        "400 Bad Request",
+                        json!({"error": "invalid connection id"}),
+                        false,
+                    ),
+                }
+            }
+            _ => (
+                "501 Not Implemented",
+                json!({"error": "unsupported by Rill"}),
+                false,
+            ),
+        }
     }
+}
+
+fn request_deadline(internal: bool, req: &Request) -> Duration {
+    if internal
+        && req.method == "POST"
+        && matches!(req.path.as_str(), "/internal/delay" | "/internal/delays")
+    {
+        let timeout_ms = serde_json::from_slice::<Value>(&req.body)
+            .ok()
+            .and_then(|value| value.get("timeoutMs").and_then(Value::as_u64))
+            .filter(|ms| (1..=MAX_PROBE_TIMEOUT_MS).contains(ms))
+            .unwrap_or(DEFAULT_DELAY_TIMEOUT_MS);
+        Duration::from_millis(timeout_ms) + Duration::from_secs(3)
+    } else {
+        DEADLINE
+    }
+}
+
+async fn send(stream: &mut TcpStream, status: &str, data: &Value) -> io::Result<()> {
+    let body = data.to_string();
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(response.as_bytes()).await?;
+    stream.shutdown().await?;
+    Ok(())
 }
 
 struct Request {
     method: String,
     path: String,
+    body: Vec<u8>,
 }
 
 const BAD: &str = "400 Bad Request";
@@ -249,15 +477,22 @@ async fn request(stream: &mut TcpStream, host: &str) -> Result<Request, &'static
         }
     };
     let head = std::str::from_utf8(&buf[..end - 4]).map_err(|_| BAD)?;
-    let (req, len) = parse_head(head, host)?;
-    if used - end > len {
+    let (mut req, len) = parse_head(head, host)?;
+    let extra = used - end;
+    if extra > len {
         return Err(BAD);
     }
-    // No mutations are implemented. Consume only the declared, bounded payload.
-    stream
-        .read_exact(&mut buf[..len - (used - end)])
-        .await
-        .map_err(|_| BAD)?;
+    let mut body = vec![0u8; len];
+    if extra > 0 {
+        body[..extra].copy_from_slice(&buf[end..used]);
+    }
+    if len > extra {
+        stream
+            .read_exact(&mut body[extra..])
+            .await
+            .map_err(|_| BAD)?;
+    }
+    req.body = body;
     Ok(req)
 }
 
@@ -330,6 +565,7 @@ fn parse_head(head: &str, host: &str) -> Result<(Request, usize), &'static str> 
         Request {
             method: method.into(),
             path,
+            body: Vec::new(),
         },
         len,
     ))
@@ -420,8 +656,19 @@ mod tests {
         response
     }
 
-    async fn call(addr: SocketAddr, route: &str, status: u16) -> Value {
-        let raw = format!("{route} HTTP/1.1\r\nHost: {addr}\r\n\r\n");
+    async fn call_with(
+        addr: SocketAddr,
+        route: &str,
+        body: Option<&str>,
+        status: u16,
+    ) -> Value {
+        let raw = match body {
+            Some(payload) => format!(
+                "{route} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+                payload.len()
+            ),
+            None => format!("{route} HTTP/1.1\r\nHost: {addr}\r\n\r\n"),
+        };
         let response = exchange(addr, &raw).await;
         assert!(
             response.starts_with(&format!("HTTP/1.1 {status} ")),
@@ -432,22 +679,44 @@ mod tests {
         serde_json::from_str(body).unwrap()
     }
 
+    async fn call(addr: SocketAddr, route: &str, status: u16) -> Value {
+        call_with(addr, route, None, status).await
+    }
+
+    async fn call_json(addr: SocketAddr, route: &str, body: &str, status: u16) -> Value {
+        call_with(addr, route, Some(body), status).await
+    }
+
+    fn test_pool() -> Arc<OutboundPool> {
+        let driver = rill::builtin::Registry::builtins()
+            .build(
+                "direct",
+                None,
+                Duration::from_secs(1),
+                pico_args::Arguments::from_vec(vec![]),
+            )
+            .unwrap();
+        OutboundPool::new("节点 A".into(), "VLESS", true, Arc::new(driver))
+    }
+
+    fn test_state() -> State {
+        State {
+            mixed: "127.0.0.1:1080".parse().unwrap(),
+            active: Arc::new(AtomicUsize::new(3)),
+            last: None,
+            started: Instant::now(),
+            tracker: Tracker::new(1),
+            pool: test_pool(),
+            shards: 1,
+        }
+    }
+
     async fn exercise(check: impl AsyncFnOnce(SocketAddr, SocketAddr)) {
         let ipc = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let api = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let i = ipc.local_addr().unwrap();
         let a = api.local_addr().unwrap();
-        let state = State {
-            mixed: "127.0.0.1:1080".parse().unwrap(),
-            active: Arc::new(AtomicUsize::new(3)),
-            node: "节点 A".into(),
-            last: None,
-            protocol: Protocol {
-                name: "VLESS",
-                udp: true,
-            },
-            started: Instant::now(),
-        };
+        let state = test_state();
         let client = async {
             check(i, a).await;
             let stop = exchange(i, &format!("POST /internal/shutdown HTTP/1.1\r\nHost: {i}\r\nContent-Type: application/json\r\nContent-Length: 0\r\n\r\n")).await;
@@ -478,6 +747,12 @@ mod tests {
             assert_eq!(health["version"], VERSION);
             assert!(health["uptimeMs"].is_u64());
             assert_eq!(health["activeInboundTasks"], 3);
+            assert_eq!(health["shards"], 1);
+            assert_eq!(health["uploadTotal"], 0);
+            assert_eq!(health["downloadTotal"], 0);
+            assert_eq!(health["activeConnections"], 0);
+            assert_eq!(health["selectedNode"], "节点 A");
+            assert_eq!(health["poolSize"], 1);
             assert_eq!(proxies["proxies"].as_object().unwrap().len(), 2);
             assert_eq!(proxies["proxies"]["GLOBAL"]["now"], "节点 A");
             assert_eq!(
@@ -488,11 +763,98 @@ mod tests {
             call(a, "POST /internal/shutdown", 501).await;
             call(a, "GET /internal/health", 501).await;
             call(i, "GET /version", 501).await;
-            call(a, "GET /connections", 501).await;
-            call(a, "PUT /proxies/GLOBAL", 501).await;
+            assert_eq!(call(a, "GET /connections", 200).await["activeCount"], 0);
+            call(a, "PUT /proxies/GLOBAL", 400).await;
             call(a, "PATCH /configs", 501).await;
             assert_eq!(call(a, "GET /proxies/GLOBAL", 200).await["now"], "节点 A");
             assert_eq!(call(a, "GET /version", 200).await["version"], VERSION);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn internal_and_api_control_routes() {
+        exercise(async |i, a| {
+            let snapshot = call(i, "GET /internal/connections", 200).await;
+            assert_eq!(snapshot["activeCount"], 0);
+            assert_eq!(snapshot["shards"], 1);
+            assert_eq!(snapshot["connections"], json!([]));
+            assert_eq!(call(i, "DELETE /internal/connections", 200).await["closed"], 0);
+            assert_eq!(
+                call(i, "DELETE /internal/connections/999", 200).await["closed"],
+                false
+            );
+            call(i, "DELETE /internal/connections/nope", 400).await;
+
+            let selected = call_json(
+                i,
+                "POST /internal/select",
+                r#"{"group":"GLOBAL","name":"节点 A"}"#,
+                200,
+            )
+            .await;
+            assert_eq!(selected["ok"], true);
+            assert_eq!(selected["group"], "GLOBAL");
+            assert_eq!(selected["now"], "节点 A");
+            call_json(
+                i,
+                "POST /internal/select",
+                r#"{"name":"missing"}"#,
+                400,
+            )
+            .await;
+            call_json(i, "POST /internal/select", "{}", 400).await;
+
+            // Strict URL policy rejects plaintext and loopback before any dial.
+            call_json(
+                i,
+                "POST /internal/delay",
+                r#"{"name":"节点 A","url":"http://example.com/"}"#,
+                400,
+            )
+            .await;
+            call_json(
+                i,
+                "POST /internal/delay",
+                r#"{"name":"节点 A","url":"https://127.0.0.1/"}"#,
+                400,
+            )
+            .await;
+            call_json(
+                i,
+                "POST /internal/delay",
+                r#"{"name":"missing","url":"https://example.com/"}"#,
+                400,
+            )
+            .await;
+            let delays = call_json(
+                i,
+                "POST /internal/delays",
+                r#"{"names":["节点 A"],"url":"http://example.com/"}"#,
+                200,
+            )
+            .await;
+            assert_eq!(delays["results"][0]["node"], "节点 A");
+            assert_eq!(delays["results"][0]["ok"], false);
+            assert!(delays["results"][0]["error"].is_string());
+
+            let api_snapshot = call(a, "GET /connections", 200).await;
+            assert_eq!(api_snapshot["activeCount"], 0);
+            assert_eq!(call(a, "DELETE /connections", 200).await["closed"], 0);
+            assert_eq!(
+                call(a, "DELETE /connections/1", 200).await["closed"],
+                false
+            );
+            let switched = call_json(
+                a,
+                "PUT /proxies/GLOBAL",
+                r#"{"name":"节点 A"}"#,
+                200,
+            )
+            .await;
+            assert_eq!(switched["now"], "节点 A");
+            call_json(a, "PUT /proxies/GLOBAL", r#"{"name":"missing"}"#, 400).await;
+            call(a, "GET /proxies/missing", 404).await;
         })
         .await;
     }
@@ -538,6 +900,9 @@ mod tests {
                     name: "VLESS",
                     udp: true,
                 },
+                Tracker::new(1),
+                test_pool(),
+                1,
             )
             .await
             .unwrap_err();
@@ -583,6 +948,16 @@ mod tests {
                     .await
                     .starts_with("HTTP/1.1 431")
             );
+            // Oversized JSON bodies are bounded at 64 KiB.
+            let big = format!(
+                "{{\"name\":\"{}\"}}",
+                "a".repeat(MAX_BODY)
+            );
+            let raw = format!(
+                "POST /internal/select HTTP/1.1\r\nHost: {i}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{big}",
+                big.len()
+            );
+            assert!(exchange(i, &raw).await.starts_with("HTTP/1.1 413"));
         })
         .await;
     }

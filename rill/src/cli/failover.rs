@@ -9,6 +9,7 @@ use rill::{
     builtin::{Outbound, Registry},
     dispatch::{self, Driver},
     http,
+    tracker::{ConnGuard, CountedStream, TrackContext},
 };
 use serde::{Deserialize, Deserializer};
 use std::{
@@ -154,6 +155,16 @@ impl Plan {
         self.last.clone()
     }
 
+    pub(crate) fn pool_nodes(&self) -> Vec<(String, Vec<String>, Vec<(String, String)>)> {
+        let mut nodes: Vec<(String, Vec<String>, Vec<(String, String)>)> = Vec::new();
+        for node in self.policy.backup.iter().chain(&self.policy.route_nodes) {
+            if !nodes.iter().any(|(name, ..)| name == &node.name) {
+                nodes.push((node.name.clone(), node.args.clone(), node.env.clone()));
+            }
+        }
+        nodes
+    }
+
     pub(crate) fn build(self, deadline: Duration) -> Result<Fallbacks, &'static str> {
         let registry = Registry::builtins();
         let mut drivers = Vec::new();
@@ -223,9 +234,30 @@ pub(crate) struct Fallbacks {
 // One instance per accepted socket. Never use global telemetry to select a relay.
 struct Attempt<'a> {
     primary: &'a Outbound,
+    primary_name: &'a str,
     fallbacks: &'a Fallbacks,
     deadline: Duration,
     opened: OnceLock<&'a Outbound>,
+    track: Option<TrackContext>,
+    guard: OnceLock<ConnGuard>,
+}
+
+impl Attempt<'_> {
+    fn register(
+        &self,
+        network: &'static str,
+        target: &Target,
+        name: String,
+        rule: &'static str,
+    ) -> io::Result<()> {
+        if let Some(track) = &self.track {
+            let guard = track.register(network, target.address(), name, rule.to_string());
+            self.guard
+                .set(guard)
+                .map_err(|_| ErrorKind::AlreadyExists)?;
+        }
+        Ok(())
+    }
 }
 
 fn network(error: &io::Error) -> bool {
@@ -267,6 +299,14 @@ impl Driver for Attempt<'_> {
                 .last
                 .index
                 .store(dest.index, Ordering::Relaxed);
+            let name = self
+                .fallbacks
+                .last
+                .names
+                .get(dest.index)
+                .cloned()
+                .unwrap_or_default();
+            self.register("tcp", target, name, "exit_route")?;
             return Ok(stream);
         }
         let end = Instant::now() + self.deadline;
@@ -289,6 +329,17 @@ impl Driver for Attempt<'_> {
                         .set(driver)
                         .map_err(|_| ErrorKind::AlreadyExists)?;
                     self.fallbacks.last.index.store(i + 1, Ordering::Relaxed);
+                    let name = if i == 0 && !self.primary_name.is_empty() {
+                        self.primary_name.to_string()
+                    } else {
+                        self.fallbacks
+                            .last
+                            .names
+                            .get(i + 1)
+                            .cloned()
+                            .unwrap_or_default()
+                    };
+                    self.register("tcp", target, name, "failover")?;
                     return Ok(stream);
                 }
                 Err(e) if left == 1 || !network(&e) => return Err(e),
@@ -299,11 +350,20 @@ impl Driver for Attempt<'_> {
     }
 
     async fn relay(&self, local: TcpStream, remote: Self::Connection) -> io::Result<()> {
-        self.opened
-            .get()
-            .ok_or(ErrorKind::NotConnected)?
-            .relay(local, remote)
-            .await
+        let opened = self.opened.get().ok_or(ErrorKind::NotConnected)?;
+        match self.guard.get() {
+            Some(guard) => {
+                let counted = CountedStream::new(local, guard.counters.clone());
+                let cancelled = rill::tracker::wait_cancel(&guard.cancel);
+                tokio::pin!(cancelled);
+                tokio::select! {
+                    biased;
+                    _ = &mut cancelled => Ok(()),
+                    result = opened.relay_counted(counted, remote) => result,
+                }
+            }
+            None => opened.relay(local, remote).await,
+        }
     }
 
     async fn associate(
@@ -316,16 +376,53 @@ impl Driver for Attempt<'_> {
         if !self.fallbacks.routes.is_empty() {
             return rill::socks::reply(&mut control, 7).await;
         }
-        self.primary.associate(control, hint, deadline).await
+        let Some(track) = &self.track else {
+            return self.primary.associate(control, hint, deadline).await;
+        };
+        let name = if !self.primary_name.is_empty() {
+            self.primary_name.to_string()
+        } else {
+            self.fallbacks
+                .last
+                .names
+                .get(1)
+                .cloned()
+                .unwrap_or_default()
+        };
+        let guard = track.register("udp", hint.address(), name, "failover".to_string());
+        let cancelled = rill::tracker::wait_cancel(&guard.cancel);
+        tokio::pin!(cancelled);
+        let future = rill::tracker::scope_udp_counters(
+            guard.counters.clone(),
+            self.primary.associate(control, hint, deadline),
+        );
+        tokio::pin!(future);
+        tokio::select! {
+            biased;
+            _ = &mut cancelled => Ok(()),
+            result = &mut future => result,
+        }
     }
 }
 
 impl Fallbacks {
+    #[allow(dead_code)]
     pub(crate) async fn handle(
         &self,
         socket: TcpStream,
         primary: &Outbound,
         deadline: Duration,
+    ) -> io::Result<()> {
+        self.handle_tracked(socket, primary, "", deadline, None).await
+    }
+
+    pub(crate) async fn handle_tracked(
+        &self,
+        socket: TcpStream,
+        primary: &Outbound,
+        primary_name: &str,
+        deadline: Duration,
+        track: Option<TrackContext>,
     ) -> io::Result<()> {
         // Match mixed::handle, passing the post-peek budget to both the inbound
         // timeout and the open attempts. Driver::open itself has no deadline arg.
@@ -342,9 +439,12 @@ impl Fallbacks {
             .ok_or(ErrorKind::TimedOut)?;
         let driver = Attempt {
             primary,
+            primary_name,
             fallbacks: self,
             deadline,
             opened: OnceLock::new(),
+            track,
+            guard: OnceLock::new(),
         };
         match first[0] {
             5 => dispatch::handle(socket, &driver, deadline).await,
@@ -455,9 +555,12 @@ mod tests {
             };
             let attempt = || Attempt {
                 primary: &primary,
+                primary_name: "A",
                 fallbacks: &fallbacks,
                 deadline: Duration::from_millis(600),
                 opened: OnceLock::new(),
+                track: None,
+                guard: OnceLock::new(),
             };
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();

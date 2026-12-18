@@ -167,9 +167,12 @@ mod tests {
         }));
         let attempt = || Attempt {
             primary: &primary,
+            primary_name: "",
             fallbacks: &f,
             deadline: Duration::from_secs(1),
             opened: OnceLock::new(),
+            track: None,
+            guard: OnceLock::new(),
         };
         let target = Target::from_address("example.org:443").unwrap();
         assert_eq!(
@@ -206,9 +209,12 @@ mod tests {
         }));
         let attempt = Attempt {
             primary: &primary,
+            primary_name: "",
             fallbacks: &f,
             deadline,
             opened: OnceLock::new(),
+            track: None,
+            guard: OnceLock::new(),
         };
         let target = Target::from_address("example.net:443").unwrap();
         assert_eq!(
@@ -246,9 +252,12 @@ mod tests {
         fallbacks.drivers = vec![probe().into(), probe().into()];
         let attempt = || Attempt {
             primary: &primary,
+            primary_name: "",
             fallbacks: &fallbacks,
             deadline: Duration::from_secs(1),
             opened: OnceLock::new(),
+            track: None,
+            guard: OnceLock::new(),
         };
         let serve = |request: &'static [u8], reply: &'static [u8]| {
             let listener = &listener;

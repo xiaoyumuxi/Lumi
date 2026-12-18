@@ -10,6 +10,9 @@ mod forward {
 }
 pub mod exit_route;
 pub mod outbound;
+pub mod pool;
+pub mod reactor;
+pub mod tracker;
 
 pub use forward::dispatch;
 use forward::udp;

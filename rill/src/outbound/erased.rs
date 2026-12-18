@@ -1,7 +1,7 @@
 use crate::{dispatch::Driver, socks::Target};
 use std::{any::Any, io, pin::Pin, time::Duration};
 use tokio::{
-    io::{AsyncRead, AsyncWrite},
+    io::{AsyncRead, AsyncWrite, DuplexStream},
     net::TcpStream,
 };
 
@@ -15,6 +15,12 @@ type Operation<'a, T> = Pin<Box<dyn Future<Output = io::Result<T>> + Send + 'a>>
 trait Erased: Send + Sync {
     fn open<'a>(&'a self, target: &'a Target) -> Operation<'a, Box<dyn Stream>>;
     fn relay(&self, local: TcpStream, remote: Box<dyn Stream>) -> Operation<'_, ()>;
+    fn relay_counted(
+        &self,
+        local: crate::tracker::CountedStream<TcpStream>,
+        remote: Box<dyn Stream>,
+    ) -> Operation<'_, ()>;
+    fn relay_duplex(&self, local: DuplexStream, remote: Box<dyn Stream>) -> Operation<'_, ()>;
     fn associate(&self, control: TcpStream, hint: Target, deadline: Duration) -> Operation<'_, ()>;
 }
 
@@ -34,6 +40,28 @@ where
             Driver::relay(self, local, *remote).await
         })
     }
+    fn relay_counted(
+        &self,
+        local: crate::tracker::CountedStream<TcpStream>,
+        remote: Box<dyn Stream>,
+    ) -> Operation<'_, ()> {
+        Box::pin(async move {
+            let remote: Box<dyn Any> = remote;
+            let remote = remote
+                .downcast::<D::Connection>()
+                .map_err(|_| io::ErrorKind::InvalidInput)?;
+            Driver::relay_stream(self, local, *remote).await
+        })
+    }
+    fn relay_duplex(&self, local: DuplexStream, remote: Box<dyn Stream>) -> Operation<'_, ()> {
+        Box::pin(async move {
+            let remote: Box<dyn Any> = remote;
+            let remote = remote
+                .downcast::<D::Connection>()
+                .map_err(|_| io::ErrorKind::InvalidInput)?;
+            Driver::relay_stream(self, local, *remote).await
+        })
+    }
     fn associate(&self, control: TcpStream, hint: Target, deadline: Duration) -> Operation<'_, ()> {
         Box::pin(Driver::associate(self, control, hint, deadline))
     }
@@ -48,6 +76,24 @@ impl Outbound {
         D::Connection: 'static,
     {
         Self(Box::new(driver))
+    }
+
+    pub fn relay_counted(
+        &self,
+        local: crate::tracker::CountedStream<TcpStream>,
+        remote: Box<dyn Stream>,
+    ) -> impl Future<Output = io::Result<()>> + Send + '_ {
+        self.0.relay_counted(local, remote)
+    }
+
+    /// Run the driver's own framing relay over a duplex stream. Used by delay
+    /// probes so protocols with response headers are stripped before TLS.
+    pub fn relay_duplex(
+        &self,
+        local: DuplexStream,
+        remote: Box<dyn Stream>,
+    ) -> impl Future<Output = io::Result<()>> + Send + '_ {
+        self.0.relay_duplex(local, remote)
     }
 }
 

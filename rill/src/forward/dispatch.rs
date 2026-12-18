@@ -23,6 +23,14 @@ pub trait Driver: Sync {
         rill_relay::relay(local, remote)
     }
 
+    fn relay_stream<L: AsyncRead + AsyncWrite + Unpin + Send>(
+        &self,
+        local: L,
+        remote: Self::Connection,
+    ) -> impl Future<Output = io::Result<()>> + Send {
+        rill_relay::relay(local, remote)
+    }
+
     fn associate(
         &self,
         mut control: TcpStream,
