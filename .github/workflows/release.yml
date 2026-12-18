@@ -36,7 +36,7 @@ jobs:
         id: meta
         run: |
           set -euo pipefail
-          version=$(python3 -c 'import json; print(json.load(open("nsh.json"))["version"].strip())')
+          version=$(jq -r '.version | gsub("^\\s+|\\s+$"; "")' nsh.json)
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid nsh.json version: $version" >&2; exit 1; }
           tag="v${version}"
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
@@ -57,12 +57,10 @@ jobs:
         include:
           - os: macos-15
             platform: macos-arm64
-
             archive: nsh-macos-arm64.tar.gz
             sha256: 023f7b2d5c6fa2cc8d4bfe7e65810424234bdd0b3eb4f2f7d0f4dfec96026301
           - os: windows-2025
             platform: windows-x64
-
             archive: nsh-windows-x86_64.zip
             sha256: 2afa06c3d2514c062a7b02d7acec1a3ff6bdd8a3187b9dc40cc804e23681c8d2
     runs-on: ${{ matrix.os }}
@@ -75,40 +73,33 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-python@v5
+      - uses: Swatinem/rust-cache@v2
         with:
-          python-version: '3.12'
-      - name: Install longbridge/nsh 0.10.0
-        shell: pwsh
-        env:
-          ARCHIVE: ${{ matrix.archive }}
-          SHA256: ${{ matrix.sha256 }}
-        run: |
-          $dir = Join-Path $env:RUNNER_TEMP 'nsh-install'
-          New-Item -ItemType Directory -Path $dir | Out-Null
-          $file = Join-Path $dir $env:ARCHIVE
-          Invoke-WebRequest "https://github.com/longbridge/nsh/releases/download/v0.10.0/$env:ARCHIVE" -OutFile $file
-          if ((Get-FileHash $file -Algorithm SHA256).Hash -ne $env:SHA256) { throw 'Invalid nsh checksum' }
-          if ($IsWindows) {
-            Expand-Archive $file -DestinationPath $dir
-          } else {
-            tar -xzf $file -C $dir
-            if ($LASTEXITCODE) { throw 'Cannot extract nsh' }
-          }
-          Join-Path $dir 'nsh/bin' >> $env:GITHUB_PATH
-      - name: Test and compile UI
+          workspaces: |
+            ui
+            rill
+            packaging/launcher
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tailscale-helper/go.mod
+          cache-dependency-path: tailscale-helper/go.sum
+      - uses: ./.github/actions/setup-nsh
+        with:
+          archive: ${{ matrix.archive }}
+          sha256: ${{ matrix.sha256 }}
+      - name: Check and test UI and Rust core
         run: |
           nsh --version
           nsh check .
           cargo test --locked --manifest-path ui/Cargo.toml --lib
-          nsh build . --release
-      - name: Test and build Rust core
-        working-directory: rill
-        run: |
-          cargo test --locked -p lumi-core
-          cargo build --locked --release -p lumi-core -p rill
-      - name: Build installer
-        run: python -B packaging/test_installers.py
+          cargo test --locked --manifest-path rill/Cargo.toml -p lumi-core
+      - name: Build and verify installer (macOS)
+        if: runner.os == 'macOS'
+        run: bash packaging/build-macos.sh --mode test
+      - name: Build and verify installer (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./packaging/build-windows.ps1 -Mode test
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.platform }}
@@ -130,6 +121,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rill/mobile
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -137,18 +131,27 @@ jobs:
       - uses: android-actions/setup-android@v3
         with:
           packages: 'platform-tools platforms;android-35 build-tools;36.0.0 ndk;28.2.13676358'
-      - name: Prepare Android SDK, Kotlin and NSH
+      - uses: ./.github/actions/setup-nsh
+        with:
+          archive: nsh-linux-x86_64.tar.gz
+          sha256: e3cf02629ba3efc781f76a60a29b7a85d89c5fba700dc868f346136f987e7f01
+      - name: Cache Kotlin compiler
+        id: kotlin-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/kotlinc
+          key: kotlinc-${{ runner.os }}-2.2.21
+      - name: Prepare Android NDK and Kotlin
         run: |
           set -eu
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
-          cd "$RUNNER_TEMP"
-          curl -fsSL --retry 3 https://github.com/longbridge/nsh/releases/download/v0.10.0/nsh-linux-x86_64.tar.gz -o nsh.tgz
-          echo 'e3cf02629ba3efc781f76a60a29b7a85d89c5fba700dc868f346136f987e7f01  nsh.tgz' | sha256sum -c -
-          tar xzf nsh.tgz
-          echo "$RUNNER_TEMP/nsh/bin" >> "$GITHUB_PATH"
-          if ! command -v kotlinc; then
+          if ! command -v kotlinc && [[ ! -x "$RUNNER_TEMP/kotlinc/bin/kotlinc" ]]; then
+            cd "$RUNNER_TEMP"
             curl -fsSL --retry 3 https://github.com/JetBrains/kotlin/releases/download/v2.2.21/kotlin-compiler-2.2.21.zip -o kotlin.zip
             unzip -q kotlin.zip
+            rm -f kotlin.zip
+          fi
+          if [[ -d "$RUNNER_TEMP/kotlinc/bin" ]]; then
             echo "$RUNNER_TEMP/kotlinc/bin" >> "$GITHUB_PATH"
           fi
       - name: Build Rust core and build APK

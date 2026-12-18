@@ -1,0 +1,48 @@
+name: Setup longbridge/nsh
+description: Download, verify, extract, and cache a pinned longbridge/nsh binary.
+inputs:
+  version:
+    description: NSH release version (without leading v)
+    required: false
+    default: '0.10.0'
+  archive:
+    description: Release archive filename
+    required: true
+  sha256:
+    description: Expected lowercase SHA-256 checksum
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Cache nsh binary
+      id: cache
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/nsh-install/nsh
+        key: nsh-${{ runner.os }}-${{ runner.arch }}-${{ inputs.version }}-${{ inputs.sha256 }}
+    - name: Download and verify nsh
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: pwsh
+      env:
+        VERSION: ${{ inputs.version }}
+        ARCHIVE: ${{ inputs.archive }}
+        SHA256: ${{ inputs.sha256 }}
+      run: |
+        $dir = Join-Path $env:RUNNER_TEMP 'nsh-install'
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+        $file = Join-Path $dir $env:ARCHIVE
+        Invoke-WebRequest "https://github.com/longbridge/nsh/releases/download/v$env:VERSION/$env:ARCHIVE" -OutFile $file
+        if ((Get-FileHash $file -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:SHA256.ToLowerInvariant()) {
+          throw 'Invalid nsh checksum'
+        }
+        if ($env:ARCHIVE.EndsWith('.zip')) {
+          Expand-Archive -Force $file -DestinationPath $dir
+        } else {
+          tar -xzf $file -C $dir
+          if ($LASTEXITCODE) { throw 'Cannot extract nsh' }
+        }
+        Remove-Item -Force $file
+    - name: Add nsh to PATH
+      shell: pwsh
+      run: Join-Path $env:RUNNER_TEMP 'nsh-install/nsh/bin' >> $env:GITHUB_PATH

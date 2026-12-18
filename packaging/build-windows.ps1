@@ -1,0 +1,359 @@
+param(
+    [ValidateSet('test', 'release')]
+    [string]$Mode = 'test',
+    [string]$OutDir = ''
+)
+
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+
+if (-not $IsWindows -and $env:OS -ne 'Windows_NT') {
+    throw 'build-windows.ps1 must run on Windows x64'
+}
+
+$scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$rootDir = Split-Path -Parent $scriptDir
+if (-not $OutDir) {
+    $OutDir = Join-Path $scriptDir 'out'
+}
+New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+
+function Invoke-Checked {
+    param([scriptblock]$Script, [string]$ErrorMessage)
+    & $Script
+    if ($LASTEXITCODE -ne 0) {
+        throw $ErrorMessage
+    }
+}
+
+$nshVersion = (& nsh --version).Trim()
+if ($LASTEXITCODE -ne 0 -or $nshVersion -notmatch '^nsh 0\.10\.\d+(\s|$)') {
+    throw "Expected longbridge/nsh 0.10.x, got: $nshVersion"
+}
+
+$nshConfig = Get-Content -Raw (Join-Path $rootDir 'nsh.json') | ConvertFrom-Json
+$version = $nshConfig.version.Trim()
+if ($version -notmatch '^\d+\.\d+\.\d+$') {
+    throw "Invalid nsh.json version: $version"
+}
+
+$thumb = ''
+$timestampUrl = ''
+if ($Mode -eq 'release') {
+    $thumb = ($env:LUMI_WIN_THUMBPRINT ?? '').Trim().ToUpperInvariant()
+    $timestampUrl = ($env:LUMI_TIMESTAMP_URL ?? '').Trim()
+    if ($thumb -notmatch '^[0-9A-F]{40}$') {
+        throw 'Release requires 40-digit LUMI_WIN_THUMBPRINT'
+    }
+    if ($timestampUrl -notmatch '^https?://\S+$') {
+        throw 'Release requires valid LUMI_TIMESTAMP_URL'
+    }
+    if (-not (Get-Command signtool.exe -ErrorAction SilentlyContinue)) {
+        throw 'Windows SDK signtool.exe required on PATH'
+    }
+    if (-not (Test-Path "Cert:\CurrentUser\My\$thumb")) {
+        throw "Signing certificate not found in Cert:\CurrentUser\My\$thumb"
+    }
+}
+
+$work = Join-Path ([System.IO.Path]::GetTempPath()) ("lumi-win-" + [System.Guid]::NewGuid().ToString('N').Substring(0, 8))
+New-Item -ItemType Directory -Path $work | Out-Null
+
+try {
+    Write-Host '==> Staging UI sources'
+    $srcDir = Join-Path $work 'source'
+    $fixedInputs = @(
+        'nsh.json', 'theme.json',
+        'assets/mark.png', 'assets/lumi.png', 'assets/lumi-mac.png', 'assets/lumi.svg',
+        'ui/Cargo.toml', 'ui/Cargo.lock', 'ui/src/lib.rs'
+    )
+    $rsFiles = Get-ChildItem -Path (Join-Path $rootDir 'ui/src') -Recurse -File -Filter '*.rs' |
+        ForEach-Object { [System.IO.Path]::GetRelativePath($rootDir, $_.FullName).Replace('\', '/') }
+    $allInputs = ($fixedInputs + $rsFiles) | Sort-Object -Unique
+    foreach ($rel in $allInputs) {
+        $source = Join-Path $rootDir $rel
+        if (-not (Test-Path -PathType Leaf $source)) {
+            throw "Invalid UI input: $rel"
+        }
+        $dest = Join-Path $srcDir $rel
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dest) | Out-Null
+        Copy-Item -Force $source $dest
+    }
+    if ($nshConfig.rust -notin @('ui', './ui', 'ui/', './ui/') -or -not ($nshConfig.root -and $nshConfig.root.Trim())) {
+        throw 'Expected NSH Rust root in nsh.json with rust: ui'
+    }
+
+    Write-Host "==> Packaging UI with $nshVersion"
+    $nshOut = Join-Path $work 'nsh-out'
+    $prevNshRuntime = $env:NSH_RUNTIME
+    Remove-Item Env:NSH_RUNTIME -ErrorAction SilentlyContinue
+    Push-Location $srcDir
+    try {
+        Invoke-Checked { nsh package . --target windows --out $nshOut } 'nsh package failed'
+    } finally {
+        Pop-Location
+        if ($null -ne $prevNshRuntime) {
+            $env:NSH_RUNTIME = $prevNshRuntime
+        }
+    }
+
+    $runners = @(Get-ChildItem -Path $nshOut -Recurse -File -Filter 'Lumi.exe')
+    if ($runners.Count -ne 1 -or $runners[0].DirectoryName -eq $nshOut) {
+        throw 'Unexpected Windows NSH layout'
+    }
+    $appDir = Join-Path $work 'Lumi'
+    New-Item -ItemType Directory -Path $appDir | Out-Null
+    Move-Item -Path $runners[0].DirectoryName -Destination (Join-Path $appDir 'ui')
+
+    Write-Host '==> Building Rust core, worker, TUN helper, and launcher (reusing target/)'
+    $triple = 'x86_64-pc-windows-msvc'
+    $rillTarget = if ($env:LUMI_RILL_TARGET_DIR) { $env:LUMI_RILL_TARGET_DIR } else { Join-Path $rootDir 'rill/target' }
+    $launcherTarget = if ($env:LUMI_LAUNCHER_TARGET_DIR) { $env:LUMI_LAUNCHER_TARGET_DIR } else { Join-Path $scriptDir 'launcher/target' }
+
+    Push-Location (Join-Path $rootDir 'rill')
+    try {
+        Invoke-Checked {
+            cargo build --locked --release --target $triple --target-dir $rillTarget -p lumi-core -p rill -p lumi-tun-helper --bins
+        } 'Rust core build failed'
+    } finally {
+        Pop-Location
+    }
+
+    Push-Location (Join-Path $scriptDir 'launcher')
+    try {
+        Invoke-Checked {
+            cargo build --locked --release --target $triple --target-dir $launcherTarget --bin lumi-launcher
+        } 'Rust launcher build failed'
+    } finally {
+        Pop-Location
+    }
+
+    Copy-Item -Force (Join-Path $launcherTarget "$triple/release/lumi-launcher.exe") (Join-Path $appDir 'Lumi.exe')
+    Copy-Item -Force (Join-Path $rillTarget "$triple/release/lumi-core.exe") (Join-Path $appDir 'lumi-core.exe')
+    Copy-Item -Force (Join-Path $rillTarget "$triple/release/rill.exe") (Join-Path $appDir 'rill.exe')
+    Copy-Item -Force (Join-Path $rillTarget "$triple/release/lumi-tun-helper.exe") (Join-Path $appDir 'lumi-tun-helper.exe')
+
+    Write-Host '==> Building Go Tailscale helper'
+    $goOutDir = Join-Path $work 'go'
+    New-Item -ItemType Directory -Force -Path $goOutDir | Out-Null
+    $goOut = Join-Path $goOutDir 'lumi-tailscale.exe'
+    $prevCgo = $env:CGO_ENABLED
+    $prevGoos = $env:GOOS
+    $prevGoarch = $env:GOARCH
+    $env:CGO_ENABLED = '0'
+    $env:GOOS = 'windows'
+    $env:GOARCH = 'amd64'
+    Push-Location (Join-Path $rootDir 'tailscale-helper')
+    try {
+        Invoke-Checked { go build -trimpath -ldflags '-s -w' -o $goOut ./cmd/lumi-tailscale } 'Go tailscale-helper build failed'
+    } finally {
+        Pop-Location
+        $env:CGO_ENABLED = $prevCgo
+        $env:GOOS = $prevGoos
+        $env:GOARCH = $prevGoarch
+    }
+    Copy-Item -Force $goOut (Join-Path $appDir 'lumi-tailscale.exe')
+
+    function Get-WindowsCodeFiles {
+        param([string]$Root)
+        $files = @(Get-ChildItem -Path $Root -Recurse -File | Where-Object { $_.Extension -in @('.exe', '.dll') })
+        foreach ($req in @('Lumi.exe', 'lumi-core.exe', 'rill.exe', 'lumi-tailscale.exe', 'lumi-tun-helper.exe', 'ui\Lumi.exe')) {
+            $reqPath = Join-Path $Root $req
+            if (-not (Test-Path -PathType Leaf $reqPath)) {
+                throw "Missing $req"
+            }
+        }
+        foreach ($file in $files) {
+            $bytes = [System.IO.File]::ReadAllBytes($file.FullName)
+            if ($bytes.Length -lt 64 -or $bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) {
+                throw "Not a PE: $($file.Name)"
+            }
+            $peOffset = [System.BitConverter]::ToInt32($bytes, 60)
+            if ($peOffset + 6 -gt $bytes.Length -or
+                $bytes[$peOffset] -ne 0x50 -or $bytes[$peOffset + 1] -ne 0x45 -or
+                $bytes[$peOffset + 2] -ne 0 -or $bytes[$peOffset + 3] -ne 0 -or
+                $bytes[$peOffset + 4] -ne 0x64 -or $bytes[$peOffset + 5] -ne 0x86) {
+                throw "Not x64: $($file.Name)"
+            }
+        }
+        return $files
+    }
+
+    if ($Mode -eq 'release') {
+        Write-Host '==> Signing Windows binaries'
+        foreach ($file in (Get-WindowsCodeFiles -Root $appDir)) {
+            Invoke-Checked {
+                signtool.exe sign /s My /sha1 $thumb /fd SHA256 /tr $timestampUrl /td SHA256 $file.FullName
+            } "signtool sign failed for $($file.Name)"
+        }
+    }
+
+    Write-Host '==> Verifying packaged archive'
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $archive = Join-Path $work 'desktop.zip'
+    $verifyRoot = Join-Path $work 'verify'
+    [System.IO.Compression.ZipFile]::CreateFromDirectory($appDir, $archive, [System.IO.Compression.CompressionLevel]::Optimal, $true)
+    [System.IO.Compression.ZipFile]::ExtractToDirectory($archive, $verifyRoot)
+    $verifiedApp = Join-Path $verifyRoot 'Lumi'
+
+    $verifiedFiles = Get-WindowsCodeFiles -Root $verifiedApp
+    if ($Mode -eq 'release') {
+        foreach ($file in $verifiedFiles) {
+            Invoke-Checked { signtool.exe verify /pa /all /v /tw $file.FullName } "signtool verify failed for $($file.Name)"
+            $sig = Get-AuthenticodeSignature -LiteralPath $file.FullName
+            if ($sig.Status -ne 'Valid' -or -not $sig.TimeStamperCertificate -or $sig.SignerCertificate.Thumbprint -ne $thumb) {
+                throw "Invalid Authenticode signature for $($file.Name)"
+            }
+        }
+    }
+
+    $resources = Join-Path $verifiedApp 'ui/nsh'
+    if (Test-Path (Join-Path $resources 'bundle.nshc')) {
+        throw 'Unexpected TSX bundle in Rust app'
+    }
+    $appJsonPath = Join-Path $resources 'app.json'
+    if (-not (Test-Path -PathType Leaf $appJsonPath)) {
+        throw 'Missing NSH app.json'
+    }
+    $appMeta = Get-Content -Raw $appJsonPath | ConvertFrom-Json
+    foreach ($key in @('id', 'name', 'version')) {
+        if ($appMeta.$key -ne $nshConfig.$key) {
+            throw "app.json mismatch for ${key}: $($appMeta.$key) != $($nshConfig.$key)"
+        }
+    }
+    foreach ($name in @('Lumi.exe', 'lumi-core.exe', 'rill.exe', 'lumi-tailscale.exe', 'lumi-tun-helper.exe')) {
+        $h1 = (Get-FileHash -Algorithm SHA256 (Join-Path $appDir $name)).Hash
+        $h2 = (Get-FileHash -Algorithm SHA256 (Join-Path $verifiedApp $name)).Hash
+        if ($h1 -ne $h2) {
+            throw "Archive binary mismatch: $name"
+        }
+    }
+
+    Write-Host '==> Smoke-testing bundled lumi-core.exe daemon'
+    $smokeDir = Join-Path $work 'smoke'
+    New-Item -ItemType Directory -Path $smokeDir | Out-Null
+    function Get-FreePort {
+        $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+        $listener.Start()
+        $port = $listener.LocalEndpoint.Port
+        $listener.Stop()
+        return $port
+    }
+    $listenPort = Get-FreePort
+    $ipcPort = Get-FreePort
+    $mixedPort = Get-FreePort
+    $apiPort = Get-FreePort
+
+    $settings = @{ mode = 'global'; engine = 'rill'; mixedPort = $mixedPort; apiPort = $apiPort; activeProfileId = 'test' }
+    $profiles = @(@{
+        id = 'test'
+        format = 'Clash'
+        rawConfig = 'proxies: [{name: test, type: vless, server: 127.0.0.1, port: 443, uuid: 11111111-2222-4333-8444-555555555555}]'
+    })
+    $settings | ConvertTo-Json | Set-Content -Encoding UTF8 (Join-Path $smokeDir 'settings.json')
+    (ConvertTo-Json -InputObject $profiles -Depth 4) | Set-Content -Encoding UTF8 (Join-Path $smokeDir 'profiles.json')
+
+    $psi = [System.Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = Join-Path $verifiedApp 'lumi-core.exe'
+    $psi.WorkingDirectory = $smokeDir
+    $psi.ArgumentList.Add('daemon')
+    $psi.ArgumentList.Add('--listen')
+    $psi.ArgumentList.Add("127.0.0.1:$listenPort")
+    $psi.ArgumentList.Add('--ipc')
+    $psi.ArgumentList.Add("127.0.0.1:$ipcPort")
+    $psi.ArgumentList.Add('--data-dir')
+    $psi.ArgumentList.Add($smokeDir)
+    $psi.UseShellExecute = $false
+    foreach ($key in @($psi.Environment.Keys)) {
+        if ($key.ToUpperInvariant().StartsWith('LUMI_RILL_')) {
+            [void]$psi.Environment.Remove($key)
+        }
+    }
+    $daemon = [System.Diagnostics.Process]::Start($psi)
+    $smokeOk = $false
+    try {
+        $deadline = [DateTime]::UtcNow.AddSeconds(25)
+        while ([DateTime]::UtcNow -lt $deadline -and -not $daemon.HasExited) {
+            try {
+                $status = Invoke-RestMethod -Uri "http://127.0.0.1:$listenPort/api/v1/status" -TimeoutSec 1
+                if ($status.supervisor -eq 'lumi-rust' -and
+                    $status.engine -eq 'rill' -and
+                    $status.coreState -eq 'running' -and
+                    $status.workerPid -gt 0 -and
+                    $status.tailscaleEmbedded -eq $true) {
+                    $smokeOk = $true
+                    break
+                }
+            } catch {
+                Start-Sleep -Milliseconds 200
+            }
+        }
+        if (-not $smokeOk) {
+            throw 'Bundled lumi-core.exe smoke test failed'
+        }
+    } finally {
+        if (-not $daemon.HasExited) {
+            & taskkill.exe /T /F /PID $daemon.Id | Out-Null
+            $daemon.WaitForExit(15000) | Out-Null
+        }
+        $daemon.Dispose()
+    }
+
+    Write-Host '==> Writing deterministic update archive and Inno Setup installer'
+    $updateZipName = "Lumi-$version-Windows-x64.update.zip"
+    $installerName = if ($Mode -eq 'release') { "Lumi-$version-Windows-x64.exe" } else { "Lumi-$version-Windows-x64-test.exe" }
+    $updateZipTemp = Join-Path $work $updateZipName
+    $fixedTime = [DateTimeOffset]::new(2026, 1, 1, 0, 0, 0, [TimeSpan]::Zero)
+
+    $zipStream = [System.IO.File]::Create($updateZipTemp)
+    try {
+        $zip = [System.IO.Compression.ZipArchive]::new($zipStream, [System.IO.Compression.ZipArchiveMode]::Create)
+        try {
+            $allFiles = Get-ChildItem -Path $verifiedApp -Recurse -File | Sort-Object FullName
+            foreach ($file in $allFiles) {
+                $rel = [System.IO.Path]::GetRelativePath($verifiedApp, $file.FullName).Replace('\', '/')
+                $entry = $zip.CreateEntry($rel, [System.IO.Compression.CompressionLevel]::SmallestSize)
+                $entry.LastWriteTime = $fixedTime
+                $modeBits = if ($rel.ToLowerInvariant().EndsWith('.exe')) { 493 } else { 420 } # 0755 / 0644
+                $entry.ExternalAttributes = ((0x8000 -bor $modeBits) -shl 16)
+                $es = $entry.Open()
+                $fs = [System.IO.File]::OpenRead($file.FullName)
+                try {
+                    $fs.CopyTo($es)
+                } finally {
+                    $fs.Dispose()
+                    $es.Dispose()
+                }
+            }
+        } finally {
+            $zip.Dispose()
+        }
+    } finally {
+        $zipStream.Dispose()
+    }
+    Move-Item -Force $updateZipTemp (Join-Path $OutDir $updateZipName)
+
+    $iscc = (Get-Command iscc -ErrorAction SilentlyContinue)?.Source
+    if (-not $iscc) {
+        $iscc = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+    }
+    if (-not (Test-Path -PathType Leaf $iscc)) {
+        throw "Inno Setup compiler (ISCC.exe) not found: $iscc"
+    }
+    $stem = [System.IO.Path]::GetFileNameWithoutExtension($installerName)
+    Invoke-Checked {
+        & $iscc "/DSourceDir=$verifiedApp" "/DVersion=$version" "/O$work" "/F$stem" (Join-Path $scriptDir 'setup.iss')
+    } 'ISCC installer build failed'
+    Move-Item -Force (Join-Path $work $installerName) (Join-Path $OutDir $installerName)
+
+    $exeSize = (Get-Item (Join-Path $OutDir $installerName)).Length
+    $zipSize = (Get-Item (Join-Path $OutDir $updateZipName)).Length
+    $pct = (1.0 - ($exeSize / 52869155.0)) * 100.0
+    Write-Host ("{0}: {1} bytes ({2:F2}% smaller than v0.0.1)" -f $installerName, $exeSize, $pct)
+    Write-Host ("Update archive: {0}: {1} bytes" -f $updateZipName, $zipSize)
+} finally {
+    if (Test-Path $work) {
+        Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
+    }
+}

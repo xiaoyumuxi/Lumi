@@ -33,13 +33,14 @@ if [[ "$profile" = release ]]; then args+=(--release); fi
 cargo rustc "${args[@]}" -- -C link-arg=-Wl,-z,max-page-size=16384
 
 # NSH expects an AAR with a valid classes.jar even for native-only libraries.
-python3 - "$out/target/$target/$profile/liblumi_mobile.so" "$out/lumi-mobile.aar" <<'PY'
-import io, sys, zipfile
-classes = io.BytesIO()
-with zipfile.ZipFile(classes, 'w'):
-    pass
-with zipfile.ZipFile(sys.argv[2], 'w') as aar:
-    aar.writestr('AndroidManifest.xml', '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="io.github.xiaoyumuxi.lumi.mobile"><uses-sdk android:minSdkVersion="24"/></manifest>')
-    aar.writestr('classes.jar', classes.getvalue())
-    aar.write(sys.argv[1], 'jni/arm64-v8a/liblumi_mobile.so')
-PY
+aar_stage=$(mktemp -d "${TMPDIR:-/tmp}/lumi-aar-XXXXXX")
+trap 'rm -rf "$aar_stage"' EXIT
+mkdir -p "$aar_stage/jni/arm64-v8a"
+cat > "$aar_stage/AndroidManifest.xml" <<'XML'
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="io.github.xiaoyumuxi.lumi.mobile"><uses-sdk android:minSdkVersion="24"/></manifest>
+XML
+# Empty ZIP End of Central Directory (22 bytes) — valid empty classes.jar without python.
+printf '\x50\x4b\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0' > "$aar_stage/classes.jar"
+cp "$out/target/$target/$profile/liblumi_mobile.so" "$aar_stage/jni/arm64-v8a/liblumi_mobile.so"
+rm -f "$out/lumi-mobile.aar"
+(cd "$aar_stage" && zip -q -r "$out/lumi-mobile.aar" AndroidManifest.xml classes.jar jni/arm64-v8a/liblumi_mobile.so)

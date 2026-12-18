@@ -80,6 +80,9 @@
 !/rill/tests/**/
 !/rill/tests/**/*.rs
 !/.github/
+!/.github/actions/
+!/.github/actions/setup-nsh/
+!/.github/actions/setup-nsh/action.yml
 !/.github/workflows/
 !/.github/workflows/ci.yml
 !/.github/workflows/android.yml
@@ -92,6 +95,8 @@
 !/android/build-rust.sh
 !/packaging/
 !/packaging/*.py
+!/packaging/*.sh
+!/packaging/*.ps1
 !/packaging/*.iss
 !/packaging/launcher/
 !/tools/

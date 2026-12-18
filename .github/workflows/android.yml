@@ -1,11 +1,24 @@
 name: Android ARM64 test APK
+
 on:
   workflow_dispatch:
   push:
     branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
   pull_request:
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   apk:
     runs-on: ubuntu-24.04
@@ -17,6 +30,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rill/mobile
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -24,18 +40,26 @@ jobs:
       - uses: android-actions/setup-android@v3
         with:
           packages: 'platform-tools platforms;android-35 build-tools;36.0.0 ndk;28.2.13676358'
-      - name: Prepare Android SDK, Kotlin and NSH
+      - uses: ./.github/actions/setup-nsh
+        with:
+          archive: nsh-linux-x86_64.tar.gz
+          sha256: e3cf02629ba3efc781f76a60a29b7a85d89c5fba700dc868f346136f987e7f01
+      - name: Cache Kotlin compiler
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/kotlinc
+          key: kotlinc-${{ runner.os }}-2.2.21
+      - name: Prepare Android NDK and Kotlin
         run: |
           set -eu
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
-          cd "$RUNNER_TEMP"
-          curl -fsSL --retry 3 https://github.com/longbridge/nsh/releases/download/v0.10.0/nsh-linux-x86_64.tar.gz -o nsh.tgz
-          echo 'e3cf02629ba3efc781f76a60a29b7a85d89c5fba700dc868f346136f987e7f01  nsh.tgz' | sha256sum -c -
-          tar xzf nsh.tgz
-          echo "$RUNNER_TEMP/nsh/bin" >> "$GITHUB_PATH"
-          if ! command -v kotlinc; then
+          if ! command -v kotlinc && [[ ! -x "$RUNNER_TEMP/kotlinc/bin/kotlinc" ]]; then
+            cd "$RUNNER_TEMP"
             curl -fsSL --retry 3 https://github.com/JetBrains/kotlin/releases/download/v2.2.21/kotlin-compiler-2.2.21.zip -o kotlin.zip
             unzip -q kotlin.zip
+            rm -f kotlin.zip
+          fi
+          if [[ -d "$RUNNER_TEMP/kotlinc/bin" ]]; then
             echo "$RUNNER_TEMP/kotlinc/bin" >> "$GITHUB_PATH"
           fi
       - name: Build Rust core and build test APK
@@ -45,7 +69,8 @@ jobs:
           bash android/package.sh
           apk=$(find android/out -name '*.apk' -print -quit)
           test -s "$apk"
-          python3 -c 'import os,sys; n=os.path.getsize(sys.argv[1]); print(f"APK: {n} bytes, {(1-n/61261825)*100:.2f}% smaller than v0.0.1")' "$apk"
+          apk_bytes=$(wc -c < "$apk" | tr -d ' ')
+          awk -v n="$apk_bytes" 'BEGIN { printf "APK: %d bytes, %.2f%% smaller than v0.0.1\n", n, (1 - n / 61261825) * 100 }'
           bt="$ANDROID_HOME/build-tools/36.0.0"
           signatures=$("$bt/apksigner" verify --verbose "$apk")
           printf '%s\n' "$signatures"
