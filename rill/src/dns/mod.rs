@@ -38,7 +38,57 @@ const MAX_DNS_UDP: usize = 65535;
 const DNS_QUERY_CONCURRENCY: usize = 64;
 const MAX_HOST_ENTRIES: usize = 4096;
 const MAX_HOST_ADDRESSES: usize = 16;
-const DEFAULT_EXCLUDES: [&str; 5] = ["localhost", "local", "lan", "arpa", "ts.net"];
+const DEFAULT_EXCLUDES: [&str; 6] = [
+    "localhost",
+    "local",
+    "lan",
+    "arpa",
+    "tailscale.com",
+    "tailscale.io",
+];
+static QUERY_ID: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(1);
+static DIRECT_RESOLVER: std::sync::RwLock<Option<Arc<DnsResolver>>> =
+    std::sync::RwLock::new(None);
+
+/// Install the process-wide resolver used by DIRECT outbound dialing so
+/// domain targets are resolved against `direct_server` instead of the OS
+/// resolver (which may point back at the local DNS listener).
+pub fn install_direct_resolver(resolver: Arc<DnsResolver>) {
+    *DIRECT_RESOLVER
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = Some(resolver);
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_DIRECT_RESOLVER: std::cell::RefCell<Option<Arc<DnsResolver>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The resolver used by DIRECT dialing: a per-thread test override first,
+/// then the process-wide resolver installed by [`install_direct_resolver`].
+pub fn direct_resolver() -> Option<Arc<DnsResolver>> {
+    #[cfg(test)]
+    if let Some(resolver) = TEST_DIRECT_RESOLVER.with(|slot| slot.borrow().clone()) {
+        return Some(resolver);
+    }
+    DIRECT_RESOLVER
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// Test-only per-thread override so resolver tests never disturb other tests
+/// sharing the process.
+#[cfg(test)]
+pub fn install_test_direct_resolver(resolver: Arc<DnsResolver>) {
+    TEST_DIRECT_RESOLVER.with(|slot| *slot.borrow_mut() = Some(resolver));
+}
+
+#[cfg(test)]
+pub fn clear_test_direct_resolver() {
+    TEST_DIRECT_RESOLVER.with(|slot| *slot.borrow_mut() = None);
+}
 
 #[derive(Clone, Debug)]
 pub struct DnsConfig {
@@ -81,6 +131,115 @@ fn normalize_domain_name(name: &str) -> Result<String, String> {
     Ok(normalized)
 }
 
+fn build_query_packet(id: u16, name: &str, qtype: u16) -> io::Result<Vec<u8>> {
+    let name = normalize_domain_name(name)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid DNS domain"))?;
+    let mut packet = Vec::with_capacity(wire::HEADER_LEN + name.len() + 6);
+    packet.extend_from_slice(&id.to_be_bytes());
+    packet.extend_from_slice(&[0x01, 0x00]);
+    packet.extend_from_slice(&1u16.to_be_bytes());
+    packet.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+    for label in name.split('.') {
+        if label.len() > 63 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid DNS domain",
+            ));
+        }
+        packet.push(label.len() as u8);
+        packet.extend_from_slice(label.as_bytes());
+    }
+    packet.push(0);
+    packet.extend_from_slice(&qtype.to_be_bytes());
+    packet.extend_from_slice(&CLASS_IN.to_be_bytes());
+    Ok(packet)
+}
+
+fn skip_dns_name(packet: &[u8], mut pos: usize) -> io::Result<usize> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid DNS answer");
+    loop {
+        let byte = *packet.get(pos).ok_or_else(invalid)?;
+        pos += 1;
+        match byte & 0xC0 {
+            0x00 => {
+                if byte == 0 {
+                    return Ok(pos);
+                }
+                pos = pos
+                    .checked_add(byte as usize)
+                    .filter(|end| *end <= packet.len())
+                    .ok_or_else(invalid)?;
+            }
+            0xC0 => {
+                if pos >= packet.len() {
+                    return Err(invalid());
+                }
+                return Ok(pos + 1);
+            }
+            _ => return Err(invalid()),
+        }
+    }
+}
+
+fn extract_addresses(packet: &[u8], qtype: u16) -> io::Result<Vec<IpAddr>> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid DNS answer");
+    if !(wire::HEADER_LEN..=wire::MAX_MESSAGE).contains(&packet.len()) {
+        return Err(invalid());
+    }
+    let flags = u16::from_be_bytes([packet[2], packet[3]]);
+    if flags & 0x8000 == 0 {
+        return Err(invalid());
+    }
+    let rcode = (flags & 0x000F) as u8;
+    if rcode != wire::RCODE_NOERROR && rcode != wire::RCODE_NXDOMAIN {
+        return Err(invalid());
+    }
+    let qdcount = u16::from_be_bytes([packet[4], packet[5]]) as usize;
+    let ancount = u16::from_be_bytes([packet[6], packet[7]]) as usize;
+    if qdcount > 8 || ancount > 256 {
+        return Err(invalid());
+    }
+    let mut pos = wire::HEADER_LEN;
+    for _ in 0..qdcount {
+        pos = skip_dns_name(packet, pos)?;
+        pos = pos
+            .checked_add(4)
+            .filter(|end| *end <= packet.len())
+            .ok_or_else(invalid)?;
+    }
+    let mut out = Vec::new();
+    for _ in 0..ancount {
+        pos = skip_dns_name(packet, pos)?;
+        let header_end = pos
+            .checked_add(10)
+            .filter(|end| *end <= packet.len())
+            .ok_or_else(invalid)?;
+        let rtype = u16::from_be_bytes([packet[pos], packet[pos + 1]]);
+        let class = u16::from_be_bytes([packet[pos + 2], packet[pos + 3]]);
+        let rdlen = u16::from_be_bytes([packet[pos + 8], packet[pos + 9]]) as usize;
+        pos = header_end;
+        let rdata_end = pos
+            .checked_add(rdlen)
+            .filter(|end| *end <= packet.len())
+            .ok_or_else(invalid)?;
+        let rdata = &packet[pos..rdata_end];
+        pos = rdata_end;
+        if class != CLASS_IN || rtype != qtype {
+            continue;
+        }
+        if rtype == TYPE_A && rdlen == 4 {
+            out.push(IpAddr::V4(Ipv4Addr::new(
+                rdata[0], rdata[1], rdata[2], rdata[3],
+            )));
+        } else if rtype == TYPE_AAAA && rdlen == 16 {
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(rdata);
+            out.push(IpAddr::V6(Ipv6Addr::from(octets)));
+        }
+    }
+    Ok(out)
+}
+
 fn parse_socket_addr(value: &Value, field: &str) -> Result<SocketAddr, String> {
     let text = value
         .as_str()
@@ -114,7 +273,12 @@ impl DnsConfig {
         for key in object.keys() {
             if !matches!(
                 key.as_str(),
-                "fakeIp" | "fakeIpRange" | "directServer" | "remoteServer" | "hosts"
+                "fakeIp"
+                    | "fakeIpRange"
+                    | "directServer"
+                    | "remoteServer"
+                    | "hosts"
+                    | "fakeIpExclude"
             ) {
                 return Err(format!("unknown dns field: {key}"));
             }
@@ -174,6 +338,23 @@ impl DnsConfig {
                     return Err("empty dns host address".to_string());
                 }
                 config.hosts.insert(name, ips);
+            }
+        }
+        if let Some(value) = object.get("fakeIpExclude") {
+            let items = value
+                .as_array()
+                .ok_or_else(|| "invalid dns fakeIpExclude".to_string())?;
+            if items.len() > 256 {
+                return Err("too many dns fakeIpExclude".to_string());
+            }
+            for item in items {
+                let raw = item
+                    .as_str()
+                    .ok_or_else(|| "invalid dns fakeIpExclude".to_string())?;
+                let suffix = normalize_domain_name(raw)?;
+                if !config.fake_ip_exclude.contains(&suffix) {
+                    config.fake_ip_exclude.push(suffix);
+                }
             }
         }
         // Validate the configured FakeIP ranges eagerly.
@@ -252,6 +433,82 @@ impl DnsResolver {
 
     pub fn fake_ip(&self) -> &FakeIpPool {
         &self.inner.fake
+    }
+
+    /// Whether `ip` lies inside this resolver's FakeIP range.
+    pub fn is_fake_ip(&self, ip: IpAddr) -> bool {
+        self.inner.fake.is_fake_ip(ip)
+    }
+
+    /// Restore a FakeIP destination to its original domain so rule matching
+    /// (`DOMAIN-SUFFIX`, `GEOSITE`, ...) and outbound dialing see the hostname
+    /// instead of the placeholder address.
+    pub fn restore_target(&self, target: &Target) -> Target {
+        if let Host::Ip(ip) = target.host
+            && let Some(domain) = self.inner.fake.lookup(ip)
+        {
+            return Target {
+                host: Host::Domain(domain),
+                port: target.port,
+            };
+        }
+        target.clone()
+    }
+
+    async fn query_direct(
+        &self,
+        name: &str,
+        qtype: u16,
+        server: SocketAddr,
+    ) -> io::Result<Vec<IpAddr>> {
+        let id = QUERY_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let packet = build_query_packet(id, name, qtype)?;
+        let parsed = wire::parse_query(&packet)?;
+        let answer = self.exchange_direct_async(&packet, &parsed, server).await?;
+        extract_addresses(&answer, qtype)
+    }
+
+    /// Resolve `domain` directly against `direct_server` over UDP (A + AAAA).
+    /// Never calls the operating system resolver, and drops every address
+    /// inside the FakeIP pool so a DIRECT dial can never be sent to a FakeIP.
+    pub async fn resolve_direct_ips(&self, domain: &str) -> io::Result<Vec<IpAddr>> {
+        let name = normalize_domain_name(domain)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid DNS domain"))?;
+        let server = self.inner.config.direct_server;
+        let (v4, v6) = tokio::join!(
+            self.query_direct(&name, TYPE_A, server),
+            self.query_direct(&name, TYPE_AAAA, server)
+        );
+        let mut out = Vec::new();
+        let mut first_error = None;
+        for result in [v4, v6] {
+            match result {
+                Ok(ips) => out.extend(ips),
+                Err(e) => {
+                    first_error.get_or_insert(e);
+                }
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        out.retain(|ip| {
+            !self.inner.fake.is_fake_ip(*ip)
+                && !ip.is_unspecified()
+                && !ip.is_multicast()
+                && seen.insert(*ip)
+        });
+        if out.is_empty() {
+            return Err(match first_error {
+                Some(e) => e,
+                // Upstream answered but nothing routable remained (e.g. every
+                // record was filtered as FakeIP); callers must not fall back
+                // to the system resolver in this case.
+                None => io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "direct DNS returned no routable address",
+                ),
+            });
+        }
+        Ok(out)
     }
 
     fn excluded(&self, qname: &str) -> bool {
@@ -669,7 +926,11 @@ mod tests {
         assert!(default.fake_ip);
         assert_eq!(default.fake_ip_v4_cidr, "198.18.0.0/15");
         assert_eq!(default.fake_ip_v6_cidr, "fc00:198:18::/48");
-        assert!(default.fake_ip_exclude.contains(&"ts.net".to_string()));
+        // `*.ts.net` gets FakeIP so Rill can route it to TAILSCALE; the
+        // Tailscale control/DERP domains stay excluded from FakeIP.
+        assert!(!default.fake_ip_exclude.contains(&"ts.net".to_string()));
+        assert!(default.fake_ip_exclude.contains(&"tailscale.com".to_string()));
+        assert!(default.fake_ip_exclude.contains(&"tailscale.io".to_string()));
 
         let raw = r#"{
             "primary": "A",
@@ -680,7 +941,8 @@ mod tests {
                 "fakeIpRange": "198.18.0.0/16",
                 "directServer": "127.0.0.1:5353",
                 "remoteServer": "1.1.1.1:5353",
-                "hosts": {"Host.Test": ["127.0.0.2", "::1"], "single.test": "10.0.0.2"}
+                "hosts": {"Host.Test": ["127.0.0.2", "::1"], "single.test": "10.0.0.2"},
+                "fakeIpExclude": ["edge.example.", "EDGE.EXAMPLE", "edge.example"]
             }
         }"#;
         let parsed = DnsConfig::from_pool_json(raw).unwrap();
@@ -690,6 +952,15 @@ mod tests {
         assert_eq!(parsed.remote_server.port(), 5353);
         assert_eq!(parsed.hosts["host.test"].len(), 2);
         assert_eq!(parsed.hosts["single.test"].len(), 1);
+        assert_eq!(
+            parsed
+                .fake_ip_exclude
+                .iter()
+                .filter(|s| s.as_str() == "edge.example")
+                .count(),
+            1
+        );
+        assert!(parsed.fake_ip_exclude.contains(&"tailscale.com".to_string()));
 
         for bad in [
             r#"{"dns": {"unknown": 1}}"#,
@@ -856,5 +1127,86 @@ mod tests {
         let _ = stop.send(());
         timeout(DNS_TIMEOUT, server).await.unwrap().unwrap().unwrap();
         let _ = Host::Domain("unused".into());
+    }
+
+    #[tokio::test]
+    async fn direct_resolver_uses_direct_server_and_filters_fakeip() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let task = {
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                loop {
+                    let Ok((n, from)) = server.recv_from(&mut buf).await else {
+                        return;
+                    };
+                    let query = wire::parse_query(&buf[..n]).unwrap();
+                    seen.lock()
+                        .unwrap()
+                        .push((query.qname.clone(), query.qtype));
+                    let answer = match (query.qname.as_str(), query.qtype) {
+                        ("fake.test", TYPE_A) => {
+                            wire::build_a_response(&query, Ipv4Addr::new(198, 18, 0, 77), 60)
+                        }
+                        ("ok.test", TYPE_A) => {
+                            wire::build_a_response(&query, Ipv4Addr::new(127, 0, 0, 42), 60)
+                        }
+                        ("ok.test", TYPE_AAAA) => {
+                            wire::build_aaaa_response(&query, Ipv6Addr::LOCALHOST, 60)
+                        }
+                        _ => wire::build_empty_noerror(&query),
+                    };
+                    let _ = server.send_to(&answer, from).await;
+                }
+            })
+        };
+        let mut config = DnsConfig::default();
+        config.direct_server = server_addr;
+        let (resolver, _pool) = resolver_with(config, RoutingMode::Rule, vec![], None, true);
+
+        let ips = resolver.resolve_direct_ips("ok.test").await.unwrap();
+        assert_eq!(
+            ips,
+            vec![
+                IpAddr::V4(Ipv4Addr::new(127, 0, 0, 42)),
+                IpAddr::V6(Ipv6Addr::LOCALHOST)
+            ]
+        );
+        // Every address the upstream returns inside the FakeIP range is
+        // dropped; nothing real remains, so resolution fails instead of
+        // handing a FakeIP to DIRECT.
+        assert!(resolver.resolve_direct_ips("fake.test").await.is_err());
+        let seen = seen.lock().unwrap().clone();
+        assert!(
+            seen.iter()
+                .any(|(name, qtype)| name == "ok.test" && *qtype == TYPE_A)
+        );
+        assert!(
+            seen.iter()
+                .any(|(name, qtype)| name == "ok.test" && *qtype == TYPE_AAAA)
+        );
+        assert!(seen.iter().any(|(name, _)| name == "fake.test"));
+        assert!(resolver.resolve_direct_ips("bad..name").await.is_err());
+
+        let fake = resolver.fake_ip().allocate_v4("edge.tailnet.ts.net");
+        let restored = resolver.restore_target(&Target {
+            host: Host::Ip(IpAddr::V4(fake)),
+            port: 443,
+        });
+        assert_eq!(
+            restored,
+            Target {
+                host: Host::Domain("edge.tailnet.ts.net".into()),
+                port: 443,
+            }
+        );
+        let plain = Target {
+            host: Host::Domain("edge.example".into()),
+            port: 80,
+        };
+        assert_eq!(resolver.restore_target(&plain), plain);
+        task.abort();
     }
 }

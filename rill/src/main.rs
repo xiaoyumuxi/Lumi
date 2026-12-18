@@ -275,6 +275,11 @@ fn assemble(
             pool.clone(),
             direct_available,
         )?;
+        let dns = Arc::new(dns);
+        // DIRECT dialing resolves domains directly against `direct_server`
+        // (never the system resolver, which may point back at our local DNS
+        // listener) and refuses to connect to any FakeIP.
+        rill::dns::install_direct_resolver(dns.clone());
         Ok(Arc::new(Route {
             listen,
             pool,
@@ -286,7 +291,7 @@ fn assemble(
             direct,
             direct_available,
             allow_lan,
-            dns: Arc::new(dns),
+            dns,
         }))
     })?;
     let mut register = |id: &str,
@@ -304,21 +309,27 @@ fn assemble(
         Box::pin(async move {
             let router = r.pool.router();
             if router.mode() == RoutingMode::Global {
-                let tracked = tracked_for(&s, &r, shard);
+                let tracked = dispatch::RestoreDriver::new(
+                    tracked_for(&s, &r, shard),
+                    r.dns.clone(),
+                );
                 dispatch::handle_with_lan(s, &tracked, r.deadline, r.allow_lan).await
             } else {
                 let source = s
                     .peer_addr()
                     .map(|addr| addr.to_string())
                     .unwrap_or_default();
-                let routed = RoutedDriver::new_checked(
-                    router,
-                    r.pool.clone(),
-                    r.direct.clone(),
-                    r.direct_available,
-                    r.tracker.clone(),
-                    shard,
-                    source,
+                let routed = dispatch::RestoreDriver::new(
+                    RoutedDriver::new_checked(
+                        router,
+                        r.pool.clone(),
+                        r.direct.clone(),
+                        r.direct_available,
+                        r.tracker.clone(),
+                        shard,
+                        source,
+                    ),
+                    r.dns.clone(),
                 );
                 dispatch::handle_with_lan(s, &routed, r.deadline, r.allow_lan).await
             }
@@ -328,21 +339,27 @@ fn assemble(
         Box::pin(async move {
             let router = r.pool.router();
             if router.mode() == RoutingMode::Global {
-                let tracked = tracked_for(&s, &r, shard);
+                let tracked = dispatch::RestoreDriver::new(
+                    tracked_for(&s, &r, shard),
+                    r.dns.clone(),
+                );
                 http::handle_with_lan(s, &tracked, r.deadline, r.allow_lan).await
             } else {
                 let source = s
                     .peer_addr()
                     .map(|addr| addr.to_string())
                     .unwrap_or_default();
-                let routed = RoutedDriver::new_checked(
-                    router,
-                    r.pool.clone(),
-                    r.direct.clone(),
-                    r.direct_available,
-                    r.tracker.clone(),
-                    shard,
-                    source,
+                let routed = dispatch::RestoreDriver::new(
+                    RoutedDriver::new_checked(
+                        router,
+                        r.pool.clone(),
+                        r.direct.clone(),
+                        r.direct_available,
+                        r.tracker.clone(),
+                        shard,
+                        source,
+                    ),
+                    r.dns.clone(),
                 );
                 http::handle_with_lan(s, &routed, r.deadline, r.allow_lan).await
             }
@@ -357,14 +374,17 @@ fn assemble(
                         .peer_addr()
                         .map(|addr| addr.to_string())
                         .unwrap_or_default();
-                    let routed = RoutedDriver::new_checked(
-                        router,
-                        r.pool.clone(),
-                        r.direct.clone(),
-                        r.direct_available,
-                        r.tracker.clone(),
-                        shard,
-                        source,
+                    let routed = dispatch::RestoreDriver::new(
+                        RoutedDriver::new_checked(
+                            router,
+                            r.pool.clone(),
+                            r.direct.clone(),
+                            r.direct_available,
+                            r.tracker.clone(),
+                            shard,
+                            source,
+                        ),
+                        r.dns.clone(),
                     );
                     return rill::mixed::handle_with_lan(s, &routed, r.deadline, r.allow_lan).await;
                 }
@@ -390,7 +410,10 @@ fn assemble(
             Box::pin(async move {
                 let router = r.pool.router();
                 if router.mode() == RoutingMode::Global {
-                    let tracked = tracked_for(&s, &r, shard);
+                    let tracked = dispatch::RestoreDriver::new(
+                    tracked_for(&s, &r, shard),
+                    r.dns.clone(),
+                );
                     rill::mixed::handle_with_lan(s, &tracked, r.deadline, r.allow_lan).await
                 } else {
                     let source = s

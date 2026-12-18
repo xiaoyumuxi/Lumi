@@ -670,6 +670,7 @@ pub fn pool_document_with_tailscale(
     if let Some(dns) = pool_dns(settings) {
         pool["dns"] = dns;
     }
+    append_proxy_domains_to_dns(&mut pool);
     if pool.to_string().len() > POOL_LIMIT {
         return Err("Rill pool configuration too large".into());
     }
@@ -725,6 +726,7 @@ pub fn tailscale_only_plan(
     if let Some(dns) = pool_dns(settings) {
         pool["dns"] = dns;
     }
+    append_proxy_domains_to_dns(&mut pool);
     if pool.to_string().len() > POOL_LIMIT {
         return Err("Rill pool configuration too large".into());
     }
@@ -801,6 +803,96 @@ fn pool_dns(settings: &Value) -> Option<Value> {
         }
     }
     Some(Value::Object(out))
+}
+
+fn endpoint_host(endpoint: &str) -> &str {
+    if let Some(rest) = endpoint.strip_prefix('[') {
+        return rest.split(']').next().unwrap_or(rest);
+    }
+    match endpoint.rsplit_once(':') {
+        Some((host, port)) if port.parse::<u16>().is_ok() => host,
+        _ => endpoint,
+    }
+}
+
+/// Proxy server hostnames (non-IP `--server` endpoints) of every node in the
+/// generated pool. These must bypass FakeIP so a proxy is never dialed by a
+/// placeholder address.
+fn proxy_server_domains(pool: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let Some(nodes) = pool["nodes"].as_array() else {
+        return out;
+    };
+    for node in nodes {
+        let Some(args) = node["args"].as_array() else {
+            continue;
+        };
+        let mut iter = args.iter().filter_map(Value::as_str);
+        while let Some(arg) = iter.next() {
+            if arg != "--server" {
+                continue;
+            }
+            let Some(endpoint) = iter.next() else {
+                continue;
+            };
+            let host = endpoint_host(endpoint)
+                .trim_matches(['[', ']'])
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+            if host.is_empty()
+                || host.len() > 253
+                || host.parse::<IpAddr>().is_ok()
+                || host.contains(':')
+                || host.split('.').any(|label| {
+                    label.is_empty()
+                        || label.starts_with('-')
+                        || label.ends_with('-')
+                        || !label
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                })
+            {
+                continue;
+            }
+            if seen.insert(host.clone()) {
+                out.push(host);
+            }
+        }
+    }
+    out
+}
+
+/// Append every configured proxy server domain to `dns.fakeIpExclude` (only
+/// when the pool actually carries a `dns` block), deduplicated.
+fn append_proxy_domains_to_dns(pool: &mut Value) {
+    let domains = proxy_server_domains(pool);
+    if domains.is_empty() {
+        return;
+    }
+    let Some(dns) = pool.get_mut("dns").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let mut exclude: Vec<String> = dns
+        .get("fakeIpExclude")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut seen: HashSet<String> = exclude.iter().map(|s| s.to_ascii_lowercase()).collect();
+    for domain in domains {
+        if seen.insert(domain.clone()) {
+            exclude.push(domain);
+        }
+    }
+    if !exclude.is_empty() {
+        dns.insert("fakeIpExclude".into(), json!(exclude));
+    }
 }
 
 fn clash(raw: &str) -> Option<Value> {
@@ -2864,6 +2956,58 @@ proxy-groups: []";
                 .collect::<Vec<_>>(),
             vec!["VLESS", "Hysteria2", "Shadowsocks"]
         );
+    }
+
+    #[test]
+    fn pool_dns_excludes_proxy_server_domains_from_fakeip() {
+        let settings = json!({
+            "activeProfileId": "p",
+            "mode": "global",
+            "tunMode": true,
+            "fakeIp": true,
+            "dns": {"override": true, "fakeIpRange": "198.18.0.0/15"}
+        });
+        let node = pick(WS, Some("demo")).unwrap();
+        let profiles = [profile(WS)];
+        let pool = pool_document(
+            &settings,
+            &profiles,
+            &node,
+            Path::new("/nonexistent-lumi-data"),
+        )
+        .unwrap();
+        let exclude: Vec<&str> = pool["dns"]["fakeIpExclude"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(exclude, vec!["edge.example"]);
+
+        // IP-literal server endpoints are not domains and are never emitted.
+        let node = pick(PLAIN, Some("demo")).unwrap();
+        let profiles = [profile(PLAIN)];
+        let pool = pool_document(
+            &settings,
+            &profiles,
+            &node,
+            Path::new("/nonexistent-lumi-data"),
+        )
+        .unwrap();
+        assert!(pool["dns"].get("fakeIpExclude").is_none());
+
+        // Without a dns block nothing is appended.
+        let settings = json!({"activeProfileId": "p", "mode": "global"});
+        let node = pick(WS, Some("demo")).unwrap();
+        let profiles = [profile(WS)];
+        let pool = pool_document(
+            &settings,
+            &profiles,
+            &node,
+            Path::new("/nonexistent-lumi-data"),
+        )
+        .unwrap();
+        assert!(pool.get("dns").is_none());
     }
 
     #[test]
