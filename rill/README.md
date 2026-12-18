@@ -1,6 +1,6 @@
 # Rill · Lumi 的 Rust 网络内核
 
-Rill 与 Lumi 同仓维护，可独立构建和测试。桌面开发启动器默认使用 [lumi-core](lumi/) 管理独立 Rill Worker；[core](core/) 只负责能力注册和生命周期。发行包和 Android 暂未迁移。下文 Go Supervisor 专属功能仅适用于显式选择的旧后台。
+Rill 与 Lumi 同仓维护，可独立构建和测试。桌面开发启动器默认使用 [lumi-core](lumi/) 管理独立 Rill Worker；[core](core/) 只负责能力注册和生命周期。Android arm64 使用 [Rust 移动核心](mobile/)；桌面发行包暂未迁移。下文 Go Supervisor 专属功能仅适用于显式选择的旧后台。
 
 ## Rust 桌面后台（开发预览）
 
@@ -18,6 +18,20 @@ Rill 与 Lumi 同仓维护，可独立构建和测试。桌面开发启动器默
 | [tests](tests/) | 回环、协议互通与扩展测试 |
 
 本机程序 → SOCKS5（TCP / UDP）或 HTTP CONNECT（TCP）→ Direct / VLESS / Hysteria 2。无需 sing-box、Lumi UI 或订阅文件。一次启动选择一个出站，默认监听 `127.0.0.1:1080`。入口无认证，仅允许回环地址；本机其他进程也可以使用它。
+
+## Android arm64（Rust）
+
+安装 Rust stable 和 aarch64-linux-android 目标、NDK 28.2.13676358、JDK、Android SDK、Kotlin、NSH。仓库根执行：
+
+```sh
+rustup target add aarch64-linux-android
+cargo test --locked --manifest-path rill/mobile/Cargo.toml --lib
+LUMI_ANDROID_OUT="$PWD/android/out/rust" bash android/package.sh
+```
+
+默认 release；传 debug 可使用未优化的调试核心。脚本使用临时调试签名，不可直接作为商店更新包。无需 gomobile 或 Go。Kotlin 申请 VPN 权限、保留主 FD 并排除应用自身以防出口回环，Rust 复制 FD，负责用户态 TCP/IP、UDP、DNS 和静态 Rill 协议。仅接管 IPv4；不提供全机 Kill Switch、ICMP 或动态换模块。停机后由用户显式重新选点，不自动切换或直连。
+
+首次使用须重新导入 HTTPS 订阅、Clash / sing-box 配置或其标准 Base64 包装（最多 1 MiB）；仅支持兼容的 VLESS（含 WSS）及 Hysteria2，只保存选中节点，不读取或改写旧 Go 配置。订阅下载与节点域名引导使用系统网络；接管的 UDP/53 通过所选节点转发到 1.1.1.1:53 TCP，并非 DoH。上限为 128 条 TCP、64 条 UDP 流、32 个并发 DNS 查询。状态 API 仅供本机读取概况，不提供桌面 Mixed 监听、规则编辑、Tailscale 或后台订阅更新。
 
 ## Rust 桌面故障策略
 

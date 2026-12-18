@@ -24,7 +24,6 @@ import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.*
-import lumicore.Lumicore
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.Executors
@@ -57,7 +56,7 @@ class SetupActivity : Activity() {
             val text = input.trim()
             require(text.isNotEmpty() && text.toByteArray().size <= LIMIT)
             require(!text.startsWith("http://", ignoreCase = true))
-            val json = JSONObject(Lumicore.previewSubscription(text))
+            val json = JSONObject(Rill.previewSubscription(text))
             val payload = json.get("payload") as String
             val array = json.getJSONArray("names")
             val names = LinkedHashSet<String>()
@@ -111,7 +110,7 @@ class SetupActivity : Activity() {
             error = null
             task = writes.submit {
                 val success = try {
-                    Lumicore.selectSubscription(path, payload, name)
+                    Rill.selectSubscription(path, payload, name)
                     true
                 } catch (_: Exception) { false }
                 main.post {
@@ -247,7 +246,7 @@ class SetupActivity : Activity() {
         page.item(ScrollView(this).apply { addView(body) })
         body.item(label("LUMI VPN     /     第 1 步，共 2 步", 13, accent, true), 8)
         body.item(label("导入订阅", 28, ink, true), 14)
-        body.item(label("无需先连接 VPN。粘贴 HTTPS 订阅地址或配置原文，下一步再选择节点。", 15, muted), 8)
+        body.item(label("粘贴 HTTPS 订阅或 Clash / sing-box 配置。Rust 核心仅列出兼容的 VLESS 和 Hysteria2 节点。", 15, muted), 8)
         val input = field("HTTPS 地址或配置原文").apply {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or
                 InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS or InputType.TYPE_TEXT_VARIATION_PASSWORD

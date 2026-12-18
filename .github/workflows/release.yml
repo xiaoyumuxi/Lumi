@@ -133,10 +133,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/setup-go@v5
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          go-version-file: core/go.mod
-          cache-dependency-path: core/go.sum
+          targets: aarch64-linux-android
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -158,14 +157,9 @@ jobs:
             unzip -q kotlin.zip
             echo "$RUNNER_TEMP/kotlinc/bin" >> "$GITHUB_PATH"
           fi
-      - name: Bind Go core and build APK
+      - name: Build Rust core and build APK
         run: |
           set -eu
-          cd core
-          ver=$(go list -m -f '{{.Version}}' golang.org/x/mobile)
-          go install golang.org/x/mobile/cmd/gomobile@"$ver" golang.org/x/mobile/cmd/gobind@"$ver"
-          bash build-android.sh
-          cd ..
           bash android/package.sh
           apk=$(find android/out -name '*.apk' -print -quit)
           test -s "$apk"
@@ -174,8 +168,26 @@ jobs:
           for scheme in v2 v3; do
             grep -E "^Verified using $scheme scheme .*: true$" <<< "$signatures"
           done
-          for lib in libgojni libnsh; do
+          for lib in liblumi_mobile libnsh; do
             unzip -t "$apk" "lib/arm64-v8a/$lib.so"
+          done
+          entries=$(unzip -Z1 "$apk")
+          if grep -E '(^|/)libgojni\.so$' <<< "$entries"; then
+            echo 'Unexpected libgojni.so in APK' >&2
+            exit 1
+          fi
+          manifest=$("$bt/aapt" dump xmltree "$apk" AndroidManifest.xml)
+          for component in LumiVpnService VpnActivity SetupActivity; do
+            grep -F "io.github.xiaoyumuxi.lumi.$component" <<< "$manifest"
+          done
+          "$bt/dexdump" "$apk" > "$RUNNER_TEMP/lumi.dexdump"
+          if grep -F 'Lgo/Seq;' "$RUNNER_TEMP/lumi.dexdump"; then
+            echo 'Unexpected Go bridge in DEX' >&2
+            exit 1
+          fi
+          for cls in com/longbridge/nsh/AppActivity \
+              io/github/xiaoyumuxi/lumi/{LumiVpnService,VpnActivity,SetupActivity}; do
+            grep -E "Class descriptor +: 'L$cls;'" "$RUNNER_TEMP/lumi.dexdump"
           done
       - uses: actions/upload-artifact@v4
         with:

@@ -5,7 +5,6 @@ import android.content.Intent
 import android.net.VpnService
 import android.os.Build
 import android.util.Log
-import lumicore.Lumicore
 import java.util.concurrent.Executors
 
 class LumiVpnService : VpnService() {
@@ -15,6 +14,51 @@ class LumiVpnService : VpnService() {
         private const val CHANNEL = "lumi_vpn"
         // Serialize native calls even across service recreation.
         private val worker = Executors.newSingleThreadExecutor()
+    }
+
+    private val connectivity by lazy {
+        checkNotNull(getSystemService(android.net.ConnectivityManager::class.java))
+    }
+    private var observer: android.net.ConnectivityManager.NetworkCallback? = null
+    private var tunnel: android.os.ParcelFileDescriptor? = null
+
+    private fun observeNetworks() {
+        val callback = object : android.net.ConnectivityManager.NetworkCallback() {
+            private fun refresh() {
+                worker.execute {
+                    if (!running || observer !== this) return@execute
+                    try {
+                        val network = connectivity.activeNetwork
+                        val external = network?.takeIf {
+                            connectivity.getNetworkCapabilities(it)?.hasCapability(
+                                android.net.NetworkCapabilities.NET_CAPABILITY_NOT_VPN) == true
+                        }
+                        setUnderlyingNetworks(external?.let { arrayOf(it) })
+                    } catch (_: RuntimeException) {
+                        Log.w("LumiVPN", "Cannot refresh underlying network")
+                    }
+                }
+            }
+            override fun onAvailable(network: android.net.Network) = refresh()
+            override fun onLost(network: android.net.Network) = refresh()
+        }
+        try {
+            connectivity.registerDefaultNetworkCallback(callback)
+            observer = callback
+        } catch (_: RuntimeException) {
+            Log.w("LumiVPN", "Network callbacks unavailable; using system default")
+        }
+    }
+
+    private fun stopObserving() {
+        val callback = observer ?: return
+        observer = null
+        try {
+            connectivity.unregisterNetworkCallback(callback)
+        } catch (e: RuntimeException) {
+            // Callback cleanup must not prevent Rust from closing the TUN.
+            Log.w("LumiVPN", "Network callback cleanup failed", e)
+        }
     }
 
     private var running = false // worker only
@@ -33,19 +77,27 @@ class LumiVpnService : VpnService() {
                     if (!running) {
                         try {
                             check(prepare(this) == null) { "VPN permission missing" }
+                            observeNetworks()
                             val tun = Builder().setSession("Lumi")
                                 .setMtu(1500)
                                 .addAddress("172.19.0.1", 30)
                                 .addRoute("0.0.0.0", 0)
                                 .addDnsServer("1.1.1.1")
                                 .addDisallowedApplication(packageName)
+                                // Inherit metering from the underlying network on Android 10+.
+                                .apply { if (Build.VERSION.SDK_INT >= 29) setMetered(false) }
                                 .establish() ?: error("VPN permission revoked")
-                            tun.use {
-                                // Go owns the detached FD, including on startup failure.
-                                Lumicore.start(filesDir.absolutePath, it.detachFd().toLong())
-                            }
+                            // Keep a master FD until explicit disconnect, even on packet-loop failure.
+                            tunnel = tun
+                            Rill.start(filesDir.absolutePath, tun.fd)
                             running = true
                         } catch (e: Exception) {
+                            stopObserving()
+                            runCatching { tunnel?.close() }
+                            tunnel = null
+                            android.os.Handler(mainLooper).post {
+                                android.widget.Toast.makeText(this, "无法启动 Rust 核心，请重新导入支持的节点并检查端口", android.widget.Toast.LENGTH_LONG).show()
+                            }
                             Log.e("LumiVPN", "VPN startup failed", e)
                             stopSelfResult(startId)
                         }
@@ -62,12 +114,16 @@ class LumiVpnService : VpnService() {
     }
 
     private fun shutdown() {
+        stopObserving()
         if (!running) return
         try {
-            Lumicore.stop()
-            running = false
+            Rill.stop()
         } catch (e: Exception) {
             Log.e("LumiVPN", "VPN shutdown failed", e)
+        } finally {
+            running = false
+            runCatching { tunnel?.close() }
+            tunnel = null
         }
     }
 
@@ -83,8 +139,6 @@ class LumiVpnService : VpnService() {
 
     private fun showNotification() {
         val builder = if (Build.VERSION.SDK_INT >= 26) {
-                                // Inherit metering from the underlying network on Android 10+.
-                                .apply { if (Build.VERSION.SDK_INT >= 29) setMetered(false) }
             getSystemService(NotificationManager::class.java).createNotificationChannel(
                 NotificationChannel(CHANNEL, "Lumi VPN", NotificationManager.IMPORTANCE_LOW)
             )
