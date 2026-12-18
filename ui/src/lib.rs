@@ -1,4 +1,5 @@
 mod backend;
+mod desktop_shell;
 mod icons;
 mod pages;
 mod state;
@@ -77,6 +78,10 @@ const MOBILE_TABS: [(usize, &str, Icon); 5] = [
 pub fn App() -> impl IntoElement {
     app_window().id("main").content(|| {
         let ui = Ui::new();
+        if is_desktop() {
+            desktop_shell::install(ui);
+            desktop_shell::load_launch_at_login(ui);
+        }
         view()
             .flex_1()
             .pt(|| nsh_core::element::desktop::title_bar().top)

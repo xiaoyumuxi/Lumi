@@ -1,9 +1,36 @@
 use super::*;
 use std::time::Duration;
 
+pub(super) const DEFAULT_LOG_LEVEL: &str = "info";
+pub(super) const DEFAULT_DELAY_URL: &str = "https://www.gstatic.com/generate_204";
+pub(super) const DEFAULT_DELAY_TIMEOUT: &str = "5000";
+
+/// Daemon settings may omit optional fields on a fresh install; fall back to
+/// the same defaults the UI shows so the draft is always saveable.
+pub(super) fn settings_draft_defaults(settings: &Value) -> (String, String, String) {
+    let text = |key: &str, fallback: &str| {
+        settings[key]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(fallback)
+            .to_owned()
+    };
+    let number = |key: &str, fallback: &str| {
+        settings[key]
+            .as_u64()
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| fallback.to_owned())
+    };
+    (
+        text("logLevel", DEFAULT_LOG_LEVEL),
+        text("delayTestUrl", DEFAULT_DELAY_URL),
+        number("delayTestTimeout", DEFAULT_DELAY_TIMEOUT),
+    )
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Ui {
-    owner: Owner,
+    pub(super) owner: Owner,
     pub tab: Signal<usize>,
     pub busy: Signal<bool>,
     polling: Signal<bool>,
@@ -12,6 +39,16 @@ pub(super) struct Ui {
     pub status: Signal<Value>,
     pub tail: Signal<Value>,
     pub profiles: Signal<Value>,
+    pub nodes: Signal<Value>,
+    pub rules: Signal<Value>,
+    pub node_query: Signal<String>,
+    pub node_sort_asc: Signal<bool>,
+    pub rule_query: Signal<String>,
+    pub rule_match: Signal<Value>,
+    pub edit_profile_id: Signal<Option<String>>,
+    pub edit_profile_name: Signal<String>,
+    pub edit_profile_raw: Signal<String>,
+    pub confirm_delete_profile: Signal<Option<String>>,
     pub draft: Signal<String>,
     pub preview: Signal<Value>,
     pub limit: Signal<usize>,
@@ -28,6 +65,27 @@ pub(super) struct Ui {
     pub sidebar_collapsed: Signal<bool>,
     pub more_open: Signal<bool>,
     pub status_open: Signal<bool>,
+    pub mixed_port: Signal<String>,
+    pub api_port: Signal<String>,
+    pub log_level: Signal<String>,
+    pub delay_url: Signal<String>,
+    pub delay_timeout: Signal<String>,
+    pub settings_synced: Signal<bool>,
+    pub launch_at_login: Signal<bool>,
+    pub notify_enabled: Signal<bool>,
+    pub shortcut_toggle_core: Signal<String>,
+    pub shortcut_show_window: Signal<String>,
+    pub node_delay: Signal<Value>,
+    pub node_delay_busy: Signal<bool>,
+    pub conn_targets: Signal<Value>,
+    pub conn_results: Signal<Value>,
+    pub conn_custom_url: Signal<String>,
+    pub conn_busy: Signal<bool>,
+    pub logs: Signal<Value>,
+    pub logs_level: Signal<String>,
+    pub logs_query: Signal<String>,
+    pub logs_paused: Signal<bool>,
+    pub confirm_ts_logout: Signal<bool>,
 }
 
 impl Ui {
@@ -42,6 +100,16 @@ impl Ui {
             status: signal(Value::Null),
             tail: signal(Value::Null),
             profiles: signal(Value::Null),
+            nodes: signal(Value::Null),
+            rules: signal(Value::Null),
+            node_query: signal(String::new()),
+            node_sort_asc: signal(false),
+            rule_query: signal(String::new()),
+            rule_match: signal(Value::Null),
+            edit_profile_id: signal(None),
+            edit_profile_name: signal(String::new()),
+            edit_profile_raw: signal(String::new()),
+            confirm_delete_profile: signal(None),
             draft: signal(String::new()),
             preview: signal(Value::Null),
             limit: signal(30),
@@ -58,6 +126,27 @@ impl Ui {
             sidebar_collapsed: signal(false),
             more_open: signal(false),
             status_open: signal(false),
+            mixed_port: signal(String::new()),
+            api_port: signal(String::new()),
+            log_level: signal(String::new()),
+            delay_url: signal(String::new()),
+            delay_timeout: signal(String::new()),
+            settings_synced: signal(false),
+            launch_at_login: signal(false),
+            notify_enabled: signal(false),
+            shortcut_toggle_core: signal(String::new()),
+            shortcut_show_window: signal(String::new()),
+            node_delay: signal(Value::Null),
+            node_delay_busy: signal(false),
+            conn_targets: signal(Value::Null),
+            conn_results: signal(json!({})),
+            conn_custom_url: signal(String::new()),
+            conn_busy: signal(false),
+            logs: signal(Value::Null),
+            logs_level: signal("all".into()),
+            logs_query: signal(String::new()),
+            logs_paused: signal(false),
+            confirm_ts_logout: signal(false),
         };
         if is_desktop() || cfg!(target_os = "android") {
             ui.refresh();
@@ -67,8 +156,11 @@ impl Ui {
     }
 
     pub fn navigate(self, tab: usize) {
+        self.confirm_ts_logout.set(false);
         self.confirm_direct.set(false);
         self.confirm_clear.set(None);
+        self.confirm_delete_profile.set(None);
+        self.edit_profile_id.set(None);
         self.more_open.set(false);
         self.tab.set(tab);
         self.message.set(String::new());
@@ -82,7 +174,12 @@ impl Ui {
         {
             return;
         }
-        let tail = is_desktop() && matches!(self.tab.get_untracked(), 0 | 3);
+        let tab = self.tab.get_untracked();
+        let tail = is_desktop() && matches!(tab, 0 | 3);
+        let want_nodes = matches!(tab, 0 | 1 | 4 | 8);
+        let want_rules = tab == 4;
+        let want_logs = tab == 6 && !self.logs_paused.get_untracked();
+        let want_connectivity = tab == 7 && self.conn_targets.get_untracked().is_null();
         if tail && self.status.get_untracked().is_null() {
             self.status.set(json!({}));
         }
@@ -90,31 +187,73 @@ impl Ui {
         self.polling.set(true);
         self.owner.run(|| {
             spawn(async move {
-                let result: Result<(Value, Option<Result<Value, String>>, Option<Value>), String> =
-                    async move {
-                        let status = backend::get("/api/v1/status").await?;
-                        let peers = if tail {
-                            Some(backend::get("/api/v1/tailscale/status").await)
-                        } else {
-                            None
-                        };
-                        let profiles = backend::get("/api/v1/profiles").await.ok();
-                        Ok((status, peers, profiles))
-                    }
-                    .await;
+                let result: Result<
+                    (
+                        Value,
+                        Option<Result<Value, String>>,
+                        Option<Value>,
+                        Option<Value>,
+                        Option<Value>,
+                        Option<Value>,
+                        Option<Value>,
+                    ),
+                    String,
+                > = async move {
+                    let status = backend::get("/api/v1/status").await?;
+                    let peers = if tail {
+                        Some(backend::get("/api/v1/tailscale/status").await)
+                    } else {
+                        None
+                    };
+                    let profiles = backend::get("/api/v1/profiles").await.ok();
+                    let nodes = if want_nodes {
+                        backend::get("/api/v1/nodes").await.ok()
+                    } else {
+                        None
+                    };
+                    let rules = if want_rules {
+                        backend::get("/api/v1/rules").await.ok()
+                    } else {
+                        None
+                    };
+                    let logs = if want_logs {
+                        backend::get("/api/v1/logs?limit=200").await.ok()
+                    } else {
+                        None
+                    };
+                    let connectivity = if want_connectivity {
+                        backend::get("/api/v1/connectivity").await.ok()
+                    } else {
+                        None
+                    };
+                    Ok((status, peers, profiles, nodes, rules, logs, connectivity))
+                }
+                .await;
                 self.polling.set(false);
                 // A mutation or a change of data source invalidates this snapshot.
                 if self.revision.get() != rev
                     || tail != (is_desktop() && matches!(self.tab.get(), 0 | 3))
+                    || tab != self.tab.get()
                 {
                     self.refresh();
                     return;
                 }
-                let (data, peers, profiles) = result
-                    .unwrap_or_else(|e| (json!({"readError": e.clone()}), Some(Err(e)), None));
+                let (data, peers, profiles, nodes, rules, logs, connectivity) =
+                    result.unwrap_or_else(|e| {
+                        (
+                            json!({"readError": e.clone()}),
+                            Some(Err(e)),
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                        )
+                    });
                 if data != self.status.get() {
                     self.status.set(data);
                 }
+                self.sync_settings_draft();
                 if let Some(peers) = peers {
                     let peers = peers.unwrap_or_else(|e| json!({"readError": e}));
                     if peers != self.tail.get() {
@@ -126,26 +265,107 @@ impl Ui {
                         self.profiles.set(profiles);
                     }
                 }
+                if let Some(nodes) = nodes {
+                    if nodes != self.nodes.get() {
+                        self.nodes.set(nodes);
+                    }
+                }
+                if let Some(rules) = rules {
+                    if rules != self.rules.get() {
+                        self.rules.set(rules);
+                    }
+                }
+                if let Some(logs) = logs {
+                    if !self.logs_paused.get() && logs != self.logs.get() {
+                        self.logs.set(logs);
+                    }
+                }
+                if let Some(connectivity) = connectivity {
+                    if connectivity != self.conn_targets.get() {
+                        self.conn_targets.set(connectivity);
+                    }
+                }
             });
         });
     }
 
     pub fn request(self, path: impl Into<String>, body: Value, done: impl FnOnce(Value) + 'static) {
+        self.send_request("REQUEST", path.into(), body, done);
+    }
+
+    pub fn delete(self, path: impl Into<String>, done: impl FnOnce(Value) + 'static) {
+        self.send_request("DELETE", path.into(), Value::Null, done);
+    }
+
+    pub fn patch(self, path: impl Into<String>, body: Value, done: impl FnOnce(Value) + 'static) {
+        self.send_request("PATCH", path.into(), body, done);
+    }
+
+    pub fn select_node(self, name: String) {
         if !is_desktop() || self.busy.get_untracked() {
             return;
         }
-        let path = path.into();
+        let target = name.clone();
+        self.request("/api/v1/nodes/select", json!({"name": target}), move |status| {
+            self.status.set(status);
+            self.message.set(format!("已切换节点 · {name}"));
+        });
+    }
+
+    pub fn open_profile_editor(self, id: String) {
+        if !is_desktop() || self.busy.get_untracked() {
+            return;
+        }
+        if id.is_empty()
+            || !id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            self.message.set("配置标识无效".into());
+            return;
+        }
+        self.owner.run(|| {
+            spawn(async move {
+                match backend::get(&format!("/api/v1/profiles/{id}/raw")).await {
+                    Ok(data) => {
+                        self.edit_profile_id.set(Some(id));
+                        self.edit_profile_name
+                            .set(data["name"].as_str().unwrap_or_default().to_owned());
+                        self.edit_profile_raw
+                            .set(data["rawConfig"].as_str().unwrap_or_default().to_owned());
+                        self.message.set(String::new());
+                    }
+                    Err(e) => self.message.set(format!("读取配置失败 · {e}")),
+                }
+            });
+        });
+    }
+
+    fn send_request(
+        self,
+        method: &'static str,
+        path: String,
+        body: Value,
+        done: impl FnOnce(Value) + 'static,
+    ) {
+        if !is_desktop() || self.busy.get_untracked() {
+            return;
+        }
         self.revision.update(|n| *n += 1);
         self.busy.set(true);
         self.message.set(String::new());
         // Keep tasks under the root even when a dynamic page is replaced.
         self.owner.run(|| {
             spawn(async move {
-                let result = match path.as_str() {
-                    "/api/v1/settings" | "/api/v1/tailscale/config" => {
-                        backend::patch(&path, body).await
-                    }
-                    _ => backend::post(&path, body).await,
+                let result = match method {
+                    "DELETE" => backend::delete(&path).await,
+                    "PATCH" => backend::patch(&path, body).await,
+                    _ => match path.as_str() {
+                        "/api/v1/settings" | "/api/v1/tailscale/config" => {
+                            backend::patch(&path, body).await
+                        }
+                        _ => backend::post(&path, body).await,
+                    },
                 };
                 self.busy.set(false);
                 match result {
@@ -155,6 +375,64 @@ impl Ui {
                 self.refresh();
             });
         });
+    }
+
+    /// Fills the settings draft from the first `status.settings` snapshot we
+    /// see; fields the user already typed in are left untouched.
+    pub fn sync_settings_draft(self) {
+        if self.settings_synced.get_untracked() {
+            return;
+        }
+        let settings = self.status.get_untracked()["settings"].clone();
+        if !settings.is_object() {
+            return;
+        }
+        let (log_level, delay_url, delay_timeout) = settings_draft_defaults(&settings);
+        if self.mixed_port.get_untracked().trim().is_empty()
+            && let Some(v) = settings["mixedPort"].as_u64()
+        {
+            self.mixed_port.set(v.to_string());
+        }
+        if self.api_port.get_untracked().trim().is_empty()
+            && let Some(v) = settings["apiPort"].as_u64()
+        {
+            self.api_port.set(v.to_string());
+        }
+        if self.log_level.get_untracked().trim().is_empty() {
+            self.log_level.set(log_level);
+        }
+        if self.delay_url.get_untracked().trim().is_empty() {
+            self.delay_url.set(delay_url);
+        }
+        if self.delay_timeout.get_untracked().trim().is_empty() {
+            self.delay_timeout.set(delay_timeout);
+        }
+        self.settings_synced.set(true);
+    }
+
+    /// Overwrites the settings draft with the current daemon values.
+    pub fn reset_settings_draft(self) {
+        let settings = self.status.get_untracked()["settings"].clone();
+        if !settings.is_object() {
+            return;
+        }
+        self.mixed_port.set(
+            settings["mixedPort"]
+                .as_u64()
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+        );
+        self.api_port.set(
+            settings["apiPort"]
+                .as_u64()
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+        );
+        let (log_level, delay_url, delay_timeout) = settings_draft_defaults(&settings);
+        self.log_level.set(log_level);
+        self.delay_url.set(delay_url);
+        self.delay_timeout.set(delay_timeout);
+        self.settings_synced.set(true);
     }
 
     pub fn toggle_core(self) {
@@ -209,6 +487,135 @@ impl Ui {
         });
     }
 
+    pub fn test_current_node_delay(self) {
+        if !is_desktop() || self.node_delay_busy.get_untracked() {
+            return;
+        }
+        self.node_delay_busy.set(true);
+        self.owner.run(|| {
+            spawn(async move {
+                let result = backend::post("/api/v1/nodes/delay", json!({})).await;
+                self.node_delay_busy.set(false);
+                match result {
+                    Ok(data) => {
+                        let ok = data["ok"] == true;
+                        let error = data["error"].as_str().unwrap_or("").to_owned();
+                        self.node_delay.set(data);
+                        if !ok {
+                            self.message.set(if error.is_empty() {
+                                "测速失败".into()
+                            } else {
+                                format!("测速失败 · {error}")
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        self.node_delay.set(json!({"ok": false, "error": e}));
+                        self.message.set(format!("测速失败 · {e}"));
+                    }
+                }
+            });
+        });
+    }
+
+    pub fn refresh_logs(self) {
+        if !is_desktop() {
+            return;
+        }
+        self.owner.run(|| {
+            spawn(async move {
+                match backend::get("/api/v1/logs?limit=200").await {
+                    Ok(data) => self.logs.set(data),
+                    Err(e) => self.message.set(format!("读取日志失败 · {e}")),
+                }
+            });
+        });
+    }
+
+    pub fn probe_connectivity_one(self, key: String, body: Value) {
+        if !is_desktop() {
+            return;
+        }
+        self.owner.run(|| {
+            spawn(async move {
+                let result = match backend::post("/api/v1/connectivity", body).await {
+                    Ok(v) => v,
+                    Err(e) => json!({
+                        "id": key.clone(),
+                        "status": "failed",
+                        "httpStatus": 0,
+                        "latencyMs": 0,
+                        "checkedAt": 0,
+                        "detail": e,
+                    }),
+                };
+                self.conn_results.update(|map| {
+                    if !map.is_object() {
+                        *map = json!({});
+                    }
+                    map[key.as_str()] = result;
+                });
+            });
+        });
+    }
+
+    pub fn probe_connectivity_all(self) {
+        if !is_desktop() || self.conn_busy.get_untracked() {
+            return;
+        }
+        self.conn_busy.set(true);
+        self.owner.run(|| {
+            spawn(async move {
+                let mut targets = self.conn_targets.get_untracked();
+                if targets["targets"]
+                    .as_array()
+                    .is_none_or(|list| list.is_empty())
+                {
+                    if let Ok(data) = backend::get("/api/v1/connectivity").await {
+                        self.conn_targets.set(data.clone());
+                        targets = data;
+                    }
+                }
+                let list: Vec<String> = targets["targets"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|t| t["id"].as_str().filter(|id| !id.is_empty()))
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                // Probe one target at a time so the local daemon's proxy is not
+                // flooded, publishing each result as soon as it lands.
+                for key in list {
+                    let result = match backend::post(
+                        "/api/v1/connectivity",
+                        json!({"id": key.clone()}),
+                    )
+                    .await
+                    {
+                        Ok(v) => v,
+                        Err(e) => json!({
+                            "id": key.clone(),
+                            "status": "failed",
+                            "httpStatus": 0,
+                            "latencyMs": 0,
+                            "checkedAt": 0,
+                            "detail": e,
+                        }),
+                    };
+                    self.conn_results.update(|map| {
+                        if !map.is_object() {
+                            *map = json!({});
+                        }
+                        map[key.as_str()] = result;
+                    });
+                }
+                self.conn_busy.set(false);
+            });
+        });
+    }
+
     pub fn copy(self, ip: String) {
         self.owner.run(|| {
             spawn(async move {
@@ -221,5 +628,45 @@ impl Ui {
                 );
             });
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_draft_defaults_fill_missing_optional_fields() {
+        let compact = json!({"mixedPort": 7890, "apiPort": 9090});
+        assert_eq!(
+            settings_draft_defaults(&compact),
+            (
+                DEFAULT_LOG_LEVEL.to_owned(),
+                DEFAULT_DELAY_URL.to_owned(),
+                DEFAULT_DELAY_TIMEOUT.to_owned(),
+            )
+        );
+        let full = json!({
+            "logLevel": "debug",
+            "delayTestUrl": "https://example.com/ping",
+            "delayTestTimeout": 1200
+        });
+        assert_eq!(
+            settings_draft_defaults(&full),
+            (
+                "debug".to_owned(),
+                "https://example.com/ping".to_owned(),
+                "1200".to_owned(),
+            )
+        );
+        let blank = json!({"logLevel": " ", "delayTestUrl": "", "delayTestTimeout": null});
+        assert_eq!(
+            settings_draft_defaults(&blank),
+            (
+                DEFAULT_LOG_LEVEL.to_owned(),
+                DEFAULT_DELAY_URL.to_owned(),
+                DEFAULT_DELAY_TIMEOUT.to_owned(),
+            )
+        );
     }
 }

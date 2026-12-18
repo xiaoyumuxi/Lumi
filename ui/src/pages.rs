@@ -83,6 +83,133 @@ fn meta_chip(icon_name: Icon, value: impl Into<String>) -> View {
         )
 }
 
+fn protocol_tone(protocol: &str) -> Tone {
+    match protocol {
+        "Hysteria2" => Tone::Violet,
+        "VLESS" => Tone::Blue,
+        _ => Tone::Slate,
+    }
+}
+
+fn protocol_badge(protocol: &str) -> View {
+    badge(
+        if protocol.is_empty() {
+            "未知协议"
+        } else {
+            protocol
+        },
+        protocol_tone(protocol),
+        false,
+    )
+}
+
+/// Formats a subscription expiry timestamp (unix milliseconds) as a status
+/// label with its tone; `0` means the subscription did not report one.
+fn expire_status(expire_ms: u64) -> Option<(String, Tone)> {
+    if expire_ms == 0 {
+        return None;
+    }
+    let now = nsh_core::time::unix_ms().max(0.) as u64;
+    if expire_ms <= now {
+        Some(("订阅已过期".into(), Tone::Red))
+    } else {
+        let days = (expire_ms - now) / 86_400_000;
+        if days == 0 {
+            Some(("今日到期".into(), Tone::Amber))
+        } else if days < 7 {
+            Some((format!("有效期剩余 {days} 天"), Tone::Amber))
+        } else {
+            Some((format!("有效期剩余 {days} 天"), Tone::Green))
+        }
+    }
+}
+
+fn quota_bar(used: u64, total: u64) -> View {
+    let pct = ((used as f32 / total as f32) * 100.).clamp(0., 100.);
+    view()
+        .gap_1p5()
+        .rounded(px(12.))
+        .border(px(1.))
+        .border_color(|| theme().border.opacity(0.7))
+        .bg(|| token_color("surface").opacity(0.7))
+        .px_3()
+        .py_2p5()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    text(format!("{} / {}", fmt_bytes(used), fmt_bytes(total)))
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(|| theme().foreground),
+                )
+                .child(
+                    text(format!("{pct:.0}%"))
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(|| theme().primary),
+                ),
+        )
+        .child(
+            view()
+                .h(px(6.))
+                .w_full()
+                .overflow_hidden()
+                .rounded(px(999.))
+                .bg(|| theme().muted)
+                .child(
+                    view()
+                        .h(px(6.))
+                        .w(relative(pct / 100.))
+                        .rounded(px(999.))
+                        .bg_linear_to_r()
+                        .gradient_from(|| theme().primary)
+                        .gradient_to(|| theme().chart_5),
+                ),
+        )
+}
+
+/// Quick-pick chips for nodes of the active profile. With `exclude_current`
+/// the currently selected primary node is omitted (for backup selection).
+fn node_chips(ui: Ui, target: Signal<String>, exclude_current: bool) -> Option<View> {
+    let data = ui.nodes.get();
+    let list = data["nodes"].as_array()?;
+    let current = string(&data, "selectedNode").to_owned();
+    let mut chips = view().flex_row().flex_wrap().gap_1p5();
+    let mut count = 0;
+    for node in list {
+        let name = string(node, "name").to_owned();
+        if name.is_empty() || (exclude_current && name == current) {
+            continue;
+        }
+        if count == 12 {
+            break;
+        }
+        count += 1;
+        let fill = name.clone();
+        chips = chips.child(button(name, false, move || target.set(fill.clone())));
+    }
+    if count == 0 {
+        return None;
+    }
+    Some(
+        view()
+            .gap_1p5()
+            .child(
+                text(if exclude_current {
+                    "快捷选择备用节点"
+                } else {
+                    "快捷选择当前配置节点"
+                })
+                .text_size(px(11.))
+                .text_color(|| theme().muted_foreground),
+            )
+            .child(chips),
+    )
+}
+
 fn fmt_uptime(running: bool, started: u64) -> String {
     if !running || started == 0 {
         return "未运行".into();
@@ -525,8 +652,9 @@ fn status_row_card(ui: Ui, status: &Value) -> View {
         .as_u64()
         .map(fmt_bytes)
         .unwrap_or_else(|| "—".into());
-    let goroutines = status["goroutines"]
+    let tasks = status["activeInboundTasks"]
         .as_u64()
+        .or_else(|| status["goroutines"].as_u64())
         .map(|n| n.to_string())
         .unwrap_or_else(|| "—".into());
     let pid = status["workerPid"].as_u64().unwrap_or(0);
@@ -604,7 +732,7 @@ fn status_row_card(ui: Ui, status: &Value) -> View {
                                     text(if status.is_null() {
                                         "读取内核状态…".to_owned()
                                     } else {
-                                        format!("{memory} · {goroutines} 协程 · {uptime}")
+                                        format!("{memory} · {tasks} 任务 · {uptime}")
                                     })
                                     .text_size(px(11.))
                                     .text_color(|| theme().muted_foreground)
@@ -649,11 +777,11 @@ fn status_row_card(ui: Ui, status: &Value) -> View {
                     ),
                 )
                 .child(detail_row(
-                    "Goroutines / PID",
+                    "活动任务 / PID",
                     if pid > 0 {
-                        format!("{goroutines} · #{pid}")
+                        format!("{tasks} · #{pid}")
                     } else {
-                        goroutines
+                        tasks
                     },
                 ))
                 .child(detail_row(
@@ -889,70 +1017,166 @@ fn tailscale_card(ui: Ui, t: &Value, span: u16) -> View {
     c
 }
 
+fn conn_status_tone(status: &str) -> Tone {
+    match status {
+        "ok" => Tone::Green,
+        "http_error" => Tone::Amber,
+        "timeout" | "failed" => Tone::Red,
+        _ => Tone::Slate,
+    }
+}
+
+fn conn_status_label(status: &str) -> &'static str {
+    match status {
+        "ok" => "连通",
+        "http_error" => "HTTP 异常",
+        "timeout" => "超时",
+        "failed" => "失败",
+        "stopped" => "核心未运行",
+        _ => "待测",
+    }
+}
+
+fn conn_result_summary(result: &Value) -> String {
+    match string(result, "status") {
+        "ok" | "http_error" => {
+            let ms = result["latencyMs"].as_u64().unwrap_or(0);
+            let code = result["httpStatus"].as_u64().unwrap_or(0);
+            if code > 0 {
+                format!("{ms} ms · HTTP {code}")
+            } else {
+                format!("{ms} ms")
+            }
+        }
+        _ => {
+            let detail = string(result, "detail");
+            if detail.is_empty() {
+                String::new()
+            } else {
+                detail.to_owned()
+            }
+        }
+    }
+}
+
+fn delay_badge(delay: &Value, node: &str) -> Option<View> {
+    if node.is_empty() || !delay.is_object() || string(delay, "node") != node {
+        return None;
+    }
+    if delay["ok"] == true {
+        let ms = delay["delayMs"].as_u64().unwrap_or(0);
+        let tone = if ms < 150 {
+            Tone::Green
+        } else if ms < 400 {
+            Tone::Amber
+        } else {
+            Tone::Red
+        };
+        Some(badge(format!("{ms} ms"), tone, false))
+    } else {
+        Some(badge("测速失败", Tone::Red, false))
+    }
+}
+
 fn quick_nodes_card(ui: Ui, status: &Value, span: u16) -> View {
-    let name = string(status, "selectedNode").to_owned();
+    let data = ui.nodes.get();
+    let nodes: Vec<Value> = data["nodes"].as_array().cloned().unwrap_or_default();
+    let selected = {
+        let from_status = string(status, "selectedNode");
+        if from_status.is_empty() {
+            string(&data, "selectedNode").to_owned()
+        } else {
+            from_status.to_owned()
+        }
+    };
+    let delay_busy = ui.node_delay_busy.get();
+    let delay = ui.node_delay.get();
     let mut c = card().col_span(span).child(section_header(
         Icon::Gauge,
         Tone::Amber,
         "快捷节点",
-        "",
-        Some(button("测速不可用", false, move || {
-            ui.message.set("当前核心未提供节点测速接口".into())
-        })),
+        if nodes.is_empty() {
+            String::new()
+        } else {
+            format!("{} 个节点", nodes.len())
+        },
+        Some(button(
+            if delay_busy { "测速中…" } else { "测速" },
+            false,
+            move || ui.test_current_node_delay(),
+        )),
     ));
-    if name.is_empty() {
+    if nodes.is_empty() {
         c = c.child(dashed_note("暂无节点，请先导入订阅并在节点页选择节点。"));
     } else {
-        c = c.child(
-            view()
+        let mut list = view().gap_2();
+        for node in nodes.iter().take(6) {
+            let name = string(node, "name").to_owned();
+            let protocol = string(node, "protocol").to_owned();
+            let is_current = !selected.is_empty() && name == selected;
+            let mut item = view()
                 .flex_row()
                 .items_center()
                 .justify_between()
                 .gap_2()
                 .rounded(px(12.))
                 .border(px(1.))
-                .border_color(|| theme().border.opacity(0.7))
+                .border_color(move || {
+                    if is_current {
+                        theme().primary.opacity(0.35)
+                    } else {
+                        theme().border.opacity(0.7)
+                    }
+                })
                 .bg(|| token_color("surface").opacity(0.7))
                 .px_3()
-                .py_2p5()
+                .py_2()
                 .child(
                     view()
                         .min_w(px(0.))
                         .flex_1()
                         .flex_row()
                         .items_center()
-                        .gap_2p5()
+                        .gap_2()
                         .child(
-                            view()
-                                .size(px(14.))
-                                .rounded(px(999.))
-                                .border(px(2.))
-                                .border_color(|| theme().primary)
-                                .bg(|| theme().primary)
-                                .items_center()
-                                .justify_center()
-                                .child(
-                                    view()
-                                        .size(px(5.))
-                                        .rounded(px(999.))
-                                        .bg(|| theme().primary_foreground),
-                                ),
+                            text(if name.is_empty() {
+                                "未命名节点".to_owned()
+                            } else {
+                                name.clone()
+                            })
+                            .text_size(px(12.))
+                            .font_weight(if is_current {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(|| theme().foreground)
+                            .truncate(),
                         )
-                        .child(
-                            text(name)
-                                .text_size(px(13.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(|| theme().foreground)
-                                .truncate(),
-                        ),
-                )
-                .child(badge("当前", Tone::Blue, false)),
-        );
+                        .child(protocol_badge(&protocol)),
+                );
+            if is_current {
+                let mut flags = view()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .child(badge("当前", Tone::Blue, false));
+                if let Some(delay_badge) = delay_badge(&delay, &selected) {
+                    flags = flags.child(delay_badge);
+                }
+                item = item.child(flags);
+            } else {
+                let target = name.clone();
+                item = item
+                    .active(|s| s.opacity(0.7))
+                    .on_press(move || ui.select_node(target.clone()))
+                    .child(badge("切换", Tone::Sky, false));
+            }
+            list = list.child(item);
+        }
+        c = c.child(list);
     }
-    c.child(note(
-        "当前核心未提供节点列表、延迟测速与批量排序接口；此处仅展示状态中的当前节点。",
-    ))
-    .child(button("打开节点页", false, move || ui.navigate(1)))
+    c.child(button("打开节点页", false, move || ui.navigate(1)))
 }
 
 fn nodes(ui: Ui) -> View {
@@ -962,6 +1186,8 @@ fn nodes(ui: Ui) -> View {
             let current = ui.status.get();
             let name = string(&current, "selectedNode");
             let version = string(&current, "version");
+            let delay_busy = ui.node_delay_busy.get();
+            let delay = ui.node_delay.get();
             let mut c = card().child(section_header(
                 Icon::Layers,
                 Tone::Blue,
@@ -971,14 +1197,25 @@ fn nodes(ui: Ui) -> View {
                 } else {
                     format!("v{version}")
                 },
-                Some(button("测速不可用", false, move || {
-                    ui.message.set("当前核心未提供节点测速接口".into())
-                })),
+                Some(button(
+                    if delay_busy { "测速中…" } else { "测速" },
+                    false,
+                    move || ui.test_current_node_delay(),
+                )),
             ));
             if name.is_empty() {
                 c = c.child(dashed_note("未选择节点，请导入订阅并选择要连接的节点。"));
             } else {
-                c = c.child(headline(name.to_owned())).child(note(format!(
+                let mut title_row = view()
+                    .flex_row()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(headline(name.to_owned()));
+                if let Some(delay_badge) = delay_badge(&delay, name) {
+                    title_row = title_row.child(delay_badge);
+                }
+                c = c.child(title_row).child(note(format!(
                     "由 {} 管理 · 仅全局 Mixed 模式受支持",
                     if string(&current, "supervisor").is_empty() {
                         "内核"
@@ -993,95 +1230,335 @@ fn nodes(ui: Ui) -> View {
                     .child(button("刷新", false, move || ui.refresh())),
             )
         }))
-        .child(dynamic(move || {
-            let data = ui.preview.get();
-            let Some(names) = data["names"].as_array() else {
-                return card()
-                    .child(section_header(
-                        Icon::Layers,
-                        Tone::Blue,
-                        "订阅预览",
-                        "会话内列表",
-                        None,
-                    ))
-                    .child(dashed_note(
-                        "导入订阅后，在这里选择节点。预览列表仅保留在本次会话。",
-                    ));
-            };
-            let names: Vec<String> = names
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect();
-            card()
-                .child(section_header(
-                    Icon::Layers,
-                    Tone::Blue,
-                    "订阅预览",
-                    format!("{} 个节点", names.len()),
-                    None,
-                ))
-                .child(field(ui.query, "搜索节点", false))
-                .child(dynamic(move || {
-                    let q = ui.query.get().trim().to_lowercase();
-                    let mut list = view().gap_2();
-                    let mut found = false;
-                    let limit = ui.limit.get();
-                    for (index, name) in names
-                        .iter()
-                        .filter(|n| n.to_lowercase().contains(&q))
-                        .enumerate()
-                    {
-                        if index == limit {
-                            return list.child(button("加载更多", false, move || {
-                                ui.limit.update(|n| *n += 30)
-                            }));
-                        }
-                        found = true;
-                        let name_for_click = name.clone();
-                        let name_for_text = name.clone();
-                        list = list.child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .px_3()
-                                .py_2p5()
-                                .rounded(px(12.))
-                                .border(px(1.))
-                                .border_color(|| theme().border.opacity(0.7))
-                                .bg(|| token_color("surface").opacity(0.7))
-                                .child(
-                                    text(name_for_text)
-                                        .text_size(px(13.))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(|| theme().foreground)
-                                        .truncate(),
-                                )
-                                .child(button("选择并连接", true, move || {
-                                    let preview = ui.preview.get();
-                                    let name = name_for_click.clone();
-                                    ui.request(
-                                        "/api/v1/subscription/select",
-                                        json!({"payload":preview["payload"],"name":name}),
-                                        move |status| {
-                                            ui.status.set(status);
-                                            ui.backup.set(String::new());
-                                            if ui.tab.get() == 1 {
-                                                ui.navigate(0);
-                                            }
-                                        },
-                                    );
-                                })),
-                        );
-                    }
-                    if found {
-                        list
+        .child(dynamic(move || configured_nodes_card(ui)))
+        .child(dynamic(move || preview_card(ui)))
+}
+
+fn configured_nodes_card(ui: Ui) -> View {
+    let data = ui.nodes.get();
+    if !data.is_object() {
+        return card()
+            .child(section_header(
+                Icon::Layers,
+                Tone::Blue,
+                "当前配置节点",
+                "读取中",
+                None,
+            ))
+            .child(dashed_note("正在读取节点列表…"));
+    }
+    let nodes: Vec<Value> = data["nodes"].as_array().cloned().unwrap_or_default();
+    let selected = string(&data, "selectedNode").to_owned();
+    let backup = string(&data, "backupNode").to_owned();
+    let auto_switch = data["autoSwitch"] == true;
+    let q = ui.node_query.get().trim().to_lowercase();
+    let sort_asc = ui.node_sort_asc.get();
+    let mut rows: Vec<Value> = nodes
+        .iter()
+        .filter(|n| {
+            q.is_empty()
+                || string(n, "name").to_lowercase().contains(&q)
+                || string(n, "protocol").to_lowercase().contains(&q)
+        })
+        .cloned()
+        .collect();
+    if sort_asc {
+        rows.sort_by(|a, b| {
+            string(a, "name")
+                .to_lowercase()
+                .cmp(&string(b, "name").to_lowercase())
+        });
+    }
+    let c = card()
+        .child(section_header(
+            Icon::Layers,
+            Tone::Blue,
+            "当前配置节点",
+            format!("{} 个节点", nodes.len()),
+            Some(button("刷新", false, move || ui.refresh())),
+        ))
+        .child(field(ui.node_query, "搜索节点名称或协议", false))
+        .child(
+            row()
+                .child(button(
+                    if sort_asc {
+                        "名称排序：A→Z"
                     } else {
-                        list.child(dashed_note("没有匹配的节点"))
+                        "默认顺序"
+                    },
+                    sort_asc,
+                    move || ui.node_sort_asc.update(|v| *v = !*v),
+                ))
+                .child(button("清除搜索", false, move || {
+                    ui.node_query.set(String::new())
+                })),
+        );
+    if nodes.is_empty() {
+        return c
+            .child(dashed_note("当前配置没有可用节点，请先在订阅页导入订阅。"))
+            .child(row().child(button("前往订阅页", true, move || ui.navigate(2))));
+    }
+    if rows.is_empty() {
+        return c.child(dashed_note("没有匹配的节点"));
+    }
+    let mut list = view().gap_2();
+    for node in rows {
+        let name = string(&node, "name").to_owned();
+        let protocol = string(&node, "protocol").to_owned();
+        let is_current = !selected.is_empty() && name == selected;
+        let is_backup = !is_current && auto_switch && !backup.is_empty() && name == backup;
+        let mut left = view()
+            .min_w(px(0.))
+            .flex_1()
+            .gap_1p5()
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        text(if name.is_empty() {
+                            "未命名节点".to_owned()
+                        } else {
+                            name.clone()
+                        })
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(|| theme().foreground)
+                        .truncate(),
+                    )
+                    .child(protocol_badge(&protocol)),
+            );
+        let mut tags = view().flex_row().items_center().flex_wrap().gap_1p5();
+        let mut has_tags = false;
+        if node["udp"] == true {
+            tags = tags.child(badge("UDP", Tone::Green, false));
+            has_tags = true;
+        }
+        if node["tls"] == true {
+            tags = tags.child(badge("TLS", Tone::Blue, false));
+            has_tags = true;
+        }
+        if node["ws"] == true {
+            tags = tags.child(badge("WSS", Tone::Violet, false));
+            has_tags = true;
+        }
+        if has_tags {
+            left = left.child(tags);
+        }
+        let mut statuses = view().flex_row().items_center().gap_1p5();
+        if is_current {
+            statuses = statuses.child(badge("当前", Tone::Blue, false));
+        } else if is_backup {
+            statuses = statuses.child(badge("备用", Tone::Amber, false));
+        }
+        let mut actions = view().flex_row().items_center().gap_2();
+        if !is_current {
+            let target = name.clone();
+            actions = actions.child(button("切换", true, move || {
+                ui.select_node(target.clone())
+            }));
+            let backup_target = name.clone();
+            let backup_label = name.clone();
+            actions = actions.child(button("设为备用", false, move || {
+                let target = backup_target.clone();
+                let label = backup_label.clone();
+                ui.patch(
+                    "/api/v1/settings",
+                    json!({"autoSwitch": true, "backupNode": target}),
+                    move |settings| {
+                        ui.status.update(|v| v["settings"] = settings);
+                        ui.message.set(format!("已设为备用节点 · {label}"));
+                    },
+                );
+            }));
+        }
+        list = list.child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .rounded(px(12.))
+                .border(px(1.))
+                .border_color(move || {
+                    if is_current {
+                        theme().primary.opacity(0.35)
+                    } else {
+                        theme().border.opacity(0.7)
                     }
-                }))
+                })
+                .bg(|| token_color("surface").opacity(0.7))
+                .px_3()
+                .py_2p5()
+                .child(left)
+                .child(
+                    view()
+                        .flex_shrink_0()
+                        .flex_row()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(statuses)
+                        .child(actions),
+                ),
+        );
+    }
+    c.child(list)
+}
+
+fn preview_card(ui: Ui) -> View {
+    let data = ui.preview.get();
+    let Some(names) = data["names"].as_array() else {
+        return view()
+            .px_1()
+            .child(note("解析订阅后，可在此预览并选择节点。"));
+    };
+    if names.is_empty() {
+        return view().px_1().child(note("订阅未包含可用节点。"));
+    }
+    let names: Vec<String> = names
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    let skipped: Vec<&Value> = data["skipped"].as_array().into_iter().flatten().collect();
+    let warnings: Vec<&str> = data["warnings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let mut c = card().child(section_header(
+        Icon::Layers,
+        Tone::Blue,
+        "订阅预览",
+        format!("{} 个节点", names.len()),
+        None,
+    ));
+    if !skipped.is_empty() || !warnings.is_empty() {
+        let mut box_view = view()
+            .gap_1()
+            .rounded(px(12.))
+            .border(px(1.))
+            .border_color(|| token_color("warn").opacity(0.3))
+            .bg(|| token_color("warn").opacity(0.1))
+            .px_3()
+            .py_2p5();
+        if !skipped.is_empty() {
+            box_view = box_view.child(
+                text(format!("已跳过 {} 个不支持的节点", skipped.len()))
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(|| theme().foreground),
+            );
+            for item in skipped.iter().take(5) {
+                let name = string(item, "name");
+                let protocol = string(item, "protocol");
+                let reason = string(item, "reason");
+                let reason = if reason.is_empty() { "不支持" } else { reason };
+                let label = match (name.is_empty(), protocol.is_empty()) {
+                    (false, false) => format!("{name} ({protocol}) · {reason}"),
+                    (false, true) => format!("{name} · {reason}"),
+                    _ => reason.to_owned(),
+                };
+                box_view = box_view.child(
+                    text(label)
+                        .text_size(px(11.))
+                        .text_color(|| theme().muted_foreground),
+                );
+            }
+            if skipped.len() > 5 {
+                box_view = box_view.child(
+                    text(format!("其余 {} 条省略", skipped.len() - 5))
+                        .text_size(px(11.))
+                        .text_color(|| theme().muted_foreground),
+                );
+            }
+        }
+        if !warnings.is_empty() {
+            box_view = box_view.child(
+                text(format!(
+                    "提示 · {}",
+                    warnings.iter().take(5).copied().collect::<Vec<_>>().join("；")
+                ))
+                .text_size(px(11.))
+                .text_color(|| theme().muted_foreground),
+            );
+        }
+        c = c.child(box_view);
+    }
+    if let (Some(used), Some(total)) = (data["used"].as_u64(), data["total"].as_u64())
+        && total > 0
+    {
+        c = c.child(quota_bar(used, total));
+    }
+    c.child(field(ui.query, "搜索节点", false))
+        .child(dynamic(move || {
+            let q = ui.query.get().trim().to_lowercase();
+            let mut list = view().gap_2();
+            let mut found = false;
+            let limit = ui.limit.get();
+            for (index, name) in names
+                .iter()
+                .filter(|n| n.to_lowercase().contains(&q))
+                .enumerate()
+            {
+                if index == limit {
+                    return list.child(button("加载更多", false, move || {
+                        ui.limit.update(|n| *n += 30)
+                    }));
+                }
+                found = true;
+                let name_for_click = name.clone();
+                let name_for_text = name.clone();
+                list = list.child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .px_3()
+                        .py_2p5()
+                        .rounded(px(12.))
+                        .border(px(1.))
+                        .border_color(|| theme().border.opacity(0.7))
+                        .bg(|| token_color("surface").opacity(0.7))
+                        .child(
+                            text(name_for_text)
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(|| theme().foreground)
+                                .truncate(),
+                        )
+                        .child(button("选择并连接", true, move || {
+                            let preview = ui.preview.get();
+                            let name = name_for_click.clone();
+                            let mut body = json!({"payload": preview["payload"], "name": name});
+                            if let Some(url) = preview["sourceUrl"].as_str().filter(|s| !s.is_empty()) {
+                                body["url"] = json!(url);
+                            }
+                            for key in ["used", "total", "expire"] {
+                                if let Some(value) = preview[key].as_u64() {
+                                    body[key] = json!(value);
+                                }
+                            }
+                            ui.request("/api/v1/subscription/select", body, move |status| {
+                                ui.status.set(status);
+                                ui.backup.set(String::new());
+                                if ui.tab.get() == 1 {
+                                    ui.navigate(0);
+                                }
+                            });
+                        })),
+                );
+            }
+            if found {
+                list
+            } else {
+                list.child(dashed_note("没有匹配的节点"))
+            }
         }))
 }
 
@@ -1093,133 +1570,287 @@ fn subscription(ui: Ui) -> View {
                 .child(section_header(Icon::Plus, Tone::Blue, "添加订阅", "", None))
                 .child(note("粘贴订阅地址或配置，预览后再选择节点连接。"))
                 .child(field(ui.draft, "订阅地址或配置内容", true))
-                .child(row().child(button("解析并预览", true, move || {
-                    let raw = ui.draft.get();
-                    if raw.trim().is_empty() {
-                        ui.message.set("请先输入订阅内容".into());
-                        return;
-                    }
-                    ui.request(
-                        "/api/v1/subscription/preview",
-                        json!({"input":raw.trim()}),
-                        move |data| {
-                            if data["names"].as_array().is_none_or(Vec::is_empty)
-                                || string(&data, "payload").is_empty()
-                            {
-                                ui.message.set("没有可用节点，请检查订阅".into());
+                .child(
+                    row()
+                        .child(button("解析并预览", true, move || {
+                            let raw = ui.draft.get();
+                            if raw.trim().is_empty() {
+                                ui.message.set("请先输入订阅内容".into());
                                 return;
                             }
-                            if ui.draft.get() == raw {
-                                ui.draft.set(String::new());
-                            }
-                            ui.limit.set(30);
-                            ui.query.set(String::new());
-                            ui.preview.set(data);
-                            if ui.tab.get() == 2 {
-                                ui.navigate(1);
-                            }
+                            ui.request(
+                                "/api/v1/subscription/preview",
+                                json!({"input":raw.trim()}),
+                                move |data| {
+                                    if data["names"].as_array().is_none_or(Vec::is_empty)
+                                        || string(&data, "payload").is_empty()
+                                    {
+                                        ui.message.set("没有可用节点，请检查订阅".into());
+                                        return;
+                                    }
+                                    if ui.draft.get() == raw {
+                                        ui.draft.set(String::new());
+                                    }
+                                    ui.limit.set(30);
+                                    ui.query.set(String::new());
+                                    ui.preview.set(data);
+                                    if ui.tab.get() == 2 {
+                                        ui.navigate(1);
+                                    }
+                                },
+                            );
+                        }))
+                        .child(button("导入本地文件", false, move || {
+                            desktop_shell::pick_and_import_profile(ui)
+                        })),
+                ),
+        )
+        .child(dynamic(move || subscription_profiles_section(ui)))
+}
+
+fn subscription_profiles_section(ui: Ui) -> View {
+    let mut root = view().gap_4();
+    if let Some(id) = ui.edit_profile_id.get() {
+        root = root.child(edit_profile_card(ui, id));
+    }
+    root.child(profiles_card(ui))
+}
+
+fn profiles_card(ui: Ui) -> View {
+    let profiles = ui.profiles.get();
+    let status = ui.status.get();
+    let active_id = status["activeProfileId"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| profiles["activeProfileId"].as_str())
+        .unwrap_or("")
+        .to_owned();
+    let list = profiles["profiles"].as_array();
+    let mut c = card().child(section_header(
+        Icon::Link,
+        Tone::Sky,
+        "我的订阅",
+        list.map(|items| format!("{} 个配置", items.len()))
+            .unwrap_or_default(),
+        None,
+    ));
+    match list {
+        None if profiles.is_null() => {
+            c = c.child(dashed_note("正在读取配置…"));
+        }
+        None => {
+            c = c.child(dashed_note("当前核心未返回配置列表。"));
+        }
+        Some(items) if items.is_empty() => {
+            c = c.child(dashed_note(
+                "还没有配置。粘贴订阅地址或配置内容，预览后再选择节点连接。",
+            ));
+        }
+        Some(items) => {
+            let mut rows = view().gap_2();
+            for p in items {
+                rows = rows.child(profile_item(ui, p, &active_id));
+            }
+            c = c.child(rows);
+        }
+    }
+    c
+}
+
+fn profile_item(ui: Ui, p: &Value, active_id: &str) -> View {
+    let id = string(p, "id").to_owned();
+    let name = string(p, "name").to_owned();
+    let format = string(p, "format").to_owned();
+    let kind = string(p, "kind").to_owned();
+    let is_remote = kind == "remote";
+    let has_url = p["hasUrl"] == true;
+    let nodes = p["nodes"].as_u64().unwrap_or(0);
+    let selected = string(p, "selectedNode").to_owned();
+    let used = p["used"].as_u64().unwrap_or(0);
+    let total = p["total"].as_u64().unwrap_or(0);
+    let expire = p["expire"].as_u64().unwrap_or(0);
+    let is_active = !id.is_empty() && id == active_id;
+    let display_name = if name.is_empty() {
+        "未命名配置".to_owned()
+    } else {
+        name.clone()
+    };
+    let meta = format!(
+        "{} · {} · {} 个节点 · 节点 {}",
+        if is_remote { "远程订阅" } else { "本地配置" },
+        if format.is_empty() { "—" } else { &format },
+        nodes,
+        if selected.is_empty() {
+            "未选择"
+        } else {
+            &selected
+        },
+    );
+    let mut item = view()
+        .gap_2()
+        .rounded(px(12.))
+        .border(px(1.))
+        .border_color(move || {
+            if is_active {
+                theme().primary.opacity(0.35)
+            } else {
+                theme().border.opacity(0.7)
+            }
+        })
+        .bg(|| token_color("surface").opacity(0.7))
+        .p_3()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .flex_wrap()
+                .gap_2()
+                .child(
+                    text(display_name.clone())
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(|| theme().foreground)
+                        .truncate(),
+                )
+                .child(badge(
+                    if is_remote { "远程订阅" } else { "本地配置" },
+                    if is_remote { Tone::Violet } else { Tone::Slate },
+                    false,
+                ))
+                .child(badge(
+                    if format.is_empty() {
+                        "—".to_owned()
+                    } else {
+                        format.clone()
+                    },
+                    Tone::Blue,
+                    false,
+                ))
+                .child(if is_active {
+                    badge("当前", Tone::Green, false)
+                } else if has_url {
+                    badge("可更新", Tone::Sky, false)
+                } else {
+                    badge("固定", Tone::Slate, false)
+                }),
+        )
+        .child(
+            text(meta)
+                .text_size(px(11.))
+                .text_color(|| theme().muted_foreground)
+                .truncate(),
+        );
+    if total > 0 {
+        item = item.child(quota_bar(used, total));
+    }
+    if let Some((label, tone)) = expire_status(expire) {
+        item = item.child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(badge(label, tone, false)),
+        );
+    }
+    let mut actions = view().flex_row().flex_wrap().items_center().gap_2();
+    if !is_active && !id.is_empty() {
+        let target = id.clone();
+        actions = actions.child(button("设为当前", false, move || {
+            ui.activate_profile(target.clone())
+        }));
+    }
+    if is_remote || has_url {
+        let target = id.clone();
+        actions = actions.child(button("更新", false, move || {
+            ui.request(
+                format!("/api/v1/profiles/{}/update", target.clone()),
+                json!({}),
+                move |_summary| {
+                    ui.message.set("已更新订阅".into());
+                },
+            );
+        }));
+    }
+    if !id.is_empty() {
+        let edit_id = id.clone();
+        actions = actions.child(button("编辑", false, move || {
+            ui.open_profile_editor(edit_id.clone())
+        }));
+        let delete_id = id.clone();
+        actions = actions.child(button("删除", false, move || {
+            ui.confirm_delete_profile.set(Some(delete_id.clone()))
+        }));
+    }
+    item = item.child(actions);
+    let confirming = ui.confirm_delete_profile.get().as_deref() == Some(id.as_str());
+    if !id.is_empty() && confirming {
+        let confirm_id = id.clone();
+        item = item
+            .child(warning_box(format!(
+                "确认删除配置「{display_name}」？活动配置删除后会断开核心并清空活动配置。"
+            )))
+            .child(
+                row()
+                    .child(button("取消", false, move || {
+                        ui.confirm_delete_profile.set(None)
+                    }))
+                    .child(button("确认删除", true, move || {
+                        let target = confirm_id.clone();
+                        ui.delete(format!("/api/v1/profiles/{}", target), move |_| {
+                            ui.confirm_delete_profile.set(None);
+                            ui.message.set("已删除配置".into());
+                        });
+                    })),
+            );
+    }
+    item
+}
+
+fn edit_profile_card(ui: Ui, id: String) -> View {
+    card()
+        .child(section_header(
+            Icon::Edit,
+            Tone::Violet,
+            "编辑配置",
+            "修改名称或配置原文",
+            None,
+        ))
+        .child(field(ui.edit_profile_name, "配置名称", false))
+        .child(field(
+            ui.edit_profile_raw,
+            "配置原文 (JSON 或 Clash YAML)",
+            true,
+        ))
+        .child(note(
+            "保存配置原文后会重新校验节点；若当前正在使用该配置且内容变化，内核会自动重载。",
+        ))
+        .child(
+            row()
+                .child(button("保存修改", true, move || {
+                    let name = ui.edit_profile_name.get();
+                    let raw = ui.edit_profile_raw.get();
+                    let name = name.trim().to_owned();
+                    if name.is_empty() {
+                        ui.message.set("请填写配置名称".into());
+                        return;
+                    }
+                    if raw.trim().is_empty() {
+                        ui.message.set("请填写配置原文".into());
+                        return;
+                    }
+                    ui.patch(
+                        format!("/api/v1/profiles/{id}"),
+                        json!({"name": name, "rawConfig": raw}),
+                        move |_summary| {
+                            ui.edit_profile_id.set(None);
+                            ui.message.set("配置已保存".into());
                         },
                     );
-                }))),
+                }))
+                .child(button("取消", false, move || {
+                    ui.edit_profile_id.set(None)
+                })),
         )
-        .child(dynamic(move || {
-            let profiles = ui.profiles.get();
-            let status = ui.status.get();
-            let active_id = status["activeProfileId"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .or_else(|| profiles["activeProfileId"].as_str())
-                .unwrap_or("")
-                .to_owned();
-            let list = profiles["profiles"].as_array();
-            let mut c = card().child(section_header(
-                Icon::Link,
-                Tone::Sky,
-                "我的订阅",
-                list.map(|items| format!("{} 个配置", items.len()))
-                    .unwrap_or_default(),
-                None,
-            ));
-            match list {
-                None if profiles.is_null() => {
-                    c = c.child(dashed_note("正在读取配置…"));
-                }
-                None => {
-                    c = c.child(dashed_note("当前核心未返回配置列表。"));
-                }
-                Some(items) if items.is_empty() => {
-                    c = c.child(dashed_note(
-                        "还没有配置。粘贴订阅地址或配置内容，预览后再选择节点连接。",
-                    ));
-                }
-                Some(items) => {
-                    let mut rows = view().gap_2();
-                    for p in items {
-                        let id = string(p, "id").to_owned();
-                        let name = string(p, "name").to_owned();
-                        let format = string(p, "format").to_owned();
-                        let kind = string(p, "kind").to_owned();
-                        let nodes = p["nodes"].as_u64().unwrap_or(0);
-                        let is_active = !id.is_empty() && id == active_id;
-                        let meta = format!(
-                            "{} · {} · {} 个节点",
-                            if kind == "remote" {
-                                "远程订阅"
-                            } else {
-                                "本地配置"
-                            },
-                            if format.is_empty() { "—" } else { &format },
-                            nodes
-                        );
-                        let mut rule_view = view()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .px_3()
-                            .py_2p5()
-                            .rounded(px(12.))
-                            .border(px(1.))
-                            .border_color(|| theme().border.opacity(0.7))
-                            .bg(|| token_color("surface").opacity(0.7))
-                            .child(
-                                view()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .gap_0p5()
-                                    .child(
-                                        text(if name.is_empty() {
-                                            "未命名配置".to_owned()
-                                        } else {
-                                            name
-                                        })
-                                        .text_size(px(13.))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(|| theme().foreground)
-                                        .truncate(),
-                                    )
-                                    .child(
-                                        text(meta)
-                                            .text_size(px(11.))
-                                            .text_color(|| theme().muted_foreground)
-                                            .truncate(),
-                                    ),
-                            );
-                        if is_active {
-                            rule_view = rule_view.child(badge("当前", Tone::Blue, false));
-                        } else if !id.is_empty() {
-                            let id = id.clone();
-                            rule_view = rule_view.child(button("设为当前", false, move || {
-                                ui.activate_profile(id.clone())
-                            }));
-                        }
-                        rows = rows.child(rule_view);
-                    }
-                    c = c.child(rows);
-                }
-            }
-            c
-        }))
 }
 
 fn settings(ui: Ui) -> View {
@@ -1406,7 +2037,14 @@ fn settings(ui: Ui) -> View {
                     None,
                 ))
                 .child(note("填写当前订阅中的另一个节点名称，保存后启用自动切换。"))
-                .child(field(ui.backup, "备用节点完整名称", false))
+                .child(dynamic(move || {
+                    let mut group =
+                        view().gap_2().child(field(ui.backup, "备用节点完整名称", false));
+                    if let Some(chips) = node_chips(ui, ui.backup, true) {
+                        group = group.child(chips);
+                    }
+                    group
+                }))
                 .child(button("启用备用节点", false, move || {
                     let name = ui.backup.get();
                     if name.trim().is_empty()
@@ -1418,6 +2056,246 @@ fn settings(ui: Ui) -> View {
                     save(ui, json!({"autoSwitch":true,"backupNode":name.trim()}));
                 })),
         )
+        .child(
+            card()
+                .child(section_header(
+                    Icon::Sliders,
+                    Tone::Violet,
+                    "端口与测速参数",
+                    "mixedPort · apiPort · delayTest",
+                    None,
+                ))
+                .child(note(
+                    "端口范围 1-65535，混合端口与 API 端口不能相同；修改端口后需要重启内核才能生效。",
+                ))
+                .child(field(ui.mixed_port, "混合端口 (mixedPort)", false))
+                .child(field(ui.api_port, "API 端口 (apiPort)", false))
+                .child(field(
+                    ui.log_level,
+                    "日志级别 (logLevel: debug / info / warn / error)",
+                    false,
+                ))
+                .child(field(ui.delay_url, "测速 URL (delayTestUrl)", false))
+                .child(field(
+                    ui.delay_timeout,
+                    "测速超时 ms (delayTestTimeout, 500-30000)",
+                    false,
+                ))
+                .child(
+                    row()
+                        .child(button("保存参数", true, move || {
+                            let mixed = ui.mixed_port.get();
+                            let api = ui.api_port.get();
+                            let level = ui.log_level.get();
+                            let url = ui.delay_url.get();
+                            let timeout = ui.delay_timeout.get();
+                            match settings_params(&mixed, &api, &level, &url, &timeout) {
+                                Ok(body) => save_params(ui, body),
+                                Err(msg) => ui.message.set(msg.into()),
+                            }
+                        }))
+                        .child(button("重置为当前值", false, move || {
+                            ui.reset_settings_draft();
+                        })),
+                ),
+        )
+        .child(
+            card()
+                .child(section_header(
+                    Icon::Zap,
+                    Tone::Sky,
+                    "桌面体验",
+                    "仅桌面应用生效",
+                    None,
+                ))
+                .child(dynamic(move || {
+                    let enabled = ui.launch_at_login.get();
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap_0p5()
+                                .child(
+                                    text("开机自动启动")
+                                        .text_size(px(13.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(|| theme().foreground),
+                                )
+                                .child(
+                                    text("登录系统后自动启动 Lumi")
+                                        .text_size(px(11.))
+                                        .text_color(|| theme().muted_foreground),
+                                ),
+                        )
+                        .child(button(
+                            if enabled { "已开启" } else { "已关闭" },
+                            enabled,
+                            move || desktop_shell::toggle_launch_at_login(ui, !enabled),
+                        ))
+                }))
+                .child(dynamic(move || {
+                    let enabled = ui.notify_enabled.get();
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap_0p5()
+                                .child(
+                                    text("状态变更通知")
+                                        .text_size(px(13.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(|| theme().foreground),
+                                )
+                                .child(
+                                    text("内核启动或停止时发送系统通知")
+                                        .text_size(px(11.))
+                                        .text_color(|| theme().muted_foreground),
+                                ),
+                        )
+                        .child(button(
+                            if enabled { "已开启" } else { "已关闭" },
+                            enabled,
+                            move || {
+                                let next = !enabled;
+                                ui.notify_enabled.set(next);
+                                ui.message.set(
+                                    if next {
+                                        "状态变更通知已开启"
+                                    } else {
+                                        "状态变更通知已关闭"
+                                    }
+                                    .into(),
+                                );
+                            },
+                        ))
+                }))
+                .child(
+                    view()
+                        .gap_2()
+                        .child(
+                            text("全局快捷键")
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(|| theme().foreground),
+                        )
+                        .child(note(
+                            "留空表示不注册。示例：Alt+Shift+L 显隐窗口，Alt+Shift+P 启停核心。",
+                        ))
+                        .child(field(
+                            ui.shortcut_show_window,
+                            "显示/隐藏窗口（如 Alt+Shift+L）",
+                            false,
+                        ))
+                        .child(field(
+                            ui.shortcut_toggle_core,
+                            "启停核心（如 Alt+Shift+P）",
+                            false,
+                        ))
+                        .child(
+                            row()
+                                .child(button("应用快捷键", true, move || {
+                                    let window_key = ui.shortcut_show_window.get();
+                                    let core_key = ui.shortcut_toggle_core.get();
+                                    desktop_shell::apply_shortcuts(ui, &window_key, &core_key);
+                                }))
+                                .child(button("清除快捷键", false, move || {
+                                    ui.shortcut_show_window.set(String::new());
+                                    ui.shortcut_toggle_core.set(String::new());
+                                    desktop_shell::apply_shortcuts(ui, "", "");
+                                })),
+                        ),
+                ),
+        )
+        .child(
+            card()
+                .child(section_header(
+                    Icon::Download,
+                    Tone::Green,
+                    "配置备份与恢复",
+                    "本地 JSON 文件",
+                    None,
+                ))
+                .child(note(
+                    "导出当前设置与订阅配置为本地 JSON 文件；导入将覆盖当前设置并恢复订阅。备份不包含 WebDAV 密码等凭据。",
+                ))
+                .child(
+                    row()
+                        .child(button("导出备份", false, move || {
+                            desktop_shell::export_backup_file(ui)
+                        }))
+                        .child(button("导入备份", true, move || {
+                            desktop_shell::import_backup_file(ui)
+                        })),
+                ),
+        )
+}
+
+fn settings_params(
+    mixed: &str,
+    api: &str,
+    log_level: &str,
+    delay_url: &str,
+    timeout: &str,
+) -> Result<Value, &'static str> {
+    let mixed_port = mixed
+        .trim()
+        .parse::<u16>()
+        .ok()
+        .filter(|p| *p != 0)
+        .ok_or("混合端口需为 1-65535 的整数")?;
+    let api_port = api
+        .trim()
+        .parse::<u16>()
+        .ok()
+        .filter(|p| *p != 0)
+        .ok_or("API 端口需为 1-65535 的整数")?;
+    if mixed_port == api_port {
+        return Err("混合端口与 API 端口不能相同");
+    }
+    let level = log_level.trim().to_ascii_lowercase();
+    if !matches!(level.as_str(), "debug" | "info" | "warn" | "error") {
+        return Err("日志级别必须是 debug、info、warn 或 error");
+    }
+    let url = delay_url.trim();
+    let url = if url.is_empty() {
+        state::DEFAULT_DELAY_URL
+    } else {
+        url
+    };
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err("测速 URL 需以 http:// 或 https:// 开头");
+    }
+    let timeout_ms = timeout
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|ms| (500..=30000).contains(ms))
+        .ok_or("测速超时需为 500-30000 毫秒")?;
+    Ok(json!({
+        "mixedPort": mixed_port,
+        "apiPort": api_port,
+        "logLevel": level,
+        "delayTestUrl": url,
+        "delayTestTimeout": timeout_ms,
+    }))
+}
+
+fn save_params(ui: Ui, body: Value) {
+    ui.request("/api/v1/settings", body, move |settings| {
+        ui.status.update(|v| v["settings"] = settings);
+        ui.reset_settings_draft();
+        ui.message.set("参数已保存".into());
+    });
 }
 
 fn save(ui: Ui, body: Value) {
@@ -1541,7 +2419,11 @@ fn route_editor(ui: Ui) -> View {
         form.child(note("仅限已配置出口的本机 Tailscale 用户态 SOCKS5，独立于设备联动。Lumi 无法核验实际公网出口。"))
             .child(field(ui.exit_port, "本机 SOCKS5 端口，例如 1055", false))
     } else {
-        form.child(field(ui.exit_node, "当前订阅中的精确节点名", false))
+        let mut f = form.child(field(ui.exit_node, "当前订阅中的精确节点名", false));
+        if let Some(chips) = node_chips(ui, ui.exit_node, false) {
+            f = f.child(chips);
+        }
+        f
     };
     let mut actions = row().child(button(
         if editing.is_some() {
@@ -1691,25 +2573,230 @@ fn route_rows(ui: Ui) -> View {
     }
 }
 
+fn rule_type_tone(kind: &str) -> Tone {
+    match kind {
+        "DOMAIN-SUFFIX" => Tone::Blue,
+        "IP-CIDR" => Tone::Violet,
+        "IP" => Tone::Amber,
+        "MATCH" => Tone::Slate,
+        _ => Tone::Sky,
+    }
+}
+
+fn rule_match_card(ui: Ui) -> View {
+    card()
+        .child(section_header(
+            Icon::Activity,
+            Tone::Violet,
+            "规则命中测试",
+            "离线验证",
+            None,
+        ))
+        .child(field(
+            ui.rule_query,
+            "输入域名或 IP，例如 a.example.org 或 192.0.2.1",
+            false,
+        ))
+        .child(row().child(button("测试命中", true, move || {
+            let query = ui.rule_query.get();
+            let query = query.trim();
+            if query.is_empty() {
+                ui.message.set("请输入要测试的域名或 IP".into());
+                return;
+            }
+            let query = query.to_owned();
+            ui.request("/api/v1/rules/match", json!({"query": query}), move |result| {
+                ui.rule_match.set(result);
+                ui.message.set(String::new());
+            });
+        })))
+        .child(dynamic(move || {
+            let result = ui.rule_match.get();
+            if !result.is_object() {
+                return dashed_note("输入域名或 IP 后点击「测试命中」查看实际匹配结果");
+            }
+            let matched = result["matched"] == true;
+            let query = string(&result, "query").to_owned();
+            let target = string(&result, "target").to_owned();
+            let target_kind = string(&result, "targetKind").to_owned();
+            let target_kind_label = match target_kind.as_str() {
+                "node" => "订阅节点",
+                "tailscale" => "Tailscale 本机出口",
+                "default" => "默认节点策略",
+                "" => "—",
+                other => other,
+            };
+            let policy = string(&result, "policy").to_owned();
+            let label = if matched {
+                match result["ruleIndex"].as_u64() {
+                    Some(index) => format!("命中分流规则 #{index}"),
+                    None => "命中分流规则".to_owned(),
+                }
+            } else {
+                "走默认策略".to_owned()
+            };
+            view()
+                .gap_2()
+                .rounded(px(12.))
+                .border(px(1.))
+                .border_color(|| theme().border.opacity(0.7))
+                .bg(|| token_color("surface").opacity(0.7))
+                .p_3()
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(badge(
+                            label,
+                            if matched { Tone::Green } else { Tone::Slate },
+                            false,
+                        ))
+                        .child(
+                            text(query)
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(|| theme().foreground),
+                        ),
+                )
+                .child(detail_row(
+                    "目标出站",
+                    if target.is_empty() {
+                        "—".to_owned()
+                    } else {
+                        target
+                    },
+                ))
+                .child(detail_row("出站类型", target_kind_label))
+                .child(detail_row(
+                    "策略",
+                    if policy.is_empty() { "—".to_owned() } else { policy },
+                ))
+        }))
+        .child(note(
+            "仅支持桌面 TCP，首条匹配优先。命中后只走指定出口，失败即断开，不降级；未命中沿用节点策略。启用后阻断所有 UDP。保存、排序和删除会重启转发。",
+        ))
+}
+
+fn rules_list_card(ui: Ui) -> View {
+    let data = ui.rules.get();
+    let Some(rules) = data["rules"].as_array() else {
+        return card()
+            .child(section_header(
+                Icon::Route,
+                Tone::Green,
+                "生效规则列表",
+                "按优先级",
+                None,
+            ))
+            .child(dashed_note("正在读取生效规则…"));
+    };
+    let c = card().child(section_header(
+        Icon::Route,
+        Tone::Green,
+        "生效规则列表",
+        format!("{} 条 · 按优先级", rules.len()),
+        Some(button("刷新", false, move || ui.refresh())),
+    ));
+    if rules.is_empty() {
+        return c.child(dashed_note("暂无生效规则"));
+    }
+    let mut list = view().gap_2();
+    for rule in rules {
+        let index = rule["index"].as_u64().unwrap_or(0);
+        let group = rule["group"].as_u64().unwrap_or(0);
+        let kind = string(rule, "type").to_owned();
+        let payload = string(rule, "payload").to_owned();
+        let target = string(rule, "target").to_owned();
+        let target_kind = string(rule, "targetKind");
+        let target_text = match target_kind {
+            "default" => format!("默认 · {target}"),
+            "tailscale" => {
+                if target.starts_with("Tailscale") {
+                    target.clone()
+                } else {
+                    format!("Tailscale · {target}")
+                }
+            }
+            _ => target.clone(),
+        };
+        list = list.child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .rounded(px(12.))
+                .border(px(1.))
+                .border_color(|| theme().border.opacity(0.7))
+                .bg(|| token_color("surface").opacity(0.7))
+                .px_3()
+                .py_2p5()
+                .child(
+                    view()
+                        .min_w(px(0.))
+                        .flex_1()
+                        .flex_row()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            text(format!("#{index}"))
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(|| theme().primary),
+                        )
+                        .child(badge(
+                            if kind.is_empty() {
+                                "—".to_owned()
+                            } else {
+                                kind.clone()
+                            },
+                            rule_type_tone(&kind),
+                            false,
+                        ))
+                        .child(
+                            text(if payload.is_empty() {
+                                "—".to_owned()
+                            } else {
+                                payload.clone()
+                            })
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(|| theme().foreground)
+                            .truncate(),
+                        ),
+                )
+                .child(
+                    view()
+                        .flex_shrink_0()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            text(format!("组 {group}"))
+                                .text_size(px(10.))
+                                .text_color(|| theme().muted_foreground),
+                        )
+                        .child(
+                            text(target_text)
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(|| theme().muted_foreground)
+                                .truncate(),
+                        ),
+                ),
+        );
+    }
+    c.child(list)
+}
+
 fn routes(ui: Ui) -> View {
     view()
         .gap_4()
-        .child(
-            card()
-                .child(section_header(
-                    Icon::Activity,
-                    Tone::Violet,
-                    "规则命中测试",
-                    "",
-                    Some(badge("不可用", Tone::Slate, false)),
-                ))
-                .child(dashed_note(
-                    "当前核心未提供规则列表与命中测试接口，无法验证某域名或 IP 最终命中的规则；此处不展示模拟结果。",
-                ))
-                .child(note(
-                    "仅支持桌面 TCP，首条匹配优先。命中后只走指定出口，失败即断开，不降级；未命中沿用节点策略。启用后阻断所有 UDP。保存、排序和删除会重启转发。",
-                )),
-        )
+        .child(rule_match_card(ui))
+        .child(dynamic(move || rules_list_card(ui)))
         .child(dynamic(move || {
             if ui.busy.get() {
                 return card().child(note("处理中…"));
@@ -1808,6 +2895,16 @@ fn tailnet(ui: Ui) -> View {
                     ui.open("https://tailscale.com/download")
                 }));
             }
+            let backend_state = string(&t, "backendState").to_owned();
+            let can_logout = enabled
+                && available
+                && matches!(backend_state.as_str(), "Running" | "NeedsMachineAuth");
+            let confirm_logout = ui.confirm_ts_logout.get();
+            if can_logout && !confirm_logout {
+                actions = actions.child(button("退出登录", false, move || {
+                    ui.confirm_ts_logout.set(true)
+                }));
+            }
             let mut c = card()
                 .child(section_header(
                     Icon::Tailscale,
@@ -1835,7 +2932,29 @@ fn tailnet(ui: Ui) -> View {
                     "需要在系统中完成 Tailscale 登录授权；Lumi 只读取状态，不管理登录。",
                 ));
             }
-            c.child(actions)
+            let mut c = c.child(actions);
+            if can_logout && confirm_logout {
+                c = c
+                    .child(warning_box(
+                        "确认退出 Tailscale 登录？退出后需要重新登录才能使用 Tailnet。",
+                    ))
+                    .child(
+                        row()
+                            .child(button("取消", false, move || {
+                                ui.confirm_ts_logout.set(false)
+                            }))
+                            .child(button("确认退出", true, move || {
+                                ui.request("/api/v1/tailscale/logout", json!({}), move |v| {
+                                    if v["status"].is_object() {
+                                        ui.tail.set(v["status"].clone());
+                                    }
+                                    ui.confirm_ts_logout.set(false);
+                                    ui.message.set("已退出 Tailscale 登录".into());
+                                });
+                            })),
+                    );
+            }
+            c
         }))
         .child(field(ui.devices, "搜索设备、系统或地址", false))
         .child(dynamic(move || {
@@ -2008,32 +3127,357 @@ fn connections(ui: Ui) -> View {
     .child(button("打开 Tailscale", false, move || ui.navigate(3)))
 }
 
+fn log_level_tone(level: &str) -> Tone {
+    match level {
+        "warn" => Tone::Amber,
+        "error" => Tone::Red,
+        _ => Tone::Blue,
+    }
+}
+
+fn filtered_logs(logs: &Value, level: &str, query: &str) -> Vec<Value> {
+    let needle = query.trim().to_lowercase();
+    let mut entries: Vec<Value> = logs["entries"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|entry| {
+            (level == "all" || string(entry, "level") == level)
+                && (needle.is_empty()
+                    || string(entry, "message").to_lowercase().contains(&needle))
+        })
+        .collect();
+    entries.reverse();
+    entries.truncate(150);
+    entries
+}
+
 fn logs(ui: Ui) -> View {
-    unavailable_page(
-        Icon::Logs,
-        Tone::Amber,
-        "日志",
-        "当前核心未提供日志流、历史日志或级别过滤接口。",
-        &[
-            "无法订阅内核实时输出，也不缓存或伪造日志行。",
-            "内核错误与最近错误仍显示在仪表和页头状态中。",
-        ],
-    )
-    .child(button("刷新内核状态", false, move || ui.refresh()))
+    view()
+        .gap_4()
+        .child(
+            card()
+                .child(dynamic(move || {
+                    let paused = ui.logs_paused.get();
+                    section_header(
+                        Icon::Logs,
+                        Tone::Amber,
+                        "日志控制",
+                        if paused { "已暂停拉取" } else { "每 6 秒刷新" },
+                        None,
+                    )
+                }))
+                .child(dynamic(move || {
+                    let level = ui.logs_level.get();
+                    let mut level_row = row();
+                    for (id, label) in [
+                        ("all", "全部"),
+                        ("info", "Info"),
+                        ("warn", "Warn"),
+                        ("error", "Error"),
+                    ] {
+                        level_row = level_row.child(button(label, level == id, move || {
+                            ui.logs_level.set(id.to_owned())
+                        }));
+                    }
+                    level_row
+                }))
+                .child(field(ui.logs_query, "按关键字搜索日志", false))
+                .child(
+                    row()
+                        .child(dynamic(move || {
+                            let paused = ui.logs_paused.get();
+                            button(
+                                if paused { "恢复拉取" } else { "暂停拉取" },
+                                false,
+                                move || ui.logs_paused.update(|v| *v = !*v),
+                            )
+                        }))
+                        .child(button("刷新", false, move || ui.refresh_logs()))
+                        .child(button("复制全部", false, move || {
+                            let entries = filtered_logs(
+                                &ui.logs.get_untracked(),
+                                &ui.logs_level.get_untracked(),
+                                &ui.logs_query.get_untracked(),
+                            );
+                            let text = entries
+                                .iter()
+                                .map(|entry| {
+                                    format!(
+                                        "[{}] {}: {}",
+                                        string(entry, "level").to_uppercase(),
+                                        string(entry, "source"),
+                                        string(entry, "message")
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            if text.is_empty() {
+                                ui.message.set("暂无可复制的日志".into());
+                                return;
+                            }
+                            ui.owner.run(|| {
+                                spawn(async move {
+                                    ui.message.set(
+                                        match set_clipboard_text(text).await {
+                                            ClipboardWrite::Failed => "无法访问剪贴板",
+                                            _ => "已复制日志",
+                                        }
+                                        .into(),
+                                    );
+                                });
+                            });
+                        }))
+                        .child(button("清空日志", false, move || {
+                            ui.request("/api/v1/logs/clear", json!({}), move |_| {
+                                ui.logs.set(json!({"entries": [], "lastId": 0}));
+                                ui.message.set("已清空日志".into());
+                            });
+                        })),
+                ),
+        )
+        .child(dynamic(move || {
+            let logs = ui.logs.get();
+            let level = ui.logs_level.get();
+            let query = ui.logs_query.get();
+            let entries = filtered_logs(&logs, &level, &query);
+            let c = card().child(section_header(
+                Icon::Terminal,
+                Tone::Sky,
+                "实时日志",
+                if entries.is_empty() {
+                    String::new()
+                } else {
+                    format!("{} 条", entries.len())
+                },
+                None,
+            ));
+            if entries.is_empty() {
+                return c.child(dashed_note(if logs.is_null() {
+                    "正在读取日志…"
+                } else {
+                    "暂无匹配日志"
+                }));
+            }
+            let mut list = view().gap_1p5();
+            for entry in entries {
+                let lv = string(&entry, "level").to_owned();
+                let source = string(&entry, "source").to_owned();
+                let message = string(&entry, "message").to_owned();
+                list = list.child(
+                    view()
+                        .gap_1p5()
+                        .rounded(px(10.))
+                        .border(px(1.))
+                        .border_color(|| theme().border.opacity(0.6))
+                        .bg(|| token_color("surface").opacity(0.7))
+                        .px_3()
+                        .py_2()
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(badge(lv.to_uppercase(), log_level_tone(&lv), false))
+                                .child(
+                                    text(source)
+                                        .text_size(px(11.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(|| theme().muted_foreground),
+                                ),
+                        )
+                        .child(
+                            text(message)
+                                .text_size(px(12.))
+                                .text_color(|| theme().foreground),
+                        ),
+                );
+            }
+            c.child(list)
+        }))
 }
 
 fn connectivity(ui: Ui) -> View {
-    unavailable_page(
-        Icon::Activity,
-        Tone::Green,
-        "测试",
-        "当前核心未提供 HTTP 连通性测试、响应延迟或回退诊断接口。",
-        &[
-            "不生成模拟延迟、丢包或连通性结果。",
-            "Tailscale ping 可在 Tailscale 页对在线设备使用。",
-        ],
+    view()
+        .gap_4()
+        .child(dynamic(move || {
+            let status = ui.status.get();
+            if status["coreState"] == "running" {
+                view()
+            } else {
+                warning_box("核心未运行：此时测试会返回「核心未运行」，请先在仪表盘启动核心。")
+            }
+        }))
+        .child(
+        card()
+            .child(section_header(
+                Icon::Activity,
+                Tone::Green,
+                "自定义 HTTPS 测试",
+                "经当前代理请求",
+                None,
+            ))
+            .child(field(ui.conn_custom_url, "https://example.com/", false))
+            .child(
+                row()
+                    .child(button("测试此地址", true, move || {
+                        let url = ui.conn_custom_url.get();
+                        let url = url.trim().to_owned();
+                        if url.is_empty() {
+                            ui.message.set("请输入要测试的 HTTPS 地址".into());
+                            return;
+                        }
+                        ui.probe_connectivity_one("custom".to_owned(), json!({"url": url}));
+                    }))
+                    .child(dynamic(move || {
+                        let busy = ui.conn_busy.get();
+                        button(
+                            if busy { "测试中…" } else { "全部测试" },
+                            false,
+                            move || ui.probe_connectivity_all(),
+                        )
+                    })),
+            )
+            .child(dynamic(move || {
+                let results = ui.conn_results.get();
+                let result = &results["custom"];
+                if !result.is_object() || string(result, "status").is_empty() {
+                    return dashed_note("输入 HTTPS 地址后点击「测试此地址」查看连通性与耗时");
+                }
+                let status_text = string(result, "status").to_owned();
+                let url = string(result, "url").to_owned();
+                let url = if url.is_empty() {
+                    ui.conn_custom_url.get_untracked()
+                } else {
+                    url
+                };
+                view()
+                    .gap_2()
+                    .rounded(px(12.))
+                    .border(px(1.))
+                    .border_color(|| theme().border.opacity(0.7))
+                    .bg(|| token_color("surface").opacity(0.7))
+                    .p_3()
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(badge(
+                                conn_status_label(&status_text),
+                                conn_status_tone(&status_text),
+                                false,
+                            ))
+                            .child(
+                                text(url)
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(|| theme().foreground)
+                                    .truncate(),
+                            ),
+                    )
+                    .child(detail_row("结果", conn_result_summary(result)))
+            })),
     )
-    .child(button("打开 Tailscale", false, move || ui.navigate(3)))
+    .child(dynamic(move || {
+        let targets = ui.conn_targets.get();
+        let results = ui.conn_results.get();
+        let list = targets["targets"].as_array().cloned().unwrap_or_default();
+        let c = card().child(section_header(
+            Icon::Globe,
+            Tone::Sky,
+            "常用服务连通性",
+            if list.is_empty() {
+                String::new()
+            } else {
+                format!("{} 个目标", list.len())
+            },
+            None,
+        ));
+        if list.is_empty() {
+            return c.child(dashed_note("正在读取测试目标…"));
+        }
+        let mut rows = view().gap_2();
+        for target in list {
+            let id = string(&target, "id").to_owned();
+            let name = string(&target, "name").to_owned();
+            let url = string(&target, "url").to_owned();
+            let result = &results[id.as_str()];
+            let measured = result.is_object() && !string(result, "status").is_empty();
+            let status_text = if measured {
+                string(result, "status").to_owned()
+            } else {
+                String::new()
+            };
+            let detail = if measured {
+                conn_result_summary(result)
+            } else {
+                url.clone()
+            };
+            let probe_id = id.clone();
+            rows = rows.child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .rounded(px(12.))
+                    .border(px(1.))
+                    .border_color(|| theme().border.opacity(0.7))
+                    .bg(|| token_color("surface").opacity(0.7))
+                    .px_3()
+                    .py_2()
+                    .child(
+                        view()
+                            .min_w(px(0.))
+                            .flex_1()
+                            .gap_0p5()
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .child(
+                                        text(if name.is_empty() { id.clone() } else { name })
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(|| theme().foreground)
+                                            .truncate(),
+                                    )
+                                    .child(badge(
+                                        if measured {
+                                            conn_status_label(&status_text)
+                                        } else {
+                                            "待测"
+                                        },
+                                        if measured {
+                                            conn_status_tone(&status_text)
+                                        } else {
+                                            Tone::Slate
+                                        },
+                                        false,
+                                    )),
+                            )
+                            .child(
+                                text(if detail.is_empty() { url } else { detail })
+                                    .text_size(px(11.))
+                                    .text_color(|| theme().muted_foreground)
+                                    .truncate(),
+                            ),
+                    )
+                    .child(button("测试", false, move || {
+                        ui.probe_connectivity_one(
+                            probe_id.clone(),
+                            json!({"id": probe_id}),
+                        );
+                    })),
+            );
+        }
+        c.child(rows)
+    }))
 }
 
 #[cfg(test)]
@@ -2071,5 +3515,48 @@ mod tests {
         }
         assert!(route_entry(" ", None, "example.org").is_err());
         assert!(route_entry("节点 A", None, "，,\n").is_err());
+    }
+
+    #[test]
+    fn settings_params_validates_ports_levels_and_timeout() {
+        assert_eq!(
+            settings_params(
+                " 7890 ",
+                "9090",
+                "Info",
+                "https://www.gstatic.com/generate_204",
+                "5000"
+            )
+            .unwrap(),
+            json!({
+                "mixedPort": 7890,
+                "apiPort": 9090,
+                "logLevel": "info",
+                "delayTestUrl": "https://www.gstatic.com/generate_204",
+                "delayTestTimeout": 5000,
+            })
+        );
+        // An empty delay URL falls back to the default test URL.
+        assert_eq!(
+            settings_params("7890", "9090", "info", "  ", "5000")
+                .unwrap()["delayTestUrl"],
+            json!(state::DEFAULT_DELAY_URL)
+        );
+        for (mixed, api, level, url, timeout) in [
+            ("0", "9090", "info", "https://example.com", "5000"),
+            ("65536", "9090", "info", "https://example.com", "5000"),
+            ("7890", "7890", "info", "https://example.com", "5000"),
+            ("7890", "abc", "info", "https://example.com", "5000"),
+            ("7890", "9090", "trace", "https://example.com", "5000"),
+            ("7890", "9090", "info", "ftp://example.com", "5000"),
+            ("7890", "9090", "info", "https://example.com", "499"),
+            ("7890", "9090", "info", "https://example.com", "30001"),
+            ("7890", "9090", "info", "https://example.com", "x"),
+        ] {
+            assert!(
+                settings_params(mixed, api, level, url, timeout).is_err(),
+                "{mixed}/{api}/{level}/{url}/{timeout} should be rejected"
+            );
+        }
     }
 }

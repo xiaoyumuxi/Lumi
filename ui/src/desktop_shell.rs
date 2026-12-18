@@ -1,0 +1,505 @@
+//! Native desktop shell: system tray, global shortcuts, notifications,
+//! launch at login and local profile file import.
+//!
+//! Every public entry point exists on both native and `wasm32`; the web build
+//! gets safe no-ops (or a friendly hint) so the UI still compiles for browsers.
+
+use crate::state::Ui;
+
+#[cfg(not(target_arch = "wasm32"))]
+mod native {
+    use super::*;
+    use nsh_core::desktop::QuitMode;
+    use nsh_core::element::desktop::{
+        MenuItem, current_window, quit, register_global_shortcut, set_quit_mode, set_tray, tray,
+        unregister_all_global_shortcuts,
+    };
+    use nsh_core::element::{effect, signal, spawn};
+    use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
+    use nsh_core::notifications::Notification;
+    use nsh_core::prelude::{blocking, pick_paths, pick_save_path, show_notification};
+    use std::cell::RefCell;
+
+    thread_local! {
+        /// The main window handle captured while rendering `App`, so shortcut
+        /// handlers (which run outside any window context) can show or hide it.
+        static MAIN_WINDOW: RefCell<Option<nsh_core::element::desktop::WindowRef>> =
+            const { RefCell::new(None) };
+        /// Last `(running, selectedNode)` the tray was built for, so frequent
+        /// status refreshes (memory, counters, ...) do not rebuild it.
+        static LAST_TRAY: RefCell<Option<(bool, String)>> = const { RefCell::new(None) };
+    }
+
+    fn show_and_focus(window: &nsh_core::element::desktop::WindowRef) {
+        window.show();
+        window.focus();
+    }
+
+    fn toggle_main_window() {
+        MAIN_WINDOW.with(|cell| {
+            if let Some(window) = cell.borrow().as_ref() {
+                let visible = window.state().is_some_and(|s| s.visible);
+                if visible {
+                    window.hide();
+                } else {
+                    show_and_focus(window);
+                }
+            }
+        });
+    }
+
+    pub(super) fn install_impl(ui: Ui) {
+        // Closing the window keeps the app alive in the tray.
+        set_quit_mode(QuitMode::Explicit);
+        let main_window = current_window();
+        MAIN_WINDOW.with(|cell| {
+            *cell.borrow_mut() = Some(main_window.clone());
+        });
+
+        let status_window = main_window.clone();
+        effect(move || {
+            let status = ui.status.get();
+            let running = status["coreState"] == "running";
+            let node = status["selectedNode"].as_str().unwrap_or("").trim().to_owned();
+            let changed = LAST_TRAY.with(|cell| {
+                let mut last = cell.borrow_mut();
+                if last.as_ref() == Some(&(running, node.clone())) {
+                    false
+                } else {
+                    *last = Some((running, node.clone()));
+                    true
+                }
+            });
+            if !changed {
+                return;
+            }
+            let tooltip = if running {
+                if node.is_empty() {
+                    "Lumi · 运行中".to_owned()
+                } else {
+                    format!("Lumi · 运行中 · {node}")
+                }
+            } else {
+                "Lumi · 未运行".to_owned()
+            };
+            let summary = if running {
+                if node.is_empty() {
+                    "状态：运行中".to_owned()
+                } else {
+                    format!("状态：运行中 · {node}")
+                }
+            } else {
+                "状态：未运行".to_owned()
+            };
+            let show_window = status_window.clone();
+            let click_window = status_window.clone();
+            let items = vec![
+                MenuItem::new(summary).disabled(true),
+                MenuItem::separator(),
+                MenuItem::new("显示 Lumi").on_select(move || show_and_focus(&show_window)),
+                MenuItem::new(if running { "断开" } else { "连接" })
+                    .on_select(move || ui.toggle_core()),
+                MenuItem::separator(),
+                MenuItem::new("退出 Lumi").on_select(quit),
+            ];
+            set_tray(Some(
+                tray()
+                    .tooltip(tooltip)
+                    .menu(items)
+                    .on_click(move |_| show_and_focus(&click_window)),
+            ));
+        });
+
+        // Core state transitions can surface a native notification.
+        let last_state = signal(String::new());
+        effect(move || {
+            let status = ui.status.get();
+            let core_state = status["coreState"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("stopped")
+                .to_owned();
+            let notify_enabled = ui.notify_enabled.get();
+            let previous = last_state.get_untracked();
+            if notify_enabled && !previous.is_empty() && previous != core_state {
+                let body = match core_state.as_str() {
+                    "running" => "内核已启动",
+                    _ if previous == "running" => "内核已停止",
+                    _ => "内核状态已变化",
+                };
+                notify_impl("lumi-core", "Lumi", body);
+            }
+            if previous != core_state {
+                last_state.set(core_state);
+            }
+        });
+    }
+
+    pub(super) fn apply_shortcuts_impl(ui: Ui, toggle_window: &str, toggle_core: &str) {
+        unregister_all_global_shortcuts();
+        let window_key = toggle_window.trim().to_owned();
+        let core_key = toggle_core.trim().to_owned();
+        if window_key.is_empty() && core_key.is_empty() {
+            ui.message.set("已清除全局快捷键".into());
+            return;
+        }
+        let window_answer = (!window_key.is_empty())
+            .then(|| register_global_shortcut(&window_key, toggle_main_window));
+        let core_answer = (!core_key.is_empty())
+            .then(|| register_global_shortcut(&core_key, move || ui.toggle_core()));
+        ui.owner.run(|| {
+            spawn(async move {
+                let mut total = 0;
+                let mut failed = Vec::new();
+                if let Some(answer) = window_answer {
+                    total += 1;
+                    if !answer.await {
+                        failed.push(window_key);
+                    }
+                }
+                if let Some(answer) = core_answer {
+                    total += 1;
+                    if !answer.await {
+                        failed.push(core_key);
+                    }
+                }
+                if failed.is_empty() {
+                    ui.message.set(format!("已应用 {total} 个全局快捷键"));
+                } else {
+                    ui.message.set(format!(
+                        "快捷键注册失败（格式无效或被占用）：{}",
+                        failed.join("、")
+                    ));
+                }
+            });
+        });
+    }
+
+    pub(super) fn notify_impl(id: &str, title: &str, body: &str) {
+        let _ = show_notification(Notification::new(id, title, body));
+    }
+
+    pub(super) fn load_launch_at_login_impl(ui: Ui) {
+        ui.owner.run(|| {
+            spawn(async move {
+                let enabled = nsh_core::element::desktop::launch_at_login().await;
+                ui.launch_at_login.set(enabled);
+            });
+        });
+    }
+
+    pub(super) fn toggle_launch_at_login_impl(ui: Ui, enabled: bool) {
+        ui.owner.run(|| {
+            spawn(async move {
+                match nsh_core::element::desktop::set_launch_at_login(enabled).await {
+                    Ok(()) => {
+                        let actual = nsh_core::element::desktop::launch_at_login().await;
+                        ui.launch_at_login.set(actual);
+                        if enabled && !actual {
+                            ui.message
+                                .set("已请求开启开机自启，请在系统设置中允许".into());
+                        } else if enabled {
+                            ui.message.set("已开启开机自启".into());
+                        } else {
+                            ui.message.set("已关闭开机自启".into());
+                        }
+                    }
+                    Err(_) => {
+                        ui.message
+                            .set("开机自启仅在独立打包的桌面应用中可用".into());
+                    }
+                }
+            });
+        });
+    }
+
+    pub(super) fn pick_and_import_profile_impl(ui: Ui) {
+        if !nsh_core::prelude::is_desktop() {
+            ui.message.set("网页预览请直接粘贴配置内容".into());
+            return;
+        }
+        ui.owner.run(|| {
+            spawn(async move {
+                let dialog = OpenDialog::files().filter(FileFilter::new(
+                    "配置文件",
+                    ["yaml", "yml", "json", "txt", "conf"],
+                ));
+                match pick_paths(dialog).await {
+                    Ok(Some(paths)) => {
+                        let Some(path) = paths.into_iter().next() else {
+                            return;
+                        };
+                        let max_bytes = 2 * 1024 * 1024;
+                        let read = nsh_core::prelude::blocking(
+                            move || -> Result<(String, Vec<u8>), String> {
+                                let meta = std::fs::metadata(&path)
+                                    .map_err(|_| "无法读取所选文件".to_owned())?;
+                                if meta.len() > max_bytes {
+                                    return Err("文件超过 2 MiB，无法导入".to_owned());
+                                }
+                                let bytes = std::fs::read(&path)
+                                    .map_err(|_| "无法读取所选文件".to_owned())?;
+                                if bytes.len() as u64 > max_bytes {
+                                    return Err("文件超过 2 MiB，无法导入".to_owned());
+                                }
+                                let name = path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or("本地配置")
+                                    .to_owned();
+                                Ok((name, bytes))
+                            },
+                        )
+                        .await
+                        .unwrap_or_else(|e| Err(format!("无法读取所选文件 · {e}")));
+                        let (name, bytes) = match read {
+                            Ok(read) => read,
+                            Err(e) => {
+                                ui.message.set(e);
+                                return;
+                            }
+                        };
+                        let body = serde_json::json!({
+                            "name": name,
+                            "dataBase64": base64_encode(&bytes),
+                            "activate": false,
+                        });
+                        ui.request("/api/v1/profiles/import-file", body, move |data| {
+                            let imported = data["name"].as_str().unwrap_or("").trim();
+                            if imported.is_empty() {
+                                ui.message.set("已导入本地配置".into());
+                            } else {
+                                ui.message.set(format!("已导入本地配置 · {imported}"));
+                            }
+                        });
+                    }
+                    Ok(None) => {}
+                    Err(e) => ui.message.set(format!("无法打开文件选择器 · {e}")),
+                }
+            });
+        });
+    }
+
+    pub(super) fn export_backup_file_impl(ui: Ui) {
+        if !nsh_core::prelude::is_desktop() {
+            ui.message.set("网页预览暂不支持导出本地备份文件".into());
+            return;
+        }
+        ui.owner.run(|| {
+            spawn(async move {
+                let backup = match crate::backend::get("/api/v1/backup/export").await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        ui.message.set(format!("导出失败 · {e}"));
+                        return;
+                    }
+                };
+                let dialog = SaveDialog::new()
+                    .file_name("lumi-backup.json")
+                    .filter(FileFilter::new("Lumi 备份", ["json"]));
+                let path = match pick_save_path(dialog).await {
+                    Ok(Some(path)) => path,
+                    Ok(None) => return,
+                    Err(e) => {
+                        ui.message.set(format!("无法打开保存对话框 · {e}"));
+                        return;
+                    }
+                };
+                let write = blocking(move || -> Result<(), String> {
+                    let text = serde_json::to_string_pretty(&backup)
+                        .map_err(|_| "无法序列化备份内容".to_owned())?;
+                    std::fs::write(&path, text).map_err(|_| "无法写入备份文件".to_owned())
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("无法写入备份文件 · {e}")));
+                match write {
+                    Ok(()) => ui.message.set("已导出备份文件".into()),
+                    Err(e) => ui.message.set(e),
+                }
+            });
+        });
+    }
+
+    pub(super) fn import_backup_file_impl(ui: Ui) {
+        if !nsh_core::prelude::is_desktop() {
+            ui.message.set("网页预览暂不支持导入本地备份文件".into());
+            return;
+        }
+        ui.owner.run(|| {
+            spawn(async move {
+                let dialog =
+                    OpenDialog::files().filter(FileFilter::new("Lumi 备份", ["json"]));
+                match pick_paths(dialog).await {
+                    Ok(Some(paths)) => {
+                        let Some(path) = paths.into_iter().next() else {
+                            return;
+                        };
+                        let max_bytes = 4 * 1024 * 1024;
+                        let read = blocking(move || -> Result<serde_json::Value, String> {
+                            let meta = std::fs::metadata(&path)
+                                .map_err(|_| "无法读取所选文件".to_owned())?;
+                            if meta.len() > max_bytes {
+                                return Err("备份文件超过 4 MiB，无法导入".to_owned());
+                            }
+                            let bytes = std::fs::read(&path)
+                                .map_err(|_| "无法读取所选文件".to_owned())?;
+                            if bytes.len() as u64 > max_bytes {
+                                return Err("备份文件超过 4 MiB，无法导入".to_owned());
+                            }
+                            serde_json::from_slice(&bytes)
+                                .map_err(|_| "备份文件不是有效的 JSON".to_owned())
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(format!("无法读取所选文件 · {e}")));
+                        let parsed = match read {
+                            Ok(parsed) => parsed,
+                            Err(e) => {
+                                ui.message.set(e);
+                                return;
+                            }
+                        };
+                        ui.request("/api/v1/backup/import", parsed, move |data| {
+                            if data["status"].is_object() {
+                                ui.status.set(data["status"].clone());
+                                ui.reset_settings_draft();
+                            }
+                            let restored = data["restoredProfiles"].as_u64().unwrap_or(0);
+                            ui.message.set(if restored > 0 {
+                                format!("已恢复备份配置 · {restored} 个订阅配置")
+                            } else {
+                                "已恢复备份配置".into()
+                            });
+                        });
+                    }
+                    Ok(None) => {}
+                    Err(e) => ui.message.set(format!("无法打开文件选择器 · {e}")),
+                }
+            });
+        });
+    }
+
+    /// Standard Base64 (RFC 4648 alphabet, `=` padding), hand-written to avoid
+    /// adding a dependency to the UI crate.
+    pub(super) fn base64_encode(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        for chunk in input.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+            let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+            let triple = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                TABLE[((triple >> 6) & 0x3f) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TABLE[(triple & 0x3f) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn install(ui: Ui) {
+    native::install_impl(ui);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn apply_shortcuts(ui: Ui, toggle_window: &str, toggle_core: &str) {
+    native::apply_shortcuts_impl(ui, toggle_window, toggle_core);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn notify(id: &str, title: &str, body: &str) {
+    native::notify_impl(id, title, body);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn load_launch_at_login(ui: Ui) {
+    native::load_launch_at_login_impl(ui);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn toggle_launch_at_login(ui: Ui, enabled: bool) {
+    native::toggle_launch_at_login_impl(ui, enabled);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn pick_and_import_profile(ui: Ui) {
+    native::pick_and_import_profile_impl(ui);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn export_backup_file(ui: Ui) {
+    native::export_backup_file_impl(ui);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn import_backup_file(ui: Ui) {
+    native::import_backup_file_impl(ui);
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn install(_ui: Ui) {}
+
+#[cfg(target_arch = "wasm32")]
+pub fn apply_shortcuts(ui: Ui, toggle_window: &str, toggle_core: &str) {
+    if toggle_window.trim().is_empty() && toggle_core.trim().is_empty() {
+        ui.message.set("已清除全局快捷键".into());
+    } else {
+        ui.message.set("全局快捷键仅在桌面应用中可用".into());
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn notify(_id: &str, _title: &str, _body: &str) {}
+
+#[cfg(target_arch = "wasm32")]
+pub fn load_launch_at_login(_ui: Ui) {}
+
+#[cfg(target_arch = "wasm32")]
+pub fn toggle_launch_at_login(ui: Ui, _enabled: bool) {
+    ui.message
+        .set("开机自启仅在独立打包的桌面应用中可用".into());
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn pick_and_import_profile(ui: Ui) {
+    ui.message.set("网页预览请直接粘贴配置内容".into());
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn export_backup_file(ui: Ui) {
+    ui.message.set("网页预览暂不支持导出本地备份文件".into());
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn import_backup_file(ui: Ui) {
+    ui.message.set("网页预览暂不支持导入本地备份文件".into());
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::native::base64_encode;
+
+    #[test]
+    fn base64_matches_rfc_vectors() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foob"), ["Zm9v", "Yg=="].concat());
+        assert_eq!(base64_encode(b"fooba"), ["Zm9v", "YmE="].concat());
+        assert_eq!(base64_encode(b"foobar"), ["Zm9v", "YmFy"].concat());
+        assert_eq!(base64_encode(&[0x00, 0xff, 0x10]), "AP8Q");
+        assert_eq!(base64_encode(&[0xff, 0xfe, 0xfd]), "//79");
+    }
+}

@@ -7,10 +7,21 @@ use std::{sync::OnceLock, time::Duration};
 fn endpoint(path: &str) -> Result<String, String> {
     if !path.starts_with("/api/v1/")
         || path.contains("..")
-        || path.contains(['\\', '#', '?'])
+        || path.contains(['\\', '#'])
         || path.chars().any(char::is_control)
     {
         return Err("无效接口".into());
+    }
+    let mut parts = path.split('?');
+    let _ = parts.next();
+    match (parts.next(), parts.next()) {
+        (None, None) => {}
+        (Some(query), None)
+            if !query.is_empty()
+                && query.bytes().all(|b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'=' | b'&' | b'%')
+                }) => {}
+        _ => return Err("无效接口".into()),
     }
     let bind = std::env::var("NEXA_LISTEN").unwrap_or_else(|_| "127.0.0.1:9091".into());
     let port = bind
@@ -37,6 +48,7 @@ fn request(method: &str, path: &str, body: Value) -> Result<Value, String> {
     let url = endpoint(path)?;
     let mut res = match method {
         "GET" => client.get(&url).call(),
+        "DELETE" => client.delete(&url).call(),
         "PATCH" => client
             .patch(&url)
             .header("Content-Type", "application/json")
@@ -104,6 +116,9 @@ pub async fn post(path: &str, body: Value) -> Result<Value, String> {
 pub async fn patch(path: &str, body: Value) -> Result<Value, String> {
     send("PATCH", path.to_owned(), body).await
 }
+pub async fn delete(path: &str) -> Result<Value, String> {
+    send("DELETE", path.to_owned(), Value::Null).await
+}
 
 #[test]
 fn only_local_api_paths() {
@@ -112,7 +127,15 @@ fn only_local_api_paths() {
         "//example.org",
         "/api/v1/../escape",
         "/api/v1/status\r\n",
+        "/api/v1/logs?after=1?b=2",
+        "/api/v1/logs?after=<script>",
+        "/api/v1/logs?",
+        "/api/v1/logs?after=1#frag",
+        "/api/v1/logs?after=1\\2",
     ] {
-        assert!(endpoint(path).is_err());
+        assert!(endpoint(path).is_err(), "{path:?} should be rejected");
     }
+    assert!(endpoint("/api/v1/logs?after=123&limit=50").is_ok());
+    assert!(endpoint("/api/v1/logs?after=2024-01-01T00%3A00%3A00Z").is_ok());
+    assert!(endpoint("/api/v1/status").is_ok());
 }
