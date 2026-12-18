@@ -29,8 +29,8 @@ jobs:
           set -eu
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
           cd "$RUNNER_TEMP"
-          curl -fsSL --retry 3 https://github.com/longbridge/nsh/releases/download/v0.9.0/nsh-linux-x86_64.tar.gz -o nsh.tgz
-          echo 'd6fd87bed647299bafbe81da9b1f5d65a035e4c8af420a237c285cbd632cd200  nsh.tgz' | sha256sum -c -
+          curl -fsSL --retry 3 https://github.com/longbridge/nsh/releases/download/v0.10.0/nsh-linux-x86_64.tar.gz -o nsh.tgz
+          echo 'e3cf02629ba3efc781f76a60a29b7a85d89c5fba700dc868f346136f987e7f01  nsh.tgz' | sha256sum -c -
           tar xzf nsh.tgz
           echo "$RUNNER_TEMP/nsh/bin" >> "$GITHUB_PATH"
           if ! command -v kotlinc; then

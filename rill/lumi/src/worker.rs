@@ -20,6 +20,7 @@ const MAX_RESPONSE: usize = 64 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub struct Worker {
+    pub(crate) selected_node: String,
     child: Child,
     pid: u32,
     ipc: SocketAddr,
@@ -29,6 +30,7 @@ pub struct Worker {
 impl Worker {
     pub async fn start(node: Node, mixed: u16, api: u16, ipc: SocketAddr) -> Result<Self, String> {
         let (mixed, api) = endpoints(mixed, api, ipc)?;
+        let selected_node = node.name.clone();
         let mut command = command(node, mixed, api, ipc)?;
         // Avoid even probing an unrelated listener. Rill's own binds remain authoritative.
         for addr in [mixed, api, ipc] {
@@ -57,6 +59,7 @@ impl Worker {
             return Err(error);
         }
         Ok(Self {
+            selected_node,
             child,
             pid,
             ipc,

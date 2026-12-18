@@ -13,6 +13,24 @@ class VpnActivity : Activity() {
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
+        if (intent.action == Intent.ACTION_VIEW && intent.dataString == "lumi://vpn/tailscale") {
+            val confirm = AlertDialog.Builder(this)
+                .setTitle("打开 Tailscale")
+                .setMessage("只打开官方应用，不会自动连接。在同一 Android 用户下，连接另一个 VPN 会替换当前 VPN。")
+                .setNegativeButton("取消") { _, _ -> finish() }
+                .setOnCancelListener { finish() }
+                .setPositiveButton("打开") { _, _ ->
+                    try {
+                        startActivity(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                            .setPackage("com.tailscale.ipn").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                    } catch (_: RuntimeException) {
+                        Toast.makeText(this, "无法打开 Tailscale，请先安装官方客户端", Toast.LENGTH_LONG).show()
+                    }
+                    finish()
+                }.show()
+            confirm.getButton(AlertDialog.BUTTON_POSITIVE).filterTouchesWhenObscured = true
+            return
+        }
         val start = when (intent.dataString) {
             "lumi://vpn/start" -> true
             "lumi://vpn/stop" -> false

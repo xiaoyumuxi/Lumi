@@ -2,13 +2,8 @@
 set -euo pipefail
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
-BACKEND="${LUMI_BACKEND:-rust}"
-case "$BACKEND" in
-  rust) CORE_BIN="$DIR/rill/target/debug/lumi-core" ;;
-  go) CORE_BIN="$DIR/core/bin/nexa-core" ;;
-  *) echo 'LUMI_BACKEND must be rust or go' >&2; exit 1 ;;
-esac
-DATA_DIR="${NEXA_DATA_DIR:-$DIR/.nexa-dev}"
+CORE_BIN="$DIR/rill/target/debug/lumi-core"
+DATA_DIR="${NEXA_DATA_DIR:-$DIR/.lumi-rust-dev}"
 LISTEN="${NEXA_LISTEN:-127.0.0.1:9091}"
 IPC="${NEXA_IPC:-127.0.0.1:9092}"
 PORT="${NEXA_WEB_PORT:-8790}"
@@ -26,11 +21,7 @@ probe() {
     [[ $code == 7 ]] && return 1
     return 2
   }
-  if [[ $body =~ \"supervisor\"[[:space:]]*:[[:space:]]*\"lumi-rust\" ]]; then
-    [[ $BACKEND == rust ]] || return 2
-  else
-    [[ $BACKEND == go ]] || return 2
-  fi
+  [[ $body =~ \"supervisor\"[[:space:]]*:[[:space:]]*\"lumi-rust\" ]] || return 2
   [[ $body =~ \"coreState\"[[:space:]]*:[[:space:]]*\"(running|restarting|stopped|error)\" ]] || return 2
 }
 
@@ -61,11 +52,7 @@ ensure_daemon() {
     echo "[nexa] $LISTEN 状态异常，请检查端口占用和 daemon 日志。" >&2
     return 1
   fi
-  if [[ $BACKEND == rust ]]; then
-    cargo build --locked --manifest-path "$DIR/rill/Cargo.toml" --target-dir "$DIR/rill/target" -p lumi-core -p rill || return 1
-  else
-    python3 -B "$DIR/packaging/build_core.py" || return 1
-  fi
+  cargo build --locked --manifest-path "$DIR/rill/Cargo.toml" --target-dir "$DIR/rill/target" -p lumi-core -p rill || return 1
   if probe; then return 0; elif [[ $? != 1 ]]; then return 1; fi
   "$CORE_BIN" daemon --listen "$LISTEN" --ipc "$IPC" --data-dir "$DATA_DIR" &
   DAEMON_PID=$!
@@ -81,6 +68,7 @@ ensure_daemon() {
 mkdir "$LOCK" 2>/dev/null || { echo "[nexa] 启动器已运行；确认已退出后可移除空锁目录：$LOCK" >&2; exit 1; }
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
+nsh --version | grep -Eq '^nsh 0\.10\.' || { echo 'Lumi requires NSH 0.10.x' >&2; exit 1; }
 ensure_daemon
 cd "$DIR"
 if [[ ${1:-} == --web ]]; then

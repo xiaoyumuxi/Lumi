@@ -180,10 +180,6 @@ def run():
             module.write_bytes(library.read_bytes())
             subprocess.run([sys.executable, '-B', 'tools/check_lumi.py', '--rust', '--daemon', rust,
                             '--rill', str(exe), '--module-dir', str(directory)], check=True, timeout=65)
-        if daemon := os.environ.get('RILL_TEST_LUMI_DAEMON'):
-            subprocess.run([sys.executable, '-B', 'tools/check_lumi.py', '--daemon', daemon,
-                            '--rill', str(exe), '--module-dir', str(directory)],
-                           check=True, timeout=65)
         print('PASS: signed Direct, same host, 3 TCP exchanges and 2 UDP loopback targets via one association')
 
 

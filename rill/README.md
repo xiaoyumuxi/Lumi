@@ -1,10 +1,10 @@
 # Rill · Lumi 的 Rust 网络内核
 
-Rill 与 Lumi 同仓维护，可独立构建和测试。桌面开发启动器默认使用 [lumi-core](lumi/) 管理独立 Rill Worker；[core](core/) 只负责能力注册和生命周期。Android arm64 使用 [Rust 移动核心](mobile/)；桌面发行包暂未迁移。下文 Go Supervisor 专属功能仅适用于显式选择的旧后台。
+Rill 与 Lumi 同仓维护，可独立构建和测试。桌面开发启动器默认使用 [lumi-core](lumi/) 管理独立 Rill Worker；[core](core/) 只负责能力注册和生命周期。Android arm64 使用 [Rust 移动核心](mobile/)。
 
 ## Rust 桌面后台（开发预览）
 
-在仓库根目录执行 `./start.sh` 或 `./start.ps1`。默认编译 `lumi-core` 和 `rill`，不调用 Go。若已存在不同后台，先自行退出原进程。需要旧功能时显式指定 `LUMI_BACKEND=go ./start.sh`（PowerShell：`$env:LUMI_BACKEND='go'; ./start.ps1`）。无自动回退。建议设置 `NEXA_DATA_DIR` 为独立开发目录。无配置时为 stopped，不创建直连出口。
+在仓库根目录执行 `./start.sh` 或 `./start.ps1`。默认编译 `lumi-core` 和 `rill`。不复用不兼容的后台。建议设置 `NEXA_DATA_DIR` 为独立开发目录。无配置时为 stopped，不创建直连出口。
 
 支持 global、回环 Mixed、VLESS/HY2 主节点及显式授权的备用出站。读取 settings.json、profiles.json；`LUMI_RILL_NODE` 可指定唯一节点，仅单项配置可以省略；多项配置未指定时拒绝启动，不按顺序改选。`LUMI_RILL_MODULE_DIR` 可指定签名模块目录。支持内联 base64 本地配置导入、激活和端口变更，变更会重启 Worker。尚不支持任意路径导入、远程订阅更新、系统代理、DNS 覆写、TUN、规则和嵌入式 Tailscale。桌面 Tailscale 页提供可选的官方系统客户端联动：每次后台启动默认关闭，开启后可查看本机与设备、复制地址、对已知设备发起单次连接测试。登录和路由由官方客户端负责，关闭联动不会断开系统网络。此适配器不承担 Rill 出站或备用节点功能。HTTP 控制只用于迁移期间兼容现有 UI，非完整旧 API。验证：在 rill/ 执行 `cargo build --locked -p lumi-core -p rill` 和 `python3 -B tools/check_lumi.py --rust --daemon target/debug/lumi-core`。
 
@@ -119,39 +119,6 @@ curl --proxy socks5h://127.0.0.1:1080 --noproxy '' --max-time 20 https://service
 - 宿主使用单线程 Tokio。Direct、VLESS、HY2 可使用[签名动态模块](MODULES.md)，HY2 动态会话另用一个工作线程。`--no-default-features` 去掉静态出站实现；未内置公钥和 Build ID 拒绝动态加载。
 - `cargo test --locked` 使用本地合成请求与临时证书，无需真实节点。TCP 额外做过独立 Go 协议端的回环互通测试（非公网测试，临时对端不随包分发）。
 - 桌面端可显式试接，默认发行路径未切换；没有完成内存、唤醒、吞吐和跨平台验收。后续目标见 [Rill 计划](ROADMAP.md)。
-
-## Lumi 桌面试接（开发模式）
-
-先在仓库根目录用合成配置验证，无需个人订阅或实际切换系统代理：
-
-~~~sh
-(cd rill && cargo build --locked -p rill)
-(cd core && go build -mod=readonly -ldflags='-checklinkname=0' -o ../rill/target/lumi-test ./cmd/nexa-core)
-(cd rill && python3 -B tools/check_lumi.py --daemon target/lumi-test)
-# 同步验证签名模块和关闭静态出站的宿主（会重建调试宿主）
-(cd rill && RILL_TEST_LUMI_DAEMON="$PWD/target/lumi-test" uv run --no-project --with-requirements tools/signing-requirements.txt python -B tools/check_native.py)
-~~~
-
-[黑盒测试](tools/check_lumi.py) 用独立临时目录、随机端口和一次性 UUID 启动真实 Go daemon 与 Rust worker。只在回环上使用明文测试对端，验证节点名、PID、设置拒绝、双向数据、重启与释放。不会打开 UI。
-
-手动试用需单独的开发数据目录、当前配置里唯一的受支持节点和非特权用户。先在开发设置里选 global 方式、关闭系统代理、LAN、TUN、DNS 覆盖及 FakeIP；不允许注入 Tailscale。停止已有开发后台后，在仓库根目录构建并启动：
-
-~~~sh
-(cd rill && cargo build --release --locked -p rill)
-LUMI_RILL_BIN="$PWD/rill/target/release/rill" LUMI_RILL_NODE='节点名' ./start.sh
-~~~
-
-仅对本次新启动的进程生效。静态开发版用内置驱动。需要动态模式时改用编入可信公钥与构建 ID 的宿主，另设 LUMI_RILL_MODULE_DIR 为同构建已签名的具体模块目录绝对路径。三个变量任一出现就启用严格检查，失败不回退；退出后清除这三个环境变量以返回原有开发路径。不要复用生产目录。用应用显式指向本机 Mixed 端口验证，global 只影响进入该端口的流量。
-
-[节点适配器](../core/internal/supervisor/rill_node.go) 从 Clash YAML 或 sing-box JSON 中精确选点，并非完整订阅转换。支持基础 VLESS TLS/WSS、固定端口 HY2，明文 VLESS 只允许回环 IP。节点名、扩展字段、证书和 DNS 配置均有严格限制。控制面只支持健康、关闭、版本、global 配置和单节点展示；不支持普通 HTTP 代理、动态选点、测速、规则、遥测或移动端。以下网络服务由 Go Supervisor 管理，而非 Rust Core 内置依赖。
-
-### 可选基础网络服务（Rill 桌面开发模式）
-
-三项沿用设置页开关，初次测试保持关闭。配置切换会重启 Worker、关闭旧连接。Worker 通过 PID 健康检查后按 DNS → TUN → 系统代理顺序启动，停止或启动失败时逆序回收。没有开启时不分配相应服务。切忌用真实网络做 CI 测试。
-
-- **DNS**：开启 dns.override，在本机 127.0.0.1:1053 同时提供 TCP 和 UDP；可用 LUMI_RILL_DNS_LISTEN 指定 127.0.0.1 的非特权端口。hosts 格式为 domain=ip。remoteServer 为 HTTPS DoH（空值默认 Google DoH）或数字 IP[:port] 的 DNS-over-TCP，经 Mixed 交给已选节点，失败不转直连。directServer 只在节点自身为域名时引导解析，支持数字 IP[:port]，空值沿用原有解析路径。保留 TLS 名称。只支持普通 DNS 查询，不做 FakeIP 或嗅探。不开 TUN 时应用需主动指定本地解析器，不修改系统 DNS。
-- **macOS 系统代理**：须在启动开发后台前显式设置 LUMI_RILL_SYSTEM_PROXY=1，再在手动模式打开系统代理；只接管 SOCKS，不设置 HTTP、PAC 或守卫。先保存各网络服务的还原记录，拒绝冲突或认证代理。若原 SOCKS 地址为空或端口为零，networksetup 无法保证原样还原，也拒绝接管。外部变更不覆盖。异常退出后用同一数据目录启动 Rill 恢复。
-- **macOS TUN**：需 with_gvisor 构建以及由外部平台进程传入的、已配置且仅供本服务读取的 utun FD（LUMI_RILL_TUN_FD 为继承的描述符号，不是网卡编号）。开启 tunMode 后复制该 FD；MTU 1280–65535。TCP 和 UDP 通过 Mixed SOCKS5 转发，启用解析器时将 53 端口的 DNS 转入本地服务。平台须自行处理路由、节点出口和引导 DNS 的绕行；不能自动创建网卡或安装旧 helper。当前只验证了模拟网卡，不是开箱即用的全机接管。
 
 ## 空闲连接内存复测（macOS ARM64）
 

@@ -43,8 +43,10 @@ PRO
 java -cp "$r8" com.android.tools.r8.R8 --release --classfile \
     --lib "$platform" --pg-conf "$work/vpn.pro" \
     --output "$stage/lumi-vpn.jar" "$work/vpn-full.jar"
-cp "$aar" ../App.tsx ../theme.json "$stage/"
-cp -R ../src ../assets "$stage/"
+mkdir "$stage/ui"
+cp "$aar" ../theme.json "$stage/"
+cp -R ../ui/src ../ui/Cargo.toml ../ui/Cargo.lock "$stage/ui/"
+cp -R ../assets "$stage/"
 python3 - "$stage/nsh.json" <<'PY'
 import json, pathlib, sys
 config = json.loads(pathlib.Path('../nsh.json').read_text())

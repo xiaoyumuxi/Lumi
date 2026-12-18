@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""Build on the target OS with NSH 0.9.0, Go and native signing tools.
+"""Build on the target OS with NSH 0.10, Cargo and native signing tools.
 
 --test: local throwaway build, no signing identities or online submission.
-On macOS, --test --target windows requires NSH_RUNTIME pointing at the
-Windows NSH 0.9.0 runtime directory (containing windows/nsh-windows-app.exe).
-This cross-check does not run Windows code. Releases require the target OS.
+--test --target windows from macOS needs the Windows Rust linker and SDK.
 --release: require LUMI_MAC_IDENTITY (full Developer ID Application name)
 and LUMI_NOTARY_PROFILE, or LUMI_WIN_THUMBPRINT (CurrentUser/My) and
 LUMI_TIMESTAMP_URL (RFC 3161). No publishing or credential import.
 """
 
 import argparse
+import filecmp
+import http.client
 import json
 import os
 from pathlib import Path
@@ -18,12 +18,12 @@ import platform
 import plistlib
 import re
 import shutil
+import socket
 import struct
 import subprocess
 import tempfile
+import time
 import zipfile
-
-from build_core import build_core
 
 
 HERE = Path(__file__).resolve().parent
@@ -68,32 +68,31 @@ def preflight(mac):
     return thumb, timestamp
 
 
-def package_ui(work, mac):
-    # NSH writes types and caches beside its input. Never stage the checkout,
-    # development state, core/bin, credentials or a previous build.
-    src = work / 'source'
-    src.mkdir()
-    inputs = ['App.tsx', 'theme.json', 'nsh.json', 'tsconfig.json', 'assets/mark.png',
-              'assets/lumi.png', 'assets/lumi-mac.png', 'src/api.ts', 'src/store.ts',
-              'src/appUpdate.ts', 'src/configEditor.ts', 'src/ui.tsx', 'src/icons.tsx']
-    inputs += ['src/pages/' + page + '.tsx' for page in (
-        'Connections', 'Connectivity', 'Dashboard', 'Logs', 'Profiles', 'Proxies', 'Rules', 'Settings', 'Tailscale', 'Transport')]
-    for name in inputs:
+def stage_ui(src):
+    # Stage only reviewed build inputs: never .nsh, target, user state or TSX.
+    inputs = ['nsh.json', 'theme.json', 'assets/mark.png', 'assets/lumi.png',
+              'assets/lumi-mac.png', 'ui/Cargo.toml', 'ui/Cargo.lock', 'ui/src/lib.rs']
+    inputs.extend(p.relative_to(ROOT).as_posix() for p in (ROOT / 'ui/src').rglob('*.rs'))
+    for name in sorted(set(inputs)):
         source = ROOT / name
         require(source.resolve() == source and source.is_file(), f'Invalid UI input: {name}')
         (src / name).parent.mkdir(exist_ok=True, parents=True)
         shutil.copyfile(source, src / name)
+    config = json.loads((src / 'nsh.json').read_bytes())
+    require(config.get('rust') in ('ui', './ui', 'ui/', './ui/') and
+            isinstance(config.get('root'), str) and config['root'].strip() and not config.get('entry'),
+            'Expected NSH Rust root in nsh.json with rust: ui')
+
+
+def package_ui(work, mac):
+    src = work / 'source'
+    stage_ui(src)
     nsh = shutil.which('nsh')
-    require(nsh and run(nsh, '--version', capture=True).split()[:2] == ['nsh', '0.9.0'],
-            'Install longbridge/nsh 0.9.0 with its native runtime')
+    require(nsh and re.match(r'^nsh 0\.10\.\d+(?:\s|$)', run(nsh, '--version', capture=True)),
+            'Install longbridge/nsh 0.10.x with Cargo')
     out = work / 'nsh-out'
     env = os.environ.copy()
-    # This app has no Rust extensions. Use NSH's prebuilt host, not cargo tree.
-    if mac:
-        env['PATH'] = '/usr/bin:/bin:/usr/sbin:/sbin'
-    else:
-        env['PATH'] = os.pathsep.join(p for p in env['PATH'].split(os.pathsep)
-                                     if p and not (Path(p) / 'cargo.exe').exists())
+    env.pop('NSH_RUNTIME', None)  # Rust roots must link the app's own runner.
     target = ['macos', '--arch', 'arm64'] if mac else ['windows']
     run(nsh, 'package', '.', '--target', *target, '--out', out, cwd=src, env=env)
     if mac:
@@ -111,22 +110,23 @@ def package_ui(work, mac):
     return app, app
 
 
-def build_go(bin_dir, mac):
-    system, arch, suffix = ('darwin', 'arm64', '') if mac else ('windows', 'amd64', '.exe')
-    env = dict(os.environ, GOOS=system, GOARCH=arch, GOWORK='off', GOFLAGS='')
-    flags = ['go', 'build', '-mod=readonly', '-buildvcs=false', '-trimpath']
-    build_core(bin_dir / ('nexa-core' + suffix), package=True, env=env)
-    launcher = HERE / 'launcher'
-    run(*flags, '-ldflags', '-s -w' if mac else '-s -w -H=windowsgui',
-        '-o', bin_dir / ('Lumi' + suffix), launcher / 'main.go', launcher / f'platform_{system}.go',
-        cwd=ROOT / 'core', env=env)
+def build_rust(work, bin_dir, mac):
+    triple = 'aarch64-apple-darwin' if mac else 'x86_64-pc-windows-msvc'
+    suffix = '' if mac else '.exe'
+    target = work / 'cargo'
+    flags = ['cargo', 'build', '--locked', '--release', '--target', triple, '--target-dir', target]
+    run(*flags, '-p', 'lumi-core', '-p', 'rill', '--bins', cwd=ROOT / 'rill')
+    run(*flags, '--bin', 'lumi-launcher', cwd=HERE / 'launcher')
+    for name in ['lumi-launcher', 'lumi-core', 'rill']:
+        dest = 'Lumi' if name == 'lumi-launcher' else name
+        shutil.copy2(target / triple / 'release' / (name + suffix), bin_dir / (dest + suffix))
 
 
 def verify_mac(app, credentials):
     contents = app / 'Contents'
     info = plistlib.loads((contents / 'Info.plist').read_bytes())
     require(info['CFBundleExecutable'] == 'Lumi', 'Wrong app entry')
-    for name in ['Lumi', 'Lumi-ui', 'nexa-core']:
+    for name in ['Lumi', 'Lumi-ui', 'lumi-core', 'rill']:
         binary = contents / 'MacOS' / name
         require(os.access(binary, os.X_OK) and run('lipo', '-archs', binary, capture=True) == 'arm64',
                 f'Expected executable arm64 {name}')
@@ -139,7 +139,7 @@ def verify_mac(app, credentials):
     if credentials:
         run('xcrun', 'stapler', 'validate', app)
         run('spctl', '--assess', '--type', 'execute', '--verbose=2', app)
-    return contents / 'MacOS/nexa-core'
+    return contents / 'MacOS'
 
 
 def mac_zip(app, archive):
@@ -150,7 +150,7 @@ def sign_mac(app, credentials):
     identity, profile = credentials or ('-', None)
     flags = ['--force', '--sign', identity, '--options', 'runtime',
              '--timestamp' if credentials else '--timestamp=none']
-    for name in ['Lumi-ui', 'nexa-core']:
+    for name in ['Lumi-ui', 'lumi-core', 'rill']:
         run('codesign', *flags, app / 'Contents/MacOS' / name)
     run('codesign', *flags, app)
     run('codesign', '--verify', '--deep', '--strict', app)
@@ -165,7 +165,7 @@ def sign_mac(app, credentials):
 
 def windows_code(app):
     files = [p for p in app.rglob('*') if p.suffix.lower() in {'.exe', '.dll'}]
-    for required in ['Lumi.exe', 'nexa-core.exe', 'ui/Lumi.exe']:
+    for required in ['Lumi.exe', 'lumi-core.exe', 'rill.exe', 'ui/Lumi.exe']:
         require(app / required in files, f'Missing {required}')
     for path in files:
         with path.open('rb') as pe:
@@ -185,19 +185,67 @@ def verify_windows(app, credentials):
                 "if ($s.Status -ne 'Valid' -or !$s.TimeStamperCertificate -or "
                 f"$s.SignerCertificate.Thumbprint -ne '{credentials[0]}') {{exit 1}}",
                 env=dict(os.environ, LUMI_VERIFY_FILE=str(path)))
-    return app / 'nexa-core.exe'
+    return app
+
+
+def smoke_core(bin_dir, data, mac):
+    # Exercise the extracted pair with a local-only profile, never user settings.
+    data.mkdir(mode=0o700)
+    host = '127.0.0.1'
+    with socket.socket() as a, socket.socket() as b, socket.socket() as c, socket.socket() as d:
+        for sock in (a, b, c, d):
+            sock.bind((host, 0))
+        listen, ipc, mixed, api = (s.getsockname()[1] for s in (a, b, c, d))
+    settings = dict(mode='global', engine='rill', mixedPort=mixed, apiPort=api, activeProfileId='test')
+    profile = dict(id='test', format='Clash', rawConfig=(
+        'proxies: [{name: test, type: vless, server: 127.0.0.1, port: 443, '
+        'uuid: 11111111-2222-4333-8444-555555555555}]'))
+    (data / 'settings.json').write_text(json.dumps(settings))
+    (data / 'profiles.json').write_text(json.dumps([profile]))
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith('LUMI_RILL_')}
+    core = bin_dir / ('lumi-core' if mac else 'lumi-core.exe')
+    with subprocess.Popen([core, 'daemon', '--listen', f'{host}:{listen}', '--ipc', f'{host}:{ipc}',
+                           '--data-dir', data], cwd=data, env=env) as daemon:
+        try:
+            deadline = time.monotonic() + 25
+            while time.monotonic() < deadline and daemon.poll() is None:
+                conn = http.client.HTTPConnection(host, listen, timeout=1)
+                try:
+                    conn.request('GET', '/api/v1/status')
+                    response = conn.getresponse()
+                    status = json.loads(response.read(1 << 20))
+                    require(response.status == 200 and status.get('supervisor') == 'lumi-rust' and
+                            status.get('engine') == 'rill' and status.get('coreState') == 'running' and
+                            status.get('workerPid', 0) > 0, 'Bundled rill worker failed')
+                    return
+                except (OSError, http.client.HTTPException):
+                    time.sleep(0.2)
+                finally:
+                    conn.close()
+            raise SystemExit('Bundled lumi-core failed to start')
+        finally:
+            if daemon.poll() is None:
+                if mac:
+                    daemon.terminate()
+                else:
+                    run('taskkill.exe', '/T', '/F', '/PID', str(daemon.pid))
+                try:
+                    daemon.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    daemon.kill()
+                    raise
 
 
 def build(work, mac, credentials):
     app, bin_dir = package_ui(work, mac)
-    build_go(bin_dir, mac)
+    build_rust(work, bin_dir, mac)
     archive = work / 'desktop.zip'
     check = work / 'verify'
     if mac:
         sign_mac(app, credentials)
         mac_zip(app, archive)  # rebuild after stapling, never distribute the submission
         run('ditto', '-x', '-k', archive, check)
-        core = verify_mac(check / app.name, credentials)
+        verified = verify_mac(check / app.name, credentials)
     else:
         if credentials:
             thumb, timestamp = credentials
@@ -210,22 +258,20 @@ def build(work, mac, credentials):
                     output.write(path, path.relative_to(app.parent))
         with zipfile.ZipFile(archive) as output:
             output.extractall(check)
-        core = verify_windows(check / app.name, credentials)
+        verified = verify_windows(check / app.name, credentials)
     resources = check / app.name / ('Contents/Resources/nsh' if mac else 'ui/nsh')
-    for name in ['bundle.nshc', 'app.json', 'assets/assets/mark.png']:
-        resource = resources / name
-        require(resource.is_file() and resource.stat().st_size > 0, f'Missing NSH resource: {name}')
+    require(not (resources / 'bundle.nshc').exists(), 'Unexpected TSX bundle in Rust app')
+    require((resources / 'app.json').is_file(), 'Missing NSH app.json')
     metadata = json.loads((resources / 'app.json').read_bytes())
     source = json.loads((work / 'source/nsh.json').read_bytes())
     require(all(metadata[k] == source[k] for k in ('id', 'name', 'version')), 'Wrong NSH app')
-    if not mac and platform.system() != 'Windows':
-        require(not credentials, 'Cross-validation is test-only')
-        info = run('go', 'version', '-m', core, capture=True)
-        require('\tpath\tnexa-core/cmd/nexa-core\n' in info and
-                '\tdep\tgithub.com/sagernet/sing-box\tv1.14.9\t' in info, 'Wrong Windows core')
-        print('Windows x64 archive verified statically; Windows executables were not run.')
-    else:
-        require('sing-box 1.14.9' in run(core, 'version', capture=True), 'Core version mismatch')
+    # Compare *signed* payloads, including in cross-tests that cannot run PE files.
+    for name in ['Lumi', 'lumi-core', 'rill']:
+        binary = name if mac else name + '.exe'
+        require(filecmp.cmp(bin_dir / binary, verified / binary, shallow=False),
+                f'Archive binary mismatch: {binary}')
+    if mac or platform.system() == 'Windows':
+        smoke_core(verified, work / 'smoke', mac)
     return archive
 
 
@@ -242,9 +288,6 @@ def main():
     mac = host_mac if args.target is None else args.target == 'macos'
     if mac != host_mac:
         require(args.test and host_mac, 'Only macOS to Windows --test supports cross-builds')
-        runtime = Path(os.environ.get('NSH_RUNTIME', ''))
-        require(runtime.is_absolute() and (runtime / 'windows/nsh-windows-app.exe').is_file(),
-                'Set NSH_RUNTIME to the absolute path of the Windows NSH runtime directory')
     credentials = preflight(mac) if args.release else None
     name = 'Lumi-macos-arm64.zip' if mac else 'Lumi-windows-x64-portable.zip'
     destination = HERE / name

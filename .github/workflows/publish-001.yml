@@ -53,5 +53,7 @@ jobs:
     permissions:
       contents: write
     uses: ./.github/workflows/delta.yml
+    secrets:
+      LUMI_UPDATE_KEY: ${{ secrets.LUMI_UPDATE_KEY }}
     with:
       tag: v0.0.1

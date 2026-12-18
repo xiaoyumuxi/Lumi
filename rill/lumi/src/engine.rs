@@ -60,7 +60,13 @@ impl Daemon {
         } else {
             "error"
         };
-        json!({"coreState":state,"supervisor":"lumi-rust","engine":"rill","version":env!("CARGO_PKG_VERSION"),"workerPid":self.worker.as_ref().map_or(0,Worker::pid),"startedAt":self.started,"restartCount":self.restarts,"lastError":self.error,"settings":self.public(),"activeProfileId":self.settings["activeProfileId"],"tailscaleState":"Stopped","goroutines":0,"memoryBytes":0,"tunService":{"supported":false},"warnings":["Rust preview: global Mixed only"]})
+        let selected = match &self.worker {
+            Some(worker) => worker.selected_node.clone(),
+            None => config::selected(&self.settings, &self.profiles)
+                .map(|node| node.name)
+                .unwrap_or_default(),
+        };
+        json!({"selectedNode":selected,"coreState":state,"supervisor":"lumi-rust","engine":"rill","version":env!("CARGO_PKG_VERSION"),"workerPid":self.worker.as_ref().map_or(0,Worker::pid),"startedAt":self.started,"restartCount":self.restarts,"lastError":self.error,"settings":self.public(),"activeProfileId":self.settings["activeProfileId"],"tailscaleState":"Stopped","goroutines":0,"memoryBytes":0,"tunService":{"supported":false},"warnings":["Rust preview: global Mixed only"]})
     }
     pub(crate) async fn stop(&mut self) -> Result<(), String> {
         self.error.clear();

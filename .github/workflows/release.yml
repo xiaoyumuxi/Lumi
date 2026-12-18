@@ -57,14 +57,14 @@ jobs:
         include:
           - os: macos-15
             platform: macos-arm64
-            binary: nexa-core
+
             archive: nsh-macos-arm64.tar.gz
-            sha256: eed54ce5bdcafee33fcc99d63203b5bfcae478cb805c72df35c8b65aa27a9913
+            sha256: 023f7b2d5c6fa2cc8d4bfe7e65810424234bdd0b3eb4f2f7d0f4dfec96026301
           - os: windows-2025
             platform: windows-x64
-            binary: nexa-core.exe
+
             archive: nsh-windows-x86_64.zip
-            sha256: 2fded0e8d9634a81e4d9cabba297a7e1a17786664f318eb19851c873e856a8c4
+            sha256: 2afa06c3d2514c062a7b02d7acec1a3ff6bdd8a3187b9dc40cc804e23681c8d2
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     defaults:
@@ -74,14 +74,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: core/go.mod
-          cache: false
+      - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Install longbridge/nsh 0.9.0
+      - name: Install longbridge/nsh 0.10.0
         shell: pwsh
         env:
           ARCHIVE: ${{ matrix.archive }}
@@ -90,7 +87,7 @@ jobs:
           $dir = Join-Path $env:RUNNER_TEMP 'nsh-install'
           New-Item -ItemType Directory -Path $dir | Out-Null
           $file = Join-Path $dir $env:ARCHIVE
-          Invoke-WebRequest "https://github.com/longbridge/nsh/releases/download/v0.9.0/$env:ARCHIVE" -OutFile $file
+          Invoke-WebRequest "https://github.com/longbridge/nsh/releases/download/v0.10.0/$env:ARCHIVE" -OutFile $file
           if ((Get-FileHash $file -Algorithm SHA256).Hash -ne $env:SHA256) { throw 'Invalid nsh checksum' }
           if ($IsWindows) {
             Expand-Archive $file -DestinationPath $dir
@@ -103,16 +100,13 @@ jobs:
         run: |
           nsh --version
           nsh check .
-          nsh test .
+          cargo test --locked --manifest-path ui/Cargo.toml --lib
           nsh build . --release
-          test -s .nsh/out/bundle.nshc
-      - name: Test and build core
-        working-directory: core
-        env:
-          BINARY: ${{ matrix.binary }}
+      - name: Test and build Rust core
+        working-directory: rill
         run: |
-          python -B ../packaging/build_core.py --test
-          test -s "bin/$BINARY"
+          cargo test --locked -p lumi-core
+          cargo build --locked --release -p lumi-core -p rill
       - name: Build installer
         run: python -B packaging/test_installers.py
       - uses: actions/upload-artifact@v4
@@ -148,8 +142,8 @@ jobs:
           set -eu
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
           cd "$RUNNER_TEMP"
-          curl -fsSL --retry 3 https://github.com/longbridge/nsh/releases/download/v0.9.0/nsh-linux-x86_64.tar.gz -o nsh.tgz
-          echo 'd6fd87bed647299bafbe81da9b1f5d65a035e4c8af420a237c285cbd632cd200  nsh.tgz' | sha256sum -c -
+          curl -fsSL --retry 3 https://github.com/longbridge/nsh/releases/download/v0.10.0/nsh-linux-x86_64.tar.gz -o nsh.tgz
+          echo 'e3cf02629ba3efc781f76a60a29b7a85d89c5fba700dc868f346136f987e7f01  nsh.tgz' | sha256sum -c -
           tar xzf nsh.tgz
           echo "$RUNNER_TEMP/nsh/bin" >> "$GITHUB_PATH"
           if ! command -v kotlinc; then

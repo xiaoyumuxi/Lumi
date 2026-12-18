@@ -1,6 +1,7 @@
 use crate::{
-    Shared, config,
+    Daemon, Shared, config,
     engine::{now, save},
+    subscription,
 };
 use axum::{
     Json, Router,
@@ -53,27 +54,76 @@ async fn import(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
     };
     let mut d = s.lock().await;
     let id = format!("local-{}", now());
-    if d.profiles.iter().any(|p| p["id"] == id) {
+    let p = json!({"id":id,"kind":"local","name":body["name"].as_str().unwrap_or("Local"),"updated":now(),"format":format,"injectTailscale":false,"nodes":1,"rawConfig":raw});
+    let result = summary(&p);
+    store(&mut d, p, body["activate"] == true).await?;
+    Ok(Json(result))
+}
+
+async fn preview(Json(body): Json<V>) -> Reply {
+    let input = body["input"]
+        .as_str()
+        .ok_or_else(|| bad("input required"))?
+        .to_owned();
+    tokio::task::spawn_blocking(move || subscription::preview(&input))
+        .await
+        .map_err(|_| bad(subscription::INVALID))?
+        .map(Json)
+        .map_err(bad)
+}
+
+async fn select(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
+    let payload = body["payload"]
+        .as_str()
+        .ok_or_else(|| bad("payload required"))?;
+    let name = body["name"].as_str().ok_or_else(|| bad("name required"))?;
+    // Never fetch at selection time. Keep all validated nodes for explicit failover.
+    let nodes = subscription::nodes(payload).map_err(bad)?;
+    if !nodes.iter().any(|(node, _)| node.name == name) {
+        return Err(bad(subscription::INVALID));
+    }
+    let format = if nodes[0].1.get("outbounds").is_some() {
+        "sing-box"
+    } else {
+        "Clash"
+    };
+    let raw = payload.trim().trim_start_matches('\u{feff}');
+    let mut d = s.lock().await;
+    let timestamp = now();
+    let p = json!({
+        "id":format!("subscription-{timestamp}"), "kind":"local", "name":name,
+        "selectedNode":name, "updated":timestamp, "format":format,
+        "injectTailscale":false, "nodes":nodes.len(), "rawConfig":raw
+    });
+    store(&mut d, p, true).await?;
+    Ok(Json(d.status()))
+}
+
+async fn store(d: &mut Daemon, p: V, activate: bool) -> Result<(), (StatusCode, Json<V>)> {
+    if d.profiles.iter().any(|old| old["id"] == p["id"]) || d.settings["activeProfileId"] == p["id"]
+    {
         return Err(bad("duplicate profile"));
     }
-    let p = json!({"id":id,"kind":"local","name":body["name"].as_str().unwrap_or("Local"),"updated":now(),"format":format,"injectTailscale":false,"nodes":1,"rawConfig":raw});
     let mut next = d.settings.clone();
-    next["activeProfileId"] = json!(id);
-    config::selected(&next, std::slice::from_ref(&p)).map_err(bad)?;
+    next["activeProfileId"] = p["id"].clone();
+    // Validate the new primary independently of the old profile's permissions.
+    config::selected(
+        &json!({"activeProfileId":p["id"]}),
+        std::slice::from_ref(&p),
+    )
+    .map_err(bad)?;
     let path = d.dir.join("profiles.json");
-    d.profiles.push(p.clone());
+    d.profiles.push(p);
     if let Err(e) = save(&path, &V::Array(d.profiles.clone())) {
         d.profiles.pop();
         return Err(bad(e));
     }
-    if body["activate"] == true
-        && let Err(e) = d.apply(next, true).await
-    {
+    if activate && let Err(e) = d.apply(next, true).await {
         d.profiles.pop();
         save(&path, &V::Array(d.profiles.clone())).map_err(bad)?;
         return Err(bad(e));
     }
-    Ok(Json(summary(&p)))
+    Ok(())
 }
 async fn patch(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
     let mut d = s.lock().await;
@@ -160,6 +210,8 @@ pub(crate) fn app(s: Shared, addr: SocketAddr) -> Router {
  .route("/core/{action}",post(manage))
  .route("/profiles",get(|State(s):State<Shared>|async move{let d=s.lock().await;Json(json!({"profiles":d.profiles.iter().map(summary).collect::<Vec<_>>(),"activeProfileId":d.settings["activeProfileId"]}))}))
  .route("/profiles/import-file",post(import))
+ .route("/subscription/preview",post(preview))
+ .route("/subscription/select",post(select))
  .route("/profiles/{id}/activate",post(|State(s):State<Shared>,RoutePath(id):RoutePath<String>|async move{let mut d=s.lock().await;let mut next=d.settings.clone();next["activeProfileId"]=json!(id);d.apply(next,true).await.map_err(bad)?;Ok::<_,(StatusCode,Json<V>)>(Json(d.status()))}))
  .route("/clash/proxies",get(|State(s):State<Shared>|async move{let d=s.lock().await;d.worker.as_ref().ok_or_else(||bad("worker stopped"))?.proxies().await.map(Json).map_err(bad)}))
  .route("/rules",get(||async{Json(json!({"rules":[]}))}))
@@ -177,3 +229,7 @@ pub(crate) fn app(s: Shared, addr: SocketAddr) -> Router {
         .layer(DefaultBodyLimit::max(8 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(addr, access))
 }
+
+#[cfg(test)]
+#[path = "subscription_tests.rs"]
+mod subscription_tests;

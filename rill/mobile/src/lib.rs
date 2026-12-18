@@ -32,7 +32,7 @@ fn api(name: String, healthy: Arc<std::sync::atomic::AtomicBool>) -> Router {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64;
-    let state = json!({"coreState":"running","supervisor":"lumi-android-rust","engine":"rill","version":env!("CARGO_PKG_VERSION"),"workerPid":std::process::id(),"startedAt":since,"restartCount":0,"activeProfileId":"mobile","settings":{"engine":"rill","mode":"global","activeProfileId":"mobile","tunMode":true,"systemProxy":false,"allowLan":false},"tailscaleState":"Stopped"});
+    let state = json!({"coreState":"running","selectedNode":name,"supervisor":"lumi-android-rust","engine":"rill","version":env!("CARGO_PKG_VERSION"),"workerPid":std::process::id(),"startedAt":since,"restartCount":0,"activeProfileId":"mobile","settings":{"engine":"rill","mode":"global","activeProfileId":"mobile","tunMode":true,"systemProxy":false,"allowLan":false},"tailscaleState":"Stopped"});
     let profiles = json!({"activeProfileId":"mobile","profiles":[{"id":"mobile","name":name,"kind":"local","nodes":1,"format":"Clash","rawConfig":"","injectTailscale":false}]});
     let proxies = json!({"proxies":{"GLOBAL":{"name":"GLOBAL","type":"Selector","now":name,"all":[name]},(name.clone()):{"name":name,"type":"Proxy","history":[]}}});
     Router::new()

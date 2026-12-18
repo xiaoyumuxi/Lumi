@@ -1,9 +1,9 @@
 name: Rill verification
 on:
   pull_request:
-    paths: ['start.sh', 'start.ps1', 'rill/**', 'core/internal/supervisor/**', 'core/internal/rilldns/**', 'core/internal/rilltun/**', 'core/internal/sysproxy/**', 'core/cmd/nexa-core/**', 'core/go.*', '.github/workflows/rill*.yml', '.gitignore']
+    paths: ['start.sh', 'start.ps1', 'rill/**', '.github/workflows/rill*.yml', '.gitignore']
   push:
-    paths: ['start.sh', 'start.ps1', 'rill/**', 'core/internal/supervisor/**', 'core/internal/rilldns/**', 'core/internal/rilltun/**', 'core/internal/sysproxy/**', 'core/cmd/nexa-core/**', 'core/go.*', '.github/workflows/rill*.yml', '.gitignore']
+    paths: ['start.sh', 'start.ps1', 'rill/**', '.github/workflows/rill*.yml', '.gitignore']
   workflow_dispatch:
 permissions:
   contents: read
@@ -49,25 +49,12 @@ jobs:
         run: |
           cargo build --locked -p rill
           python -B tools/bench_relay.py --quick --binary target/debug/rill
-      - name: Rust desktop supervisor without Go
+      - name: Rust desktop supervisor
         if: runner.os != 'Windows'
         run: |
           bash -n ../start.sh
           cargo build --locked -p lumi-core -p rill
           python -B tools/check_lumi.py --rust --daemon target/debug/lumi-core
           echo "RILL_TEST_RUST_DAEMON=$PWD/target/debug/lumi-core" >> "$GITHUB_ENV"
-      - uses: actions/setup-go@v5
-        if: runner.os == 'macOS'
-        with:
-          go-version-file: core/go.mod
-          cache-dependency-path: core/go.sum
-      - name: Lumi desktop supervisor and Mixed data path
-        if: runner.os == 'macOS'
-        run: |
-          (cd ../core && go test -mod=readonly ./internal/rilltun ./internal/supervisor -run TestRill)
-          (cd ../core && go test -race -tags with_gvisor -mod=readonly ./internal/rilldns ./internal/rilltun ./internal/sysproxy)
-          (cd ../core && go build -tags with_gvisor -mod=readonly -ldflags='-checklinkname=0' -o ../rill/target/lumi-test ./cmd/nexa-core)
-          python -B tools/check_lumi.py --daemon target/lumi-test
-          echo "RILL_TEST_LUMI_DAEMON=$PWD/target/lumi-test" >> "$GITHUB_ENV"
       - name: Ephemeral signer, negative gates and real TCP through the dynamic library
         run: python -B tools/check_native.py

@@ -144,28 +144,6 @@ def exchange(listener, port, user, http):
             require(exact(client, len(data)) == data[::-1], 'download mismatch')
 
 
-def dns_exchange(listener, port, user):
-    # First answer a hosts override locally, then prove the other query crosses VLESS.
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
-        client.settimeout(5)
-        for label, address in [(b'local', b'\xc0\x00\x02\x0a'), (b'other', b'\xc0\x00\x02\x0b')]:
-            question = b'\x05' + label + b'\x07invalid\x00\x00\x01\x00\x01'
-            query = bytes.fromhex('abcd01000001000000000000') + question
-            client.sendto(query, (HOST, port))
-            if label == b'other':
-                with listener.accept()[0] as peer:
-                    peer.settimeout(5)
-                    header = b'\x00' + user.bytes + bytes([0, 1, 0, 53, 1, 192, 0, 2, 53])
-                    require(exact(peer, len(header)) == header, 'wrong DNS upstream')
-                    remote = exact(peer, int.from_bytes(exact(peer, 2), 'big'))
-                    require(remote[12:].startswith(question), 'DNS question mismatch')
-                    reply = remote[:2] + bytes.fromhex('81800001000100000000') + question
-                    reply += bytes.fromhex('c00c000100010000003c0004') + address
-                    peer.sendall(b'\x00\x00' + len(reply).to_bytes(2, 'big') + reply)
-            response, sender = client.recvfrom(4096)
-            require(sender == (HOST, port) and response[:2] == query[:2] and response.endswith(address), 'DNS answer mismatch')
-
-
 def check(args, folder):
     user = uuid.uuid4()
     with contextlib.ExitStack() as stack:
@@ -179,15 +157,14 @@ def check(args, folder):
         profile = {'id': 'local', 'name': 'Local test', 'kind': 'local', 'format': 'Clash', 'nodes': 1,
                    'rawConfig': json.dumps({'proxies': [{'name': NODE, 'type': 'vless', 'server': HOST,
                                                          'port': server, 'uuid': str(user), 'tls': False, 'network': 'tcp'}]})}
-        if args.rust:
-            backup = stack.enter_context(socket.socket())
-            backup.bind((HOST, 0))
-            backup.listen()
-            backup.settimeout(5)
-            backup_user = uuid.uuid4()
-            raw = json.loads(profile['rawConfig'])
-            raw['proxies'].append(dict(raw['proxies'][0], name='Backup', port=backup.getsockname()[1], uuid=str(backup_user)))
-            profile.update(rawConfig=json.dumps(raw), nodes=2)
+        backup = stack.enter_context(socket.socket())
+        backup.bind((HOST, 0))
+        backup.listen()
+        backup.settimeout(5)
+        backup_user = uuid.uuid4()
+        raw = json.loads(profile['rawConfig'])
+        raw['proxies'].append(dict(raw['proxies'][0], name='Backup', port=backup.getsockname()[1], uuid=str(backup_user)))
+        profile.update(rawConfig=json.dumps(raw), nodes=2)
         settings = {'mode': 'global', 'mixedPort': mixed, 'apiPort': clash, 'activeProfileId': 'local',
                     'systemProxy': False, 'systemProxyGuard': False, 'tunMode': False, 'allowLan': False}
         for name, obj in [('settings', settings), ('profiles', [profile])]:
@@ -228,47 +205,35 @@ def check(args, folder):
             config = {'override': True, 'hosts': ['local.invalid=192.0.2.10'], 'remoteServer': '192.0.2.53'}
             call(control, '/api/v1/settings', 'PATCH', {'tunMode': True}, 400)
             call(control, '/api/v1/settings', 'PATCH', {'systemProxy': True}, 400)
-            if args.rust:
-                require(status.get('supervisor') == 'lumi-rust', 'not a Rust supervisor')
-                public = call(control, '/api/v1/profiles')
-                require(str(user) not in str(public) and public['profiles'][0]['id'] == 'local', 'profile leak')
-                call(control, '/api/v1/settings', 'PATCH', {'dns': config}, 400)
-                call(control, '/api/v1/settings', 'PATCH', {'mixedPort': server}, 400)
-                require(call(control, '/api/v1/settings')['mixedPort'] == mixed, 'port rollback')
-                imported = call(control, '/api/v1/profiles/import-file', 'POST', {
-                    'dataBase64': base64.b64encode(profile['rawConfig'].encode()).decode(), 'name': 'Second', 'activate': True})
-                require(imported['id'] == call(control, '/api/v1/status')['activeProfileId'], 'activation failed')
-                require(json.loads((folder / 'settings.json').read_text())['activeProfileId'] == imported['id'], 'settings not persisted')
-                call(control, '/api/v1/profiles/local/activate', 'POST')
-                exchange(listener, mixed, user, True)
-            else:
-                with socket.socket() as blocker:
-                    blocker.bind((HOST, dns_port))
-                    blocker.listen()
-                    call(control, '/api/v1/settings', 'PATCH', {'dns': config}, 500)
-                    require(not call(control, '/api/v1/settings')['dns']['override'], 'failed DNS did not roll back')
-                    exchange(listener, mixed, user, True)
-                call(control, '/api/v1/settings', 'PATCH', {'dns': config})
-                dns_exchange(listener, dns_port, user)
+            require(status.get('supervisor') == 'lumi-rust', 'not a Rust supervisor')
+            public = call(control, '/api/v1/profiles')
+            require(str(user) not in str(public) and public['profiles'][0]['id'] == 'local', 'profile leak')
+            call(control, '/api/v1/settings', 'PATCH', {'dns': config}, 400)
+            call(control, '/api/v1/settings', 'PATCH', {'mixedPort': server}, 400)
+            require(call(control, '/api/v1/settings')['mixedPort'] == mixed, 'port rollback')
+            imported = call(control, '/api/v1/profiles/import-file', 'POST', {
+                'dataBase64': base64.b64encode(profile['rawConfig'].encode()).decode(), 'name': 'Second', 'activate': True})
+            require(imported['id'] == call(control, '/api/v1/status')['activeProfileId'], 'activation failed')
+            require(json.loads((folder / 'settings.json').read_text())['activeProfileId'] == imported['id'], 'settings not persisted')
+            call(control, '/api/v1/profiles/local/activate', 'POST')
+            exchange(listener, mixed, user, True)
             pid = call(control, '/api/v1/status')['workerPid']
             restarted = call(control, '/api/v1/core/restart', 'POST')
             require(restarted['workerPid'] != pid and restarted['coreState'] == 'running', 'restart failed')
             exchange(listener, mixed, user, True)
-            if args.rust:
-                call(control, '/api/v1/settings', 'PATCH', {'autoSwitch': True, 'backupNode': 'Backup', 'directFallback': True})
-                exchange(listener, mixed, user, True)
-                require(call(control, '/api/v1/clash/proxies')['lastTcpExit'] == NODE, 'healthy primary not used')
-                call(control, '/api/v1/settings', 'PATCH', {'autoSwitch': False, 'directFallback': False, 'backupNode': ''})
+            call(control, '/api/v1/settings', 'PATCH', {'autoSwitch': True, 'backupNode': 'Backup', 'directFallback': True})
+            exchange(listener, mixed, user, True)
+            require(call(control, '/api/v1/clash/proxies')['lastTcpExit'] == NODE, 'healthy primary not used')
+            call(control, '/api/v1/settings', 'PATCH', {'autoSwitch': False, 'directFallback': False, 'backupNode': ''})
             listener.close()
             no_direct(mixed)
-            if args.rust:
-                check_policy(control, mixed, backup, backup_user, folder, imported)
+            check_policy(control, mixed, backup, backup_user, folder, imported)
             require(call(control, '/api/v1/core/stop', 'POST')['coreState'] == 'stopped', 'stop failed')
             for port in (mixed, ipc, clash, dns_port):
                 with socket.socket() as sock:
                     sock.settimeout(1)
                     require(sock.connect_ex((HOST, port)) != 0, 'worker port still open')
-            print('Rust' if args.rust else 'Go + DNS', 'PASS Lumi supervisor: config, health/PID, selector, settings rejection, Mixed SOCKS + CONNECT, VLESS payloads, settings rollback, restart, port release')
+            print('Rust', 'PASS Lumi supervisor: config, health/PID, selector, settings rejection, Mixed SOCKS + CONNECT, VLESS payloads, settings rollback, restart, port release')
         finally:
             if daemon.poll() is None:
                 daemon.terminate()

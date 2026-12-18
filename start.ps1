@@ -2,10 +2,8 @@ param([switch]$Web)
 
 $ErrorActionPreference = 'Stop'
 $Dir = $PSScriptRoot
-$Backend = if ($env:LUMI_BACKEND) { $env:LUMI_BACKEND } else { 'rust' }
-if ($Backend -notin @('rust','go')) { throw 'LUMI_BACKEND must be rust or go' }
-$CoreBin = if ($Backend -eq 'rust') { Join-Path $Dir 'rill\target\debug\lumi-core.exe' } else { Join-Path $Dir 'core\bin\nexa-core.exe' }
-$DataDir = if ($env:NEXA_DATA_DIR) { $env:NEXA_DATA_DIR } else { Join-Path $Dir '.nexa-dev' }
+$CoreBin = Join-Path $Dir 'rill\target\debug\lumi-core.exe'
+$DataDir = if ($env:NEXA_DATA_DIR) { $env:NEXA_DATA_DIR } else { Join-Path $Dir '.lumi-rust-dev' }
 $Listen = if ($env:NEXA_LISTEN) { $env:NEXA_LISTEN } else { '127.0.0.1:9091' }
 $Ipc = if ($env:NEXA_IPC) { $env:NEXA_IPC } else { '127.0.0.1:9092' }
 $Port = if ($env:NEXA_WEB_PORT) { $env:NEXA_WEB_PORT } else { '8790' }
@@ -24,7 +22,7 @@ function Test-DaemonReady {
     $response = $request.GetResponse()
     $reader = [IO.StreamReader]::new($response.GetResponseStream())
     $status = $reader.ReadToEnd() | ConvertFrom-Json
-    if (($status.supervisor -eq 'lumi-rust') -ne ($Backend -eq 'rust')) { throw "Different backend already listening at $Listen" }
+    if ($status.supervisor -ne 'lumi-rust') { throw "Different backend already listening at $Listen" }
     if ($response.StatusCode -ne 200 -or $status.coreState -notin @('running','stopped','restarting','error')) {
       throw "Unexpected service at $Listen"
     }
@@ -42,16 +40,7 @@ function Ensure-Daemon {
     Write-Host "[nexa] Reusing daemon at $Listen"
     return
   }
-  $build = Join-Path $Dir 'packaging\build_core.py'
-  if ($Backend -eq 'rust') {
-    cargo build --locked --manifest-path (Join-Path $Dir 'rill\Cargo.toml') --target-dir (Join-Path $Dir 'rill\target') -p lumi-core -p rill
-  } elseif (Get-Command py.exe -ErrorAction SilentlyContinue) {
-    py.exe -3 -B $build
-  } elseif (Get-Command python.exe -ErrorAction SilentlyContinue) {
-    python.exe -B $build
-  } else {
-    python3.exe -B $build
-  }
+  cargo build --locked --manifest-path (Join-Path $Dir 'rill\Cargo.toml') --target-dir (Join-Path $Dir 'rill\target') -p lumi-core -p rill
   if ($LASTEXITCODE -ne 0) { throw 'Core build failed' }
   if (Test-DaemonReady) { return }
   $arguments = "daemon --listen $Listen --ipc `"$Ipc`" --data-dir `"$($DataDir.TrimEnd('\'))`""
@@ -66,7 +55,7 @@ function Ensure-Daemon {
 
 function Stop-OwnedProcess($Child) {
   if ($Child -and -not $Child.HasExited) {
-    if ($Backend -eq 'rust' -and $Child -eq $script:DaemonProc) {
+    if ($Child -eq $script:DaemonProc) {
       & "$env:SystemRoot\System32\taskkill.exe" /PID $Child.Id /T /F | Out-Null
     } else {
       Stop-Process -InputObject $Child -ErrorAction SilentlyContinue
@@ -80,6 +69,7 @@ $locked = $false
 try {
   try { $locked = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $locked = $true }
   if (-not $locked) { throw '[nexa] Launcher already running.' }
+  if ((nsh --version) -notmatch '^nsh 0\.10\.') { throw 'Lumi requires NSH 0.10.x' }
   Ensure-Daemon
   $uiArgs = if ($Web) { "run . --target web --port $Port" } else { 'run .' }
   $UiProc = Start-Process -FilePath 'nsh' -WorkingDirectory $Dir -ArgumentList $uiArgs -NoNewWindow -PassThru

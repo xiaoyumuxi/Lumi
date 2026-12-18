@@ -234,8 +234,25 @@ fn policy(settings: &Value) -> Result<(bool, bool, &str), String> {
     Ok((switch, flag("directFallback")?, backup))
 }
 
+fn active<'a>(settings: &Value, profiles: &'a [Value]) -> Result<&'a Value, String> {
+    let id = settings["activeProfileId"]
+        .as_str()
+        .filter(|s| text(s))
+        .ok_or(PROFILE)?;
+    let mut matches = profiles.iter().filter(|p| p["id"] == id);
+    let profile = matches.next().ok_or(PROFILE)?;
+    if matches.next().is_some() || !off(profile, "injectTailscale") {
+        return Err(PROFILE.into());
+    }
+    Ok(profile)
+}
+
 pub fn selected(settings: &Value, profiles: &[Value]) -> Result<Node, String> {
-    let name = environment("LUMI_RILL_NODE")?;
+    // A persisted choice belongs to its profile, never to the daemon process.
+    let name = match active(settings, profiles)?.get("selectedNode") {
+        Some(value) => Some(value.as_str().ok_or(NODE)?.to_owned()),
+        None => environment("LUMI_RILL_NODE")?,
+    };
     let dir = environment("LUMI_RILL_MODULE_DIR")?;
     let mut primary = select(settings, profiles, name.as_deref(), dir.as_deref())?;
     let (switch, direct, backup) = policy(settings)?;
@@ -317,15 +334,7 @@ fn select(
     if requested.is_some_and(|s| !valid_name(s)) {
         return Err(NODE.into());
     }
-    let id = settings["activeProfileId"]
-        .as_str()
-        .filter(|s| text(s))
-        .ok_or(PROFILE)?;
-    let mut matches = profiles.iter().filter(|p| p["id"] == id);
-    let profile = matches.next().ok_or(PROFILE)?;
-    if matches.next().is_some() || !off(profile, "injectTailscale") {
-        return Err(PROFILE.into());
-    }
+    let profile = active(settings, profiles)?;
     let raw = profile["rawConfig"].as_str().ok_or(PROFILE)?;
     let format = profile["format"].as_str().ok_or(PROFILE)?;
     let sing = format.eq_ignore_ascii_case("sing-box");
