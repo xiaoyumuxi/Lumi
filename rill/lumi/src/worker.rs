@@ -16,8 +16,9 @@ use tokio::{
 
 // The bundled Lumi and Rill binaries are versioned together.
 const VERSION: &str = concat!("rill/", env!("CARGO_PKG_VERSION"));
-const MAX_RESPONSE: usize = 64 * 1024;
+const MAX_RESPONSE: usize = 512 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+const POOL_STDIN_LIMIT: usize = 2 * 1024 * 1024;
 
 pub struct Worker {
     pub(crate) selected_node: String,
@@ -34,10 +35,22 @@ impl Worker {
         api: u16,
         ipc: SocketAddr,
         logs: LogBuffer,
+        pool_json: Option<Value>,
     ) -> Result<Self, String> {
         let (mixed, api) = endpoints(mixed, api, ipc)?;
         let selected_node = node.name.clone();
-        let mut command = command(node, mixed, api, ipc)?;
+        let pool_bytes = match pool_json {
+            Some(pool) => {
+                let bytes =
+                    serde_json::to_vec(&pool).map_err(|_| "invalid pool JSON".to_owned())?;
+                if bytes.len() > POOL_STDIN_LIMIT {
+                    return Err("Rill pool document too large".into());
+                }
+                Some(bytes)
+            }
+            None => None,
+        };
+        let mut command = command(node, mixed, api, ipc, pool_bytes.is_some())?;
         // Avoid even probing an unrelated listener. Rill's own binds remain authoritative.
         for addr in [mixed, api, ipc] {
             TcpListener::bind(addr)
@@ -45,6 +58,20 @@ impl Worker {
                 .map_err(|e| format!("Rill cannot bind {addr}: {e}"))?;
         }
         let mut child = command.spawn().map_err(|e| format!("start Rill: {e}"))?;
+        // Feed the bounded pool document and close stdin immediately so the
+        // child never blocks waiting for EOF on a full pipe.
+        if let Some(bytes) = pool_bytes {
+            if let Some(mut stdin) = child.stdin.take() {
+                tokio::spawn(async move {
+                    if stdin.write_all(&bytes).await.is_ok() {
+                        let _ = stdin.shutdown().await;
+                    }
+                });
+            } else {
+                terminate(&mut child).await?;
+                return Err("Rill stdin unavailable".into());
+            }
+        }
         // Stream worker stderr into the control-plane log buffer. The task ends
         // on pipe EOF when the child exits, so it never holds the runtime awake.
         if let Some(stderr) = child.stderr.take() {
@@ -103,12 +130,118 @@ impl Worker {
         matches!(self.child.try_wait(), Ok(Some(_)))
     }
 
-    /// Real worker health snapshot (including activeInboundTasks).
-    pub async fn health(&self) -> Result<Value, String> {
+    fn alive(&self) -> Result<(), String> {
         if self.child.id().is_none() {
             return Err("Rill has exited".into());
         }
+        Ok(())
+    }
+
+    /// Real worker health snapshot (including activeInboundTasks).
+    pub async fn health(&self) -> Result<Value, String> {
+        self.alive()?;
         request(self.ipc, "GET /internal/health").await
+    }
+
+    /// Live connection table snapshot from the worker.
+    pub async fn connections(&self) -> Result<Value, String> {
+        self.alive()?;
+        request_with(
+            self.ipc,
+            "GET",
+            "/internal/connections",
+            None,
+            REQUEST_TIMEOUT,
+        )
+        .await
+    }
+
+    /// Close one tracked connection by id.
+    pub async fn close_connection(&self, id: u64) -> Result<Value, String> {
+        self.alive()?;
+        request_with(
+            self.ipc,
+            "DELETE",
+            &format!("/internal/connections/{id}"),
+            None,
+            REQUEST_TIMEOUT,
+        )
+        .await
+    }
+
+    /// Close every tracked connection without stopping the worker.
+    pub async fn close_all_connections(&self) -> Result<Value, String> {
+        self.alive()?;
+        request_with(
+            self.ipc,
+            "DELETE",
+            "/internal/connections",
+            None,
+            REQUEST_TIMEOUT,
+        )
+        .await
+    }
+
+    /// Hot-switch a selector group inside the running worker.
+    pub async fn select(&mut self, group: &str, name: &str) -> Result<Value, String> {
+        self.alive()?;
+        let body = serde_json::json!({"group": group, "name": name});
+        let reply = request_with(
+            self.ipc,
+            "POST",
+            "/internal/select",
+            Some(&body),
+            REQUEST_TIMEOUT,
+        )
+        .await?;
+        if reply["ok"] != true {
+            return Err("Rill refused node selection".into());
+        }
+        if group == "GLOBAL" {
+            self.selected_node = name.to_owned();
+        }
+        Ok(reply)
+    }
+
+    /// Dial one node directly and measure delay without changing GLOBAL.
+    pub async fn probe_delay(
+        &self,
+        name: &str,
+        url: &str,
+        timeout_ms: u64,
+    ) -> Result<Value, String> {
+        self.alive()?;
+        let body = serde_json::json!({"name": name, "url": url, "timeoutMs": timeout_ms});
+        request_with(
+            self.ipc,
+            "POST",
+            "/internal/delay",
+            Some(&body),
+            Duration::from_millis(timeout_ms.saturating_add(3000)),
+        )
+        .await
+    }
+
+    /// Dial many nodes (or every pooled node) concurrently.
+    pub async fn probe_delays(
+        &self,
+        names: Option<Vec<String>>,
+        url: &str,
+        timeout_ms: u64,
+    ) -> Result<Value, String> {
+        self.alive()?;
+        let mut body = serde_json::json!({"url": url, "timeoutMs": timeout_ms});
+        if let Some(names) = names {
+            body["names"] = serde_json::json!(names);
+        }
+        request_with(
+            self.ipc,
+            "POST",
+            "/internal/delays",
+            Some(&body),
+            Duration::from_millis(timeout_ms.saturating_mul(2).max(15_000)),
+        )
+        .await
     }
 
     pub async fn stop(&mut self) -> Result<(), String> {
@@ -136,9 +269,7 @@ impl Worker {
     }
 
     pub async fn proxies(&self) -> Result<Value, String> {
-        if self.child.id().is_none() {
-            return Err("Rill has exited".into());
-        }
+        self.alive()?;
         self.check_health().await?;
         request(self.api, "GET /proxies").await
     }
@@ -170,11 +301,20 @@ fn command(
     mixed: SocketAddr,
     api: SocketAddr,
     ipc: SocketAddr,
+    pool_stdin: bool,
 ) -> Result<Command, String> {
     if node.args.iter().any(|arg| {
         matches!(
             arg.split('=').next(),
-            Some("--listen" | "--inbound" | "--lumi-ipc" | "--lumi-api" | "--preset")
+            Some(
+                "--listen"
+                    | "--inbound"
+                    | "--lumi-ipc"
+                    | "--lumi-api"
+                    | "--preset"
+                    | "--shards"
+                    | "--lumi-pool-stdin"
+            )
         )
     }) {
         return Err("outbound arguments override Rill listeners".into());
@@ -201,8 +341,13 @@ fn command(
         .arg(ipc.to_string())
         .arg("--lumi-api")
         .arg(api.to_string())
-        .args(node.args)
-        .stdin(Stdio::null())
+        .args(["--shards", "auto"]);
+    if pool_stdin {
+        cmd.arg("--lumi-pool-stdin").stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    cmd.args(node.args)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -235,9 +380,48 @@ fn verify_health(health: &Value, pid: u32) -> Result<(), String> {
 }
 
 async fn request(addr: SocketAddr, route: &str) -> Result<Value, String> {
-    timeout(REQUEST_TIMEOUT, async {
-        let stream = TcpStream::connect(addr).await.map_err(|e| e.to_string())?;
-        exchange(stream, addr, route).await
+    let (method, path) = route.split_once(' ').ok_or("invalid Rill route")?;
+    request_with(addr, method, path, None, REQUEST_TIMEOUT).await
+}
+
+async fn request_with(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+    deadline: Duration,
+) -> Result<Value, String> {
+    let payload = match body {
+        Some(value) => serde_json::to_vec(value).map_err(|_| "invalid Rill request JSON")?,
+        None => Vec::new(),
+    };
+    timeout(deadline, async {
+        let mut stream = TcpStream::connect(addr).await.map_err(|e| e.to_string())?;
+        let mut head = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Length: {}\r\n",
+            payload.len()
+        );
+        if body.is_some() {
+            head.push_str("Content-Type: application/json\r\n");
+        }
+        head.push_str("\r\n");
+        stream
+            .write_all(head.as_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
+        if !payload.is_empty() {
+            stream
+                .write_all(&payload)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        let mut bytes = Vec::new();
+        stream
+            .take((MAX_RESPONSE + 1) as u64)
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|e| e.to_string())?;
+        parse_response(&bytes)
     })
     .await
     .map_err(|_| "Rill request timed out".to_owned())?
@@ -269,10 +453,17 @@ fn parse_response(bytes: &[u8]) -> Result<Value, String> {
         .map_err(|_| BAD)?
         .split_once("\r\n\r\n")
         .ok_or(BAD)?;
-    let mut lines = head.split("\r\n");
-    if head.len() > 8192 || lines.next() != Some("HTTP/1.1 200 OK") {
+    if head.len() > 8192 {
         return Err(BAD.into());
     }
+    let mut lines = head.split("\r\n");
+    let status = lines.next().ok_or(BAD)?;
+    let code = status
+        .strip_prefix("HTTP/1.1 ")
+        .and_then(|rest| rest.split(' ').next())
+        .and_then(|value| value.parse::<u16>().ok())
+        .filter(|value| (100..=599).contains(value))
+        .ok_or(BAD)?;
     let mut length = None;
     for line in lines {
         let (key, value) = line.split_once(':').ok_or(BAD)?;
@@ -290,7 +481,17 @@ fn parse_response(bytes: &[u8]) -> Result<Value, String> {
     if length != Some(body.len()) {
         return Err(BAD.into());
     }
-    serde_json::from_str(body).map_err(|_| "invalid Rill JSON".into())
+    let value: Value = serde_json::from_str(body).map_err(|_| "invalid Rill JSON")?;
+    if code == 200 {
+        return Ok(value);
+    }
+    let message = value
+        .get("error")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("Rill HTTP {code}"));
+    Err(message)
 }
 
 #[cfg(test)]
@@ -357,6 +558,97 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+
+    #[test]
+    fn reject_arguments_that_override_worker_flags() {
+        for arg in ["--shards", "--shards=auto", "--lumi-pool-stdin"] {
+            let node = Node {
+                name: "A".into(),
+                args: vec!["vless".into(), arg.into()],
+                env: vec![],
+            };
+            assert!(
+                command(
+                    node,
+                    "127.0.0.1:1".parse().unwrap(),
+                    "127.0.0.1:2".parse().unwrap(),
+                    "127.0.0.1:3".parse().unwrap(),
+                    false,
+                )
+                .is_err(),
+                "{arg}"
+            );
+        }
+    }
+
+    #[test]
+    fn http_errors_pass_through_body_message() {
+        let response = |status: &str, error: &str| {
+            let body = format!("{{\"error\":\"{error}\"}}");
+            format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        assert_eq!(
+            parse_response(response("400 Bad Request", "unknown node").as_bytes()).unwrap_err(),
+            "unknown node"
+        );
+        assert_eq!(
+            parse_response(response("501 Not Implemented", "unsupported by Rill").as_bytes())
+                .unwrap_err(),
+            "unsupported by Rill"
+        );
+        assert_eq!(
+            parse_response(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 2\r\n\r\n{}")
+                .unwrap_err(),
+            "Rill HTTP 500"
+        );
+        assert!(parse_response(b"HTTP/1.1 abc Bad\r\nContent-Length: 2\r\n\r\n{}").is_err());
+    }
+
+    #[tokio::test]
+    async fn request_with_sends_method_body_and_reads_reply() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut data = Vec::new();
+            let mut buf = [0u8; 512];
+            loop {
+                let n = socket.read(&mut buf).await.unwrap();
+                data.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&data);
+                if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                    let length = head
+                        .lines()
+                        .find_map(|line| line.strip_prefix("Content-Length: "))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if body.len() >= length {
+                        break;
+                    }
+                }
+            }
+            let text = String::from_utf8(data).unwrap();
+            assert!(text.starts_with("POST /internal/select HTTP/1.1\r\n"));
+            assert!(text.contains("Content-Type: application/json"));
+            assert!(text.ends_with(r#"{"group":"GLOBAL","name":"B"}"#));
+            let body = r#"{"ok":true,"group":"GLOBAL","now":"B"}"#;
+            let wire = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(wire.as_bytes()).await.unwrap();
+        });
+        let body = json!({"group": "GLOBAL", "name": "B"});
+        let reply = request_with(addr, "POST", "/internal/select", Some(&body), REQUEST_TIMEOUT)
+            .await
+            .unwrap();
+        assert_eq!(reply["now"], "B");
+        server.await.unwrap();
     }
 
     #[test]

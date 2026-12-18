@@ -120,6 +120,126 @@ def check_policy(control, mixed, backup, backup_user, folder, imported):
     print('PASS strict / direct-only / backup-only / backup-before-direct / profile reset')
 
 
+def wait_disconnected(sock):
+    sock.settimeout(2)
+    try:
+        while True:
+            data = sock.recv(4096)
+            if not data:
+                return True
+    except OSError:
+        return True
+
+
+def open_tunnel(mixed, listener, user):
+    client = socket.create_connection((HOST, mixed), timeout=5)
+    client.sendall(b'CONNECT example.invalid:443 HTTP/1.1\r\nHost: example.invalid:443\r\n\r\n')
+    peer = listener.accept()[0]
+    peer.settimeout(5)
+    header = b'\x00' + user.bytes + bytes([0, 1, 1, 187, 2, 15]) + b'example.invalid'
+    require(exact(peer, len(header)) == header, 'VLESS outbound mismatch')
+    expected = b'HTTP/1.1 200 Connection Established\r\n\r\n'
+    require(exact(client, len(expected)) == expected, 'CONNECT failed')
+    return client, peer
+
+
+def check_hot_switch_and_connections(control, mixed, listener, backup, user, backup_user, folder):
+    status = call(control, '/api/v1/status')
+    pid = status['workerPid']
+    for key in ('uploadTotal', 'downloadTotal', 'uploadSpeed', 'downloadSpeed',
+                'activeConnections', 'shards', 'poolSize'):
+        require(key in status, f'status missing {key}')
+    require(status['shards'] >= 1, 'shards not reported')
+    require(status['poolSize'] == 2, f"pool not loaded: {status['poolSize']}")
+    require(status['selectedNode'] == NODE, 'wrong initial selection')
+
+    # Keep one live connection open across a hot switch; it must not be interrupted.
+    client, peer = open_tunnel(mixed, listener, user)
+    try:
+        switched = call(control, '/api/v1/nodes/select', 'POST', {'name': 'Backup'})
+        require(switched['workerPid'] == pid, 'hot switch restarted worker')
+        require(switched['selectedNode'] == 'Backup', 'hot switch did not update selection')
+        require(call(control, '/api/v1/clash/proxies')['proxies']['GLOBAL']['now'] == 'Backup',
+                'GLOBAL selector not updated')
+        stored = json.loads((folder / 'profiles.json').read_text())
+        active = next(p for p in stored if p['id'] == switched['activeProfileId'])
+        require(active['selectedNode'] == 'Backup', 'hot switch not persisted')
+        logs = call(control, '/api/v1/logs?level=info&limit=200')
+        require(any(e['message'] == '热切换节点: Backup' for e in logs['entries']),
+                'hot switch log missing')
+        # The pre-existing connection continues on its original node.
+        held = os.urandom(8192)
+        client.sendall(held)
+        require(exact(peer, len(held)) == held, 'hot switch broke existing upload')
+        peer.sendall(b'\x00\x00' + held[::-1])
+        require(exact(client, len(held)) == held[::-1], 'hot switch broke existing download')
+        # New connections now use the hot-switched node.
+        exchange(backup, mixed, backup_user, True)
+
+        back = call(control, '/api/v1/nodes/select', 'POST', {'name': NODE})
+        require(back['workerPid'] == pid, 'hot switch back restarted worker')
+        require(back['selectedNode'] == NODE, 'hot switch back did not update selection')
+        require(call(control, '/api/v1/clash/proxies')['proxies']['GLOBAL']['now'] == NODE,
+                'GLOBAL selector not restored')
+
+        status = call(control, '/api/v1/status')
+        base_up, base_down = status['uploadTotal'], status['downloadTotal']
+        payload = os.urandom(65537)
+        client.sendall(payload)
+        require(exact(peer, len(payload)) == payload, 'upload mismatch')
+        # The VLESS response header was already consumed by the first transfer.
+        peer.sendall(payload[::-1])
+        require(exact(client, len(payload)) == payload[::-1], 'download mismatch')
+        time.sleep(.2)
+        status = call(control, '/api/v1/status')
+        require(status['uploadTotal'] >= base_up + len(payload), 'uploadTotal not tracked')
+        require(status['downloadTotal'] >= base_down + len(payload), 'downloadTotal not tracked')
+        require(status['uploadSpeed'] > 0 and status['downloadSpeed'] > 0, 'speed not computed')
+        require(status['activeConnections'] >= 1, 'activeConnections not reported')
+        snapshot = call(control, '/api/v1/connections')
+        require(snapshot['activeCount'] >= 1, 'connections snapshot empty')
+        entry = next(c for c in snapshot['connections'] if c['target'].startswith('example.invalid'))
+        for key in ('id', 'network', 'source', 'target', 'outbound', 'rule',
+                    'upload', 'download', 'startedAtMs'):
+            require(key in entry, f'connection entry missing {key}')
+        require(entry['outbound'] == NODE, 'wrong tracked outbound')
+        require(entry['upload'] >= len(payload), 'per-connection upload not counted')
+        closed = call(control, f"/api/v1/connections/{entry['id']}", 'DELETE')
+        require(closed['closed'] is True, 'connection not closed')
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            if call(control, '/api/v1/connections')['activeCount'] == 0:
+                break
+            time.sleep(.05)
+        require(call(control, '/api/v1/connections')['activeCount'] == 0,
+                'closed connection still active')
+        require(wait_disconnected(client), 'client socket not closed')
+    finally:
+        peer.close()
+        client.close()
+
+    # Close-all path with a fresh connection.
+    client, peer = open_tunnel(mixed, listener, user)
+    try:
+        require(call(control, '/api/v1/connections')['activeCount'] >= 1,
+                'second connection not tracked')
+        closed = call(control, '/api/v1/connections', 'DELETE')
+        require(closed['closed'] >= 1, 'close-all did not close')
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            if call(control, '/api/v1/connections')['activeCount'] == 0:
+                break
+            time.sleep(.05)
+        require(call(control, '/api/v1/connections')['activeCount'] == 0,
+                'close-all left connections active')
+        require(wait_disconnected(client), 'close-all client socket open')
+    finally:
+        peer.close()
+        client.close()
+    print('PASS pool: shards/pool status, zero-restart hot switch + persistence/log, '
+          'existing connection preserved, live speeds, connection snapshot/close/close-all')
+
+
 def exchange(listener, port, user, http):
     with socket.create_connection((HOST, port), timeout=5) as client:
         if http:
@@ -271,6 +391,7 @@ def check(args, folder):
             exchange(listener, mixed, user, True)
             require(call(control, '/api/v1/clash/proxies')['lastTcpExit'] == NODE, 'healthy primary not used')
             call(control, '/api/v1/settings', 'PATCH', {'autoSwitch': False, 'directFallback': False, 'backupNode': ''})
+            check_hot_switch_and_connections(control, mixed, listener, backup, user, backup_user, folder)
             listener.close()
             no_direct(mixed)
             check_policy(control, mixed, backup, backup_user, folder, imported)
@@ -279,6 +400,14 @@ def check(args, folder):
                 with socket.socket() as sock:
                     sock.settimeout(1)
                     require(sock.connect_ex((HOST, port)) != 0, 'worker port still open')
+            call(control, '/api/v1/connections', 'DELETE', expected=409)
+            call(control, '/api/v1/connections/1', 'DELETE', expected=409)
+            call(control, '/api/v1/nodes/delay', 'POST', {}, expected=409)
+            call(control, '/api/v1/nodes/delays', 'POST', {}, expected=409)
+            stopped_conns = call(control, '/api/v1/connections')
+            require(stopped_conns['activeCount'] == 0 and stopped_conns['connections'] == [],
+                    'stopped connections not empty')
+            print('PASS stopped core: connection and batch delay endpoints report 409/empty')
             print('Rust', 'PASS Lumi supervisor: config, health/PID, selector, settings rejection, Mixed SOCKS + CONNECT, VLESS payloads, settings rollback, restart, port release')
         finally:
             if daemon.poll() is None:

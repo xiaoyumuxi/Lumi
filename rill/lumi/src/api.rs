@@ -4,11 +4,12 @@ use crate::{
 };
 use axum::{
     Json, Router,
+    body::Bytes,
     extract::{DefaultBodyLimit, Path as RoutePath, Request, State},
     http::{Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, patch as method_patch, post},
+    routing::{delete, get, patch as method_patch, post},
 };
 use base64::Engine;
 use serde_json::{Value as V, json};
@@ -490,9 +491,55 @@ async fn nodes_select(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
     let mut next = old.clone();
     next["selectedNode"] = json!(name);
     let mut settings = old_settings.clone();
+    let backup_conflict = settings["autoSwitch"] == true
+        && settings["backupNode"].as_str() == Some(name.as_str());
     if settings["backupNode"].as_str() == Some(name.as_str()) {
         settings["autoSwitch"] = json!(false);
         settings["backupNode"] = json!("");
+    }
+    if d.is_running() && !backup_conflict {
+        let hot = match d.worker.as_mut() {
+            Some(worker) => worker.select("GLOBAL", &name).await,
+            None => Err("核心未运行".to_owned()),
+        };
+        match hot {
+            Ok(_) => {
+                let path = d.dir.join("profiles.json");
+                d.profiles[idx] = next;
+                if let Err(e) = save(&path, &V::Array(d.profiles.clone())) {
+                    d.profiles[idx] = old.clone();
+                    let previous = old["selectedNode"].as_str().unwrap_or("");
+                    if let Some(worker) = d.worker.as_mut() {
+                        let _ = worker.select("GLOBAL", previous).await;
+                    }
+                    return Err(bad(e));
+                }
+                let settings_changed = settings != old_settings;
+                if settings_changed {
+                    d.settings = settings;
+                    if let Err(e) = save(&d.dir.join("settings.json"), &d.settings) {
+                        d.settings = old_settings.clone();
+                        d.profiles[idx] = old.clone();
+                        let _ = save(&path, &V::Array(d.profiles.clone()));
+                        let previous = old["selectedNode"].as_str().unwrap_or("");
+                        if let Some(worker) = d.worker.as_mut() {
+                            let _ = worker.select("GLOBAL", previous).await;
+                        }
+                        return Err(bad(e));
+                    }
+                }
+                d.logs
+                    .push("info", "daemon", &format!("热切换节点: {name}"));
+                return Ok(Json(d.status()));
+            }
+            Err(e) => {
+                d.logs.push(
+                    "warn",
+                    "daemon",
+                    &format!("热切换节点失败，回退重启: {e}"),
+                );
+            }
+        }
     }
     d.profiles[idx] = next.clone();
     let path = d.dir.join("profiles.json");
@@ -782,18 +829,37 @@ fn query_value<'a>(query: &'a str, key: &str) -> Option<&'a str> {
 async fn status(State(s): State<Shared>) -> Json<V> {
     let (mut st, active, pid) = {
         let mut d = s.lock().await;
-        let st = d.status();
-        let (active, pid) = match d.worker.as_ref() {
-            Some(worker) => {
-                let active = worker
-                    .health()
-                    .await
-                    .ok()
-                    .and_then(|health| health.get("activeInboundTasks").and_then(V::as_u64))
-                    .unwrap_or(0);
-                (active, worker.pid())
+        let mut st = d.status();
+        let health = match d.worker.as_ref() {
+            Some(worker) => Some((worker.pid(), worker.health().await.ok())),
+            None => None,
+        };
+        let (active, pid) = match health {
+            Some((pid, Some(health))) => {
+                let active = health["activeInboundTasks"].as_u64().unwrap_or(0);
+                let upload = health["uploadTotal"].as_u64().unwrap_or(0);
+                let download = health["downloadTotal"].as_u64().unwrap_or(0);
+                let (upload_speed, download_speed) = d.speed.update(upload, download);
+                st["uploadTotal"] = json!(upload);
+                st["downloadTotal"] = json!(download);
+                st["uploadSpeed"] = json!(upload_speed);
+                st["downloadSpeed"] = json!(download_speed);
+                st["activeConnections"] = json!(health["activeConnections"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    .min(usize::MAX as u64) as usize);
+                st["shards"] = json!(health["shards"].as_u64().unwrap_or(0).min(usize::MAX as u64) as usize);
+                st["poolSize"] = json!(health["poolSize"].as_u64().unwrap_or(0).min(usize::MAX as u64) as usize);
+                (active, pid)
             }
-            None => (0, 0),
+            Some((pid, None)) => {
+                d.speed.reset();
+                (0, pid)
+            }
+            None => {
+                d.speed.reset();
+                (0, 0)
+            }
         };
         (st, active, pid)
     };
@@ -894,55 +960,216 @@ async fn connectivity_probe(State(s): State<Shared>, Json(body): Json<V>) -> Rep
     })))
 }
 
-async fn node_delay(State(s): State<Shared>) -> Reply {
-    let (port, node, url, timeout_ms) = {
-        let mut d = s.lock().await;
-        if !d.is_running() {
-            return Err((
-                StatusCode::CONFLICT,
-                Json(json!({"error": "核心未运行"})),
-            ));
+fn core_stopped() -> (StatusCode, Json<V>) {
+    (
+        StatusCode::CONFLICT,
+        Json(json!({"error": "核心未运行"})),
+    )
+}
+
+fn invalid_body() -> (StatusCode, Json<V>) {
+    (StatusCode::BAD_REQUEST, Json(json!({"error": "invalid request body"})))
+}
+
+/// Accept an optional JSON object body (UI callers may omit it entirely).
+fn optional_object(body: &[u8]) -> Result<V, (StatusCode, Json<V>)> {
+    if body.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(V::Null);
+    }
+    let value: V = serde_json::from_slice(body).map_err(|_| invalid_body())?;
+    if !value.is_object() {
+        return Err(invalid_body());
+    }
+    Ok(value)
+}
+
+fn node_arg_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name.trim() == name
+        && !name.chars().any(char::is_control)
+}
+
+fn requested_timeout(body: &V) -> Result<Option<u64>, (StatusCode, Json<V>)> {
+    match body.get("timeoutMs") {
+        None | Some(V::Null) => Ok(None),
+        Some(value) => {
+            let ms = value
+                .as_u64()
+                .ok_or_else(|| bad("invalid timeoutMs"))?;
+            if !(1..=120_000).contains(&ms) {
+                return Err(bad("invalid timeoutMs"));
+            }
+            Ok(Some(ms))
         }
-        let port = d.settings["mixedPort"]
-            .as_u64()
-            .and_then(|p| u16::try_from(p).ok())
-            .unwrap_or(0);
-        let url = d.settings["delayTestUrl"]
-            .as_str()
-            .filter(|value| !value.is_empty())
-            .unwrap_or("https://www.gstatic.com/generate_204")
-            .to_owned();
-        let timeout_ms = d.settings["delayTestTimeout"]
+    }
+}
+
+fn resolve_probe_target(
+    d: &Daemon,
+    body: &V,
+) -> Result<(Option<String>, String, u64), (StatusCode, Json<V>)> {
+    let name = match body.get("name") {
+        None | Some(V::Null) => None,
+        Some(V::String(name)) if node_arg_name(name) => Some(name.clone()),
+        Some(_) => return Err(bad("invalid name")),
+    };
+    let url = match body.get("url") {
+        None | Some(V::Null) => None,
+        Some(V::String(url)) if !url.is_empty() => Some(url.clone()),
+        Some(_) => return Err(bad("无效的测速地址")),
+    };
+    let timeout = requested_timeout(body)?;
+    let url = url
+        .or_else(|| {
+            d.settings["delayTestUrl"]
+                .as_str()
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "https://www.gstatic.com/generate_204".to_owned());
+    let parsed = connectivity::safe_url(&url).map_err(|_| bad("无效的测速地址"))?;
+    let timeout_ms = timeout.unwrap_or_else(|| {
+        d.settings["delayTestTimeout"]
             .as_u64()
             .unwrap_or(5000)
-            .clamp(500, 15000);
-        let node = d
-            .worker
-            .as_ref()
-            .map(|worker| worker.selected_node.clone())
-            .unwrap_or_default();
-        (port, node, url, timeout_ms)
-    };
-    if port == 0 {
-        return Err(bad("invalid mixedPort"));
-    }
-    let parsed = connectivity::safe_url(&url).map_err(|_| bad("无效的测速地址"))?;
-    let target = parsed.to_string();
-    let _permit = connectivity::probe_permit().await;
-    let checked_at = now();
-    let result = tokio::task::spawn_blocking(move || {
-        connectivity::delay_blocking(&target, port, timeout_ms)
-    })
-    .await
-    .map_err(|_| bad("delay test task failed"))?;
-    Ok(Json(json!({
-        "node": node,
-        "ok": result.ok,
-        "delayMs": result.delay_ms,
-        "httpStatus": result.http_status,
+            .clamp(500, 15000)
+    });
+    Ok((name, parsed.to_string(), timeout_ms))
+}
+
+fn normalize_delay(requested: &str, value: &V, checked_at: u64) -> V {
+    json!({
+        "node": value["node"].as_str().unwrap_or(requested),
+        "ok": value["ok"] == true,
+        "delayMs": value["delayMs"].as_u64().unwrap_or(0),
+        "httpStatus": value["httpStatus"].as_u64().unwrap_or(0),
         "checkedAt": checked_at,
-        "error": result.error,
-    })))
+        "error": value["error"].as_str().unwrap_or(""),
+    })
+}
+
+async fn node_delay(State(s): State<Shared>, body: Bytes) -> Reply {
+    let body = optional_object(&body)?;
+    let checked_at = now();
+    let mut d = s.lock().await;
+    let (requested, url, timeout_ms) = resolve_probe_target(&d, &body)?;
+    if !d.is_running() {
+        return Err(core_stopped());
+    }
+    let node = match requested {
+        Some(name) => name,
+        None => match d.worker.as_ref() {
+            Some(worker) => worker.selected_node.clone(),
+            None => return Err(core_stopped()),
+        },
+    };
+    let result = match d.worker.as_ref() {
+        Some(worker) => worker.probe_delay(&node, &url, timeout_ms).await,
+        None => return Err(core_stopped()),
+    };
+    let result = result.map_err(bad)?;
+    Ok(Json(normalize_delay(&node, &result, checked_at)))
+}
+
+async fn nodes_delays(State(s): State<Shared>, body: Bytes) -> Reply {
+    let body = optional_object(&body)?;
+    let names = match body.get("names") {
+        None | Some(V::Null) => None,
+        Some(V::Array(items)) => {
+            if items.len() > 256 {
+                return Err(bad("too many names"));
+            }
+            let mut names = Vec::with_capacity(items.len());
+            for item in items {
+                let name = item
+                    .as_str()
+                    .filter(|name| node_arg_name(name))
+                    .ok_or_else(|| bad("invalid names"))?;
+                names.push(name.to_owned());
+            }
+            Some(names)
+        }
+        _ => return Err(bad("invalid names")),
+    };
+    let mut d = s.lock().await;
+    let (_, url, timeout_ms) = resolve_probe_target(&d, &body)?;
+    if !d.is_running() {
+        return Err(core_stopped());
+    }
+    let result = match d.worker.as_ref() {
+        Some(worker) => worker.probe_delays(names, &url, timeout_ms).await,
+        None => return Err(core_stopped()),
+    };
+    let result = result.map_err(bad)?;
+    let checked_at = now();
+    let results = result["results"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|value| {
+            let node = value["node"].as_str().unwrap_or("");
+            normalize_delay(node, value, checked_at)
+        })
+        .collect::<Vec<_>>();
+    Ok(Json(json!({"results": results})))
+}
+
+fn empty_connections() -> V {
+    json!({
+        "uploadTotal": 0u64,
+        "downloadTotal": 0u64,
+        "activeCount": 0usize,
+        "shards": 0usize,
+        "connections": []
+    })
+}
+
+async fn connections_get(State(s): State<Shared>) -> Reply {
+    let mut d = s.lock().await;
+    if !d.is_running() {
+        return Ok(Json(empty_connections()));
+    }
+    let result = match d.worker.as_ref() {
+        Some(worker) => worker.connections().await,
+        None => return Ok(Json(empty_connections())),
+    };
+    result.map(Json).map_err(bad)
+}
+
+async fn connections_close_all(State(s): State<Shared>) -> Reply {
+    let mut d = s.lock().await;
+    if !d.is_running() {
+        return Err(core_stopped());
+    }
+    let result = match d.worker.as_ref() {
+        Some(worker) => worker.close_all_connections().await,
+        None => return Err(core_stopped()),
+    };
+    result.map(Json).map_err(bad)
+}
+
+async fn connection_close(
+    State(s): State<Shared>,
+    RoutePath(id): RoutePath<String>,
+) -> Reply {
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(bad("invalid connection id"));
+    }
+    let id: u64 = id
+        .parse::<u64>()
+        .ok()
+        .filter(|value| *value > 0)
+        .ok_or_else(|| bad("invalid connection id"))?;
+    let mut d = s.lock().await;
+    if !d.is_running() {
+        return Err(core_stopped());
+    }
+    let result = match d.worker.as_ref() {
+        Some(worker) => worker.close_connection(id).await,
+        None => return Err(core_stopped()),
+    };
+    result.map(Json).map_err(bad)
 }
 
 async fn backup_export(State(s): State<Shared>) -> Response {
@@ -1005,6 +1232,9 @@ pub(crate) fn app(s: Shared, addr: SocketAddr) -> Router {
  .route("/logs/clear",post(logs_clear))
  .route("/connectivity",get(connectivity_get).post(connectivity_probe))
  .route("/nodes/delay",post(node_delay))
+ .route("/nodes/delays",post(nodes_delays))
+ .route("/connections",get(connections_get).delete(connections_close_all))
+ .route("/connections/{id}",delete(connection_close))
  .route("/backup/export",get(backup_export))
  .route("/backup/import",post(backup_import))
  .route("/settings",get(|State(s):State<Shared>|async move{Json(s.lock().await.public())}).patch(patch))

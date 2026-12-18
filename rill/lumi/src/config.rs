@@ -307,6 +307,88 @@ pub fn selected(settings: &Value, profiles: &[Value]) -> Result<Node, String> {
     Ok(primary)
 }
 
+/// Build the bounded multi-node outbound pool document handed to Rill through
+/// `--lumi-pool-stdin`. Every usable node of the active profile is parsed with
+/// the same validation, module dir and credential isolation rules as
+/// `selected`; each node keeps only its own credentials. The primary is always present.
+pub fn pool_nodes(settings: &Value, profiles: &[Value], primary: &Node) -> Result<Value, String> {
+    const POOL_LIMIT: usize = 2 * 1024 * 1024;
+    let dir = environment("LUMI_RILL_MODULE_DIR")?;
+    if dir
+        .as_deref()
+        .is_some_and(|d| !text(d) || !Path::new(d).is_absolute())
+    {
+        return Err("Rill requires an absolute LUMI_RILL_MODULE_DIR".into());
+    }
+    let profile = active(settings, profiles)?;
+    let raw = profile["rawConfig"].as_str().ok_or(PROFILE)?;
+    let format = profile["format"].as_str().ok_or(PROFILE)?;
+    let sing = format.eq_ignore_ascii_case("sing-box");
+    let (root, list, key) = if sing {
+        (strict_json(raw), "outbounds", "tag")
+    } else if format.eq_ignore_ascii_case("clash") {
+        (clash(raw), "proxies", "name")
+    } else {
+        return Err(PROFILE.into());
+    };
+    let root = root.ok_or(PROFILE)?;
+    if root.get("dns").is_some() {
+        return Err(PROFILE.into());
+    }
+    let items = root[list].as_array().ok_or(PROFILE)?;
+    let mut seen = HashSet::new();
+    let mut duplicates = HashSet::new();
+    for item in items {
+        if !item.is_object() {
+            return Err(PROFILE.into());
+        }
+        if let Some(v) = item.get(key) {
+            let name = v.as_str().filter(|s| !s.is_empty()).ok_or(PROFILE)?;
+            if !seen.insert(name) {
+                duplicates.insert(name);
+            }
+        }
+    }
+    let mut nodes = Vec::new();
+    let mut present = false;
+    for item in items {
+        let Some(name) = item[key].as_str() else {
+            continue;
+        };
+        if !valid_name(name) || duplicates.contains(name) {
+            continue;
+        }
+        let Some(node) = parse_node(item, name, sing, dir.as_deref()) else {
+            continue;
+        };
+        if node.name == primary.name {
+            present = true;
+        }
+        nodes.push(json!({"name":node.name,"args":node.args,"env":node.env}));
+    }
+    if !present {
+        // `selected` already validated the primary; re-parse its own entry so
+        // failover-only arguments never leak into the pool document.
+        let found = items
+            .iter()
+            .find(|item| item[key].as_str() == Some(primary.name.as_str()))
+            .and_then(|item| parse_node(item, &primary.name, sing, dir.as_deref()));
+        match found {
+            Some(node) => {
+                present = true;
+                nodes.push(json!({"name":node.name,"args":node.args,"env":node.env}));
+            }
+            None => return Err(NODE.into()),
+        }
+    }
+    debug_assert!(present);
+    let pool = json!({"primary": primary.name, "nodes": nodes});
+    if pool.to_string().len() > POOL_LIMIT {
+        return Err("Rill pool configuration too large".into());
+    }
+    Ok(pool)
+}
+
 fn clash(raw: &str) -> Option<Value> {
     // serde_yaml_ng resolves aliases before returning Value. Reject YAML node
     // properties up front; never expand merges or interpret explicit tags.
@@ -1102,6 +1184,49 @@ mod tests {
             "Rill: ambiguous node name"
         );
         assert!(list_nodes(&profile(&format!("dns: {{}}\n{WS}"))).is_err());
+    }
+
+
+    #[test]
+    fn pool_nodes_builds_isolated_multi_node_pool() {
+        let raw = "proxies:
+  - {name: A, type: vless, server: 127.0.0.1, port: 443, uuid: 11111111-2222-4333-8444-555555555555}
+  - {name: B, type: hy2, server: edge.example, port: 8443, password: node-b-auth, sni: tls.example}
+  - {name: Unsafe, type: vless, server: edge.example, port: 443, uuid: 11111111-2222-4333-8444-555555555555, tls: true, servername: tls.example, skip-cert-verify: true}
+  - {name: SkipMe, type: ss, server: 192.0.2.1, port: 443, password: example}";
+        let settings = json!({"activeProfileId":"p"});
+        let profiles = [profile(raw)];
+        for name in ["A", "B"] {
+            let primary = select(&settings, &profiles, Some(name), None).unwrap();
+            let pool = pool_nodes(&settings, &profiles, &primary).unwrap();
+            assert_eq!(pool["primary"], name);
+            let nodes = pool["nodes"].as_array().unwrap();
+            assert_eq!(nodes.len(), 2);
+            let a = nodes.iter().find(|n| n["name"] == "A").unwrap();
+            assert_eq!(
+                a["args"],
+                json!(["vless", "--server", "127.0.0.1:443", "--plain"])
+            );
+            assert_eq!(
+                a["env"],
+                json!([["RILL_VLESS_UUID", "11111111-2222-4333-8444-555555555555"]])
+            );
+            let b = nodes.iter().find(|n| n["name"] == "B").unwrap();
+            assert_eq!(b["env"], json!([["RILL_HY2_AUTH", "node-b-auth"]]));
+            assert_eq!(
+                b["args"],
+                json!(["hy2", "--server", "edge.example:8443", "--sni", "tls.example"])
+            );
+            // Each node only carries its own credentials.
+            assert!(!a.to_string().contains("node-b-auth"));
+            assert!(!b.to_string().contains("11111111-2222"));
+            let rendered = pool.to_string();
+            assert!(!rendered.contains("SkipMe"));
+            assert!(!rendered.contains("Unsafe"));
+        }
+        let primary = select(&settings, &profiles, Some("A"), None).unwrap();
+        assert!(pool_nodes(&json!({"activeProfileId":"missing"}), &profiles, &primary).is_err());
+        assert!(pool_nodes(&settings, &[], &primary).is_err());
     }
 
     #[test]

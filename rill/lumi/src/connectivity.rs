@@ -175,6 +175,7 @@ pub fn probe_blocking(url: &str, proxy_port: u16, timeout: Duration) -> ProbeRes
     }
 }
 
+#[allow(dead_code)]
 pub struct DelayResult {
     pub ok: bool,
     pub delay_ms: u64,
@@ -182,6 +183,7 @@ pub struct DelayResult {
     pub error: String,
 }
 
+#[allow(dead_code)]
 pub fn delay_blocking(url: &str, proxy_port: u16, timeout_ms: u64) -> DelayResult {
     let started = Instant::now();
     let client = match build_client(proxy_port, Duration::from_millis(timeout_ms)) {

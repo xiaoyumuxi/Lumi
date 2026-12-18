@@ -62,6 +62,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         restarts: 0,
         error: String::new(),
         logs: logs::LogBuffer::new(),
+        speed: metrics::SpeedMeter::default(),
     };
     if !d.profiles.is_empty() {
         let _ = d.start().await;

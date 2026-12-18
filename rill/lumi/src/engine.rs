@@ -1,4 +1,4 @@
-use crate::{config, logs::LogBuffer, worker::Worker};
+use crate::{config, logs::LogBuffer, metrics::SpeedMeter, worker::Worker};
 use serde_json::{Value as V, json};
 use std::{
     net::SocketAddr,
@@ -31,6 +31,7 @@ pub(crate) struct Daemon {
     pub(crate) restarts: u32,
     pub(crate) error: String,
     pub(crate) logs: LogBuffer,
+    pub(crate) speed: SpeedMeter,
 }
 impl Daemon {
     pub(crate) fn public(&self) -> V {
@@ -49,6 +50,7 @@ impl Daemon {
         if self.worker.as_mut().is_some_and(Worker::exited) {
             self.worker = None;
             self.started = 0;
+            self.speed.reset();
             self.error = "Rill exited unexpectedly".into();
             self.logs
                 .push("error", "daemon", "Rill worker exited unexpectedly");
@@ -73,11 +75,12 @@ impl Daemon {
                 .map(|node| node.name)
                 .unwrap_or_default(),
         };
-        json!({"selectedNode":selected,"coreState":state,"supervisor":"lumi-rust","engine":"rill","version":env!("CARGO_PKG_VERSION"),"workerPid":self.worker.as_ref().map_or(0,Worker::pid),"startedAt":self.started,"restartCount":self.restarts,"lastError":self.error,"settings":self.public(),"activeProfileId":self.settings["activeProfileId"],"tailscaleState":"Stopped","goroutines":0,"memoryBytes":0,"tunService":{"supported":false},"warnings":["Rust preview: global Mixed only"]})
+        json!({"selectedNode":selected,"coreState":state,"supervisor":"lumi-rust","engine":"rill","version":env!("CARGO_PKG_VERSION"),"workerPid":self.worker.as_ref().map_or(0,Worker::pid),"startedAt":self.started,"restartCount":self.restarts,"lastError":self.error,"settings":self.public(),"activeProfileId":self.settings["activeProfileId"],"tailscaleState":"Stopped","goroutines":0,"memoryBytes":0,"uploadTotal":0u64,"downloadTotal":0u64,"uploadSpeed":0u64,"downloadSpeed":0u64,"activeConnections":0usize,"shards":0usize,"poolSize":0usize,"tunService":{"supported":false},"warnings":["Rust preview: global Mixed only"]})
     }
     pub(crate) async fn stop(&mut self) -> Result<(), String> {
         self.error.clear();
         self.started = 0;
+        self.speed.reset();
         if let Some(mut w) = self.worker.take() {
             if let Err(e) = w.stop().await {
                 self.logs
@@ -103,6 +106,7 @@ impl Daemon {
     async fn launch(&mut self) -> Result<(), String> {
         self.validate_routes(&self.settings)?;
         let node = config::selected(&self.settings, &self.profiles)?;
+        let pool = config::pool_nodes(&self.settings, &self.profiles, &node)?;
         let port = |key: &str| {
             self.settings[key]
                 .as_u64()
@@ -111,9 +115,11 @@ impl Daemon {
                 .ok_or("invalid or occupied port")
         };
         let (mixed, api) = (port("mixedPort")?, port("apiPort")?);
-        let worker = Worker::start(node, mixed, api, self.ipc, self.logs.clone()).await?;
+        let worker =
+            Worker::start(node, mixed, api, self.ipc, self.logs.clone(), Some(pool)).await?;
         let pid = worker.pid();
         self.worker = Some(worker);
+        self.speed.reset();
         self.started = now();
         self.error.clear();
         self.logs

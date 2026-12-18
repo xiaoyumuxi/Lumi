@@ -1,4 +1,5 @@
 use super::*;
+use axum::body::Bytes;
 use std::{net::TcpListener, path::Path};
 
 const CLASH: &str = "proxies:
@@ -27,6 +28,7 @@ fn fixture(dir: &Path) -> Shared {
         restarts: 0,
         error: String::new(),
         logs: crate::logs::LogBuffer::new(),
+        speed: crate::metrics::SpeedMeter::default(),
     }))
 }
 
@@ -744,7 +746,7 @@ async fn connectivity_and_delay_report_stopped_without_worker() {
         assert_eq!(code, StatusCode::BAD_REQUEST);
     }
 
-    let (code, Json(error)) = node_delay(State(s.clone())).await.unwrap_err();
+    let (code, Json(error)) = node_delay(State(s.clone()), Bytes::new()).await.unwrap_err();
     assert_eq!(code, StatusCode::CONFLICT);
     assert_eq!(error["error"], "核心未运行");
 }
@@ -879,4 +881,151 @@ rules: []";
         .await
         .unwrap_err();
     assert_eq!(code, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn connections_and_batch_delays_report_stopped_without_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = fixture(dir.path());
+
+    let Json(empty) = connections_get(State(s.clone())).await.unwrap();
+    assert_eq!(
+        empty,
+        json!({
+            "uploadTotal": 0, "downloadTotal": 0, "activeCount": 0,
+            "shards": 0, "connections": []
+        })
+    );
+    let (code, Json(error)) = connections_close_all(State(s.clone())).await.unwrap_err();
+    assert_eq!(code, StatusCode::CONFLICT);
+    assert_eq!(error["error"], "核心未运行");
+    let (code, Json(error)) = connection_close(State(s.clone()), RoutePath("1".into()))
+        .await
+        .unwrap_err();
+    assert_eq!(code, StatusCode::CONFLICT);
+    assert_eq!(error["error"], "核心未运行");
+    for bad in ["0", "abc", "+1", "-1", "", "18446744073709551616"] {
+        let (code, _) = connection_close(State(s.clone()), RoutePath(bad.into()))
+            .await
+            .unwrap_err();
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{bad}");
+    }
+
+    let (code, Json(error)) = nodes_delays(State(s.clone()), Bytes::new()).await.unwrap_err();
+    assert_eq!(code, StatusCode::CONFLICT);
+    assert_eq!(error["error"], "核心未运行");
+    let (code, Json(error)) = nodes_delays(State(s.clone()), Bytes::from_static(b"{}"))
+        .await
+        .unwrap_err();
+    assert_eq!(code, StatusCode::CONFLICT);
+    assert_eq!(error["error"], "核心未运行");
+    for bad in [
+        "not json",
+        "[]",
+        r#"{"names":[1]}"#,
+        r#"{"names":"A"}"#,
+        r#"{"timeoutMs":0}"#,
+        r#"{"timeoutMs":"5"}"#,
+        r#"{"url":"http://example.com/"}"#,
+        r#"{"url":5}"#,
+    ] {
+        let (code, _) = nodes_delays(State(s.clone()), Bytes::from(bad.as_bytes().to_vec()))
+            .await
+            .unwrap_err();
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{bad}");
+    }
+
+    for (body, expected) in [
+        ("", StatusCode::CONFLICT),
+        (r#"{"timeoutMs":0}"#, StatusCode::BAD_REQUEST),
+        (r#"{"url":"http://example.com/"}"#, StatusCode::BAD_REQUEST),
+        (r#"{"name":""}"#, StatusCode::BAD_REQUEST),
+    ] {
+        let (code, _) = node_delay(State(s.clone()), Bytes::from(body.as_bytes().to_vec()))
+            .await
+            .unwrap_err();
+        assert_eq!(code, expected, "{body}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "build rill and set LUMI_RILL_BIN to its absolute path"]
+async fn real_worker_hot_switch_connections_and_batch_delays() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = fixture(dir.path());
+    let Json(started) = select(
+        State(s.clone()),
+        Json(json!({"payload": CLASH, "name": "A"})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(started["coreState"], "running");
+    let pid = started["workerPid"].as_u64().unwrap();
+
+    // Hot switch keeps the worker process alive and persists the selection.
+    let Json(switched) = nodes_select(State(s.clone()), Json(json!({"name": "B"})))
+        .await
+        .unwrap();
+    assert_eq!(switched["workerPid"].as_u64().unwrap(), pid);
+    assert_eq!(switched["selectedNode"], "B");
+    let (settings, profiles) = config::load(dir.path()).unwrap();
+    let active = profiles
+        .iter()
+        .find(|p| p["id"] == settings["activeProfileId"])
+        .unwrap();
+    assert_eq!(active["selectedNode"], "B");
+    let logs = s.lock().await.logs.clone();
+    let rendered = serde_json::to_string(&logs.query(0, Some("info"), 100)).unwrap();
+    assert!(rendered.contains("热切换节点: B"));
+    let proxies = s
+        .lock()
+        .await
+        .worker
+        .as_ref()
+        .unwrap()
+        .proxies()
+        .await
+        .unwrap();
+    assert_eq!(proxies["proxies"]["GLOBAL"]["now"], "B");
+
+    let Json(st) = status(State(s.clone())).await;
+    assert_eq!(st["selectedNode"], "B");
+    assert!(st["shards"].as_u64().unwrap() >= 1);
+    assert_eq!(st["poolSize"], 2);
+    assert_eq!(st["uploadTotal"], 0);
+    assert_eq!(st["activeConnections"], 0);
+
+    let Json(conns) = connections_get(State(s.clone())).await.unwrap();
+    assert_eq!(conns["activeCount"], 0);
+    assert_eq!(conns["shards"].as_u64().unwrap() >= 1, true);
+    assert_eq!(conns["connections"], json!([]));
+    let Json(closed) = connections_close_all(State(s.clone())).await.unwrap();
+    assert_eq!(closed["closed"], 0);
+    let Json(closed) = connection_close(State(s.clone()), RoutePath("1".into()))
+        .await
+        .unwrap();
+    assert_eq!(closed["closed"], false);
+
+    // Plaintext delay URL is rejected before dialing; results stay normalized.
+    let Json(delays) = nodes_delays(
+        State(s.clone()),
+        Bytes::from_static(br#"{"names":["A"],"url":"http://example.com/","timeoutMs":1000}"#),
+    )
+    .await
+    .unwrap();
+    let row = &delays["results"][0];
+    assert_eq!(row["node"], "A");
+    assert_eq!(row["ok"], false);
+    assert_eq!(row["delayMs"], 0);
+    assert_eq!(row["httpStatus"], 0);
+    assert_eq!(row["error"], "invalid url");
+    assert!(row["checkedAt"].as_u64().unwrap() > 0);
+
+    // Switching back is also hot.
+    let Json(back) = nodes_select(State(s.clone()), Json(json!({"name": "A"})))
+        .await
+        .unwrap();
+    assert_eq!(back["workerPid"].as_u64().unwrap(), pid);
+    assert_eq!(back["selectedNode"], "A");
+    s.lock().await.stop().await.unwrap();
 }

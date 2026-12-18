@@ -108,6 +108,45 @@ pub fn cached_total_memory_bytes(worker_pid: u32) -> u64 {
     bytes
 }
 
+/// Computes real-time byte rates from monotonically increasing worker
+/// counters. A stopped/restarted worker resets the sample so the first reading
+/// is zero.
+#[derive(Default)]
+pub struct SpeedMeter {
+    last: Option<(Instant, u64, u64)>,
+}
+
+impl SpeedMeter {
+    pub fn reset(&mut self) {
+        self.last = None;
+    }
+
+    pub fn update(&mut self, upload: u64, download: u64) -> (u64, u64) {
+        self.update_at(Instant::now(), upload, download)
+    }
+
+    /// Sample new counters at an explicit instant. Regressing counters (worker
+    /// restart) or a zero interval yield 0 instead of a negative rate.
+    pub fn update_at(&mut self, now: Instant, upload: u64, download: u64) -> (u64, u64) {
+        let rates = match self.last {
+            Some((at, up, down)) if upload >= up && download >= down => {
+                let elapsed = now.saturating_duration_since(at).as_secs_f64();
+                if elapsed > 0.0 {
+                    (
+                        ((upload - up) as f64 / elapsed) as u64,
+                        ((download - down) as f64 / elapsed) as u64,
+                    )
+                } else {
+                    (0, 0)
+                }
+            }
+            _ => (0, 0),
+        };
+        self.last = Some((now, upload, download));
+        rates
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -121,6 +160,55 @@ mod tests {
         assert_eq!(own, 0);
         assert_eq!(process_rss_bytes(0), 0);
         assert_eq!(process_rss_bytes(u32::MAX), 0);
+    }
+
+    #[test]
+    fn speed_meter_rates_resets_and_never_divides_by_zero() {
+        let base = Instant::now();
+        let mut meter = SpeedMeter::default();
+        // First sample only establishes the baseline.
+        assert_eq!(meter.update_at(base, 1024, 2048), (0, 0));
+        // Same instant: zero interval reports 0, never NaN/inf.
+        assert_eq!(meter.update_at(base, 2048, 4096), (0, 0));
+        // Normal growth over one second.
+        assert_eq!(
+            meter.update_at(base + Duration::from_secs(1), 2048 + 1000, 4096 + 5000),
+            (1000, 5000)
+        );
+        // Half a second later.
+        assert_eq!(
+            meter.update_at(
+                base + Duration::from_millis(1500),
+                2048 + 1000 + 500,
+                4096 + 5000 + 250
+            ),
+            (1000, 500)
+        );
+        // Worker restart: counters regress to zero and rates drop to zero.
+        assert_eq!(
+            meter.update_at(base + Duration::from_secs(2), 10, 20),
+            (0, 0)
+        );
+        // Growth resumes from the new baseline.
+        assert_eq!(
+            meter.update_at(base + Duration::from_secs(3), 1010, 2020),
+            (1000, 2000)
+        );
+        // Explicit reset (worker stopped) clears the baseline.
+        meter.reset();
+        assert_eq!(
+            meter.update_at(base + Duration::from_secs(4), 9999, 9999),
+            (0, 0)
+        );
+    }
+
+    #[test]
+    fn speed_meter_saturates_large_deltas() {
+        let base = Instant::now();
+        let mut meter = SpeedMeter::default();
+        meter.update_at(base, 0, 0);
+        let (up, down) = meter.update_at(base + Duration::from_nanos(1), u64::MAX, u64::MAX);
+        assert!(up > 0 && down > 0);
     }
 
     #[test]
