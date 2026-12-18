@@ -111,9 +111,18 @@ pub fn valid_node_name(name: &str) -> bool {
         && name.len() <= 128
         && name.trim() == name
         && name.chars().any(char::is_alphanumeric)
-        && name
-            .chars()
-            .all(|c| c.is_alphanumeric() || " -_.()".contains(c))
+        && !name.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '/' | '\\'
+                        | '%'
+                        | '\u{200b}'..='\u{200f}'
+                        | '\u{2028}'..='\u{202e}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{feff}'
+                )
+        })
         && !matches!(
             name.to_ascii_lowercase().as_str(),
             "global"

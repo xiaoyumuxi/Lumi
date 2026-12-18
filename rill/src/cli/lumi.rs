@@ -54,9 +54,18 @@ pub(super) fn valid_node(name: &str) -> bool {
         && name.len() <= 128
         && name.trim() == name
         && name.chars().any(char::is_alphanumeric)
-        && name
-            .chars()
-            .all(|c| c.is_alphanumeric() || " -_.()".contains(c))
+        && !name.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '/' | '\\'
+                        | '%'
+                        | '\u{200b}'..='\u{200f}'
+                        | '\u{2028}'..='\u{202e}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{feff}'
+                )
+        })
         && !matches!(
             name.to_ascii_lowercase().as_str(),
             "global"
@@ -764,6 +773,14 @@ mod tests {
             assert!(!valid_node(name));
         }
         assert!(valid_node("节点 A"));
+        for name in [
+            "🇯🇵 日本直连01",
+            "香港HY2直连01|x0.2",
+            "套餐到期：2027-01-22",
+            "🇺🇲 美国直连 4",
+        ] {
+            assert!(valid_node(name), "{name}");
+        }
     }
 
     async fn exchange(addr: SocketAddr, raw: &str) -> String {
