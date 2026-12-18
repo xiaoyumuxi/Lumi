@@ -1,37 +1,61 @@
-<img src="assets/lumi.png" width="92" alt="Lumi icon" />
+<p align="center">
+  <img src="assets/lumi.png" width="96" alt="Lumi" />
+</p>
+<h1 align="center">Lumi</h1>
+<p align="center"><em>穿过雨幕，遇见晨光。</em></p>
+<p align="center">
+  <strong>简体中文</strong> · <a href="README.en.md">English</a>
+</p>
 
-# Lumi
+**Lumi 是一款基于 sing-box 的跨平台代理客户端**，支持 macOS、Windows 和 Android。你可以导入 Clash 订阅或 sing-box 配置，比较节点延迟，切换代理，并查看每条连接的去向。
 
-穿过雨幕，遇见晨光。
+> 以下为历史发行版说明。开发版已迁移至 [Rust 内核](rill/README.md)，暂不包含旧版全部功能。
 
-[Rill 自研内核计划](rill/ROADMAP.md) 记录了用 Rust 内核替换 sing-box 的路线和性能验收标准。Rill 尚未发布。
+## 下载安装
 
-Lumi 由 NSH/TSX 界面和 Go 编写的 `nexa-core` 组成。以下命令以本目录为仓库根目录。**Release 只分发核心程序，不是可直接安装的桌面应用。**
+前往 [GitHub Releases](https://github.com/xiaoyumuxi/Lumi/releases/latest)，按设备选择安装包：
 
-## 本地开发
-
-安装 Go（`core/go.mod` 要求 1.26.0 或更高）和 [longbridge/nsh v0.9.0](https://github.com/longbridge/nsh/releases/tag/v0.9.0)。这里的 `nsh` 是原生 UI 工具链，不是同名 shell。CI 使用下列官方预编译包：
-
-| 平台 | 下载 | 校验命令（在下载目录执行） |
+| 平台 | 架构 | 安装包 |
 | --- | --- | --- |
-| macOS Apple Silicon | [nsh-macos-arm64.tar.gz](https://github.com/longbridge/nsh/releases/download/v0.9.0/nsh-macos-arm64.tar.gz) | `shasum -a 256 nsh-macos-arm64.tar.gz` |
-| Windows x64 | [nsh-windows-x86_64.zip](https://github.com/longbridge/nsh/releases/download/v0.9.0/nsh-windows-x86_64.zip) | `Get-FileHash .\nsh-windows-x86_64.zip -Algorithm SHA256` |
+| macOS | Apple Silicon (arm64) | `.dmg` |
+| Windows | x64 | `.exe` |
+| Android | arm64 | `.apk` |
 
-对照上游同名 `.sha256` 或 [工作流](.github/workflows/ci.yml) 中的平台摘要。校验一致后，在空目录用 `tar -xzf nsh-macos-arm64.tar.gz` 或 PowerShell 的 `Expand-Archive .\nsh-windows-x86_64.zip -DestinationPath .` 解压。保留整个 `nsh` 目录，把其中的 `bin` 加到 PATH，不要单独移动可执行文件。用 `nsh --version` 确认版本。
+首次安装请选择上表中的文件，`.update.zip` 仅用于桌面端更新。下载后可对照同一版本的 `SHA256SUMS` 校验安装包。
 
-在项目根目录运行 `nsh check .`、`nsh test .`、`nsh build . --release`，分别检查类型、运行无头界面测试和编译 UI。首次检查可能下载 TypeScript 工具。Go 测试和编译参数见工作流的 `Test and build core`，须从 `core` 目录执行。
+## 第一次使用
 
-开发启动入口：macOS `./start.sh`，Windows PowerShell ` .\start.ps1`。脚本在缺少核心时尝试编译，否则复用已有二进制；修改 Go 代码后需重新构建。默认 API 为 `127.0.0.1:9091`，IPC 为 `127.0.0.1:9092`，开发数据保存在 `.nexa-dev/`。启动前请确认本机端口未被其他服务占用。
+1. **导入配置**：准备好自己的订阅链接、节点 URI 或配置文件。在配置页粘贴链接，或导入 Clash YAML、sing-box JSON 或 `.bpf` 文件。
+2. **选择节点**：启用配置后，在代理页点击「全部测速」，按延迟排序并选择节点。
+3. **开启代理**：桌面端可在仪表盘开启系统代理或 TUN；Android 首次连接时按系统提示授权 VPN。
 
-## GitHub Actions 与发布范围
+想确认流量走了哪条线路？打开「连接」查看实时请求和代理链。如果网站打不开，可以先用连通性测试检查目标地址，再结合规则和日志排查。
 
-- 分支 push、PR、手动运行：在 macOS ARM64 和 Windows x64 上分别检查、测试和构建 UI 与 Go 核心，不上传构建产物。无头测试不等同于真实桌面交互、网络功能或系统权限验证。
-- 仅推送 `v主版本.次版本.修订号` 形式的数字标签（如 `v0.1.0`）触发发布。手动选择标签不会发布。两个平台均成功后，独立任务使用 `GITHUB_TOKEN` 创建正式 Release；仅此任务请求 `contents: write`。仓库策略须允许此权限。请限制发布标签的创建权限，且只为已审核的提交打标签。
-- 自定义附件为 `nexa-core-macos-arm64.tar.gz`、`nexa-core-windows-x64.tar.gz` 和 `SHA256SUMS`。每个归档只有对应的 `nexa-core` 或 `nexa-core.exe`。下载后先比对 SHA-256，再解压。UI 编译结果不分发；尚未验证原生打包与核心随应用启动的集成，不提供 `.app`、DMG、MSI、代码签名或公证。
-- 可在根目录执行 `actionlint .github/workflows/ci.yml` 静态检查。实际双平台运行结果以 Actions 为准。
+## 版本发布
 
-## 提交前的隐私检查
+发版前更新[更新日志](CHANGELOG.md)，将「未发布」改为发布日期，注明新功能、修复和升级注意事项。只为审核过的提交打标签。通过 Release Lumi 工作流传入中文说明或使用附注标签，不要用自动生成的提交对比链接代替更新日志。
 
-`.gitignore` 默认忽略未列出的文件，仅放行项目源码、必要的构建元数据、脚本和文档。新增源码时检查是否需要更新规则。不要提交用户配置、订阅、状态、日志、密钥、Taildrop 文件或本地构建目录。测试只使用合成数据，不要把私有内容写进源码或测试输出。
+增量任务和镜像同步完成后，核对源仓库与公开下载页的版本、正文、安装包和校验文件。单独补写镜像的中文说明，保留校验指引，不要复制内部链接或未发布内容。
 
-忽略规则不影响已跟踪文件，也不能阻止强制添加。首次推送和打标签前检查 `git ls-files`、`git diff --cached` 以及待推送历史。GitHub 会自动提供标签对应的源码归档，附件白名单不能保护已提交的私有内容。
+## 桌面端开发
+
+当前开发分支使用 [Rill Rust 核心](rill/README.md) 和 [Rust 原生界面](ui/)，不同于下方介绍的已发布旧版本。
+
+安装 Rust stable、Python 3 和 [longbridge/nsh v0.10.0](https://github.com/longbridge/nsh/releases/tag/v0.10.0)。这里的 NSH 是原生 UI 工具链，不是同名 Shell。对照上游校验值验证下载包，解压后保留完整目录，将 `nsh/bin` 加入 `PATH`，用 `nsh --version` 确认版本。
+
+**启动**：macOS 运行 `./start.sh`，Windows PowerShell 运行 `.\start.ps1`。开发数据默认保存在 `.lumi-rust-dev/`，API 和 IPC 分别使用 `127.0.0.1:9091` 和 `127.0.0.1:9092`。
+
+**检查与构建**（Windows 上可将 `python3` 换成 `py -3`）：
+
+```sh
+nsh check .
+cargo test --locked --manifest-path ui/Cargo.toml
+nsh build . --release
+cargo test --locked --manifest-path rill/Cargo.toml --workspace
+```
+
+界面无头测试不覆盖系统权限和实际网络行为。打包与发布细节见 [CI](.github/workflows/ci.yml)、[发布工作流](.github/workflows/release.yml) 和 [发布说明](packaging/RELEASES.md)。
+
+## 提交前检查
+
+测试请使用合成数据。不要提交真实订阅、用户配置、密钥、日志、运行状态、Taildrop 文件或构建产物。仓库默认忽略未列入白名单的文件，新增源码时请检查 [忽略规则](.gitignore)。忽略规则对已跟踪的文件无效，推送前请检查 `git ls-files`、`git diff --cached` 和待推送的提交历史。

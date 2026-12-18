@@ -152,6 +152,12 @@ jobs:
             echo "$RUNNER_TEMP/kotlinc/bin" >> "$GITHUB_PATH"
           fi
       - name: Build Rust core and build APK
+        env:
+          LUMI_REQUIRE_RELEASE_KEY: '1'
+          LUMI_ANDROID_KEYSTORE_B64: ${{ secrets.LUMI_ANDROID_KEYSTORE_B64 }}
+          LUMI_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.LUMI_ANDROID_KEYSTORE_PASSWORD }}
+          # In-app updates need every release signed by this certificate.
+          LUMI_ANDROID_CERT_SHA256: d794593b05870aebd93596325130c67dee2edfea8fa060b1510636364b5cba3d
         run: |
           set -eu
           bash android/package.sh
@@ -162,6 +168,10 @@ jobs:
           for scheme in v2 v3; do
             grep -E "^Verified using $scheme scheme .*: true$" <<< "$signatures"
           done
+          certs=$("$bt/apksigner" verify --print-certs "$apk")
+          test "$(grep -c 'certificate SHA-256 digest' <<< "$certs")" = 1
+          grep -qx "Signer #1 certificate SHA-256 digest: $LUMI_ANDROID_CERT_SHA256" <<< "$certs" || {
+            echo 'APK is not signed with the pinned Lumi release certificate' >&2; exit 1; }
           for lib in liblumi_mobile libnsh; do
             unzip -t "$apk" "lib/arm64-v8a/$lib.so"
           done

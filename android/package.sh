@@ -54,11 +54,20 @@ config['android']['libraries'] = ['lumi-mobile.aar', 'lumi-vpn.jar']
 pathlib.Path(sys.argv[1]).write_text(json.dumps(config, indent=2) + '\n')
 PY
 
-# Do not let NSH generate a persistent debug keystore.
-export NSH_KEYSTORE_PASSWORD=$(openssl rand -hex 16)
-keytool -genkeypair -keystore "$work/debug.p12" -storetype PKCS12 -alias lumi \
-    -storepass:env NSH_KEYSTORE_PASSWORD -keypass:env NSH_KEYSTORE_PASSWORD \
-    -keyalg RSA -keysize 2048 -validity 1 -dname 'CN=Lumi Temporary Debug'
+# Releases must keep one signing key, or Android refuses to update in place.
+# Without it, sign test builds with a throwaway key (never a persistent debug one).
+keystore=$work/signing.p12
+if [[ -n "${LUMI_ANDROID_KEYSTORE_B64:-}" ]]; then
+    [[ -n "${LUMI_ANDROID_KEYSTORE_PASSWORD:-}" ]] || fail '缺少 LUMI_ANDROID_KEYSTORE_PASSWORD。'
+    printf '%s' "$LUMI_ANDROID_KEYSTORE_B64" | base64 -d > "$keystore" || fail '无法解码 LUMI_ANDROID_KEYSTORE_B64。'
+    export NSH_KEYSTORE_PASSWORD=$LUMI_ANDROID_KEYSTORE_PASSWORD
+else
+    [[ -z "${LUMI_REQUIRE_RELEASE_KEY:-}" ]] || fail '正式版必须使用固定签名密钥（LUMI_ANDROID_KEYSTORE_B64）。'
+    export NSH_KEYSTORE_PASSWORD=$(openssl rand -hex 16)
+    keytool -genkeypair -keystore "$keystore" -storetype PKCS12 -alias lumi \
+        -storepass:env NSH_KEYSTORE_PASSWORD -keypass:env NSH_KEYSTORE_PASSWORD \
+        -keyalg RSA -keysize 2048 -validity 1 -dname 'CN=Lumi Temporary Debug'
+fi
 cd "$stage"
 ANDROID_HOME="$sdk" nsh package --target android --abi arm64-v8a --out "$out" \
-    --keystore "$work/debug.p12" --key-alias lumi
+    --keystore "$keystore" --key-alias lumi
