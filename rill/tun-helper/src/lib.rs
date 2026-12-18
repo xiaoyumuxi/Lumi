@@ -6,7 +6,19 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
 
 use serde_json::{Value, json};
-use std::net::Ipv4Addr;
+use std::{
+    io,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream, UdpSocket},
+    sync::Semaphore,
+    task::JoinSet,
+    time::timeout,
+};
 
 pub const SERVICE_LABEL: &str = "com.lumi.tun";
 pub const PLIST_PATH: &str = "/Library/LaunchDaemons/com.lumi.tun.plist";
@@ -15,6 +27,21 @@ pub const DEFAULT_FAKEIP_RANGE: &str = "198.18.0.0/15";
 pub const WINDOWS_SERVICE: &str = "LumiTunService";
 pub const WINDOWS_CONTROL_PORT: u16 = 47891;
 pub const HELPER_VERSION: &str = concat!("lumi-tun-helper/", env!("CARGO_PKG_VERSION"));
+
+/// Tailscale's CGNAT range. Routing it into the utun sends tailnet device
+/// traffic into Rill's built-in `TAILSCALE` outbound instead of leaking to the
+/// physical default route.
+pub const TAILSCALE_CGNAT_CIDR: &str = "100.64.0.0/10";
+
+/// macOS `utun` prepends a 4-byte big-endian address-family header to every
+/// packet (`AF_INET` = 2, `AF_INET6` = 30).
+pub const UTUN_AF_INET: u32 = 2;
+pub const UTUN_AF_INET6: u32 = 30;
+
+const DNS_FORWARD_TIMEOUT: Duration = Duration::from_secs(5);
+const DNS_TCP_IDLE: Duration = Duration::from_secs(10);
+const DNS_FORWARD_CONCURRENCY: usize = 64;
+const SOCKS_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Parse an IPv4 CIDR (`a.b.c.d/prefix`) used by the FakeIP pool.
 /// Mirrors `rill::dns::FakeIpPool` requirements: network + gateway + broadcast
@@ -161,18 +188,31 @@ pub fn json_response(status: &str, body: &Value) -> Vec<u8> {
     out
 }
 
-/// Commands that configure the utun interface, FakeIP route and split default
-/// routes. The original default gateway stays untouched (`0.0.0.0/1` and
-/// `128.0.0.0/1` take precedence over the default route).
+fn fakeip_gateway_pair(network: Ipv4Addr) -> (Ipv4Addr, Ipv4Addr) {
+    let base = u32::from(network);
+    (
+        Ipv4Addr::from(base.wrapping_add(1)),
+        Ipv4Addr::from(base.wrapping_add(2)),
+    )
+}
+
+/// Commands that configure the utun interface and the FakeIP + Tailscale CGNAT
+/// routes. The physical default route is never replaced: proxy servers,
+/// Hysteria2 QUIC, tailscale control/DERP and `lumi-tailscale` stay on the real
+/// interface, so there is no routing loop and switching Wi-Fi/wired cannot leak
+/// into the tunnel. Only destinations that Rill can restore/route are captured:
+/// the configured FakeIP network and `100.64.0.0/10` (CGNAT -> TAILSCALE).
 pub fn route_plan(utun: &str, fake_ip_range: &str, mtu: u16) -> Result<Vec<Vec<String>>, String> {
+    let (network_addr, _) = validate_fakeip_range(fake_ip_range)?;
     let network = fakeip_network(fake_ip_range)?;
+    let (gateway, peer) = fakeip_gateway_pair(network_addr);
     Ok(vec![
         vec![
             "ifconfig".into(),
             utun.into(),
             "inet".into(),
-            "198.18.0.1".into(),
-            "198.18.0.2".into(),
+            gateway.to_string(),
+            peer.to_string(),
             "mtu".into(),
             mtu.to_string(),
             "up".into(),
@@ -191,16 +231,7 @@ pub fn route_plan(utun: &str, fake_ip_range: &str, mtu: u16) -> Result<Vec<Vec<S
             "-n".into(),
             "add".into(),
             "-net".into(),
-            "0.0.0.0/1".into(),
-            "-interface".into(),
-            utun.into(),
-        ],
-        vec![
-            "route".into(),
-            "-n".into(),
-            "add".into(),
-            "-net".into(),
-            "128.0.0.0/1".into(),
+            TAILSCALE_CGNAT_CIDR.into(),
             "-interface".into(),
             utun.into(),
         ],
@@ -215,14 +246,7 @@ pub fn route_cleanup_plan(utun: &str, fake_ip_range: &str) -> Result<Vec<Vec<Str
             "-n".into(),
             "delete".into(),
             "-net".into(),
-            "128.0.0.0/1".into(),
-        ],
-        vec![
-            "route".into(),
-            "-n".into(),
-            "delete".into(),
-            "-net".into(),
-            "0.0.0.0/1".into(),
+            TAILSCALE_CGNAT_CIDR.into(),
         ],
         vec![
             "route".into(),
@@ -233,6 +257,223 @@ pub fn route_cleanup_plan(utun: &str, fake_ip_range: &str) -> Result<Vec<Vec<Str
         ],
         vec!["ifconfig".into(), utun.into(), "down".into()],
     ])
+}
+
+/// Strip the 4-byte BSD address-family header macOS prepends to every utun
+/// packet before feeding the IP packet to the user-space stack.
+pub fn utun_strip_header(packet: &[u8]) -> Option<&[u8]> {
+    let family = u32::from_be_bytes(packet.get(..4)?.try_into().ok()?);
+    let ip = packet.get(4..)?;
+    let version = ip.first()? >> 4;
+    match (family, version) {
+        (UTUN_AF_INET, 4) | (UTUN_AF_INET6, 6) => Some(ip),
+        _ => None,
+    }
+}
+
+/// Prepend the 4-byte address-family header required by macOS utun to an IP
+/// packet produced by the user-space stack.
+pub fn utun_frame(packet: &[u8]) -> Option<Vec<u8>> {
+    let header = match packet.first()? >> 4 {
+        4 => UTUN_AF_INET.to_be_bytes(),
+        6 => UTUN_AF_INET6.to_be_bytes(),
+        _ => return None,
+    };
+    let mut frame = Vec::with_capacity(packet.len() + 4);
+    frame.extend_from_slice(&header);
+    frame.extend_from_slice(packet);
+    Some(frame)
+}
+
+/// Send one DNS message to `upstream` over a throwaway UDP socket and return
+/// the reply. Never touches the system resolver, so it cannot loop back into
+/// the local TUN DNS listener.
+pub async fn forward_dns_packet(
+    upstream: SocketAddr,
+    query: &[u8],
+    wait: Duration,
+) -> io::Result<Vec<u8>> {
+    let bind = if upstream.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    };
+    let socket = UdpSocket::bind(bind).await?;
+    socket.connect(upstream).await?;
+    socket.send(query).await?;
+    let mut buf = vec![0u8; 65535];
+    let n = timeout(wait, socket.recv(&mut buf))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS 上游响应超时"))??;
+    Ok(buf[..n].to_vec())
+}
+
+/// Serve the loopback DNS listener over UDP, forwarding every query to Rill's
+/// built-in DNS upstream (`127.0.0.1:<dns_port>`).
+pub async fn serve_dns_udp(socket: UdpSocket, upstream: SocketAddr) -> io::Result<()> {
+    let socket = Arc::new(socket);
+    let permits = Arc::new(Semaphore::new(DNS_FORWARD_CONCURRENCY));
+    let mut tasks: JoinSet<()> = JoinSet::new();
+    let mut buf = vec![0u8; 65535];
+    loop {
+        tokio::select! {
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => (),
+            received = socket.recv_from(&mut buf) => {
+                let (n, from) = received?;
+                let Ok(permit) = permits.clone().try_acquire_owned() else { continue };
+                let query = buf[..n].to_vec();
+                let socket = socket.clone();
+                tasks.spawn(async move {
+                    let _permit = permit;
+                    if let Ok(answer) =
+                        forward_dns_packet(upstream, &query, DNS_FORWARD_TIMEOUT).await
+                    {
+                        let _ = socket.send_to(&answer, from).await;
+                    }
+                });
+            }
+        }
+    }
+}
+
+/// Serve the loopback DNS listener over TCP (RFC 1035 length-prefixed). The
+/// query payload is forwarded over UDP to Rill's built-in DNS upstream.
+pub async fn serve_dns_tcp(listener: TcpListener, upstream: SocketAddr) -> io::Result<()> {
+    let permits = Arc::new(Semaphore::new(DNS_FORWARD_CONCURRENCY));
+    let mut tasks: JoinSet<()> = JoinSet::new();
+    loop {
+        tokio::select! {
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => (),
+            accepted = listener.accept() => {
+                let (stream, _) = accepted?;
+                let Ok(permit) = permits.clone().try_acquire_owned() else { continue };
+                tasks.spawn(async move {
+                    let _permit = permit;
+                    let _ = serve_dns_tcp_conn(stream, upstream).await;
+                });
+            }
+        }
+    }
+}
+
+async fn serve_dns_tcp_conn(mut stream: TcpStream, upstream: SocketAddr) -> io::Result<()> {
+    loop {
+        let mut len = [0u8; 2];
+        match timeout(DNS_TCP_IDLE, stream.read_exact(&mut len)).await {
+            Ok(Ok(_)) => {}
+            _ => return Ok(()),
+        }
+        let len = u16::from_be_bytes(len) as usize;
+        if !(12..=4096).contains(&len) {
+            return Ok(());
+        }
+        let mut query = vec![0u8; len];
+        stream.read_exact(&mut query).await?;
+        let answer = forward_dns_packet(upstream, &query, DNS_FORWARD_TIMEOUT).await?;
+        let size = u16::try_from(answer.len()).map_err(|_| io::ErrorKind::InvalidData)?;
+        stream.write_all(&size.to_be_bytes()).await?;
+        stream.write_all(&answer).await?;
+        stream.flush().await?;
+    }
+}
+
+/// No-auth SOCKS5 CONNECT (RFC 1928) to `target` on an established stream.
+pub async fn socks5_connect(stream: &mut TcpStream, target: SocketAddr) -> io::Result<()> {
+    negotiate_no_auth(stream).await?;
+    let mut request = Vec::with_capacity(22);
+    request.extend_from_slice(&[5, 1, 0]);
+    match target {
+        SocketAddr::V4(v4) => {
+            request.push(1);
+            request.extend_from_slice(&v4.ip().octets());
+        }
+        SocketAddr::V6(v6) => {
+            request.push(4);
+            request.extend_from_slice(&v6.ip().octets());
+        }
+    }
+    request.extend_from_slice(&target.port().to_be_bytes());
+    timeout(SOCKS_TIMEOUT, stream.write_all(&request)).await??;
+    let bound = read_socks_reply(stream).await?;
+    let _ = bound;
+    Ok(())
+}
+
+/// No-auth SOCKS5 UDP ASSOCIATE; returns the relay address replies must be
+/// sent to (and expects the caller to keep the control stream open).
+pub async fn socks5_udp_associate(stream: &mut TcpStream) -> io::Result<SocketAddr> {
+    negotiate_no_auth(stream).await?;
+    // UDP ASSOCIATE with an unspecified client address.
+    let request = [5u8, 3, 0, 1, 0, 0, 0, 0, 0, 0];
+    timeout(SOCKS_TIMEOUT, stream.write_all(&request)).await??;
+    read_socks_reply(stream).await
+}
+
+async fn negotiate_no_auth(stream: &mut TcpStream) -> io::Result<()> {
+    timeout(SOCKS_TIMEOUT, stream.write_all(&[5, 1, 0])).await??;
+    let mut method = [0u8; 2];
+    timeout(SOCKS_TIMEOUT, stream.read_exact(&mut method)).await??;
+    if method != [5, 0] {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "SOCKS5 无认证协商被拒绝",
+        ));
+    }
+    Ok(())
+}
+
+/// Read a SOCKS5 reply (VER REP RSV ATYP BND.ADDR BND.PORT).
+async fn read_socks_reply(stream: &mut TcpStream) -> io::Result<SocketAddr> {
+    let mut head = [0u8; 4];
+    timeout(SOCKS_TIMEOUT, stream.read_exact(&mut head)).await??;
+    if head[0] != 5 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "无效的 SOCKS5 应答",
+        ));
+    }
+    if head[1] != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            format!("SOCKS5 请求失败 (REP={})", head[1]),
+        ));
+    }
+    let host = match head[3] {
+        1 => {
+            let mut octets = [0u8; 4];
+            stream.read_exact(&mut octets).await?;
+            IpAddr::from(octets)
+        }
+        4 => {
+            let mut octets = [0u8; 16];
+            stream.read_exact(&mut octets).await?;
+            IpAddr::from(octets)
+        }
+        3 => {
+            let mut len = [0u8; 1];
+            stream.read_exact(&mut len).await?;
+            let mut name = vec![0u8; len[0] as usize];
+            stream.read_exact(&mut name).await?;
+            let name = String::from_utf8(name)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "无效的 SOCKS5 地址"))?;
+            tokio::net::lookup_host((name.as_str(), 0))
+                .await?
+                .next()
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "无法解析 SOCKS5 绑定地址")
+                })?
+                .ip()
+        }
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "无效的 SOCKS5 地址类型",
+            ));
+        }
+    };
+    let mut port = [0u8; 2];
+    stream.read_exact(&mut port).await?;
+    Ok(SocketAddr::new(host, u16::from_be_bytes(port)))
 }
 
 /// Plan for setting and restoring DNS servers on each active service.
@@ -441,7 +682,7 @@ mod tests {
     }
 
     #[test]
-    fn route_and_cleanup_plan_cover_fakeip_and_split_default() {
+    fn route_and_cleanup_plan_cover_fakeip_and_tailscale_cgnat() {
         let plan = route_plan("utun7", "198.18.0.0/15", 1500).unwrap();
         assert_eq!(
             plan[0],
@@ -449,13 +690,214 @@ mod tests {
         );
         let rendered: Vec<String> = plan.iter().map(|c| c.join(" ")).collect();
         assert!(rendered.iter().any(|c| c.contains("198.18.0.0/15") && c.contains("utun7")));
-        assert!(rendered.iter().any(|c| c.contains("0.0.0.0/1") && c.contains("utun7")));
-        assert!(rendered.iter().any(|c| c.contains("128.0.0.0/1") && c.contains("utun7")));
+        assert!(rendered.iter().any(|c| c.contains("100.64.0.0/10") && c.contains("utun7")));
+        // Never take over the default route: proxy/QUIC/tailscale control stay
+        // on the physical interface.
+        assert!(rendered.iter().all(|c| !c.contains("0.0.0.0/1") && !c.contains("128.0.0.0/1")));
         let cleanup = route_cleanup_plan("utun7", "198.18.0.0/15").unwrap();
         let rendered_cleanup: Vec<String> = cleanup.iter().map(|c| c.join(" ")).collect();
+        assert_eq!(rendered_cleanup.len(), 3);
         assert!(rendered_cleanup.iter().all(|c| c.contains("delete") || c.contains("down")));
-        assert_eq!(rendered_cleanup.len(), 4);
+        assert!(rendered_cleanup.iter().any(|c| c.contains("100.64.0.0/10")));
+        assert!(rendered_cleanup.iter().any(|c| c.contains("198.18.0.0/15")));
+        assert!(rendered_cleanup.last().unwrap().contains("utun7 down"));
         assert!(route_plan("utun7", "bad", 1500).is_err());
+
+        // A custom range derives its gateway pair from the network address and
+        // is cleaned up with the same remembered range.
+        let custom = route_plan("utun3", "10.77.0.0/29", 1400).unwrap();
+        assert_eq!(
+            custom[0],
+            vec!["ifconfig", "utun3", "inet", "10.77.0.1", "10.77.0.2", "mtu", "1400", "up"]
+        );
+        let rendered_custom: Vec<String> = custom.iter().map(|c| c.join(" ")).collect();
+        assert!(rendered_custom.iter().any(|c| c.contains("10.77.0.0/29")));
+        assert!(rendered_custom.iter().any(|c| c.contains("100.64.0.0/10")));
+        let custom_cleanup = route_cleanup_plan("utun3", "10.77.0.0/29").unwrap();
+        let rendered_custom_cleanup: Vec<String> =
+            custom_cleanup.iter().map(|c| c.join(" ")).collect();
+        assert!(rendered_custom_cleanup.iter().any(|c| c.contains("10.77.0.0/29")));
+        assert!(rendered_custom_cleanup.iter().any(|c| c.contains("100.64.0.0/10")));
+    }
+
+    #[test]
+    fn utun_header_round_trip_and_short_packet_boundaries() {
+        let ipv4 = [0x45u8, 0, 0, 20, 0, 0, 0, 0, 64, 17, 0, 0, 10, 0, 0, 2, 198, 18, 0, 3];
+        let framed = utun_frame(&ipv4).unwrap();
+        assert_eq!(&framed[..4], &[0, 0, 0, 2]);
+        assert_eq!(utun_strip_header(&framed), Some(&ipv4[..]));
+
+        let ipv6 = [0x60u8, 0, 0, 0, 0, 0, 0, 0, 64, 17, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let framed6 = utun_frame(&ipv6).unwrap();
+        assert_eq!(&framed6[..4], &[0, 0, 0, 30]);
+        assert_eq!(utun_strip_header(&framed6), Some(&ipv6[..]));
+
+        // Short packets and family/version mismatches are rejected.
+        assert!(utun_frame(&[]).is_none());
+        assert!(utun_frame(&[0x00]).is_none());
+        assert!(utun_frame(&[0x50]).is_none());
+        assert!(utun_strip_header(&[]).is_none());
+        assert!(utun_strip_header(&[0, 0, 0]).is_none());
+        assert!(utun_strip_header(&[0, 0, 0, 2]).is_none());
+        assert!(utun_strip_header(&[0, 0, 0, 2, 0x60]).is_none());
+        assert!(utun_strip_header(&[0, 0, 0, 30, 0x45]).is_none());
+        assert!(utun_strip_header(&[0, 0, 0, 99, 0x45]).is_none());
+        assert!(utun_strip_header(&[0, 0, 0, 2, 0x00]).is_none());
+    }
+
+    fn dns_reply(query: &[u8]) -> Vec<u8> {
+        // Minimal A reply: echo id/flags + question, one A record 127.0.0.9.
+        let mut reply = query.to_vec();
+        reply[2] = 0x81;
+        reply[3] = 0x80;
+        reply[6] = 0;
+        reply[7] = 1;
+        reply.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 9]);
+        reply
+    }
+
+    fn dns_query() -> Vec<u8> {
+        let mut query = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        for label in ["demo", "invalid"] {
+            query.push(label.len() as u8);
+            query.extend_from_slice(label.as_bytes());
+        }
+        query.push(0);
+        query.extend_from_slice(&1u16.to_be_bytes());
+        query.extend_from_slice(&1u16.to_be_bytes());
+        query
+    }
+
+    async fn mock_dns(upstream: UdpSocket) {
+        let mut buf = [0u8; 4096];
+        loop {
+            let Ok((n, from)) = upstream.recv_from(&mut buf).await else {
+                return;
+            };
+            let _ = upstream.send_to(&dns_reply(&buf[..n]), from).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn dns_forwarder_udp_and_tcp_end_to_end() {
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let mock = tokio::spawn(mock_dns(upstream));
+
+        // UDP listener on an ephemeral port forwarding to the mock upstream.
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_addr = udp.local_addr().unwrap();
+        let udp_task = tokio::spawn(serve_dns_udp(udp, upstream_addr));
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let query = dns_query();
+        client.send_to(&query, udp_addr).await.unwrap();
+        let mut buf = [0u8; 4096];
+        let (n, _) = timeout(Duration::from_secs(2), client.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let expected = dns_reply(&query);
+        assert_eq!(&buf[..n], &expected[..]);
+
+        // TCP listener: length-prefixed query in, length-prefixed reply out.
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_addr = tcp.local_addr().unwrap();
+        let tcp_task = tokio::spawn(serve_dns_tcp(tcp, upstream_addr));
+        let mut stream = TcpStream::connect(tcp_addr).await.unwrap();
+        stream
+            .write_all(&(query.len() as u16).to_be_bytes())
+            .await
+            .unwrap();
+        stream.write_all(&query).await.unwrap();
+        let mut len = [0u8; 2];
+        timeout(Duration::from_secs(2), stream.read_exact(&mut len))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut answer = vec![0u8; u16::from_be_bytes(len) as usize];
+        timeout(Duration::from_secs(2), stream.read_exact(&mut answer))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(answer, expected);
+
+        // A second sequential query on the same TCP connection still works.
+        stream.write_all(&(query.len() as u16).to_be_bytes()).await.unwrap();
+        stream.write_all(&query).await.unwrap();
+        timeout(Duration::from_secs(2), stream.read_exact(&mut len))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut again = vec![0u8; u16::from_be_bytes(len) as usize];
+        timeout(Duration::from_secs(2), stream.read_exact(&mut again))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(again, expected);
+
+        udp_task.abort();
+        tcp_task.abort();
+        mock.abort();
+        let _ = udp_task.await;
+        let _ = tcp_task.await;
+    }
+
+    #[tokio::test]
+    async fn socks5_connect_and_udp_associate_helpers() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut hello = [0u8; 3];
+            stream.read_exact(&mut hello).await.unwrap();
+            assert_eq!(hello, [5, 1, 0]);
+            stream.write_all(&[5, 0]).await.unwrap();
+            let mut head = [0u8; 4];
+            stream.read_exact(&mut head).await.unwrap();
+            assert_eq!(head, [5, 1, 0, 1]);
+            let mut rest = [0u8; 6];
+            stream.read_exact(&mut rest).await.unwrap();
+            assert_eq!(&rest, &[198, 18, 0, 5, 0x01, 0xbb]);
+            // Success reply with bound loopback.
+            stream
+                .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0x1f, 0x90])
+                .await
+                .unwrap();
+            // Wait for the client to close.
+            let mut buf = [0u8; 1];
+            let _ = stream.read(&mut buf).await;
+        });
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        socks5_connect(&mut client, "198.18.0.5:443".parse().unwrap())
+            .await
+            .unwrap();
+        drop(client);
+        server.await.unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut hello = [0u8; 3];
+            stream.read_exact(&mut hello).await.unwrap();
+            stream.write_all(&[5, 0]).await.unwrap();
+            let mut req = [0u8; 10];
+            stream.read_exact(&mut req).await.unwrap();
+            assert_eq!(req, [5, 3, 0, 1, 0, 0, 0, 0, 0, 0]);
+            stream
+                .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0x12, 0x34])
+                .await
+                .unwrap();
+            let mut buf = [0u8; 1];
+            let _ = stream.read(&mut buf).await;
+        });
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let relay = socks5_udp_associate(&mut client).await.unwrap();
+        assert_eq!(relay, "127.0.0.1:4660".parse().unwrap());
+        drop(client);
+        server.await.unwrap();
     }
 
     #[test]
