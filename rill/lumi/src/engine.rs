@@ -143,6 +143,9 @@ impl Daemon {
         let tailscale_socks = tailscale_route
             .as_ref()
             .map(|route| route.socks_addr.clone());
+        let tailscale_exit_node = tailscale_route
+            .as_ref()
+            .is_some_and(|route| route.exit_node);
         let tailscale_state = if tailscale_socks.is_some() {
             "Running"
         } else {
@@ -150,7 +153,7 @@ impl Daemon {
         };
         let tailscale_only = self.worker.is_some()
             && config::no_active_profile(&self.settings, &self.profiles);
-        json!({"selectedNode":selected,"coreState":state,"supervisor":"lumi-rust","engine":"rill","tailscaleOnly":tailscale_only,"version":env!("CARGO_PKG_VERSION"),"mode":mode,"ruleCount":rule_count,"workerPid":self.worker.as_ref().map_or(0,Worker::pid),"startedAt":self.started,"restartCount":self.restarts,"lastError":self.error,"settings":self.public(),"activeProfileId":self.settings["activeProfileId"],"tailscaleState":tailscale_state,"tailscaleEmbedded":true,"tailscaleSocksAddr":tailscale_socks,"goroutines":0,"memoryBytes":0,"uploadTotal":0u64,"downloadTotal":0u64,"uploadSpeed":0u64,"downloadSpeed":0u64,"activeConnections":0usize,"shards":0usize,"poolSize":0usize,"tunService":tun_service,"systemProxyActive":system_proxy_active,"tunActive":tun_active,"allowLan":allow_lan,"fakeIp":fake_ip,"dnsListen":dns_listen,"warnings":[]})
+        json!({"selectedNode":selected,"coreState":state,"supervisor":"lumi-rust","engine":"rill","tailscaleOnly":tailscale_only,"version":env!("CARGO_PKG_VERSION"),"mode":mode,"ruleCount":rule_count,"workerPid":self.worker.as_ref().map_or(0,Worker::pid),"startedAt":self.started,"restartCount":self.restarts,"lastError":self.error,"settings":self.public(),"activeProfileId":self.settings["activeProfileId"],"tailscaleState":tailscale_state,"tailscaleEmbedded":true,"tailscaleSocksAddr":tailscale_socks,"tailscaleExitNode":tailscale_exit_node,"goroutines":0,"memoryBytes":0,"uploadTotal":0u64,"downloadTotal":0u64,"uploadSpeed":0u64,"downloadSpeed":0u64,"activeConnections":0usize,"shards":0usize,"poolSize":0usize,"tunService":tun_service,"systemProxyActive":system_proxy_active,"tunActive":tun_active,"allowLan":allow_lan,"fakeIp":fake_ip,"dnsListen":dns_listen,"warnings":[]})
     }
     pub(crate) async fn stop(&mut self) -> Result<(), String> {
         self.error.clear();

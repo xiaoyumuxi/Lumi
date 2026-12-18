@@ -290,6 +290,7 @@ impl TailscaleManager {
         Some(TailscaleRouteConfig {
             socks_addr: socks.to_string(),
             subnets: st.advertised_subnets.clone(),
+            exit_node: !st.config.exit_node.is_empty(),
         })
     }
 

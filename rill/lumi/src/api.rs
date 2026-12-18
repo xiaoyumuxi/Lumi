@@ -586,6 +586,11 @@ fn route_target(entry: &V) -> (String, &'static str) {
 }
 
 fn primary_node(d: &Daemon) -> String {
+    if config::no_active_profile(&d.settings, &d.profiles)
+        && d.tailscale().route_config().is_some()
+    {
+        return "TAILSCALE".into();
+    }
     if let Some(id) = d.settings["activeProfileId"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -639,13 +644,14 @@ fn compiled_routing(
 fn compiled_routing_for(
     dir: &Path,
     settings: &V,
+    profiles: &[V],
     tailscale_route: Option<&config::TailscaleRouteConfig>,
 ) -> Result<(rill::router::RulePlan, V), String> {
     let Some(route) = tailscale_route else {
         return compiled_routing(dir, settings);
     };
     let mode = settings_mode(settings)?;
-    let routing = config::routing_document(settings, dir, Some(route))?
+    let routing = config::effective_routing_document(settings, profiles, dir, Some(route))?
         .ok_or_else(|| "Rill: missing Tailscale routing document".to_string())?;
     let plan = rill::router::compile_routing_value(&routing, mode, true)?;
     Ok((plan, routing))
@@ -686,7 +692,7 @@ fn exit_route_rows(d: &Daemon) -> Result<Vec<V>, String> {
 async fn rules_list(State(s): State<Shared>) -> Reply {
     let d = s.lock().await;
     let ts_route = d.tailscale().route_config();
-    let (plan, _) = compiled_routing_for(&d.dir, &d.settings, ts_route.as_ref()).map_err(bad)?;
+    let (plan, _) = compiled_routing_for(&d.dir, &d.settings, &d.profiles, ts_route.as_ref()).map_err(bad)?;
     let mode = settings_mode(&d.settings).map_err(bad)?;
     Ok(Json(json!({
         "mode": mode.as_str(),
@@ -759,7 +765,7 @@ async fn rules_match(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
     };
     let d = s.lock().await;
     let ts_route = d.tailscale().route_config();
-    let (plan, _) = compiled_routing_for(&d.dir, &d.settings, ts_route.as_ref()).map_err(bad)?;
+    let (plan, _) = compiled_routing_for(&d.dir, &d.settings, &d.profiles, ts_route.as_ref()).map_err(bad)?;
     let mode = settings_mode(&d.settings).map_err(bad)?;
     let decision = plan.evaluate(network, &target);
     let matched = decision.rule_index.is_some();
@@ -774,16 +780,26 @@ async fn rules_match(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
             (name.clone(), "node", "仅走指定出口，失败即断开".to_owned())
         }
         rill::router::RuleAction::Outbound(_) => {
-            let policy = match (
-                d.settings["autoSwitch"] == true,
-                d.settings["directFallback"] == true,
-            ) {
-                (true, true) => "备用后允许直连",
-                (true, false) => "仅备用节点",
-                (false, true) => "允许直连",
-                (false, false) => "严格模式",
-            };
-            (primary_node(&d), "default", policy.to_owned())
+            let ts_route = d.tailscale().route_config();
+            if config::no_active_profile(&d.settings, &d.profiles) && ts_route.is_some() {
+                let policy = if ts_route.as_ref().is_some_and(|route| route.exit_node) {
+                    "经内置 Tailscale 出口节点"
+                } else {
+                    "经内置 Tailscale 小核"
+                };
+                ("TAILSCALE".to_owned(), "default", policy.to_owned())
+            } else {
+                let policy = match (
+                    d.settings["autoSwitch"] == true,
+                    d.settings["directFallback"] == true,
+                ) {
+                    (true, true) => "备用后允许直连",
+                    (true, false) => "仅备用节点",
+                    (false, true) => "允许直连",
+                    (false, false) => "严格模式",
+                };
+                (primary_node(&d), "default", policy.to_owned())
+            }
         }
     };
     Ok(Json(json!({
@@ -820,7 +836,7 @@ async fn save_rules(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
     config::validate(&next).map_err(bad)?;
     let ts_route = d.tailscale().route_config();
     let (plan, routing) =
-        compiled_routing_for(&d.dir, &next, ts_route.as_ref()).map_err(bad)?;
+        compiled_routing_for(&d.dir, &next, &d.profiles, ts_route.as_ref()).map_err(bad)?;
     d.check();
     if d.worker.is_some() {
         let result = d.worker.as_ref().unwrap().update_rules(routing).await;
@@ -834,7 +850,7 @@ async fn save_rules(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
         d.settings = prev.clone();
         if d.worker.is_some()
             && let Ok((_, old_routing)) =
-                compiled_routing_for(&d.dir, &prev, ts_route.as_ref())
+                compiled_routing_for(&d.dir, &prev, &d.profiles, ts_route.as_ref())
         {
             let _ = d
                 .worker
@@ -875,7 +891,7 @@ async fn set_mode(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
     if d.worker.is_some() {
         if ts_route.is_some() {
             let (_, routing) =
-                compiled_routing_for(&d.dir, &next, ts_route.as_ref()).map_err(bad)?;
+                compiled_routing_for(&d.dir, &next, &d.profiles, ts_route.as_ref()).map_err(bad)?;
             let result = d.worker.as_ref().unwrap().update_rules(routing).await;
             if let Err(e) = result {
                 return Err(bad(e));
@@ -886,7 +902,7 @@ async fn set_mode(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
                 d.settings["mode"] = json!(old);
                 if d.worker.is_some()
                     && let Ok((_, old_routing)) =
-                        compiled_routing_for(&d.dir, &d.settings, ts_route.as_ref())
+                        compiled_routing_for(&d.dir, &d.settings, &d.profiles, ts_route.as_ref())
                 {
                     let _ = d.worker.as_ref().unwrap().update_rules(old_routing).await;
                 }
@@ -974,7 +990,7 @@ async fn rulesets_create(State(s): State<Shared>, Json(body): Json<V>) -> Reply 
     if rules_reference_set(&d.settings, name) && d.worker.is_some() {
         let ts_route = d.tailscale().route_config();
         let (_, routing) =
-            compiled_routing_for(&d.dir, &d.settings, ts_route.as_ref()).map_err(bad)?;
+            compiled_routing_for(&d.dir, &d.settings, &d.profiles, ts_route.as_ref()).map_err(bad)?;
         let result = d.worker.as_ref().unwrap().update_rules(routing).await;
         if let Err(e) = result {
             return Err(bad(e));
@@ -1080,7 +1096,7 @@ async fn patch(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
     let has_mode = obj.contains_key("mode");
     let ts_route = d.tailscale().route_config();
     let compiled = if has_rules || (has_mode && ts_route.is_some()) {
-        Some(compiled_routing_for(&d.dir, &next, ts_route.as_ref()).map_err(bad)?)
+        Some(compiled_routing_for(&d.dir, &next, &d.profiles, ts_route.as_ref()).map_err(bad)?)
     } else {
         None
     };
@@ -1098,7 +1114,7 @@ async fn patch(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
             }
             let prev = d.settings.clone();
             let old_routing =
-                compiled_routing_for(&d.dir, &prev, ts_route.as_ref()).ok().map(|(_, r)| r);
+                compiled_routing_for(&d.dir, &prev, &d.profiles, ts_route.as_ref()).ok().map(|(_, r)| r);
             let old_mode = prev["mode"].as_str().unwrap_or("global").to_owned();
             d.settings = next;
             if let Err(e) = save(&d.dir.join("settings.json"), &d.settings) {

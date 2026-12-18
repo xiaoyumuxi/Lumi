@@ -15,10 +15,13 @@ pub struct Node {
 
 /// Live details of the embedded `lumi-tailscale` (tsnet) helper used to inject
 /// the reserved `TAILSCALE` outbound and high-priority split rules into Rill.
+/// `exit_node` is true when the helper has an exit node configured, which lets
+/// the loopback SOCKS5 outbound reach the general internet through that peer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TailscaleRouteConfig {
     pub socks_addr: String,
     pub subnets: Vec<String>,
+    pub exit_node: bool,
 }
 
 const TAILSCALE_OUTBOUND: &str = "TAILSCALE";
@@ -687,10 +690,31 @@ pub fn no_active_profile(settings: &Value, profiles: &[Value]) -> bool {
     !profiles.iter().any(|p| p["id"] == id)
 }
 
+/// Routing document used by Tailscale-only mode. With an exit node configured
+/// on the embedded helper, its loopback SOCKS5 outbound is a full internet
+/// exit, so the stored routing mode and user rules decide what uses it
+/// (`GLOBAL` resolves to the `TAILSCALE` primary). Without an exit node the
+/// helper can only reach tailnet destinations: every other flow stays DIRECT
+/// and stored rules are ignored.
+fn tailscale_only_routing(
+    settings: &Value,
+    data_dir: &Path,
+    tailscale_route: &TailscaleRouteConfig,
+) -> Result<Value, String> {
+    let source = if tailscale_route.exit_node {
+        settings.clone()
+    } else {
+        json!({"mode": "direct", "rules": []})
+    };
+    routing_document(&source, data_dir, Some(tailscale_route))?
+        .ok_or_else(|| "Rill: invalid Tailscale route configuration".to_string())
+}
+
 /// Worker plan when only the embedded Tailscale helper is enabled and no
 /// subscription profile is selected: the reserved Tailscale destinations use
-/// the helper's loopback SOCKS5 outbound while every other flow stays DIRECT.
-/// Stored mode/rules are ignored in this mode.
+/// the helper's loopback SOCKS5 outbound. With an exit node the stored mode
+/// and routing rules also apply to general traffic; without one every other
+/// flow stays DIRECT.
 pub fn tailscale_only_plan(
     settings: &Value,
     data_dir: &Path,
@@ -701,8 +725,8 @@ pub fn tailscale_only_plan(
         return Err("Rill: invalid Tailscale route configuration".into());
     }
     // Rill rejects an unknown primary protocol, so the loopback Tailscale
-    // outbound is the primary. Every non-Tailscale flow still resolves to
-    // DIRECT through the routing rules instead of the primary.
+    // outbound is the primary. `GLOBAL` routes therefore resolve to the
+    // `TAILSCALE` outbound (and through the exit node when one is set).
     let node = Node {
         name: TAILSCALE_OUTBOUND.into(),
         args: vec![
@@ -712,12 +736,7 @@ pub fn tailscale_only_plan(
         ],
         env: Vec::new(),
     };
-    let routing = routing_document(
-        &json!({"mode": "direct", "rules": []}),
-        data_dir,
-        Some(tailscale_route),
-    )?
-    .ok_or("Rill: invalid Tailscale route configuration")?;
+    let routing = tailscale_only_routing(settings, data_dir, tailscale_route)?;
     let mut pool = json!({
         "primary": &node.name,
         "nodes": [{"name": &node.name, "args": &node.args, "env": &node.env}],
@@ -733,9 +752,26 @@ pub fn tailscale_only_plan(
     Ok((node, pool))
 }
 
+/// Routing document the worker actually runs for these settings. In
+/// Tailscale-only mode this is the exit-node-aware plan from
+/// [`tailscale_only_routing`]; otherwise it is the regular routing document.
+pub fn effective_routing_document(
+    settings: &Value,
+    profiles: &[Value],
+    data_dir: &Path,
+    tailscale_route: Option<&TailscaleRouteConfig>,
+) -> Result<Option<Value>, String> {
+    match tailscale_route {
+        Some(route) if no_active_profile(settings, profiles) => {
+            tailscale_only_routing(settings, data_dir, route).map(Some)
+        }
+        other => routing_document(settings, data_dir, other),
+    }
+}
+
 /// Resolve the outbound plan for the worker. A selected profile always wins.
 /// Only when no profile is selected at all may an enabled embedded Tailscale
-/// helper run the worker in Tailscale-only direct mode.
+/// helper run the worker in Tailscale-only mode.
 pub fn worker_plan(
     settings: &Value,
     profiles: &[Value],
@@ -3045,6 +3081,7 @@ proxy-groups: []";
                 "0.0.0.0/0".into(),
                 "192.168.10.0/24".into(),
             ],
+            exit_node: false,
         };
         let pool = pool_document_with_tailscale(
             &settings,
@@ -3078,6 +3115,7 @@ proxy-groups: []";
         let ts_empty = TailscaleRouteConfig {
             socks_addr: "127.0.0.1:41001".into(),
             subnets: vec![],
+            exit_node: false,
         };
         for (mode, expected) in [("global", "GLOBAL"), ("direct", "DIRECT")] {
             let settings = json!({"activeProfileId":"p", "mode": mode});
@@ -3098,7 +3136,7 @@ proxy-groups: []";
 
         // Invalid SOCKS addresses and reserved node names are rejected.
         for addr in ["0.0.0.0:41000", "127.0.0.1:0", "127.0.0.1", "::1:41000"] {
-            let bad = TailscaleRouteConfig { socks_addr: addr.into(), subnets: vec![] };
+            let bad = TailscaleRouteConfig { socks_addr: addr.into(), subnets: vec![], exit_node: false };
             assert!(pool_document_with_tailscale(
                 &json!({"activeProfileId":"p","mode":"global"}),
                 &profiles,
@@ -3138,8 +3176,10 @@ proxy-groups: []";
         let ts = TailscaleRouteConfig {
             socks_addr: "127.0.0.1:63294".into(),
             subnets: vec!["192.168.50.0/24".into(), "100.64.0.0/10".into()],
+            exit_node: false,
         };
-        // Stored mode/rules must not leak into the Tailscale-only plan.
+        // Without an exit node stored mode/rules must not leak into the
+        // Tailscale-only plan: only tailnet destinations leave via the helper.
         let settings = json!({
             "activeProfileId": "",
             "mode": "rule",
@@ -3202,5 +3242,92 @@ proxy-groups: []";
         selected["activeProfileId"] = json!("p");
         assert!(!no_active_profile(&selected, &broken));
         assert!(worker_plan(&selected, &broken, dir.path(), Some(&ts)).is_err());
+
+        // The reported routing document matches the Tailscale-only plan too.
+        let (_, pool) = worker_plan(&settings, &[], dir.path(), Some(&ts)).unwrap();
+        assert_eq!(
+            effective_routing_document(&settings, &[], dir.path(), Some(&ts))
+                .unwrap()
+                .unwrap(),
+            pool["routing"]
+        );
+    }
+
+    #[test]
+    fn tailscale_only_with_exit_node_applies_mode_and_user_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let ts = TailscaleRouteConfig {
+            socks_addr: "127.0.0.1:63295".into(),
+            subnets: vec!["192.168.50.0/24".into()],
+            exit_node: true,
+        };
+        let eval = |plan: &rill::router::RulePlan, host: &str| {
+            plan.evaluate(
+                rill::router::NetProto::Tcp,
+                &rill::Target::from_address(host).unwrap(),
+            )
+            .action
+        };
+        // Rule mode: Tailscale rules first, then user rules; the fallback
+        // `GLOBAL` resolves to the primary TAILSCALE outbound → exit node.
+        let settings = json!({
+            "activeProfileId": "",
+            "mode": "rule",
+            "rules": [
+                {"type":"DOMAIN-SUFFIX","payload":"cn.example","target":"DIRECT"},
+                {"type":"DOMAIN","payload":"blocked.example","target":"REJECT"}
+            ]
+        });
+        let (node, pool) = worker_plan(&settings, &[], dir.path(), Some(&ts)).unwrap();
+        assert_eq!(node.name, "TAILSCALE");
+        assert_eq!(pool["primary"], "TAILSCALE");
+        let routing = &pool["routing"];
+        assert_eq!(routing["mode"], "rule");
+        let rules = routing["rules"].as_array().unwrap();
+        assert_eq!(rules.len(), 6); // 3 fixed + 1 subnet + 2 user rules
+        assert_eq!(rules[4]["payload"], "cn.example");
+        assert_eq!(rules[5]["payload"], "blocked.example");
+        let plan = rill::router::compile_routing_value(
+            routing,
+            rill::router::RoutingMode::Global,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            eval(&plan, "lumi.tailbcbb65.ts.net:443"),
+            rill::router::RuleAction::Outbound("TAILSCALE".into())
+        );
+        assert_eq!(eval(&plan, "www.cn.example:443"), rill::router::RuleAction::Direct);
+        assert_eq!(eval(&plan, "blocked.example:443"), rill::router::RuleAction::Reject);
+        assert_eq!(
+            eval(&plan, "www.google.com:443"),
+            rill::router::RuleAction::Outbound("GLOBAL".into())
+        );
+        assert_eq!(
+            effective_routing_document(&settings, &[], dir.path(), Some(&ts))
+                .unwrap()
+                .unwrap(),
+            *routing
+        );
+
+        // Global mode: non-Tailscale traffic matches GLOBAL → the TAILSCALE
+        // primary, which reaches the internet through the exit node.
+        let global = json!({
+            "activeProfileId": "",
+            "mode": "global",
+            "rules": [{"type":"DOMAIN","payload":"ignored.example","target":"DIRECT"}]
+        });
+        let (_, pool) = worker_plan(&global, &[], dir.path(), Some(&ts)).unwrap();
+        let rules = pool["routing"]["rules"].as_array().unwrap();
+        assert_eq!(rules.len(), 5); // 3 fixed + 1 subnet + MATCH GLOBAL
+        assert_eq!(rules[4], json!({"type":"MATCH","payload":"","target":"GLOBAL"}));
+        assert_eq!(pool["routing"]["mode"], "rule");
+
+        // Direct mode: only Tailscale destinations leave via the helper.
+        let direct = json!({"activeProfileId": "", "mode": "direct"});
+        let (_, pool) = worker_plan(&direct, &[], dir.path(), Some(&ts)).unwrap();
+        let rules = pool["routing"]["rules"].as_array().unwrap();
+        assert_eq!(rules.len(), 5); // 3 fixed + 1 subnet + MATCH DIRECT
+        assert_eq!(rules[4], json!({"type":"MATCH","payload":"","target":"DIRECT"}));
     }
 }

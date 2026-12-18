@@ -556,7 +556,11 @@ fn sub_card(ui: Ui, status: &Value, profiles: &Value, span: u16) -> View {
         .and_then(|p| p["name"].as_str())
         .filter(|s| !s.is_empty())
         .unwrap_or(if tailscale_only {
-            "仅 Tailscale · 直连"
+            if status["tailscaleExitNode"] == true {
+                "仅 Tailscale · 出口节点"
+            } else {
+                "仅 Tailscale · 直连"
+            }
         } else if active_id.is_empty() {
             "未选择订阅"
         } else {
@@ -579,7 +583,11 @@ fn sub_card(ui: Ui, status: &Value, profiles: &Value, span: u16) -> View {
     } else if !active_id.is_empty() {
         format!("活动配置 · {active_id}")
     } else if tailscale_only {
-        "内置 Tailscale 直连模式 · 其他流量走 DIRECT".into()
+        if status["tailscaleExitNode"] == true {
+            "内置 Tailscale 出口节点模式 · 按运行模式与路由规则分流".into()
+        } else {
+            "内置 Tailscale 直连模式 · 其他流量走 DIRECT".into()
+        }
     } else {
         "粘贴订阅链接或配置内容后可在此查看摘要。".into()
     };
@@ -684,8 +692,7 @@ fn sub_card(ui: Ui, status: &Value, profiles: &Value, span: u16) -> View {
                 "/api/v1/settings",
                 json!({"activeProfileId": ""}),
                 move |_| {
-                    ui.message
-                        .set("已切到仅 Tailscale 模式 · 其余流量直连".into());
+                    ui.message.set("已切到仅 Tailscale 模式".into());
                 },
             );
         }));
@@ -4151,6 +4158,26 @@ fn tailnet(ui: Ui) -> View {
             let magic_suffix = string(&t, "magicDnsSuffix").to_owned();
             let socks = string(&t, "socksAddr").to_owned();
             let exit_node = string(&t, "exitNode").to_owned();
+            let exit_label = t["peers"]
+                .as_array()
+                .and_then(|peers| peers.iter().find(|p| p["exitNode"] == true))
+                .map(|p| {
+                    let name = string(p, "name");
+                    let ip = string(p, "ip");
+                    if ip.is_empty() {
+                        name.to_owned()
+                    } else {
+                        format!("{name} · {ip}")
+                    }
+                })
+                .filter(|label| !label.is_empty())
+                .unwrap_or_else(|| {
+                    if exit_node.is_empty() {
+                        "未设置".to_owned()
+                    } else {
+                        exit_node.clone()
+                    }
+                });
             let accept_routes = t["acceptRoutes"] == true;
             let ips = t["tailscaleIPs"]
                 .as_array()
@@ -4300,8 +4327,7 @@ fn tailnet(ui: Ui) -> View {
                         "/api/v1/settings",
                         json!({"activeProfileId": ""}),
                         move |_| {
-                            ui.message
-                                .set("已切到仅 Tailscale 模式 · 其余流量直连".into());
+                            ui.message.set("已切到仅 Tailscale 模式".into());
                         },
                     );
                 }));
@@ -4373,9 +4399,12 @@ fn tailnet(ui: Ui) -> View {
             }
             let mut c = c.child(actions);
             if tailscale_only {
-                c = c.child(note(
-                    "当前为「仅 Tailscale」模式：只有 Tailscale 网段与 *.ts.net 走内置小核，其余流量直连，订阅节点不参与。到「订阅」页把配置设为当前即可恢复代理模式。",
-                ));
+                let exit_ready = ui.status.get()["tailscaleExitNode"] == true;
+                c = c.child(note(if exit_ready {
+                    "当前为「仅 Tailscale」模式：内置小核已选择出口节点，普通流量按运行模式与路由规则经出口节点或直连，订阅节点不参与。到「订阅」页把配置设为当前即可恢复代理模式。"
+                } else {
+                    "当前为「仅 Tailscale」模式：未选择出口节点时，只有 Tailscale 网段与 *.ts.net 走内置小核，其余流量直连。在下方设备列表把带「出口」能力的设备设为出口节点后，普通流量即可按运行模式与路由规则经出口节点；订阅节点不参与。到「订阅」页把配置设为当前即可恢复代理模式。"
+                }));
             }
             if can_logout && confirm_logout {
                 c = c
@@ -4456,11 +4485,7 @@ fn tailnet(ui: Ui) -> View {
                         ))
                         .child(detail_row(
                             "出口节点",
-                            if exit_node.is_empty() {
-                                "未设置".to_owned()
-                            } else {
-                                exit_node.clone()
-                            },
+                            exit_label,
                         )),
                 );
             }
@@ -4502,6 +4527,7 @@ fn tailnet(ui: Ui) -> View {
                 let online = p["online"] == true;
                 let ip = string(p, "ip").to_owned();
                 let ipv6 = string(p, "ipv6").to_owned();
+                let exit_ip = if ip.is_empty() { ipv6.clone() } else { ip.clone() };
                 let address = if ip.is_empty() {
                     ipv6.clone()
                 } else {
@@ -4580,6 +4606,31 @@ fn tailnet(ui: Ui) -> View {
                             },
                         );
                     }));
+                }
+                if !own && p["exitNodeOption"] == true && !exit_ip.is_empty() {
+                    let selected = p["exitNode"] == true;
+                    let target = exit_ip.clone();
+                    let label = name.clone();
+                    actions = actions.child(button(
+                        if selected { "取消出口节点" } else { "设为出口节点" },
+                        false,
+                        move || {
+                            let value = if selected { String::new() } else { target.clone() };
+                            let label = label.clone();
+                            ui.request(
+                                "/api/v1/tailscale/config",
+                                json!({"exitNode": value}),
+                                move |v| {
+                                    ui.tail.set(v.clone());
+                                    ui.message.set(if selected {
+                                        format!("已取消出口节点 · {label}")
+                                    } else {
+                                        format!("已设为出口节点 · {label}")
+                                    });
+                                },
+                            );
+                        },
+                    ));
                 }
                 device = device.child(actions);
                 list = list.child(device);

@@ -1002,7 +1002,11 @@ fn sidebar_footer_body(ui: Ui) -> View {
         .and_then(|p| p["name"].as_str())
         .filter(|s| !s.is_empty())
         .unwrap_or(if status["tailscaleOnly"] == true {
-            "仅 Tailscale · 直连"
+            if status["tailscaleExitNode"] == true {
+                "仅 Tailscale · 出口节点"
+            } else {
+                "仅 Tailscale · 直连"
+            }
         } else if active_id.is_empty() {
             "未选择订阅"
         } else {
