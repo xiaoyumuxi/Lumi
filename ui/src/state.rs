@@ -45,6 +45,14 @@ pub(super) struct Ui {
     pub node_sort_mode: Signal<u8>,
     pub rule_query: Signal<String>,
     pub rule_match: Signal<Value>,
+    pub rule_match_net: Signal<String>,
+    pub new_rule_type: Signal<String>,
+    pub new_rule_payload: Signal<String>,
+    pub new_rule_target: Signal<String>,
+    pub rulesets: Signal<Value>,
+    pub new_ruleset_name: Signal<String>,
+    pub new_ruleset_source: Signal<String>,
+    pub confirm_delete_ruleset: Signal<Option<String>>,
     pub edit_profile_id: Signal<Option<String>>,
     pub edit_profile_name: Signal<String>,
     pub edit_profile_raw: Signal<String>,
@@ -111,6 +119,14 @@ impl Ui {
             node_sort_mode: signal(0),
             rule_query: signal(String::new()),
             rule_match: signal(Value::Null),
+            rule_match_net: signal("tcp".into()),
+            new_rule_type: signal("DOMAIN-SUFFIX".into()),
+            new_rule_payload: signal(String::new()),
+            new_rule_target: signal("DIRECT".into()),
+            rulesets: signal(Value::Null),
+            new_ruleset_name: signal(String::new()),
+            new_ruleset_source: signal(String::new()),
+            confirm_delete_ruleset: signal(None),
             edit_profile_id: signal(None),
             edit_profile_name: signal(String::new()),
             edit_profile_raw: signal(String::new()),
@@ -171,6 +187,7 @@ impl Ui {
         self.confirm_direct.set(false);
         self.confirm_clear.set(None);
         self.confirm_delete_profile.set(None);
+        self.confirm_delete_ruleset.set(None);
         self.edit_profile_id.set(None);
         self.more_open.set(false);
         self.tab.set(tab);
@@ -209,6 +226,7 @@ impl Ui {
                         Option<Value>,
                         Option<Value>,
                         Option<Value>,
+                        Option<Value>,
                     ),
                     String,
                 > = async move {
@@ -226,6 +244,18 @@ impl Ui {
                     };
                     let rules = if want_rules {
                         backend::get("/api/v1/rules").await.ok()
+                    } else {
+                        None
+                    };
+                    let rulesets = if want_rules {
+                        match rules
+                            .as_ref()
+                            .and_then(|r| r.get("ruleSets"))
+                            .filter(|v| v.is_array())
+                        {
+                            Some(list) => Some(json!({"ruleSets": list.clone()})),
+                            None => backend::get("/api/v1/rulesets").await.ok(),
+                        }
                     } else {
                         None
                     };
@@ -250,6 +280,7 @@ impl Ui {
                         profiles,
                         nodes,
                         rules,
+                        rulesets,
                         logs,
                         connectivity,
                         connections,
@@ -265,19 +296,29 @@ impl Ui {
                     self.refresh();
                     return;
                 }
-                let (data, peers, profiles, nodes, rules, logs, connectivity, connections) =
-                    result.unwrap_or_else(|e| {
-                        (
-                            json!({"readError": e.clone()}),
-                            Some(Err(e)),
-                            None,
-                            None,
-                            None,
-                            None,
-                            None,
-                            None,
-                        )
-                    });
+                let (
+                    data,
+                    peers,
+                    profiles,
+                    nodes,
+                    rules,
+                    rulesets,
+                    logs,
+                    connectivity,
+                    connections,
+                ) = result.unwrap_or_else(|e| {
+                    (
+                        json!({"readError": e.clone()}),
+                        Some(Err(e)),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                });
                 if data != self.status.get() {
                     self.status.set(data);
                 }
@@ -301,6 +342,11 @@ impl Ui {
                 if let Some(rules) = rules {
                     if rules != self.rules.get() {
                         self.rules.set(rules);
+                    }
+                }
+                if let Some(rulesets) = rulesets {
+                    if rulesets != self.rulesets.get() {
+                        self.rulesets.set(rulesets);
                     }
                 }
                 if let Some(logs) = logs {
@@ -332,6 +378,21 @@ impl Ui {
 
     pub fn patch(self, path: impl Into<String>, body: Value, done: impl FnOnce(Value) + 'static) {
         self.send_request("PATCH", path.into(), body, done);
+    }
+
+    pub fn set_mode(self, mode: &'static str) {
+        if !is_desktop() || self.busy.get_untracked() {
+            return;
+        }
+        let label = match mode {
+            "rule" => "规则",
+            "direct" => "直连",
+            _ => "全局",
+        };
+        self.request("/api/v1/mode", json!({"mode": mode}), move |status| {
+            self.status.set(status);
+            self.message.set(format!("已切换运行模式 · {label}"));
+        });
     }
 
     pub fn select_node(self, name: String) {

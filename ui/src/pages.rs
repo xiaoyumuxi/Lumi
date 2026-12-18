@@ -83,6 +83,48 @@ fn meta_chip(icon_name: Icon, value: impl Into<String>) -> View {
         )
 }
 
+fn mode_label(mode: &str) -> &'static str {
+    match mode {
+        "rule" => "规则模式",
+        "direct" => "直连模式",
+        _ => "全局模式",
+    }
+}
+
+fn status_mode(status: &Value) -> &str {
+    let top = string(status, "mode");
+    if top.is_empty() {
+        string(&status["settings"], "mode")
+    } else {
+        top
+    }
+}
+
+/// Zero-downtime mode switch buttons shared by the dashboard and settings.
+fn mode_switch_row(ui: Ui, current: &str) -> View {
+    let mut buttons = row();
+    for (key, label) in [("global", "全局"), ("rule", "规则"), ("direct", "直连")] {
+        let active = current == key;
+        buttons = buttons.child(button(
+            if active {
+                format!("{label} · 当前")
+            } else {
+                label.to_owned()
+            },
+            active,
+            move || ui.set_mode(key),
+        ));
+    }
+    view()
+        .gap_1p5()
+        .child(
+            text("运行模式 · 零中断热切换")
+                .text_size(px(11.))
+                .text_color(|| theme().muted_foreground),
+        )
+        .child(buttons)
+}
+
 fn protocol_tone(protocol: &str) -> Tone {
     match protocol {
         "Hysteria2" => Tone::Violet,
@@ -354,11 +396,8 @@ fn active_strip(ui: Ui, status: &Value, span: u16) -> View {
         .as_u64()
         .map(|p| format!("127.0.0.1:{p}"))
         .unwrap_or_else(|| "—".into());
-    let mode = match string(settings, "mode") {
-        "rule" => "规则模式",
-        "direct" => "直连模式",
-        _ => "全局模式",
-    };
+    let mode_key = status_mode(status).to_owned();
+    let mode = mode_label(&mode_key);
     let profiles = ui.profiles.get();
     let active_id = status["activeProfileId"]
         .as_str()
@@ -449,6 +488,7 @@ fn active_strip(ui: Ui, status: &Value, span: u16) -> View {
                     },
                 )),
         )
+        .child(mode_switch_row(ui, &mode_key))
         .child(
             row()
                 .child(if status.is_null() || !read_error.is_empty() {
@@ -1996,15 +2036,15 @@ fn settings(ui: Ui) -> View {
                 .child(detail_row(
                     "TUN / 系统代理",
                     if s["tunMode"] == true || s["systemProxy"] == true {
-                        "已开启（当前核心不支持）"
+                        "已开启（后续阶段提供）"
                     } else {
-                        "关闭 · Rill 预览不支持"
+                        "关闭 · 后续阶段提供"
                     },
                 ))
                 .child(detail_row(
                     "局域网共享 / FakeIP",
                     if s["allowLan"] == true || s["fakeIp"] == true {
-                        "已开启（当前核心不支持）"
+                        "已开启（后续阶段提供）"
                     } else {
                         "关闭"
                     },
@@ -2012,7 +2052,8 @@ fn settings(ui: Ui) -> View {
                 .child(detail_row(
                     "日志级别",
                     if log.is_empty() { "—".to_owned() } else { log.to_owned() },
-                ));
+                ))
+                .child(mode_switch_row(ui, mode));
             if let Some(warnings) = status["warnings"].as_array() {
                 let line = warnings
                     .iter()
@@ -2027,7 +2068,7 @@ fn settings(ui: Ui) -> View {
                 c = c.child(warning_box(e.to_owned()));
             }
             c.child(note(
-                "Rill 预览固定为全局 Mixed 回环模式；TUN、系统代理、局域网共享与 FakeIP 在本版本不可用。",
+                "支持全局 / 规则 / 直连模式零中断热切换；TUN、系统代理、局域网共享与 FakeIP 将在后续阶段提供。",
             ))
         }))
         .child(dynamic(move || {
@@ -2658,14 +2699,55 @@ fn route_rows(ui: Ui) -> View {
     }
 }
 
+const RULE_TYPES: [&str; 9] = [
+    "DOMAIN",
+    "DOMAIN-SUFFIX",
+    "DOMAIN-KEYWORD",
+    "IP-CIDR",
+    "IP-CIDR6",
+    "DST-PORT",
+    "NETWORK",
+    "RULE-SET",
+    "MATCH",
+];
+
 fn rule_type_tone(kind: &str) -> Tone {
     match kind {
-        "DOMAIN-SUFFIX" => Tone::Blue,
-        "IP-CIDR" => Tone::Violet,
+        "DOMAIN" | "DOMAIN-SUFFIX" => Tone::Blue,
+        "DOMAIN-KEYWORD" => Tone::Sky,
+        "IP-CIDR" | "IP-CIDR6" => Tone::Violet,
         "IP" => Tone::Amber,
+        "DST-PORT" | "NETWORK" => Tone::Amber,
+        "RULE-SET" => Tone::Violet,
         "MATCH" => Tone::Slate,
         _ => Tone::Sky,
     }
+}
+
+/// Tone of a matched target: DIRECT green, REJECT red, node blue.
+fn target_tone(kind: &str, target: &str) -> Tone {
+    if kind == "reject" || target.eq_ignore_ascii_case("REJECT") {
+        Tone::Red
+    } else if kind == "direct" || target.eq_ignore_ascii_case("DIRECT") {
+        Tone::Green
+    } else if target.is_empty() || kind == "default" {
+        Tone::Slate
+    } else {
+        Tone::Blue
+    }
+}
+
+fn rule_specs(rules: &[Value]) -> Vec<Value> {
+    rules
+        .iter()
+        .map(|rule| {
+            json!({
+                "type": string(rule, "type"),
+                "payload": string(rule, "payload"),
+                "target": string(rule, "target"),
+            })
+        })
+        .collect()
 }
 
 fn rule_match_card(ui: Ui) -> View {
@@ -2674,139 +2756,269 @@ fn rule_match_card(ui: Ui) -> View {
             Icon::Activity,
             Tone::Violet,
             "规则命中测试",
-            "离线验证",
+            "实时命中验证",
             None,
         ))
+        .child(dynamic(move || {
+            let current = ui.rule_match_net.get();
+            let mut buttons = row();
+            for (key, label) in [("tcp", "TCP"), ("udp", "UDP")] {
+                let active = current == key;
+                buttons = buttons.child(button(label, active, move || {
+                    ui.rule_match_net.set(key.into())
+                }));
+            }
+            view()
+                .gap_1p5()
+                .child(
+                    text("网络类型")
+                        .text_size(px(11.))
+                        .text_color(|| theme().muted_foreground),
+                )
+                .child(buttons)
+        }))
         .child(field(
             ui.rule_query,
-            "输入域名或 IP，例如 a.example.org 或 192.0.2.1",
+            "输入域名、IP 或 host:port，例如 example.com:443",
             false,
         ))
         .child(row().child(button("测试命中", true, move || {
             let query = ui.rule_query.get();
             let query = query.trim();
             if query.is_empty() {
-                ui.message.set("请输入要测试的域名或 IP".into());
+                ui.message.set("请输入要测试的域名、IP 或 host:port".into());
                 return;
             }
             let query = query.to_owned();
-            ui.request("/api/v1/rules/match", json!({"query": query}), move |result| {
-                ui.rule_match.set(result);
-                ui.message.set(String::new());
-            });
+            let network = ui.rule_match_net.get_untracked();
+            ui.request(
+                "/api/v1/rules/match",
+                json!({"query": query, "network": network}),
+                move |result| {
+                    ui.rule_match.set(result);
+                    ui.message.set(String::new());
+                },
+            );
         })))
-        .child(dynamic(move || {
-            let result = ui.rule_match.get();
-            if !result.is_object() {
-                return dashed_note("输入域名或 IP 后点击「测试命中」查看实际匹配结果");
-            }
-            let matched = result["matched"] == true;
-            let query = string(&result, "query").to_owned();
-            let target = string(&result, "target").to_owned();
-            let target_kind = string(&result, "targetKind").to_owned();
-            let target_kind_label = match target_kind.as_str() {
-                "node" => "订阅节点",
-                "tailscale" => "Tailscale 本机出口",
-                "default" => "默认节点策略",
-                "" => "—",
-                other => other,
-            };
-            let policy = string(&result, "policy").to_owned();
-            let label = if matched {
-                match result["ruleIndex"].as_u64() {
-                    Some(index) => format!("命中分流规则 #{index}"),
-                    None => "命中分流规则".to_owned(),
-                }
-            } else {
-                "走默认策略".to_owned()
-            };
-            view()
-                .gap_2()
-                .rounded(px(12.))
-                .border(px(1.))
-                .border_color(|| theme().border.opacity(0.7))
-                .bg(|| token_color("surface").opacity(0.7))
-                .p_3()
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .flex_wrap()
-                        .gap_2()
-                        .child(badge(
-                            label,
-                            if matched { Tone::Green } else { Tone::Slate },
-                            false,
-                        ))
-                        .child(
-                            text(query)
-                                .text_size(px(12.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(|| theme().foreground),
-                        ),
-                )
-                .child(detail_row(
-                    "目标出站",
-                    if target.is_empty() {
-                        "—".to_owned()
-                    } else {
-                        target
-                    },
-                ))
-                .child(detail_row("出站类型", target_kind_label))
-                .child(detail_row(
-                    "策略",
-                    if policy.is_empty() { "—".to_owned() } else { policy },
-                ))
-        }))
+        .child(dynamic(move || rule_match_result(ui)))
         .child(note(
-            "仅支持桌面 TCP，首条匹配优先。命中后只走指定出口，失败即断开，不降级；未命中沿用节点策略。启用后阻断所有 UDP。保存、排序和删除会重启转发。",
+            "用于验证当前模式与独立普通规则引擎的实时命中；首条匹配优先，全局/直连模式下规则不参与判定。",
         ))
 }
 
-fn rules_list_card(ui: Ui) -> View {
-    let data = ui.rules.get();
-    let Some(rules) = data["rules"].as_array() else {
-        return card()
-            .child(section_header(
-                Icon::Route,
-                Tone::Green,
-                "生效规则列表",
-                "按优先级",
-                None,
-            ))
-            .child(dashed_note("正在读取生效规则…"));
-    };
-    let c = card().child(section_header(
-        Icon::Route,
-        Tone::Green,
-        "生效规则列表",
-        format!("{} 条 · 按优先级", rules.len()),
-        Some(button("刷新", false, move || ui.refresh())),
-    ));
-    if rules.is_empty() {
-        return c.child(dashed_note("暂无生效规则"));
+fn rule_match_result(ui: Ui) -> View {
+    let result = ui.rule_match.get();
+    if !result.is_object() {
+        return dashed_note("输入目标后点击「测试命中」查看当前匹配结果");
     }
-    let mut list = view().gap_2();
-    for rule in rules {
-        let index = rule["index"].as_u64().unwrap_or(0);
-        let group = rule["group"].as_u64().unwrap_or(0);
-        let kind = string(rule, "type").to_owned();
-        let payload = string(rule, "payload").to_owned();
-        let target = string(rule, "target").to_owned();
-        let target_kind = string(rule, "targetKind");
-        let target_text = match target_kind {
-            "default" => format!("默认 · {target}"),
-            "tailscale" => {
-                if target.starts_with("Tailscale") {
-                    target.clone()
-                } else {
-                    format!("Tailscale · {target}")
-                }
+    let matched = result["matched"] == true;
+    let query = string(&result, "query").to_owned();
+    let network = string(&result, "network").to_owned();
+    let mode = string(&result, "mode").to_owned();
+    let rule = string(&result, "rule").to_owned();
+    let target = string(&result, "target").to_owned();
+    let target_kind = string(&result, "targetKind").to_owned();
+    let policy = string(&result, "policy").to_owned();
+    let rule_index = result["ruleIndex"].as_u64();
+    let kind_label = match target_kind.as_str() {
+        "direct" => "直连",
+        "reject" => "拒绝",
+        "node" => "节点",
+        "default" => "默认策略",
+        "tailscale" => "Tailscale 本机出口",
+        "" => "—",
+        other => other,
+    };
+    let mut head = view().flex_row().items_center().flex_wrap().gap_2();
+    head = head
+        .child(badge(
+            if matched { "命中" } else { "未命中" },
+            if matched { Tone::Green } else { Tone::Slate },
+            false,
+        ))
+        .child(
+            text(query)
+                .text_size(px(12.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(|| theme().foreground),
+        );
+    if !network.is_empty() {
+        head = head.child(badge(network.to_uppercase(), Tone::Sky, false));
+    }
+    if !mode.is_empty() {
+        head = head.child(badge(mode_label(&mode), Tone::Blue, false));
+    }
+    let rule_text = if rule.is_empty() {
+        match rule_index {
+            Some(index) => format!("规则 #{index}"),
+            None => "—".to_owned(),
+        }
+    } else {
+        match rule_index {
+            Some(index) => format!("#{index} · {rule}"),
+            None => rule.clone(),
+        }
+    };
+    view()
+        .gap_2()
+        .rounded(px(12.))
+        .border(px(1.))
+        .border_color(|| theme().border.opacity(0.7))
+        .bg(|| token_color("surface").opacity(0.7))
+        .p_3()
+        .child(head)
+        .child(detail_row("命中规则", rule_text))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    text("目标动作")
+                        .text_size(px(12.))
+                        .text_color(|| theme().muted_foreground),
+                )
+                .child(badge(
+                    if target.is_empty() {
+                        "—".to_owned()
+                    } else {
+                        target.clone()
+                    },
+                    target_tone(&target_kind, &target),
+                    false,
+                )),
+        )
+        .child(detail_row("动作类型", kind_label))
+        .child(detail_row(
+            "策略说明",
+            if policy.is_empty() { "—".to_owned() } else { policy },
+        ))
+}
+
+fn rules_engine_header(ui: Ui) -> View {
+    let status = ui.status.get();
+    let rules = ui.rules.get();
+    let mode = status_mode(&status).to_owned();
+    let count = status["ruleCount"]
+        .as_u64()
+        .or_else(|| rules["ruleCount"].as_u64())
+        .map(|n| n as usize)
+        .or_else(|| rules["rules"].as_array().map(Vec::len))
+        .unwrap_or(0);
+    let right = (mode != "rule")
+        .then(|| button("切换到规则模式", true, move || ui.set_mode("rule")));
+    section_header(
+        Icon::Route,
+        Tone::Blue,
+        "路由规则",
+        format!("{} 条 · {}", count, mode_label(&mode)),
+        right,
+    )
+}
+
+fn rule_target_chips(ui: Ui) -> View {
+    let current = ui.new_rule_target.get();
+    let mut chips = view().flex_row().flex_wrap().gap_1p5();
+    for target in ["DIRECT", "REJECT", "GLOBAL"] {
+        let active = current.eq_ignore_ascii_case(target);
+        chips = chips.child(button(target, active, move || {
+            ui.new_rule_target.set(target.into())
+        }));
+    }
+    let nodes = ui.nodes.get();
+    if let Some(list) = nodes["nodes"].as_array() {
+        for node in list.iter().take(8) {
+            let name = string(node, "name").to_owned();
+            if name.is_empty() {
+                continue;
             }
-            _ => target.clone(),
-        };
-        list = list.child(
+            let active = current == name;
+            let fill = name.clone();
+            chips = chips.child(button(name, active, move || {
+                ui.new_rule_target.set(fill.clone())
+            }));
+        }
+    }
+    chips
+}
+
+fn add_rule(ui: Ui) {
+    if !is_desktop() || ui.busy.get_untracked() {
+        return;
+    }
+    let kind = ui.new_rule_type.get_untracked();
+    let payload = ui.new_rule_payload.get_untracked().trim().to_owned();
+    let target = ui.new_rule_target.get_untracked().trim().to_owned();
+    if kind != "MATCH" && payload.is_empty() {
+        ui.message.set("请填写规则内容".into());
+        return;
+    }
+    if target.is_empty() {
+        ui.message
+            .set("请填写目标动作（DIRECT / REJECT / GLOBAL / 节点名）".into());
+        return;
+    }
+    let data = ui.rules.get_untracked();
+    let Some(existing) = data["rules"].as_array() else {
+        ui.message.set("规则列表尚未加载，请稍后重试".into());
+        return;
+    };
+    let mut next = rule_specs(existing);
+    next.push(json!({"type": kind, "payload": payload, "target": target}));
+    ui.request("/api/v1/rules", json!({ "rules": next }), move |_res| {
+        ui.new_rule_payload.set(String::new());
+        ui.message.set("已添加规则并热生效".into());
+    });
+}
+
+fn save_rules(ui: Ui, rules: Vec<Value>, done_msg: &'static str) {
+    ui.request("/api/v1/rules", json!({ "rules": rules }), move |_res| {
+        ui.message.set(done_msg.into());
+    });
+}
+
+fn rules_editor_list(ui: Ui) -> View {
+    let data = ui.rules.get();
+    let Some(list) = data["rules"].as_array() else {
+        return dashed_note("正在读取生效规则…");
+    };
+    if list.is_empty() {
+        return dashed_note("暂无规则 · 在上方填写后点击「添加规则」热生效");
+    }
+    let items = std::rc::Rc::new(rule_specs(list));
+    let len = items.len();
+    let mut rows = view().gap_2();
+    for (i, item) in items.iter().enumerate() {
+        let kind = string(item, "type").to_owned();
+        let payload = string(item, "payload").to_owned();
+        let target = string(item, "target").to_owned();
+        let mut actions = row();
+        if i > 0 {
+            let snapshot = items.clone();
+            actions = actions.child(button("上移", false, move || {
+                let mut next = snapshot.as_ref().clone();
+                next.swap(i, i - 1);
+                save_rules(ui, next, "已上移规则并热生效");
+            }));
+        }
+        if i + 1 < len {
+            let snapshot = items.clone();
+            actions = actions.child(button("下移", false, move || {
+                let mut next = snapshot.as_ref().clone();
+                next.swap(i, i + 1);
+                save_rules(ui, next, "已下移规则并热生效");
+            }));
+        }
+        {
+            let snapshot = items.clone();
+            actions = actions.child(button("删除", false, move || {
+                let mut next = snapshot.as_ref().clone();
+                next.remove(i);
+                save_rules(ui, next, "已删除规则并热生效");
+            }));
+        }
+        rows = rows.child(
             view()
                 .flex_row()
                 .items_center()
@@ -2827,7 +3039,7 @@ fn rules_list_card(ui: Ui) -> View {
                         .flex_wrap()
                         .gap_2()
                         .child(
-                            text(format!("#{index}"))
+                            text(format!("{}", i + 1))
                                 .text_size(px(11.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(|| theme().primary),
@@ -2859,38 +3071,277 @@ fn rules_list_card(ui: Ui) -> View {
                         .flex_row()
                         .items_center()
                         .gap_1p5()
-                        .child(
-                            text(format!("组 {group}"))
-                                .text_size(px(10.))
-                                .text_color(|| theme().muted_foreground),
-                        )
-                        .child(
-                            text(target_text)
-                                .text_size(px(12.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(|| theme().muted_foreground)
-                                .truncate(),
-                        ),
+                        .child(badge(
+                            if target.is_empty() {
+                                "—".to_owned()
+                            } else {
+                                target.clone()
+                            },
+                            target_tone("", &target),
+                            false,
+                        ))
+                        .child(actions),
                 ),
         );
     }
-    c.child(list)
+    rows
+}
+
+fn rules_engine_card(ui: Ui) -> View {
+    card()
+        .child(dynamic(move || rules_engine_header(ui)))
+        .child(note(
+            "独立普通规则引擎：按优先级首条命中；新增、排序、删除均实时热生效，无需重启。",
+        ))
+        .child(
+            view()
+                .gap_2()
+                .child(
+                    text("新增规则 · 类型")
+                        .text_size(px(11.))
+                        .text_color(|| theme().muted_foreground),
+                )
+                .child(dynamic(move || {
+                    let current = ui.new_rule_type.get();
+                    let mut chips = view().flex_row().flex_wrap().gap_1p5();
+                    for kind in RULE_TYPES {
+                        let active = current == kind;
+                        chips = chips.child(button(kind, active, move || {
+                            ui.new_rule_type.set(kind.into())
+                        }));
+                    }
+                    chips
+                })),
+        )
+        .child(field(
+            ui.new_rule_payload,
+            "规则内容（如 google.com、192.168.0.0/16、cn；MATCH 留空）",
+            false,
+        ))
+        .child(
+            view()
+                .gap_2()
+                .child(
+                    text("目标动作 · 快捷选择")
+                        .text_size(px(11.))
+                        .text_color(|| theme().muted_foreground),
+                )
+                .child(dynamic(move || rule_target_chips(ui))),
+        )
+        .child(field(
+            ui.new_rule_target,
+            "目标动作（DIRECT / REJECT / GLOBAL / 节点名）",
+            false,
+        ))
+        .child(row().child(button("添加规则", true, move || add_rule(ui))))
+        .child(dynamic(move || rules_editor_list(ui)))
+}
+
+fn compile_ruleset(ui: Ui) {
+    if !is_desktop() || ui.busy.get_untracked() {
+        return;
+    }
+    let name = ui.new_ruleset_name.get_untracked().trim().to_owned();
+    let source = ui.new_ruleset_source.get_untracked();
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        ui.message
+            .set("规则集名称仅支持英文、数字、- 和 _".into());
+        return;
+    }
+    if source.trim().is_empty() {
+        ui.message.set("请粘贴规则集源内容".into());
+        return;
+    }
+    let label = name.clone();
+    ui.request(
+        "/api/v1/rulesets",
+        json!({"name": name, "source": source}),
+        move |res| {
+            let bytes = res["bytes"].as_u64().unwrap_or(0);
+            let accepted = res["accepted"].as_u64().unwrap_or(0);
+            let skipped = res["skipped"].as_u64().unwrap_or(0);
+            ui.new_ruleset_name.set(String::new());
+            ui.new_ruleset_source.set(String::new());
+            ui.message.set(format!(
+                "已编译规则集 {label} · {} · 收录 {accepted} 条{}",
+                fmt_bytes(bytes),
+                if skipped > 0 {
+                    format!("，跳过 {skipped} 条")
+                } else {
+                    String::new()
+                }
+            ));
+        },
+    );
+}
+
+fn rulesets_list(ui: Ui) -> View {
+    let data = ui.rulesets.get();
+    let digest = data.get("ruleSets").unwrap_or(&data);
+    let Some(list) = digest.as_array() else {
+        return dashed_note("正在读取规则集…");
+    };
+    if list.is_empty() {
+        return dashed_note("暂无规则集 · 在上方粘贴规则源并编译保存");
+    }
+    let items = std::rc::Rc::new(list.clone());
+    let confirm = ui.confirm_delete_ruleset.get();
+    let mut rows = view().gap_2();
+    for item in items.iter() {
+        let name = string(item, "name").to_owned();
+        let bytes = item["bytes"].as_u64().unwrap_or(0);
+        let exact = item["exactDomains"].as_u64().unwrap_or(0);
+        let suffix = item["domainSuffixes"].as_u64().unwrap_or(0);
+        let keyword = item["domainKeywords"].as_u64().unwrap_or(0);
+        let v4 = item["ipv4Ranges"].as_u64().unwrap_or(0);
+        let v6 = item["ipv6Ranges"].as_u64().unwrap_or(0);
+        let ports = item["portRanges"].as_u64().unwrap_or(0);
+        let stats = format!(
+            "域名 {exact} · 后缀 {suffix} · 关键词 {keyword} · IPv4 {v4} · IPv6 {v6} · 端口 {ports}"
+        );
+        let mut actions = row();
+        {
+            let fill = name.clone();
+            actions = actions.child(button("添加为 RULE-SET 规则", false, move || {
+                ui.new_rule_type.set("RULE-SET".into());
+                ui.new_rule_payload.set(fill.clone());
+                ui.message.set(format!(
+                    "已填入 RULE-SET 规则 · {fill}，设置目标动作后点击「添加规则」"
+                ));
+            }));
+        }
+        if confirm.as_deref() == Some(name.as_str()) {
+            let del_name = name.clone();
+            let del_label = name.clone();
+            actions = actions.child(button("确认删除", true, move || {
+                ui.confirm_delete_ruleset.set(None);
+                let path = format!("/api/v1/rulesets/{}", del_name);
+                let label = del_label.clone();
+                ui.delete(path, move |res| {
+                    let deleted = res["deleted"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or(label);
+                    ui.message.set(format!("已删除规则集 {deleted}"));
+                });
+            }));
+            actions = actions.child(button("取消", false, move || {
+                ui.confirm_delete_ruleset.set(None);
+            }));
+        } else {
+            let ask = name.clone();
+            actions = actions.child(button("删除", false, move || {
+                ui.confirm_delete_ruleset.set(Some(ask.clone()));
+            }));
+        }
+        rows = rows.child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .rounded(px(12.))
+                .border(px(1.))
+                .border_color(|| theme().border.opacity(0.7))
+                .bg(|| token_color("surface").opacity(0.7))
+                .px_3()
+                .py_2p5()
+                .child(
+                    view()
+                        .min_w(px(0.))
+                        .flex_1()
+                        .gap_1()
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(
+                                    text(name.clone())
+                                        .text_size(px(13.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(|| theme().foreground)
+                                        .truncate(),
+                                )
+                                .child(badge(fmt_bytes(bytes), Tone::Violet, false)),
+                        )
+                        .child(
+                            text(stats)
+                                .text_size(px(11.))
+                                .text_color(|| theme().muted_foreground),
+                        ),
+                )
+                .child(actions),
+        );
+    }
+    rows
+}
+
+fn rulesets_card(ui: Ui) -> View {
+    card()
+        .child(section_header(
+            Icon::Layers,
+            Tone::Violet,
+            "精简规则集 (.rrs)",
+            "编译并热加载",
+            None,
+        ))
+        .child(note(
+            "将 Clash 文本/YAML 或 sing-box JSON 规则集编译为精简 .rrs；在「路由规则」中选 RULE-SET 类型即可引用。",
+        ))
+        .child(field(
+            ui.new_ruleset_name,
+            "规则集名称（如 cn、ads，仅英文/数字/-/_）",
+            false,
+        ))
+        .child(field(
+            ui.new_ruleset_source,
+            "粘贴 Clash 文本/YAML 或 sing-box JSON 规则集，自动编译为精简 .rrs",
+            true,
+        ))
+        .child(row().child(button("编译并保存 .rrs", true, move || {
+            compile_ruleset(ui)
+        })))
+        .child(dynamic(move || rulesets_list(ui)))
 }
 
 fn routes(ui: Ui) -> View {
     view()
         .gap_4()
         .child(rule_match_card(ui))
-        .child(dynamic(move || rules_list_card(ui)))
-        .child(dynamic(move || {
-            if ui.busy.get() {
-                return card().child(note("处理中…"));
-            }
+        .child(rules_engine_card(ui))
+        .child(rulesets_card(ui))
+        .child(
             view()
-                .gap_4()
-                .child(dynamic(move || route_editor(ui)))
-                .child(dynamic(move || route_rows(ui)))
-        }))
+                .gap_3()
+                .child(
+                    card()
+                        .child(section_header(
+                            Icon::Tailscale,
+                            Tone::Slate,
+                            "Tailscale 专属出口分流",
+                            "仅用于 Tailscale Exit Node 或指定出口",
+                            None,
+                        ))
+                        .child(note(
+                            "此处分流仅用于 Tailscale Exit Node 或指定出口，与上方独立普通规则引擎互不影响；普通代理分流请使用「路由规则」。",
+                        )),
+                )
+                .child(dynamic(move || {
+                    if ui.busy.get() {
+                        return view().child(card().child(note("处理中…")));
+                    }
+                    view()
+                        .gap_4()
+                        .child(dynamic(move || route_editor(ui)))
+                        .child(dynamic(move || route_rows(ui)))
+                })),
+        )
 }
 
 fn tailnet(ui: Ui) -> View {
