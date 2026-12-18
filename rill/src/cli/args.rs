@@ -6,14 +6,26 @@ use std::{net::SocketAddr, time::Duration};
 pub const USAGE: &str = "rill [--listen IP:PORT] [--name NAME] [--timeout-ms MS] MODE
   direct (only with static-direct)
   native-direct | native-vless | native-hy2 | native-ss --module-dir DIR (signed; add protocol options below)
-  vless --server HOST:PORT [--sni NAME] [--ca PEM_FILE] [--plain | --ws-host HOST (--ws-path PATH | --ws-path-env)]
+  vless --server HOST:PORT [--sni NAME] [--ca PEM_FILE | --insecure] [--plain | --ws-host HOST (--ws-path PATH | --ws-path-env)]
+    [--reality-pbk BASE64URL [--reality-sid HEX]] [--flow xtls-rprx-vision]
     WSS requires TLS, TCP only. --ws-path-env reads RILL_WS_PATH.
-  hy2 | hysteria2 --server HOST:PORT [--sni NAME] [--ca PEM_FILE] [--up-mbps N] [--down-mbps N]
+    REALITY requires --sni and excludes --plain/--ca/WebSocket.
+  hy2 | hysteria2 --server HOST:PORT [--sni NAME] [--ca PEM_FILE | --insecure] [--obfs salamander]
+    [--up-mbps N] [--down-mbps N]
+    --obfs salamander reads its password only from RILL_HY2_OBFS_PASSWORD.
   ss | shadowsocks --server HOST:PORT --cipher aes-256-gcm|aes-128-gcm|chacha20-poly1305
     Password is read only from RILL_SS_PASSWORD. TCP and UDP supported.
+  trojan --server HOST:PORT [--sni NAME] [--ca PEM_FILE | --insecure] [--ws-host HOST (--ws-path PATH | --ws-path-env)]
+    Password is read only from RILL_TROJAN_PASSWORD. TCP and UDP over TLS; UDP is disabled over WebSocket.
+  vmess --server HOST:PORT [--tls [--sni NAME] [--ca PEM_FILE | --insecure]] [--cipher auto|aes-128-gcm|chacha20-poly1305|none]
+    [--ws-host HOST (--ws-path PATH | --ws-path-env)]
+    UUID is read only from RILL_VMESS_UUID. AEAD only; TCP and UDP (UDP is disabled over WebSocket).
+  socks5 | tailscale --server LOOPBACK_IP:PORT
+    Loopback SOCKS5 proxy only (no authentication), for local Tailscale/tsnet links. TCP only.
 Loopback only (default 127.0.0.1:1080). Timeout: 1..86400000 ms (default 15000).
-Set RILL_VLESS_UUID, RILL_HY2_AUTH or RILL_SS_PASSWORD. Rates are positive integer Mbit/s.
---plain requires a loopback server IP and excludes --ca and --sni.";
+Set RILL_VLESS_UUID, RILL_HY2_AUTH, RILL_SS_PASSWORD, RILL_TROJAN_PASSWORD or RILL_VMESS_UUID.
+Rates are positive integer Mbit/s. --plain requires a loopback server IP and excludes --ca and --sni.
+--insecure skips certificate verification only when explicitly given and excludes --ca.";
 
 #[allow(dead_code)]
 pub fn parse(
@@ -81,6 +93,18 @@ pub fn parse_with_lan(
         "ss" | "shadowsocks" | "native-ss" => super::lumi::Protocol {
             name: "Shadowsocks",
             udp: true,
+        },
+        "trojan" => super::lumi::Protocol {
+            name: "Trojan",
+            udp: !args.clone().contains("--ws-host"),
+        },
+        "vmess" => super::lumi::Protocol {
+            name: "VMess",
+            udp: !args.clone().contains("--ws-host"),
+        },
+        "socks5" | "tailscale" => super::lumi::Protocol {
+            name: "Tailscale",
+            udp: false,
         },
         _ => super::lumi::Protocol {
             name: "Other",

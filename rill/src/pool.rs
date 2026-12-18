@@ -142,6 +142,19 @@ pub fn protocol_info(args: &[String]) -> (&'static str, bool) {
         ),
         Some("hysteria2" | "hy2" | "native-hy2") => ("Hysteria2", true),
         Some("ss" | "shadowsocks" | "native-ss") => ("Shadowsocks", true),
+        Some("trojan") => (
+            "Trojan",
+            !args
+                .iter()
+                .any(|a| a == "--ws-host" || a.starts_with("--ws-host=")),
+        ),
+        Some("vmess") => (
+            "VMess",
+            !args
+                .iter()
+                .any(|a| a == "--ws-host" || a.starts_with("--ws-host=")),
+        ),
+        Some("socks5" | "tailscale") => ("Tailscale", false),
         _ => ("Other", false),
     }
 }

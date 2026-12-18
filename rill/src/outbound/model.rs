@@ -15,13 +15,24 @@ pub enum BuiltinProtocol {
     Direct,
     Vless,
     Hy2,
+    Trojan,
+    Vmess,
+    Socks5,
 }
 
 impl BuiltinProtocol {
-    pub(crate) const ALL: [Self; 3] = [Self::Direct, Self::Vless, Self::Hy2];
+    pub(crate) const ALL: [Self; 6] = [
+        Self::Direct,
+        Self::Vless,
+        Self::Hy2,
+        Self::Trojan,
+        Self::Vmess,
+        Self::Socks5,
+    ];
     pub(crate) fn aliases(self) -> &'static [&'static str] {
         match self {
             Self::Hy2 => &["hysteria2"],
+            Self::Socks5 => &["tailscale"],
             _ => &[],
         }
     }
@@ -31,6 +42,9 @@ impl BuiltinProtocol {
             Self::Direct => "direct",
             Self::Vless => "vless",
             Self::Hy2 => "hy2",
+            Self::Trojan => "trojan",
+            Self::Vmess => "vmess",
+            Self::Socks5 => "socks5",
         }
     }
 }
@@ -110,12 +124,60 @@ pub struct Tls {
     pub sni: Option<String>,
     /// Extra PEM trust anchors; file contents are checked during runtime setup.
     pub ca: Option<PathBuf>,
+    /// Explicitly skip certificate verification. Never enabled by default.
+    pub insecure: bool,
 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VmessCipher {
+    Auto,
+    Aes128Gcm,
+    Chacha20Poly1305,
+    None,
+}
+
+impl VmessCipher {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Aes128Gcm => "aes-128-gcm",
+            Self::Chacha20Poly1305 => "chacha20-poly1305",
+            Self::None => "none",
+        }
+    }
+}
+
+impl FromStr for VmessCipher {
+    type Err = &'static str;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "auto" => Ok(Self::Auto),
+            "aes-128-gcm" => Ok(Self::Aes128Gcm),
+            "chacha20-poly1305" => Ok(Self::Chacha20Poly1305),
+            "none" | "zero" => Ok(Self::None),
+            _ => Err("invalid VMess cipher"),
+        }
+    }
+}
+
+/// REALITY authentication parameters for VLESS.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reality {
+    /// Server X25519 public key.
+    pub public_key: [u8; 32],
+    /// Short id, zero padded to 8 bytes.
+    pub short_id: [u8; 8],
+}
+
+pub const VISION_FLOW: &str = "xtls-rprx-vision";
 
 #[derive(Clone, Debug)]
 pub enum Proxy {
     Vless {
         uuid: Secret<Uuid>,
+        reality: Option<Reality>,
+        /// Only `xtls-rprx-vision` is accepted.
+        flow: Option<String>,
     },
     Hy2 {
         auth: Secret<String>,
@@ -123,6 +185,14 @@ pub enum Proxy {
         up_mbps: Option<u32>,
         down_mbps: Option<u32>,
     },
+    Trojan {
+        password: Secret<String>,
+    },
+    Vmess {
+        uuid: Secret<Uuid>,
+        cipher: VmessCipher,
+    },
+    Socks5,
 }
 
 /// Implement this for a typed remote protocol without changing the built-in set.
@@ -193,6 +263,9 @@ impl<E: Protocol> Node<E> {
             {
                 return Err("invalid CA file");
             }
+            if tls.insecure && tls.ca.is_some() {
+                return Err("insecure conflicts with --ca");
+            }
         }
         let name = proxy.name();
         if name == BuiltinProtocol::Direct.as_str()
@@ -212,20 +285,56 @@ impl Protocol for Proxy {
         match self {
             Self::Vless { .. } => BuiltinProtocol::Vless.as_str(),
             Self::Hy2 { .. } => BuiltinProtocol::Hy2.as_str(),
+            Self::Trojan { .. } => BuiltinProtocol::Trojan.as_str(),
+            Self::Vmess { .. } => BuiltinProtocol::Vmess.as_str(),
+            Self::Socks5 => BuiltinProtocol::Socks5.as_str(),
         }
     }
     fn validate(&self, server: &Server, tls: Option<&Tls>) -> Result<(), &'static str> {
-        if tls.is_none()
-            && (!matches!(self, Proxy::Vless { .. })
-                || !server
-                    .host
-                    .parse::<IpAddr>()
-                    .is_ok_and(|ip| ip.is_loopback()))
-        {
-            return Err("plaintext requires VLESS and a loopback IP");
+        let loopback = server
+            .host
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+        let plaintext_ok = match self {
+            Proxy::Vless { .. } | Proxy::Socks5 => loopback,
+            Proxy::Vmess { .. } => true,
+            _ => false,
+        };
+        if tls.is_none() && !plaintext_ok {
+            return Err("plaintext requires VLESS, VMess, or a loopback IP");
         }
         match self {
-            Proxy::Vless { uuid } if uuid.expose().is_nil() => return Err("invalid VLESS UUID"),
+            Proxy::Vless {
+                uuid,
+                reality,
+                flow,
+            } => {
+                if uuid.expose().is_nil() {
+                    return Err("invalid VLESS UUID");
+                }
+                if let Some(reality) = reality {
+                    let Some(tls) = tls else {
+                        return Err("REALITY requires TLS");
+                    };
+                    if tls.sni.is_none() {
+                        return Err("REALITY requires --sni");
+                    }
+                    if tls.ca.is_some() {
+                        return Err("REALITY conflicts with --ca");
+                    }
+                    if reality.public_key.iter().all(|b| *b == 0) {
+                        return Err("invalid REALITY public key");
+                    }
+                }
+                if let Some(flow) = flow {
+                    if flow != VISION_FLOW {
+                        return Err("invalid VLESS flow");
+                    }
+                    if tls.is_none() {
+                        return Err("VLESS flow requires TLS");
+                    }
+                }
+            }
             Proxy::Hy2 {
                 auth,
                 up_mbps,
@@ -238,7 +347,28 @@ impl Protocol for Proxy {
                     return Err("HY2 bandwidth must be positive");
                 }
             }
-            _ => {}
+            Proxy::Trojan { password } => {
+                if tls.is_none() {
+                    return Err("Trojan requires TLS");
+                }
+                let value = password.expose();
+                if value.trim().is_empty() || value.chars().any(char::is_control) {
+                    return Err("invalid Trojan password");
+                }
+            }
+            Proxy::Vmess { uuid, .. } => {
+                if uuid.expose().is_nil() {
+                    return Err("invalid VMess UUID");
+                }
+            }
+            Proxy::Socks5 => {
+                if tls.is_some() {
+                    return Err("SOCKS5 does not support TLS");
+                }
+                if !loopback {
+                    return Err("SOCKS5 server must be a loopback IP");
+                }
+            }
         }
         Ok(())
     }
@@ -303,7 +433,7 @@ mod tests {
 
     #[test]
     fn canonical_names_and_direct() {
-        for name in ["direct", "vless", "hy2"] {
+        for name in ["direct", "vless", "hy2", "trojan", "vmess", "socks5"] {
             assert_eq!(name.parse::<BuiltinProtocol>().unwrap().as_str(), name);
         }
         assert_eq!(
@@ -338,6 +468,8 @@ mod tests {
         let uuid = Uuid::from_u128(1);
         let mut n = node(Proxy::Vless {
             uuid: Secret::new(uuid),
+            reality: None,
+            flow: None,
         });
         assert!(!format!("{n:#?}").contains(&uuid.to_string()));
         if let Route::Remote { tls, .. } = &mut n.route {
@@ -350,7 +482,9 @@ mod tests {
         assert!(n.validate().is_err());
         assert!(
             node(Proxy::Vless {
-                uuid: Secret::new(Uuid::nil())
+                uuid: Secret::new(Uuid::nil()),
+                reality: None,
+                flow: None,
             })
             .validate()
             .is_err()

@@ -1,7 +1,7 @@
 use crate::{
-    builtin::{Outbound, Parameters, Stream, trust},
+    builtin::{Outbound, Parameters, Stream},
     dispatch::Driver,
-    model::{Node, Proxy, Route, Secret, Server, Tls},
+    model::{Node, Proxy, Reality, Route, Secret, Server, Tls, VISION_FLOW},
     socks::{Host, Target},
     udp::{self, IDLE, respond},
 };
@@ -16,10 +16,6 @@ use tokio::{
     net::{TcpStream, UdpSocket},
     sync::mpsc,
     time::{sleep, timeout},
-};
-use tokio_rustls::{
-    TlsConnector,
-    rustls::{ClientConfig, pki_types::ServerName},
 };
 use uuid::Uuid;
 
@@ -53,12 +49,20 @@ pub(super) fn native_factory(p: &mut Parameters) -> Result<Outbound, &'static st
     let Route::Remote {
         server,
         tls,
-        proxy: Proxy::Vless { uuid },
+        proxy:
+            Proxy::Vless {
+                uuid,
+                reality,
+                flow,
+            },
     } = node.route
     else {
         return Err("invalid VLESS node");
     };
-    build_with(server, tls, uuid.into_inner(), ws, || {
+    if flow.is_some() {
+        return Err("VLESS flow requires static VLESS");
+    }
+    build_with(server, tls, uuid.into_inner(), ws, reality, flow, || {
         let module = rill_loader::load_vless(std::path::Path::new(dir))
             .map_err(|_| "cannot load vless module")?;
         Ok(Codec::Native(Arc::new(module)))
@@ -66,22 +70,100 @@ pub(super) fn native_factory(p: &mut Parameters) -> Result<Outbound, &'static st
 }
 
 fn parse(p: &mut Parameters) -> Result<(Node, Option<WsEndpoint>), &'static str> {
+    let raw_args = p.args.clone().finish();
+    for pair in raw_args.windows(2) {
+        if matches!(
+            pair[0].to_str(),
+            Some(
+                "--server"
+                    | "--sni"
+                    | "--ca"
+                    | "--ws-host"
+                    | "--ws-path"
+                    | "--reality-pbk"
+                    | "--reality-sid"
+                    | "--flow"
+            )
+        ) && pair[1].as_encoded_bytes().starts_with(b"--")
+        {
+            return Err("invalid arguments");
+        }
+    }
     let server = p.server()?;
-    let tls = if p.args.contains("--plain") {
-        None
-    } else {
-        Some(p.tls()?)
+    let plain = p.args.contains("--plain");
+    let tls = if plain { None } else { Some(p.tls()?) };
+    let reality_pbk: Option<String> = p
+        .args
+        .opt_value_from_str("--reality-pbk")
+        .map_err(|_| "invalid arguments")?;
+    let reality_sid: Option<String> = p
+        .args
+        .opt_value_from_str("--reality-sid")
+        .map_err(|_| "invalid arguments")?;
+    let raw_flow: Option<String> = p
+        .args
+        .opt_value_from_str("--flow")
+        .map_err(|_| "invalid arguments")?;
+    let reality = match reality_pbk {
+        Some(pbk) => {
+            if plain {
+                return Err("reality conflicts with --plain");
+            }
+            let Some(tls) = tls.as_ref() else {
+                return Err("REALITY requires TLS");
+            };
+            if tls.ca.is_some() {
+                return Err("reality conflicts with --ca");
+            }
+            if tls.sni.is_none() {
+                return Err("REALITY requires --sni");
+            }
+            let public_key = reality::parse_public_key(&pbk).ok_or("invalid REALITY public key")?;
+            let short_id = match reality_sid.as_deref() {
+                Some(sid) => reality::parse_short_id(sid).ok_or("invalid REALITY short id")?,
+                None => [0u8; 8],
+            };
+            Some(Reality {
+                public_key,
+                short_id,
+            })
+        }
+        None => {
+            if reality_sid.is_some() {
+                return Err("reality-sid requires reality-pbk");
+            }
+            None
+        }
     };
+    let flow = match raw_flow {
+        Some(value) if value == VISION_FLOW => Some(value),
+        Some(_) => return Err("invalid VLESS flow"),
+        None => None,
+    };
+    if flow.is_some() && tls.is_none() {
+        return Err("VLESS flow requires TLS");
+    }
     let uuid = super::credential("RILL_VLESS_UUID")
         .and_then(|v| Uuid::parse_str(&v).ok())
         .ok_or("missing or invalid RILL_VLESS_UUID")?;
     let ws = WsEndpoint::parse(&mut p.args)?;
+    if reality.is_some() && ws.is_some() {
+        return Err("REALITY does not support WebSocket");
+    }
+    if flow.is_some() && ws.is_some() {
+        return Err("VLESS flow does not support WebSocket");
+    }
     let proxy = Proxy::Vless {
         uuid: Secret::new(uuid),
+        reality,
+        flow,
     };
-    Ok((p.remote_node(server, tls, proxy), ws))
+    let node = p.remote_node(server, tls, proxy);
+    node.validate()?;
+    Ok((node, ws))
 }
 
+mod reality;
 mod ws;
 pub(super) use ws::WsEndpoint;
 #[derive(Clone)]
@@ -89,6 +171,7 @@ struct Vless<C> {
     server: String,
     id: Uuid,
     codec: Codec,
+    flow: Option<String>,
     connect: C,
     udp: bool,
 }
@@ -97,12 +180,14 @@ pub(super) fn build(
     tls: Option<Tls>,
     id: Uuid,
     ws: Option<WsEndpoint>,
+    reality: Option<Reality>,
+    flow: Option<String>,
 ) -> Result<Outbound, &'static str> {
     #[cfg(feature = "static-vless")]
-    return build_with(server, tls, id, ws, || Ok(Codec::Static));
+    return build_with(server, tls, id, ws, reality, flow, || Ok(Codec::Static));
     #[cfg(not(feature = "static-vless"))]
     {
-        let _ = (server, tls, id, ws);
+        let _ = (server, tls, id, ws, reality, flow);
         Err("static VLESS not compiled")
     }
 }
@@ -113,6 +198,8 @@ fn build_with(
     tls: Option<Tls>,
     id: Uuid,
     ws: Option<WsEndpoint>,
+    reality: Option<Reality>,
+    flow: Option<String>,
     load: impl FnOnce() -> Result<Codec, &'static str>,
 ) -> Result<Outbound, &'static str> {
     let Server { host, port } = server;
@@ -121,38 +208,61 @@ fn build_with(
     } else {
         format!("{host}:{port}")
     };
+    if reality.is_some() && ws.is_some() {
+        return Err("REALITY does not support WebSocket");
+    }
+    if flow.is_some() && ws.is_some() {
+        return Err("VLESS flow does not support WebSocket");
+    }
 
     let Some(tls) = tls else {
         if ws.is_some() {
             return Err("WSS requires TLS");
+        }
+        if reality.is_some() {
+            return Err("REALITY requires TLS");
+        }
+        if flow.is_some() {
+            return Err("VLESS flow requires TLS");
         }
         return Ok(Outbound::new(Vless {
             codec: load()?,
             udp: true,
             server,
             id,
+            flow,
             connect: |tcp| std::future::ready(Ok(tcp)),
         }));
     };
-    let name = tls.sni.unwrap_or(host);
-    let (roots, _) = trust(tls.ca)?;
-    let peer = ServerName::try_from(name).map_err(|_| "invalid server name")?;
-    #[allow(deprecated)] // Share rsteria2's ring backend; no post-quantum KEX.
-    let cfg = ClientConfig::builder_with_provider(Arc::new(
-        tokio_rustls::rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .expect("ring supports TLS 1.3")
-    .with_root_certificates(roots)
-    .with_no_client_auth();
 
+    if let Some(reality) = reality {
+        if tls.ca.is_some() {
+            return Err("reality conflicts with --ca");
+        }
+        let name = tls.sni.ok_or("REALITY requires --sni")?;
+        let codec = load()?;
+        return Ok(Outbound::new(Vless {
+            server,
+            id,
+            codec,
+            flow,
+            udp: true,
+            connect: move |tcp| {
+                let name = name.clone();
+                let reality = reality::RealityConfig::new(reality.public_key, reality.short_id);
+                async move { reality::connect(tcp, &name, &reality).await }
+            },
+        }));
+    }
+
+    let (connector, peer) = super::tls_client(&tls, &host)?;
     let codec = load()?;
-    let connector = TlsConnector::from(Arc::new(cfg));
     if let Some(ws) = ws {
         return Ok(Outbound::new(Vless {
             server,
             id,
             codec,
+            flow,
             udp: false,
             connect: move |tcp| {
                 let tls = connector.connect(peer.clone(), tcp);
@@ -165,6 +275,7 @@ fn build_with(
         server,
         id,
         codec,
+        flow,
         udp: true,
         connect: move |tcp| connector.connect(peer.clone(), tcp),
     }))
@@ -194,7 +305,7 @@ where
 {
     type Connection = S;
     async fn open(&self, target: &Target) -> io::Result<S> {
-        self.dial(self.codec.header(self.id, target, 1)?, false)
+        self.dial(self.codec.header(self.id, target, 1, self.flow.as_deref())?, false)
             .await
     }
     async fn relay(&self, local: TcpStream, remote: S) -> io::Result<()> {
@@ -221,7 +332,7 @@ where
             async move {
                 let stream = timeout(
                     deadline,
-                    driver.dial(driver.codec.header(driver.id, &flow.dst, 2)?, true),
+                    driver.dial(driver.codec.header(driver.id, &flow.dst, 2, driver.flow.as_deref())?, true),
                 )
                 .await??;
                 framed(
@@ -283,7 +394,13 @@ enum Codec {
 }
 
 impl Codec {
-    fn header(&self, id: Uuid, target: &Target, command: u8) -> io::Result<Vec<u8>> {
+    fn header(
+        &self,
+        id: Uuid,
+        target: &Target,
+        command: u8,
+        flow: Option<&str>,
+    ) -> io::Result<Vec<u8>> {
         let (kind, address): (u8, &[u8]) = match &target.host {
             Host::Ip(IpAddr::V4(ip)) => (1, &ip.octets()),
             Host::Domain(name) => (2, name.as_bytes()),
@@ -291,13 +408,31 @@ impl Codec {
         };
         match self {
             Self::Native(module) => {
+                if flow.is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "flow requires static VLESS",
+                    ));
+                }
                 module.header(id.as_bytes(), command, target.port, kind, address)
             }
             #[cfg(any(feature = "static-vless", test))]
             Self::Static => {
                 let mut header = vec![0];
                 header.extend_from_slice(id.as_bytes());
-                header.extend_from_slice(&[0, command]); // No addons
+                match flow {
+                    Some(flow) => {
+                        let value = flow.as_bytes();
+                        let len = u8::try_from(value.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
+                        // VLESS Addons protobuf: field 1 (flow) = tag 0x0a, length, string.
+                        header.push(2 + len);
+                        header.push(0x0a);
+                        header.push(len);
+                        header.extend_from_slice(value);
+                    }
+                    None => header.push(0),
+                }
+                header.push(command);
                 header.extend_from_slice(&target.port.to_be_bytes());
                 header.push(kind);
                 if kind == 2 {
@@ -371,7 +506,7 @@ mod tests {
     fn typed_build_never_falls_back_to_a_module() {
         let server = "127.0.0.1:443".parse().unwrap();
         assert!(matches!(
-            build(server, None, Uuid::from_u128(1), None),
+            build(server, None, Uuid::from_u128(1), None, None, None),
             Err("static VLESS not compiled")
         ));
     }
@@ -389,16 +524,17 @@ mod tests {
         );
         let ws = WsEndpoint::parse(&mut args).unwrap();
         assert!(matches!(
-            build_with(server(), None, id, ws, load),
+            build_with(server(), None, id, ws, None, None, load),
             Err("WSS requires TLS")
         ));
         let dir = tempfile::tempdir().unwrap();
         let tls = Tls {
             sni: None,
             ca: Some(dir.path().join("missing.pem")),
+            insecure: false,
         };
         assert!(matches!(
-            build_with(server(), Some(tls), id, None, load),
+            build_with(server(), Some(tls), id, None, None, None, load),
             Err("invalid CA file")
         ));
     }
@@ -449,12 +585,12 @@ mod tests {
         let mut expected = vec![0; 18];
         expected.extend_from_slice(b"\x02\x01\xbb\x02\x06a.test");
         assert_eq!(
-            Codec::Static.header(Uuid::nil(), &target, 2).unwrap(),
+            Codec::Static.header(Uuid::nil(), &target, 2, None).unwrap(),
             expected
         );
         expected[18] = 1;
         assert_eq!(
-            Codec::Static.header(Uuid::nil(), &target, 1).unwrap(),
+            Codec::Static.header(Uuid::nil(), &target, 1, None).unwrap(),
             expected
         );
     }

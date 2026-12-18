@@ -6,14 +6,22 @@ mod hy2;
 pub mod model;
 mod native;
 mod native_hy2;
+pub(crate) mod socks5;
 pub(crate) mod ss;
+pub(crate) mod trojan;
+pub(crate) mod vmess;
 pub(crate) mod vless;
 use self::model::{BuiltinProtocol, Node, Proxy, Route, Server, Tls};
 pub use erased::{Outbound, Stream};
-use std::{collections::HashMap, fs, path::PathBuf, time::Duration};
-use tokio_rustls::rustls::{
-    RootCertStore,
-    pki_types::{CertificateDer, pem::PemObject},
+use std::{collections::HashMap, fs, path::PathBuf, sync::Arc, time::Duration};
+use tokio_rustls::{
+    TlsConnector,
+    rustls::{
+        ClientConfig, DigitallySignedStruct, Error as TlsError, RootCertStore, SignatureScheme,
+        client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+        crypto::{WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature},
+        pki_types::{CertificateDer, ServerName, UnixTime, pem::PemObject},
+    },
 };
 
 /// Validate and construct a built-in driver without using the CLI.
@@ -30,7 +38,11 @@ fn build_node(node: Node, ws: Option<vless::WsEndpoint>) -> Result<Outbound, &'s
         return Err("static Direct not compiled");
     };
     match proxy {
-        Proxy::Vless { uuid } => vless::build(server, tls, uuid.into_inner(), ws),
+        Proxy::Vless {
+            uuid,
+            reality,
+            flow,
+        } => vless::build(server, tls, uuid.into_inner(), ws, reality, flow),
         #[cfg(not(feature = "static-hy2"))]
         Proxy::Hy2 { .. } => Err("static HY2 not compiled"),
         #[cfg(feature = "static-hy2")]
@@ -44,7 +56,18 @@ fn build_node(node: Node, ws: Option<vless::WsEndpoint>) -> Result<Outbound, &'s
             auth.into_inner(),
             up_mbps,
             down_mbps,
+            None,
         ),
+        Proxy::Trojan { password } => trojan::build(
+            server,
+            tls.ok_or("Trojan requires TLS")?,
+            password.into_inner(),
+            None,
+        ),
+        Proxy::Vmess { uuid, cipher } => {
+            vmess::build(server, tls, uuid.into_inner(), cipher, None)
+        }
+        Proxy::Socks5 => socks5::build(server),
     }
 }
 
@@ -63,6 +86,79 @@ pub(crate) fn trust(ca: Option<PathBuf>) -> Result<(RootCertStore, String), &'st
         }
     }
     Ok((roots, ca_pem))
+}
+
+/// Shared TLS client setup for protocols with a `Tls` section. The default
+/// path keeps full WebPKI/CA verification; `--insecure` only skips certificate
+/// verification when explicitly requested.
+pub(crate) fn tls_client(
+    tls: &Tls,
+    host: &str,
+) -> Result<(TlsConnector, ServerName<'static>), &'static str> {
+    if tls.insecure && tls.ca.is_some() {
+        return Err("insecure conflicts with --ca");
+    }
+    let name = tls.sni.clone().unwrap_or_else(|| host.to_string());
+    let peer = ServerName::try_from(name).map_err(|_| "invalid server name")?;
+    #[allow(deprecated)]
+    let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+    #[allow(deprecated)]
+    let builder = ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .expect("ring supports TLS 1.3");
+    let config = if tls.insecure {
+        let verifier = Arc::new(NoCertificateVerification {
+            algorithms: provider.signature_verification_algorithms,
+        });
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth()
+    } else {
+        let (roots, _) = trust(tls.ca.clone())?;
+        builder.with_root_certificates(roots).with_no_client_auth()
+    };
+    Ok((TlsConnector::from(Arc::new(config)), peer))
+}
+
+#[derive(Debug)]
+struct NoCertificateVerification {
+    algorithms: WebPkiSupportedAlgorithms,
+}
+
+impl ServerCertVerifier for NoCertificateVerification {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, TlsError> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        verify_tls12_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        verify_tls13_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algorithms.supported_schemes()
+    }
 }
 
 /// Common fields are validated before calling a factory. Consume protocol
@@ -96,18 +192,21 @@ impl Parameters {
         }) {
             return Err("invalid arguments");
         }
-        Ok(Tls {
-            sni: self
-                .args
-                .opt_value_from_str("--sni")
-                .map_err(|_| "invalid arguments")?,
-            ca: self
-                .args
-                .opt_value_from_str("--ca")
-                .map_err(|_| "invalid arguments")?,
-        })
+        let insecure = self.args.contains("--insecure");
+        let sni = self
+            .args
+            .opt_value_from_str("--sni")
+            .map_err(|_| "invalid arguments")?;
+        let ca = self
+            .args
+            .opt_value_from_str("--ca")
+            .map_err(|_| "invalid arguments")?;
+        if insecure && ca.is_some() {
+            return Err("insecure conflicts with --ca");
+        }
+        Ok(Tls { sni, ca, insecure })
     }
-    #[cfg(feature = "static-hy2")]
+    #[allow(dead_code)]
     pub(crate) fn remote(
         &self,
         server: Server,
@@ -168,6 +267,9 @@ impl Registry {
             (BuiltinProtocol::Hy2, hy2::factory),
             #[cfg(not(feature = "static-hy2"))]
             (BuiltinProtocol::Hy2, native_hy2::factory),
+            (BuiltinProtocol::Trojan, trojan::factory),
+            (BuiltinProtocol::Vmess, vmess::factory),
+            (BuiltinProtocol::Socks5, socks5::factory),
         ];
         for &(mode, factory) in factories {
             registry
@@ -238,5 +340,206 @@ impl Registry {
             return Err("invalid arguments");
         }
         Ok(driver)
+    }
+}
+
+
+/// Shared WebSocket transport used by Trojan (WSS) and VMess (WS/WSS).
+pub(crate) mod ws {
+    use futures_util::{Sink, Stream};
+    use std::{
+        io,
+        pin::Pin,
+        task::{Context, Poll, ready},
+    };
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+    use tokio_rustls::rustls::pki_types::ServerName;
+    use tokio_tungstenite::{
+        WebSocketStream, client_async,
+        tungstenite::{
+            Bytes, Error, Message,
+            http::{Uri, uri::Authority},
+        },
+    };
+
+    #[derive(Clone)]
+    pub(crate) struct WsEndpoint {
+        authority: Authority,
+        path: String,
+    }
+
+    impl WsEndpoint {
+        pub(crate) fn parse(args: &mut pico_args::Arguments) -> Result<Option<Self>, &'static str> {
+            let invalid = "invalid WSS options";
+            let from_env = args.contains("--ws-path-env");
+            let host: Option<String> = args.opt_value_from_str("--ws-host").map_err(|_| invalid)?;
+            let path: Option<String> = args.opt_value_from_str("--ws-path").map_err(|_| invalid)?;
+            let path = match (path, from_env) {
+                (None, false) if host.is_none() => return Ok(None),
+                (Some(path), false) => path,
+                (None, true) => super::credential("RILL_WS_PATH")
+                    .ok_or("missing or invalid RILL_WS_PATH")?,
+                _ => return Err("provide exactly one of --ws-path or --ws-path-env"),
+            };
+            let host = host.ok_or("WSS requires --ws-host")?;
+            let authority: Authority = host.parse().map_err(|_| invalid)?;
+            let name = authority.host();
+            let valid_name = if name.starts_with('[') {
+                name.strip_prefix('[')
+                    .and_then(|n| n.strip_suffix(']'))
+                    .is_some_and(|n| n.parse::<std::net::Ipv6Addr>().is_ok())
+            } else {
+                ServerName::try_from(name).is_ok()
+            };
+            if !valid_name
+                || host.contains('@')
+                || (host != name && !matches!(authority.port_u16(), Some(1..)))
+            {
+                return Err("invalid WSS host");
+            }
+            if !path.starts_with('/')
+                || path.bytes().enumerate().any(|(i, b)| match b {
+                    b'%' => !path
+                        .as_bytes()
+                        .get(i + 1..i + 3)
+                        .is_some_and(|s| s.iter().all(u8::is_ascii_hexdigit)),
+                    _ => !b.is_ascii_alphanumeric() && !b"-._~!$&'()*+,;=:@/?".contains(&b),
+                })
+            {
+                return Err("invalid WSS path");
+            }
+            // Validate the components before returning the endpoint.
+            Uri::builder()
+                .scheme("wss")
+                .authority(authority.clone())
+                .path_and_query(path.clone())
+                .build()
+                .map_err(|_| invalid)?;
+            Ok(Some(Self { authority, path }))
+        }
+
+        pub(crate) async fn upgrade<S: AsyncRead + AsyncWrite + Unpin>(
+            self,
+            stream: S,
+            secure: bool,
+        ) -> io::Result<Binary<S>> {
+            let uri = Uri::builder()
+                .scheme(if secure { "wss" } else { "ws" })
+                .authority(self.authority)
+                .path_and_query(self.path)
+                .build()
+                .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+            let (socket, _) = client_async(uri, stream).await.map_err(ws_error)?;
+            Ok(Binary::new(socket))
+        }
+    }
+
+    fn ws_error(error: Error) -> io::Error {
+        match error {
+            Error::Io(e) => e,
+            Error::AlreadyClosed | Error::ConnectionClosed => io::ErrorKind::BrokenPipe.into(),
+            _ => io::ErrorKind::InvalidData.into(),
+        }
+    }
+
+    pub(crate) struct Binary<S> {
+        socket: WebSocketStream<S>,
+        remaining: Bytes,
+        closed: bool,
+        control: bool,
+        pending_write: bool,
+    }
+
+    impl<S> Binary<S> {
+        fn new(socket: WebSocketStream<S>) -> Self {
+            Self {
+                socket,
+                remaining: Bytes::new(),
+                closed: false,
+                control: false,
+                pending_write: false,
+            }
+        }
+    }
+
+    impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Binary<S> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            dst: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if dst.remaining() == 0 {
+                return Poll::Ready(Ok(()));
+            }
+            while self.remaining.is_empty() {
+                if self.control {
+                    ready!(self.as_mut().poll_flush(cx))?;
+                }
+                if self.closed {
+                    return Poll::Ready(Ok(()));
+                }
+                let Some(msg) = ready!(Pin::new(&mut self.socket).poll_next(cx)) else {
+                    self.closed = true;
+                    return Poll::Ready(Ok(()));
+                };
+                match msg.map_err(ws_error)? {
+                    Message::Binary(data) => self.remaining = data,
+                    Message::Ping(_) => self.control = true,
+                    Message::Pong(_) => (),
+                    Message::Close(_) => {
+                        self.closed = true;
+                        self.control = true;
+                    }
+                    _ => return Poll::Ready(Err(io::ErrorKind::InvalidData.into())),
+                }
+            }
+            let n = dst.remaining().min(self.remaining.len());
+            dst.put_slice(&self.remaining.split_to(n));
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Binary<S> {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if data.is_empty() {
+                return Poll::Ready(Ok(0));
+            }
+            if self.closed {
+                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+            }
+            if self.pending_write {
+                ready!(self.as_mut().poll_flush(cx))?;
+            }
+            let mut socket = Pin::new(&mut self.socket);
+            ready!(socket.as_mut().poll_ready(cx)).map_err(ws_error)?;
+            let n = data.len().min(16 * 1024);
+            socket
+                .as_mut()
+                .start_send(Message::Binary(Bytes::copy_from_slice(&data[..n])))
+                .map_err(ws_error)?;
+            self.pending_write = true;
+            if let Poll::Ready(result) = self.as_mut().poll_flush(cx) {
+                result?;
+            }
+            Poll::Ready(Ok(n))
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            ready!(Pin::new(&mut self.socket).poll_flush(cx)).map_err(ws_error)?;
+            self.pending_write = false;
+            self.control = false;
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            if self.closed {
+                return self.poll_flush(cx);
+            }
+            Pin::new(&mut self.socket).poll_close(cx).map_err(ws_error)
+        }
     }
 }
