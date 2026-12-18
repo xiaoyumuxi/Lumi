@@ -677,7 +677,20 @@ fn sub_card(ui: Ui, status: &Value, profiles: &Value, span: u16) -> View {
     } else if !profiles.is_null() && profiles.get("profiles").is_none() {
         c = c.child(dashed_note("当前核心未返回配置列表。"));
     }
-    c.child(row().child(button("管理订阅", false, move || ui.navigate(2))))
+    let mut actions = row().child(button("管理订阅", false, move || ui.navigate(2)));
+    if !tailscale_only && profile.is_some() && status["tailscaleState"] == "Running" {
+        actions = actions.child(button("仅 Tailscale 模式", false, move || {
+            ui.patch(
+                "/api/v1/settings",
+                json!({"activeProfileId": ""}),
+                move |_| {
+                    ui.message
+                        .set("已切到仅 Tailscale 模式 · 其余流量直连".into());
+                },
+            );
+        }));
+    }
+    c.child(actions)
 }
 
 fn traffic_card(ui: Ui, status: &Value, span: u16) -> View {
@@ -4276,6 +4289,23 @@ fn tailnet(ui: Ui) -> View {
                     });
                 }));
             }
+            let live_status = ui.status.get();
+            let tailscale_only = live_status["tailscaleOnly"] == true;
+            let has_profile = live_status["activeProfileId"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty());
+            if enabled && running && !tailscale_only && has_profile {
+                actions = actions.child(button("仅 Tailscale 模式", false, move || {
+                    ui.patch(
+                        "/api/v1/settings",
+                        json!({"activeProfileId": ""}),
+                        move |_| {
+                            ui.message
+                                .set("已切到仅 Tailscale 模式 · 其余流量直连".into());
+                        },
+                    );
+                }));
+            }
             let confirm_logout = ui.confirm_ts_logout.get();
             let can_logout = enabled
                 && available
@@ -4342,6 +4372,11 @@ fn tailnet(ui: Ui) -> View {
                 c = c.child(warning_box(msg.to_owned()));
             }
             let mut c = c.child(actions);
+            if tailscale_only {
+                c = c.child(note(
+                    "当前为「仅 Tailscale」模式：只有 Tailscale 网段与 *.ts.net 走内置小核，其余流量直连，订阅节点不参与。到「订阅」页把配置设为当前即可恢复代理模式。",
+                ));
+            }
             if can_logout && confirm_logout {
                 c = c
                     .child(warning_box(
