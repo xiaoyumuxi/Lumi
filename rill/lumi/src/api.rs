@@ -1177,6 +1177,85 @@ async fn tun_service_plan() -> Json<V> {
     Json(crate::tun_service::install_plan())
 }
 
+/// One-click privileged install. The administrator prompt runs on a blocking
+/// thread without holding the daemon lock so other API calls stay responsive.
+async fn tun_service_install(State(s): State<Shared>, body: Bytes) -> Reply {
+    let enable_tun = if body.iter().all(u8::is_ascii_whitespace) {
+        false
+    } else {
+        let value: V = serde_json::from_slice(&body)
+            .map_err(|e| bad(format!("请求体不是有效 JSON: {e}")))?;
+        let obj = value.as_object().ok_or_else(|| bad("object required"))?;
+        match obj.get("enableTun") {
+            None | Some(V::Null) => false,
+            Some(V::Bool(flag)) => *flag,
+            Some(_) => return Err(bad("enableTun 必须为布尔值")),
+        }
+    };
+    let dry_run = { s.lock().await.tun_service.is_dry_run() };
+    tokio::task::spawn_blocking(move || {
+        crate::tun_service::TunServiceClient::install_blocking(dry_run)
+    })
+    .await
+    .map_err(|e| bad(format!("安装独立提权 TUN 服务任务失败: {e}")))?
+    .map_err(bad)?;
+    let mut d = s.lock().await;
+    d.logs
+        .push("info", "daemon", "安装独立提权 TUN 服务成功");
+    if enable_tun {
+        let mut next = d.settings.clone();
+        let patch = json!({"tunMode": true, "fakeIp": true});
+        merge_settings_patch(patch.as_object().unwrap(), &mut next).map_err(bad)?;
+        config::validate(&next).map_err(bad)?;
+        d.apply(next, false).await.map_err(bad)?;
+    }
+    Ok(Json(json!({
+        "ok": true,
+        "tunService": d.tun_service.status(),
+        "status": d.status(),
+    })))
+}
+
+async fn tun_service_uninstall(State(s): State<Shared>) -> Reply {
+    let dry_run = {
+        let mut d = s.lock().await;
+        if d.tun_service.is_active() {
+            if let Err(e) = d.tun_service.stop() {
+                d.logs
+                    .push("error", "daemon", &format!("停止独立 TUN 服务失败: {e}"));
+            }
+        }
+        if d.settings["tunMode"] == true {
+            let prev = d.settings.clone();
+            d.settings["tunMode"] = json!(false);
+            if let Err(e) = config::validate(&d.settings) {
+                d.settings = prev;
+                return Err(bad(format!("关闭 TUN 设置失败: {e}")));
+            }
+            if let Err(e) = save(&d.dir.join("settings.json"), &d.settings) {
+                d.settings = prev;
+                return Err(bad(format!("保存设置失败: {e}")));
+            }
+        }
+        d.tun_service.is_dry_run()
+    };
+    tokio::task::spawn_blocking(move || {
+        crate::tun_service::TunServiceClient::uninstall_blocking(dry_run)
+    })
+    .await
+    .map_err(|e| bad(format!("卸载独立提权 TUN 服务任务失败: {e}")))?
+    .map_err(bad)?;
+    let mut d = s.lock().await;
+    d.tun_service.clear_state();
+    d.logs
+        .push("info", "daemon", "卸载独立提权 TUN 服务成功");
+    Ok(Json(json!({
+        "ok": true,
+        "tunService": d.tun_service.status(),
+        "status": d.status(),
+    })))
+}
+
 async fn configs_get(State(s): State<Shared>) -> Json<V> {
     let d = s.lock().await;
     Json(d.public())
@@ -1626,6 +1705,8 @@ pub(crate) fn app(s: Shared, addr: SocketAddr) -> Router {
  .route("/rulesets/{name}",delete(rulesets_delete))
  .route("/tun/service",get(tun_service_status).post(tun_service_status))
  .route("/tun/service/plan",post(tun_service_plan))
+ .route("/tun/service/install",post(tun_service_install))
+ .route("/tun/service/uninstall",post(tun_service_uninstall))
  .route("/configs",get(configs_get))
  .with_state(s.clone())
  .nest("/tailscale", crate::tailscale::routes(s));
@@ -1684,5 +1765,128 @@ mod patch_tests {
         .unwrap();
         assert_eq!(next["allowLan"], json!(true));
         assert_eq!(next["dns"]["hosts"][0], json!("local.invalid=192.0.2.10"));
+    }
+}
+
+#[cfg(test)]
+mod tun_service_api_tests {
+    use super::*;
+
+    fn fixture(dir: &Path, tun_enabled: bool) -> Shared {
+        let (mut settings, _) = config::load(dir).unwrap();
+        let mixed = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let api_port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        settings["mixedPort"] = json!(mixed);
+        settings["apiPort"] = json!(api_port);
+        settings["tunMode"] = json!(tun_enabled);
+        settings["fakeIp"] = json!(tun_enabled);
+        save(&dir.join("settings.json"), &settings).unwrap();
+        let listen: SocketAddr = "127.0.0.1:29091".parse().unwrap();
+        let ipc: SocketAddr = "127.0.0.1:29092".parse().unwrap();
+        Shared::new(tokio::sync::Mutex::new(Daemon {
+            dir: dir.to_owned(),
+            listen,
+            ipc,
+            settings,
+            profiles: Vec::new(),
+            worker: None,
+            started: 0,
+            restarts: 0,
+            error: String::new(),
+            logs: crate::logs::LogBuffer::new(),
+            speed: crate::metrics::SpeedMeter::default(),
+            sysproxy: crate::sysproxy::SysProxyManager::with_dry_run(true),
+            tun_service: crate::tun_service::TunServiceClient::with_dry_run(true),
+            dns_listen: None,
+        }))
+    }
+
+    #[tokio::test]
+    async fn install_endpoint_accepts_empty_body_and_enables_tun() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = fixture(dir.path(), false);
+        let Json(res) = tun_service_install(State(s.clone()), Bytes::new())
+            .await
+            .unwrap();
+        assert_eq!(res["ok"], json!(true));
+        assert!(res["tunService"]["canOneClickInstall"].is_boolean());
+        assert_eq!(res["status"]["settings"]["tunMode"], json!(false));
+
+        let Json(res) = tun_service_install(
+            State(s.clone()),
+            Bytes::from_static(br#"{"enableTun":true}"#),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res["ok"], json!(true));
+        assert_eq!(
+            res["tunService"]["canOneClickInstall"],
+            json!(cfg!(any(target_os = "macos", target_os = "windows")))
+        );
+        assert_eq!(res["status"]["settings"]["tunMode"], json!(true));
+        assert_eq!(res["status"]["settings"]["fakeIp"], json!(true));
+        {
+            let d = s.lock().await;
+            assert_eq!(d.settings["tunMode"], json!(true));
+            assert_eq!(d.settings["fakeIp"], json!(true));
+        }
+        let saved: V =
+            serde_json::from_slice(&std::fs::read(dir.path().join("settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(saved["tunMode"], json!(true));
+        assert_eq!(saved["fakeIp"], json!(true));
+
+        assert!(
+            tun_service_install(
+                State(s.clone()),
+                Bytes::from_static(br#"{"enableTun":"yes"}"#)
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            tun_service_install(State(s.clone()), Bytes::from_static(b"not-json"))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn uninstall_endpoint_stops_tun_and_persists_false() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = fixture(dir.path(), true);
+        if cfg!(any(target_os = "macos", target_os = "windows")) {
+            s.lock()
+                .await
+                .tun_service
+                .start(7890, 5353, "198.18.0.0/15")
+                .unwrap();
+            assert!(s.lock().await.tun_service.is_active());
+        }
+        let Json(res) = tun_service_uninstall(State(s.clone())).await.unwrap();
+        assert_eq!(res["ok"], json!(true));
+        assert_eq!(res["tunService"]["active"], json!(false));
+        assert_eq!(res["status"]["settings"]["tunMode"], json!(false));
+        {
+            let d = s.lock().await;
+            assert!(!d.tun_service.is_active());
+            assert_eq!(d.settings["tunMode"], json!(false));
+        }
+        let saved: V =
+            serde_json::from_slice(&std::fs::read(dir.path().join("settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(saved["tunMode"], json!(false));
+        // Settings that were already off are left intact (idempotent uninstall).
+        let Json(res) = tun_service_uninstall(State(s.clone())).await.unwrap();
+        assert_eq!(res["ok"], json!(true));
+        assert_eq!(res["status"]["settings"]["tunMode"], json!(false));
     }
 }

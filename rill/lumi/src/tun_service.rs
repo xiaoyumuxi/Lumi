@@ -10,11 +10,31 @@ use std::sync::Mutex;
 
 const DEFAULT_FAKEIP_RANGE: &str = "198.18.0.0/15";
 const MAC_SOCKET: &str = "/var/run/lumi-tun.sock";
+const MAC_PLIST: &str = "/Library/LaunchDaemons/com.lumi.tun.plist";
+const MAC_HELPER_BIN: &str = "/usr/local/libexec/lumi-tun-helper";
+const MAC_HELPER_NAME: &str = "lumi-tun-helper";
 const WINDOWS_SERVICE: &str = "LumiTunService";
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 const WINDOWS_CONTROL_PORT: u16 = 47891;
 const UNINSTALLED_MESSAGE: &str =
     "独立提权 TUN 服务未安装或未运行，请先在设置页按指引安装服务";
+#[allow(dead_code)]
+const NON_MACOS_INSTALL_MESSAGE: &str =
+    "当前平台暂不支持弹窗一键安装，请参考安装命令手动安装";
+const MISSING_HELPER_MESSAGE: &str =
+    "未找到内置 lumi-tun-helper 程序，请使用完整桌面安装包";
+const INSTALL_TIMEOUT_MESSAGE: &str =
+    "提权服务已安装但尚未启动，请查看 /var/log/lumi-tun-helper.log";
+
+/// POSIX single-quote escaping for safe interpolation inside a shell script.
+pub fn shell_single_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// AppleScript string-literal escaping for `do shell script "..."`.
+pub fn applescript_quote(value: &str) -> String {
+    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TunParams {
@@ -112,6 +132,76 @@ pub fn install_plan() -> Value {
     }
 }
 
+/// Locate the `lumi-tun-helper` binary shipped alongside the desktop app.
+/// `LUMI_TUN_HELPER_BIN` overrides, otherwise the directory of the current
+/// executable is checked (covers `Lumi.app/Contents/MacOS` and cargo targets).
+pub fn find_bundled_helper() -> Option<std::path::PathBuf> {
+    if let Some(raw) = std::env::var_os("LUMI_TUN_HELPER_BIN")
+        && !raw.is_empty()
+    {
+        let path = std::path::PathBuf::from(raw);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    let exe = std::env::current_exe().ok()?;
+    let candidate = exe.parent()?.join(MAC_HELPER_NAME);
+    candidate.is_file().then_some(candidate)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_install_script(helper_src: &str) -> String {
+    format!(
+        "/bin/launchctl bootout system/com.lumi.tun 2>/dev/null || /bin/launchctl bootout system /Library/LaunchDaemons/com.lumi.tun.plist 2>/dev/null || true\n\
+/bin/mkdir -p /usr/local/libexec\n\
+/usr/bin/install -m 0755 -o root -g wheel {} /usr/local/libexec/lumi-tun-helper\n\
+/usr/local/libexec/lumi-tun-helper --write-plist\n\
+/usr/sbin/chown root:wheel /Library/LaunchDaemons/com.lumi.tun.plist\n\
+/bin/chmod 0644 /Library/LaunchDaemons/com.lumi.tun.plist\n\
+/bin/launchctl bootstrap system /Library/LaunchDaemons/com.lumi.tun.plist\n\
+/bin/launchctl kickstart -k system/com.lumi.tun 2>/dev/null || true",
+        shell_single_quote(helper_src)
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn macos_uninstall_script() -> String {
+    "/bin/launchctl bootout system/com.lumi.tun 2>/dev/null || /bin/launchctl bootout system /Library/LaunchDaemons/com.lumi.tun.plist 2>/dev/null || true\n\
+/bin/rm -f /Library/LaunchDaemons/com.lumi.tun.plist /usr/local/libexec/lumi-tun-helper /var/run/lumi-tun.sock"
+        .to_string()
+}
+
+#[cfg(target_os = "macos")]
+fn run_privileged(script: &str) -> Result<(), String> {
+    let apple = format!(
+        "do shell script {} with administrator privileges",
+        applescript_quote(script)
+    );
+    let output = std::process::Command::new("/usr/bin/osascript")
+        .args(["-e", &apple])
+        .output()
+        .map_err(|e| format!("无法启动管理员授权弹窗: {e}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if stderr.contains("User canceled") || stderr.contains("-128") {
+        return Err("已取消管理员授权".into());
+    }
+    let detail = stderr.trim();
+    Err(if detail.is_empty() {
+        "管理员授权执行失败".into()
+    } else {
+        format!("管理员授权执行失败: {detail}")
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn health_running() -> bool {
+    std::path::Path::new(MAC_SOCKET).exists()
+        && platform_request("GET", "/health", None).is_ok_and(|reply| reply["ok"] == true)
+}
+
 impl TunServiceClient {
     pub fn new() -> Self {
         Self {
@@ -132,6 +222,10 @@ impl TunServiceClient {
         cfg!(any(target_os = "macos", target_os = "windows"))
     }
 
+    pub fn is_dry_run(&self) -> bool {
+        self.dry_run
+    }
+
     pub fn is_active(&self) -> bool {
         self.state.lock().map(|s| s.active).unwrap_or(false)
     }
@@ -139,6 +233,14 @@ impl TunServiceClient {
     #[allow(dead_code)]
     pub fn active_params(&self) -> Option<TunParams> {
         self.state.lock().ok().and_then(|s| s.params.clone())
+    }
+
+    /// Clear cached active/params state after the helper is removed.
+    pub fn clear_state(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.active = false;
+            state.params = None;
+        }
     }
 
     pub fn socket_path(&self) -> &'static str {
@@ -151,19 +253,105 @@ impl TunServiceClient {
         }
     }
 
+    pub fn can_one_click_install(&self) -> bool {
+        if !self.is_supported() {
+            return false;
+        }
+        if self.dry_run {
+            return true;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            find_bundled_helper().is_some()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
+    /// One-click privileged install via the native macOS administrator prompt.
+    #[allow(dead_code)]
+    pub fn install(&self) -> Result<Value, String> {
+        if self.dry_run {
+            return Ok(self.status());
+        }
+        Self::install_blocking(self.dry_run)?;
+        Ok(self.status())
+    }
+
+    /// One-click privileged uninstall. Stops any active tunnel first so the
+    /// system route/DNS state is restored before the helper disappears.
+    #[allow(dead_code)]
+    pub fn uninstall(&self) -> Result<Value, String> {
+        if self.dry_run {
+            self.clear_state();
+            return Ok(self.status());
+        }
+        let _ = self.stop();
+        Self::uninstall_blocking(self.dry_run)?;
+        self.clear_state();
+        Ok(self.status())
+    }
+
+    /// Blocking install body (never holds the daemon mutex; call from a
+    /// blocking worker so API handlers stay responsive while the password
+    /// prompt is open).
+    pub fn install_blocking(dry_run: bool) -> Result<(), String> {
+        if dry_run {
+            return Ok(());
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let helper_src =
+                find_bundled_helper().ok_or_else(|| MISSING_HELPER_MESSAGE.to_string())?;
+            let script = macos_install_script(&helper_src.to_string_lossy());
+            run_privileged(&script)?;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                if health_running() {
+                    return Ok(());
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err(INSTALL_TIMEOUT_MESSAGE.into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Err(NON_MACOS_INSTALL_MESSAGE.into())
+        }
+    }
+
+    /// Blocking uninstall body (never holds the daemon mutex).
+    pub fn uninstall_blocking(dry_run: bool) -> Result<(), String> {
+        if dry_run {
+            return Ok(());
+        }
+        #[cfg(target_os = "macos")]
+        {
+            run_privileged(&macos_uninstall_script())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Err(NON_MACOS_INSTALL_MESSAGE.into())
+        }
+    }
+
     #[cfg(target_os = "macos")]
     fn probe(&self) -> (bool, bool, bool) {
-        let path = std::path::Path::new(MAC_SOCKET);
-        let installed = path.exists();
-        let running = installed && std::os::unix::net::UnixStream::connect(MAC_SOCKET).is_ok();
+        use std::os::unix::fs::MetadataExt;
+        let socket = std::path::Path::new(MAC_SOCKET);
+        let installed = std::path::Path::new(MAC_PLIST).exists()
+            || std::path::Path::new(MAC_HELPER_BIN).exists()
+            || socket.exists();
+        let running = health_running();
         let privileged = running
-            && std::fs::metadata(path)
-                .map(|m| {
-                    use std::os::unix::fs::MetadataExt;
-                    m.uid() == 0
-                })
+            && std::fs::metadata(socket)
+                .map(|m| m.uid() == 0)
                 .unwrap_or(false);
-        (installed, running, privileged || running)
+        (installed, running, privileged)
     }
 
     #[cfg(target_os = "windows")]
@@ -217,6 +405,7 @@ impl TunServiceClient {
             )
         };
         let active = self.is_active();
+        let helper = find_bundled_helper().map(|p| p.to_string_lossy().into_owned());
         json!({
             "supported": supported,
             "platform": platform_name(),
@@ -224,6 +413,8 @@ impl TunServiceClient {
             "running": running,
             "privileged": privileged,
             "active": active,
+            "canOneClickInstall": self.can_one_click_install(),
+            "helperBinary": helper,
             "socketPath": self.socket_path(),
             "message": message,
             "installHint": hint,
@@ -385,6 +576,11 @@ fn parse_reply(bytes: &[u8]) -> Result<Value, String> {
         .ok_or_else(|| "TUN 服务响应格式无效".to_string())?;
     let status = head.lines().next().unwrap_or("");
     if !status.contains(" 200 ") {
+        if let Ok(value) = serde_json::from_str::<Value>(body)
+            && let Some(message) = value["error"].as_str().filter(|m| !m.trim().is_empty())
+        {
+            return Err(message.to_string());
+        }
         return Err(format!("TUN 服务返回错误: {status}"));
     }
     serde_json::from_str(body).map_err(|_| "TUN 服务响应 JSON 无效".to_string())
@@ -467,5 +663,96 @@ mod tests {
         let err = b"HTTP/1.1 500 Internal Server Error\r\n\r\n{}";
         assert!(parse_reply(err).is_err());
         assert!(parse_reply(b"garbage").is_err());
+    }
+
+    #[test]
+    fn parse_reply_surfaces_json_error_message() {
+        let body = r#"{"ok":false,"error":"绑定本机 DNS 转发端口 127.0.0.1:53 失败，可能被其他 DNS 服务占用"}"#;
+        let raw = format!(
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let err = parse_reply(raw.as_bytes()).unwrap_err();
+        assert_eq!(err, "绑定本机 DNS 转发端口 127.0.0.1:53 失败，可能被其他 DNS 服务占用");
+        // Non-JSON / empty error bodies keep the readable status fallback.
+        let plain = b"HTTP/1.1 502 Bad Gateway\r\n\r\nupstream down";
+        assert!(parse_reply(plain).unwrap_err().contains("502 Bad Gateway"));
+    }
+
+    #[test]
+    fn shell_and_applescript_quoting_escapes_edge_cases() {
+        assert_eq!(shell_single_quote(""), "''");
+        assert_eq!(shell_single_quote("plain"), "'plain'");
+        assert_eq!(
+            shell_single_quote("/Applications/Lumi App/lumi-tun-helper"),
+            "'/Applications/Lumi App/lumi-tun-helper'"
+        );
+        assert_eq!(shell_single_quote("it's"), "'it'\\''s'");
+        assert_eq!(shell_single_quote("a'b'c"), "'a'\\''b'\\''c'");
+        // Metacharacters stay inert inside single quotes.
+        assert_eq!(
+            shell_single_quote("$(rm -rf /) `id` $HOME \"x\" \\"),
+            "'$(rm -rf /) `id` $HOME \"x\" \\'"
+        );
+        assert_eq!(applescript_quote(""), "\"\"");
+        assert_eq!(applescript_quote("plain"), "\"plain\"");
+        assert_eq!(
+            applescript_quote("say \"hi\""),
+            "\"say \\\"hi\\\"\""
+        );
+        assert_eq!(
+            applescript_quote("C:\\path\\to\\file"),
+            "\"C:\\\\path\\\\to\\\\file\""
+        );
+        assert_eq!(
+            applescript_quote("a \"b\" \\ c"),
+            "\"a \\\"b\\\" \\\\ c\""
+        );
+        // A path containing a single quote is quoted safely in the install script.
+        if cfg!(target_os = "macos") {
+            let script = macos_install_script("/Applications/Lumi's App/lumi-tun-helper");
+            assert!(script.contains("'/Applications/Lumi'\\''s App/lumi-tun-helper'"));
+            assert!(!script.contains("Lumi's App/lumi-tun-helper "));
+        }
+    }
+
+    #[test]
+    fn dry_run_install_uninstall_and_status_fields() {
+        let client = TunServiceClient::with_dry_run(true);
+        let status = client.status();
+        assert_eq!(
+            status["canOneClickInstall"],
+            json!(cfg!(any(target_os = "macos", target_os = "windows")))
+        );
+        assert!(status.as_object().unwrap().contains_key("helperBinary"));
+        let installed = client.install().unwrap();
+        assert_eq!(installed["canOneClickInstall"], status["canOneClickInstall"]);
+        if cfg!(any(target_os = "macos", target_os = "windows")) {
+            client.start(7890, 5353, DEFAULT_FAKEIP_RANGE).unwrap();
+            assert!(client.is_active());
+            let after = client.uninstall().unwrap();
+            assert_eq!(after["active"], json!(false));
+            assert!(!client.is_active());
+        } else {
+            assert!(client.uninstall().is_ok());
+        }
+        assert!(TunServiceClient::install_blocking(true).is_ok());
+        assert!(TunServiceClient::uninstall_blocking(true).is_ok());
+    }
+
+    #[test]
+    fn non_macos_dry_run_off_returns_clear_error() {
+        if cfg!(any(target_os = "macos", target_os = "windows")) {
+            return;
+        }
+        let client = TunServiceClient::with_dry_run(false);
+        let status = client.status();
+        assert_eq!(status["canOneClickInstall"], json!(false));
+        assert_eq!(status["helperBinary"], Value::Null);
+        assert_eq!(
+            client.install().unwrap_err(),
+            NON_MACOS_INSTALL_MESSAGE
+        );
+        assert_eq!(client.uninstall().unwrap_err(), NON_MACOS_INSTALL_MESSAGE);
     }
 }
