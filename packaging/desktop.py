@@ -116,9 +116,10 @@ def build_rust(work, bin_dir, mac):
     suffix = '' if mac else '.exe'
     target = work / 'cargo'
     flags = ['cargo', 'build', '--locked', '--release', '--target', triple, '--target-dir', target]
-    run(*flags, '-p', 'lumi-core', '-p', 'rill', '--bins', cwd=ROOT / 'rill')
+    run(*flags, '-p', 'lumi-core', '-p', 'rill', '-p', 'lumi-tun-helper', '--bins',
+        cwd=ROOT / 'rill')
     run(*flags, '--bin', 'lumi-launcher', cwd=HERE / 'launcher')
-    for name in ['lumi-launcher', 'lumi-core', 'rill']:
+    for name in ['lumi-launcher', 'lumi-core', 'rill', 'lumi-tun-helper']:
         dest = 'Lumi' if name == 'lumi-launcher' else name
         shutil.copy2(target / triple / 'release' / (name + suffix), bin_dir / (dest + suffix))
 
@@ -140,7 +141,7 @@ def verify_mac(app, credentials):
     contents = app / 'Contents'
     info = plistlib.loads((contents / 'Info.plist').read_bytes())
     require(info['CFBundleExecutable'] == 'Lumi', 'Wrong app entry')
-    for name in ['Lumi', 'Lumi-ui', 'lumi-core', 'rill', 'lumi-tailscale']:
+    for name in ['Lumi', 'Lumi-ui', 'lumi-core', 'rill', 'lumi-tailscale', 'lumi-tun-helper']:
         binary = contents / 'MacOS' / name
         require(os.access(binary, os.X_OK) and run('lipo', '-archs', binary, capture=True) == 'arm64',
                 f'Expected executable arm64 {name}')
@@ -164,7 +165,7 @@ def sign_mac(app, credentials):
     identity, profile = credentials or ('-', None)
     flags = ['--force', '--sign', identity, '--options', 'runtime',
              '--timestamp' if credentials else '--timestamp=none']
-    for name in ['Lumi-ui', 'lumi-core', 'rill', 'lumi-tailscale']:
+    for name in ['Lumi-ui', 'lumi-core', 'rill', 'lumi-tailscale', 'lumi-tun-helper']:
         run('codesign', *flags, app / 'Contents/MacOS' / name)
     run('codesign', *flags, app)
     run('codesign', '--verify', '--deep', '--strict', app)
@@ -179,7 +180,8 @@ def sign_mac(app, credentials):
 
 def windows_code(app):
     files = [p for p in app.rglob('*') if p.suffix.lower() in {'.exe', '.dll'}]
-    for required in ['Lumi.exe', 'lumi-core.exe', 'rill.exe', 'lumi-tailscale.exe', 'ui/Lumi.exe']:
+    for required in ['Lumi.exe', 'lumi-core.exe', 'rill.exe', 'lumi-tailscale.exe',
+                     'lumi-tun-helper.exe', 'ui/Lumi.exe']:
         require(app / required in files, f'Missing {required}')
     for path in files:
         with path.open('rb') as pe:
@@ -282,7 +284,7 @@ def build(work, mac, credentials):
     source = json.loads((work / 'source/nsh.json').read_bytes())
     require(all(metadata[k] == source[k] for k in ('id', 'name', 'version')), 'Wrong NSH app')
     # Compare *signed* payloads, including in cross-tests that cannot run PE files.
-    for name in ['Lumi', 'lumi-core', 'rill', 'lumi-tailscale']:
+    for name in ['Lumi', 'lumi-core', 'rill', 'lumi-tailscale', 'lumi-tun-helper']:
         binary = name if mac else name + '.exe'
         require(filecmp.cmp(bin_dir / binary, verified / binary, shallow=False),
                 f'Archive binary mismatch: {binary}')

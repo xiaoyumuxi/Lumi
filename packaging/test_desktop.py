@@ -48,10 +48,61 @@ class DesktopTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, 'Missing lumi-tailscale.exe'):
             desktop.windows_code(self.work)
         (self.work / 'lumi-tailscale.exe').write_bytes(pe)
-        self.assertEqual(len(desktop.windows_code(self.work)), 5)
+        with self.assertRaisesRegex(SystemExit, 'Missing lumi-tun-helper.exe'):
+            desktop.windows_code(self.work)
+        (self.work / 'lumi-tun-helper.exe').write_bytes(pe)
+        self.assertEqual(len(desktop.windows_code(self.work)), 6)
         (self.work / 'lumi-core.exe').write_bytes(pe[:-2] + b'\x4c\x01')
         with self.assertRaisesRegex(SystemExit, 'Not x64'):
             desktop.windows_code(self.work)
+
+    def test_build_rust_builds_and_copies_tun_helper(self):
+        cases = [(True, 'aarch64-apple-darwin', ''), (False, 'x86_64-pc-windows-msvc', '.exe')]
+        for mac, triple, suffix in cases:
+            work = self.work / ('mac' if mac else 'win')
+            bin_dir = work / 'bins'
+            bin_dir.mkdir(parents=True)
+            calls = []
+
+            def fake_run(*args, **kwargs):
+                calls.append(args)
+                if '--bin' in args and 'lumi-launcher' in args:
+                    names = ['lumi-launcher']
+                elif '-p' in args:
+                    names = ['lumi-core', 'rill', 'lumi-tun-helper']
+                else:
+                    names = []
+                release = Path(args[args.index('--target-dir') + 1]) / args[
+                    args.index('--target') + 1] / 'release'
+                release.mkdir(parents=True, exist_ok=True)
+                for name in names:
+                    (release / (name + suffix)).write_bytes(name.encode())
+                return None
+
+            with patch.object(desktop, 'run', side_effect=fake_run):
+                desktop.build_rust(work, bin_dir, mac)
+            rust_call = next(c for c in calls if '-p' in c)
+            packages = [rust_call[i + 1] for i, a in enumerate(rust_call) if a == '-p']
+            self.assertEqual(packages, ['lumi-core', 'rill', 'lumi-tun-helper'])
+            self.assertIn('--bins', rust_call)
+            self.assertEqual((bin_dir / ('lumi-tun-helper' + suffix)).read_bytes(),
+                             b'lumi-tun-helper')
+            self.assertEqual((bin_dir / ('Lumi' + suffix)).read_bytes(), b'lumi-launcher')
+            self.assertEqual((bin_dir / ('lumi-core' + suffix)).read_bytes(), b'lumi-core')
+            self.assertEqual((bin_dir / ('rill' + suffix)).read_bytes(), b'rill')
+
+    def test_sign_mac_signs_tun_helper(self):
+        app = self.work / 'Lumi.app'
+        signed = []
+
+        def fake_run(*args, **kwargs):
+            if args[0] == 'codesign' and '--sign' in args:
+                signed.append(args[-1])
+            return None
+
+        with patch.object(desktop, 'run', side_effect=fake_run):
+            desktop.sign_mac(app, None)
+        self.assertIn(app / 'Contents/MacOS/lumi-tun-helper', signed)
 
     def test_build_tailscale_uses_target_go_env_and_copies_binary(self):
         bin_dir = self.work / 'bins'

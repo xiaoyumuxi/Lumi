@@ -149,6 +149,8 @@ pub(super) struct Ui {
     pub logs_level: Signal<String>,
     pub logs_query: Signal<String>,
     pub logs_paused: Signal<bool>,
+    /// 最近 24 组 (uploadSpeed, downloadSpeed) 采样，随 refresh 轮询追加，不额外起定时器。
+    pub traffic_history: Signal<Vec<(u64, u64)>>,
     pub confirm_ts_logout: Signal<bool>,
 }
 
@@ -230,6 +232,7 @@ impl Ui {
             logs_level: signal("all".into()),
             logs_query: signal(String::new()),
             logs_paused: signal(false),
+            traffic_history: signal(Vec::new()),
             confirm_ts_logout: signal(false),
         };
         if is_desktop() || cfg!(target_os = "android") {
@@ -388,6 +391,23 @@ impl Ui {
                         None,
                     )
                 });
+                let sample = if data["coreState"] == "running" {
+                    (
+                        data["uploadSpeed"].as_u64().unwrap_or(0),
+                        data["downloadSpeed"].as_u64().unwrap_or(0),
+                    )
+                } else {
+                    (0, 0)
+                };
+                let mut history = self.traffic_history.get_untracked();
+                history.push(sample);
+                if history.len() > 24 {
+                    let overflow = history.len() - 24;
+                    history.drain(0..overflow);
+                }
+                if history != self.traffic_history.get_untracked() {
+                    self.traffic_history.set(history);
+                }
                 let status_tun = data["tunService"].clone();
                 if data != self.status.get() {
                     self.status.set(data);
@@ -447,6 +467,18 @@ impl Ui {
 
     pub fn request(self, path: impl Into<String>, body: Value, done: impl FnOnce(Value) + 'static) {
         self.send_request("REQUEST", path.into(), body, done);
+    }
+
+    /// Like `request`, but keeps a notice visible while the call is in flight —
+    /// used for actions that wait on a native admin password / Touch ID prompt.
+    pub fn request_notice(
+        self,
+        path: impl Into<String>,
+        body: Value,
+        notice: &'static str,
+        done: impl FnOnce(Value) + 'static,
+    ) {
+        self.send_request_with_notice("REQUEST", path.into(), body, notice, done);
     }
 
     pub fn delete(self, path: impl Into<String>, done: impl FnOnce(Value) + 'static) {
@@ -519,12 +551,23 @@ impl Ui {
         body: Value,
         done: impl FnOnce(Value) + 'static,
     ) {
+        self.send_request_with_notice(method, path, body, "", done);
+    }
+
+    fn send_request_with_notice(
+        self,
+        method: &'static str,
+        path: String,
+        body: Value,
+        notice: &'static str,
+        done: impl FnOnce(Value) + 'static,
+    ) {
         if !is_desktop() || self.busy.get_untracked() {
             return;
         }
         self.revision.update(|n| *n += 1);
         self.busy.set(true);
-        self.message.set(String::new());
+        self.message.set(notice.to_owned());
         // Keep tasks under the root even when a dynamic page is replaced.
         self.owner.run(|| {
             spawn(async move {

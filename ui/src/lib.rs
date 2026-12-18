@@ -203,27 +203,131 @@ fn desktop_top_bar(ui: Ui) -> View {
 }
 
 fn desktop_toggles(ui: Ui) -> View {
-    let tun = move || ui.status.get()["settings"]["tunMode"] == true;
-    let proxy = move || ui.status.get()["settings"]["systemProxy"] == true;
+    let mode_key = move || {
+        let status = ui.status.get();
+        let top = status["mode"].as_str().unwrap_or_default();
+        if top.is_empty() {
+            status["settings"]["mode"]
+                .as_str()
+                .unwrap_or("global")
+                .to_owned()
+        } else {
+            top.to_owned()
+        }
+    };
+    let mode_label = move || {
+        match mode_key().as_str() {
+            "rule" => "规则",
+            "direct" => "直连",
+            _ => "全局",
+        }
+        .to_owned()
+    };
+    let tun = move || {
+        let status = ui.status.get();
+        status["tunActive"] == true || status["settings"]["tunMode"] == true
+    };
+    let proxy = move || {
+        let status = ui.status.get();
+        status["systemProxyActive"] == true || status["settings"]["systemProxy"] == true
+    };
     view()
         .flex_row()
         .items_center()
         .gap_2()
         .child(top_chip(
-            "全局",
+            mode_label,
             || true,
-            move || ui.message.set("Rill 预览仅支持全局模式".into()),
+            move || {
+                let current = mode_key();
+                let (next, label) = match current.as_str() {
+                    "rule" => ("global", "全局模式"),
+                    "global" => ("direct", "直连模式"),
+                    _ => ("rule", "规则模式"),
+                };
+                ui.request("/api/v1/settings", json!({"mode": next}), move |settings| {
+                    if settings.is_object() {
+                        ui.status.update(|v| {
+                            v["settings"] = settings;
+                            v["mode"] = json!(next);
+                        });
+                    } else {
+                        ui.status.update(|v| v["mode"] = json!(next));
+                    }
+                    ui.message.set(format!("已切换运行模式 · {label}"));
+                });
+            },
         ))
-        .child(top_chip("TUN", tun, move || {
-            ui.message.set("当前 Rill 核心不支持 TUN 模式".into())
+        .child(top_chip(|| "TUN".to_owned(), tun, move || {
+            if tun() {
+                ui.request(
+                    "/api/v1/settings",
+                    json!({"tunMode": false}),
+                    move |settings| {
+                        if settings.is_object() {
+                            ui.status.update(|v| v["settings"] = settings);
+                        }
+                        ui.message.set("已关闭 TUN 模式".into());
+                    },
+                );
+                return;
+            }
+            let status = ui.status.get_untracked();
+            let tun_service = &status["tunService"];
+            let service_running = tun_service["running"] == true;
+            let can_one_click = tun_service["canOneClickInstall"] == true;
+            if !service_running && can_one_click {
+                ui.request_notice(
+                    "/api/v1/tun/service/install",
+                    json!({"enableTun": true}),
+                    "正在请求系统管理员授权以安装并开启 TUN...",
+                    move |data| {
+                        if data["tunService"].is_object() {
+                            ui.tun_service.set(data["tunService"].clone());
+                        }
+                        if data["status"].is_object() {
+                            ui.status.set(data["status"].clone());
+                        }
+                        ui.message.set("已安装提权服务并开启 TUN + FakeIP".into());
+                    },
+                );
+            } else {
+                ui.request(
+                    "/api/v1/settings",
+                    json!({"tunMode": true, "fakeIp": true}),
+                    move |settings| {
+                        if settings.is_object() {
+                            ui.status.update(|v| v["settings"] = settings);
+                        }
+                        ui.message.set("已开启 TUN + FakeIP".into());
+                    },
+                );
+            }
         }))
-        .child(top_chip("系统代理", proxy, move || {
-            ui.message.set("当前 Rill 核心不支持系统代理".into())
+        .child(top_chip(|| "系统代理".to_owned(), proxy, move || {
+            let next = !proxy();
+            ui.request(
+                "/api/v1/settings",
+                json!({"systemProxy": next}),
+                move |settings| {
+                    if settings.is_object() {
+                        ui.status.update(|v| v["settings"] = settings);
+                    }
+                    ui.message.set(
+                        if next {
+                            "已开启系统代理"
+                        } else {
+                            "已关闭系统代理"
+                        }
+                        .into(),
+                    );
+                },
+            );
         }))
 }
 
 fn top_chip(
-    label: &'static str,
+    label: impl Fn() -> String + 'static,
     active: impl Fn() -> bool + 'static,
     click: impl Fn() + 'static,
 ) -> View {

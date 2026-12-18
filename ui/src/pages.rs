@@ -4,6 +4,18 @@ fn string<'a>(v: &'a Value, key: &str) -> &'a str {
     v[key].as_str().unwrap_or_default()
 }
 
+/// Applies a `{ok, tunService, status}` service install/uninstall response and
+/// reports the outcome in the status bar.
+fn apply_tun_service_result(ui: Ui, data: Value, ok_message: &'static str) {
+    if data["tunService"].is_object() {
+        ui.tun_service.set(data["tunService"].clone());
+    }
+    if data["status"].is_object() {
+        ui.status.set(data["status"].clone());
+    }
+    ui.message.set(ok_message.to_owned());
+}
+
 fn headline(s: impl Into<String>) -> Text {
     text(s.into())
         .text_size(px(20.))
@@ -361,7 +373,7 @@ fn dashboard(ui: Ui) -> View {
         .gap_4()
         .child(active_strip(ui, &status, span(8, 12)))
         .child(sub_card(ui, &status, &profiles, span(4, 12)))
-        .child(traffic_card(span(8, 12)))
+        .child(traffic_card(ui, &status, span(8, 12)))
         .child(
             view()
                 .gap_4()
@@ -668,38 +680,225 @@ fn sub_card(ui: Ui, status: &Value, profiles: &Value, span: u16) -> View {
     c.child(row().child(button("管理订阅", false, move || ui.navigate(2))))
 }
 
-fn traffic_card(span: u16) -> View {
+fn traffic_card(ui: Ui, status: &Value, span: u16) -> View {
+    let running = status["coreState"] == "running";
+    let up_speed = status["uploadSpeed"].as_u64().unwrap_or(0);
+    let down_speed = status["downloadSpeed"].as_u64().unwrap_or(0);
+    let up_total = status["uploadTotal"].as_u64().unwrap_or(0);
+    let down_total = status["downloadTotal"].as_u64().unwrap_or(0);
+    let (badge_label, badge_tone) = if running {
+        ("实时采样", Tone::Green)
+    } else {
+        ("未运行", Tone::Slate)
+    };
+
+    // 最近 24 组采样，右侧对齐；不足 24 组时左侧补零，仅作视觉底线，不代表估算数据。
+    let history = ui.traffic_history.get();
+    let mut samples = vec![(0u64, 0u64); 24];
+    let take = history.len().min(24);
+    if take > 0 {
+        samples[24 - take..].copy_from_slice(&history[history.len() - take..]);
+    }
+    let peak = samples
+        .iter()
+        .flat_map(|(up, down)| [*up, *down])
+        .max()
+        .unwrap_or(0);
+    let bar_h = move |v: u64| -> f32 {
+        if peak == 0 || v == 0 {
+            2.
+        } else {
+            (2. + (v as f32 / peak as f32) * 54.).min(56.)
+        }
+    };
+    let mut bars = view().h(px(64.)).w_full().flex_row().items_end().gap(px(3.));
+    for (up, down) in &samples {
+        bars = bars.child(
+            view()
+                .flex_1()
+                .min_w(px(0.))
+                .h_full()
+                .flex_row()
+                .items_end()
+                .gap(px(1.))
+                .child(
+                    view()
+                        .flex_1()
+                        .h(px(bar_h(*up)))
+                        .rounded_t(px(2.))
+                        .bg(|| theme().chart_5),
+                )
+                .child(
+                    view()
+                        .flex_1()
+                        .h(px(bar_h(*down)))
+                        .rounded_t(px(2.))
+                        .bg(|| theme().primary),
+                ),
+        );
+    }
+
     card()
         .col_span(span)
         .child(section_header(
             Icon::Activity,
             Tone::Sky,
             "实时流量",
-            "",
-            Some(badge("不可用", Tone::Slate, false)),
+            "6 秒采样 · 最近 24 组",
+            Some(badge(badge_label, badge_tone, false)),
         ))
         .child(
             view()
-                .items_center()
-                .justify_center()
-                .gap_2()
-                .rounded(px(14.))
-                .border(px(1.))
-                .border_color(|| theme().border.opacity(0.7))
-                .bg(|| token_color("surface").opacity(0.6))
-                .p_4()
-                .child(icon(Icon::Activity, 20., || theme().muted_foreground))
+                .flex_row()
+                .flex_wrap()
+                .gap_3()
                 .child(
-                    text("当前核心未提供实时流量接口")
-                        .text_size(px(13.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(|| theme().foreground),
+                    view()
+                        .flex_1()
+                        .min_w(px(160.))
+                        .gap_0p5()
+                        .rounded(px(12.))
+                        .border(px(1.))
+                        .border_color(|| theme().border.opacity(0.7))
+                        .bg(|| token_color("surface").opacity(0.6))
+                        .px_3()
+                        .py_2p5()
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    view()
+                                        .size(px(6.))
+                                        .rounded(px(999.))
+                                        .bg(|| theme().chart_5),
+                                )
+                                .child(
+                                    text("上行速率")
+                                        .text_size(px(11.))
+                                        .text_color(|| theme().muted_foreground),
+                                ),
+                        )
+                        .child(
+                            text(format!("{}/s", fmt_bytes(up_speed)))
+                                .text_size(px(18.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(|| theme().foreground),
+                        )
+                        .child(
+                            text(format!("累计上行 {}", fmt_bytes(up_total)))
+                                .text_size(px(11.))
+                                .text_color(|| theme().muted_foreground),
+                        ),
                 )
                 .child(
-                    text("Rill 暂不提供上传/下载速率、累计流量与曲线采样；此处不展示估算或模拟数据。")
-                        .text_size(px(11.))
-                        .text_color(|| theme().muted_foreground),
+                    view()
+                        .flex_1()
+                        .min_w(px(160.))
+                        .gap_0p5()
+                        .rounded(px(12.))
+                        .border(px(1.))
+                        .border_color(|| theme().border.opacity(0.7))
+                        .bg(|| token_color("surface").opacity(0.6))
+                        .px_3()
+                        .py_2p5()
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    view()
+                                        .size(px(6.))
+                                        .rounded(px(999.))
+                                        .bg(|| theme().primary),
+                                )
+                                .child(
+                                    text("下行速率")
+                                        .text_size(px(11.))
+                                        .text_color(|| theme().muted_foreground),
+                                ),
+                        )
+                        .child(
+                            text(format!("{}/s", fmt_bytes(down_speed)))
+                                .text_size(px(18.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(|| theme().foreground),
+                        )
+                        .child(
+                            text(format!("累计下行 {}", fmt_bytes(down_total)))
+                                .text_size(px(11.))
+                                .text_color(|| theme().muted_foreground),
+                        ),
                 ),
+        )
+        .child(
+            view()
+                .gap_1p5()
+                .rounded(px(12.))
+                .border(px(1.))
+                .border_color(|| theme().border.opacity(0.7))
+                .bg(|| token_color("surface").opacity(0.5))
+                .px_3()
+                .py_2p5()
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            text(if running {
+                                "速率趋势 · 上行 / 下行"
+                            } else {
+                                "核心未运行 · 采样归零"
+                            })
+                            .text_size(px(11.))
+                            .text_color(|| theme().muted_foreground),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_2p5()
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            view()
+                                                .size(px(8.))
+                                                .rounded(px(2.))
+                                                .bg(|| theme().chart_5),
+                                        )
+                                        .child(
+                                            text("上行")
+                                                .text_size(px(11.))
+                                                .text_color(|| theme().muted_foreground),
+                                        ),
+                                )
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            view()
+                                                .size(px(8.))
+                                                .rounded(px(2.))
+                                                .bg(|| theme().primary),
+                                        )
+                                        .child(
+                                            text("下行")
+                                                .text_size(px(11.))
+                                                .text_color(|| theme().muted_foreground),
+                                        ),
+                                ),
+                        ),
+                )
+                .child(bars),
         )
 }
 
@@ -2293,6 +2492,7 @@ fn settings(ui: Ui) -> View {
                     let installed = service["installed"] == true;
                     let running = service["running"] == true;
                     let privileged = service["privileged"] == true;
+                    let can_one_click = service["canOneClickInstall"] == true;
                     let (service_label, service_tone) = if !supported {
                         ("当前平台不支持", Tone::Red)
                     } else if running {
@@ -2350,79 +2550,155 @@ fn settings(ui: Ui) -> View {
                     if !message.is_empty() {
                         body = body.child(note(message));
                     }
+                    let one_click_hint =
+                        "点击一键安装后将弹出 macOS 管理员密码 / Touch ID 授权框，仅需授权一次";
                     if !install_hint.is_empty() {
-                        body = body.child(note(format!("安装提示 · {install_hint}")));
+                        let hint = if !running && can_one_click {
+                            format!("安装提示 · {install_hint} · {one_click_hint}")
+                        } else {
+                            format!("安装提示 · {install_hint}")
+                        };
+                        body = body.child(note(hint));
+                    } else if !running && can_one_click {
+                        body = body.child(note(one_click_hint));
                     }
-                    body = body.child(
-                        row()
+                    let tun_toggle = button(
+                        if tun_on {
+                            "关闭 TUN + FakeIP"
+                        } else {
+                            "开启 TUN + FakeIP"
+                        },
+                        !tun_on,
+                        move || {
+                            if tun_on {
+                                ui.request(
+                                    "/api/v1/settings",
+                                    json!({"tunMode": false}),
+                                    move |settings| {
+                                        ui.status.update(|v| v["settings"] = settings);
+                                        ui.message.set("已关闭 TUN 模式".into());
+                                    },
+                                );
+                            } else {
+                                ui.request(
+                                    "/api/v1/settings",
+                                    json!({"tunMode": true, "fakeIp": true}),
+                                    move |settings| {
+                                        ui.status.update(|v| v["settings"] = settings);
+                                        ui.message.set("已开启 TUN + FakeIP".into());
+                                    },
+                                );
+                            }
+                        },
+                    );
+                    let fake_ip_toggle = button(
+                        if fake_on { "关闭 FakeIP" } else { "仅开启 FakeIP" },
+                        false,
+                        move || {
+                            if tun_on {
+                                ui.message
+                                    .set("TUN 模式需要保持 FakeIP 开启".into());
+                                return;
+                            }
+                            let next = !fake_on;
+                            ui.request(
+                                "/api/v1/settings",
+                                json!({"fakeIp": next}),
+                                move |settings| {
+                                    ui.status.update(|v| v["settings"] = settings);
+                                    ui.message.set(
+                                        if next { "已开启 FakeIP" } else { "已关闭 FakeIP" }
+                                            .into(),
+                                    );
+                                },
+                            );
+                        },
+                    );
+                    let plan_toggle = button(
+                        if plan_open {
+                            "收起提权服务安装命令"
+                        } else {
+                            "查看提权服务安装命令"
+                        },
+                        false,
+                        move || ui.tun_plan_open.update(|v| *v = !*v),
+                    );
+                    let mut actions = row();
+                    if running {
+                        actions = actions
+                            .child(tun_toggle)
+                            .child(fake_ip_toggle)
+                            .child(button("重装服务", false, move || {
+                                ui.request_notice(
+                                    "/api/v1/tun/service/install",
+                                    json!({}),
+                                    "正在请求系统管理员授权以重装 TUN 服务...",
+                                    move |data| {
+                                        apply_tun_service_result(
+                                            ui,
+                                            data,
+                                            "独立提权 TUN 服务已重新安装并启动",
+                                        );
+                                    },
+                                );
+                            }))
+                            .child(button("卸载提权服务", false, move || {
+                                ui.request_notice(
+                                    "/api/v1/tun/service/uninstall",
+                                    json!({}),
+                                    "正在请求系统管理员授权以卸载 TUN 服务...",
+                                    move |data| {
+                                        apply_tun_service_result(
+                                            ui,
+                                            data,
+                                            "已卸载独立提权 TUN 服务",
+                                        );
+                                    },
+                                );
+                            }));
+                    } else if can_one_click {
+                        actions = actions
                             .child(button(
-                                if tun_on {
-                                    "关闭 TUN + FakeIP"
+                                if installed {
+                                    "重新安装并启动服务"
                                 } else {
-                                    "开启 TUN + FakeIP"
+                                    "一键安装提权服务"
                                 },
-                                !tun_on,
+                                true,
                                 move || {
-                                    if tun_on {
-                                        ui.request(
-                                            "/api/v1/settings",
-                                            json!({"tunMode": false}),
-                                            move |settings| {
-                                                ui.status
-                                                    .update(|v| v["settings"] = settings);
-                                                ui.message.set("已关闭 TUN 模式".into());
-                                            },
-                                        );
-                                    } else {
-                                        ui.request(
-                                            "/api/v1/settings",
-                                            json!({"tunMode": true, "fakeIp": true}),
-                                            move |settings| {
-                                                ui.status
-                                                    .update(|v| v["settings"] = settings);
-                                                ui.message.set("已开启 TUN + FakeIP".into());
-                                            },
-                                        );
-                                    }
-                                },
-                            ))
-                            .child(button(
-                                if fake_on { "关闭 FakeIP" } else { "仅开启 FakeIP" },
-                                false,
-                                move || {
-                                    if tun_on {
-                                        ui.message
-                                            .set("TUN 模式需要保持 FakeIP 开启".into());
-                                        return;
-                                    }
-                                    let next = !fake_on;
-                                    ui.request(
-                                        "/api/v1/settings",
-                                        json!({"fakeIp": next}),
-                                        move |settings| {
-                                            ui.status.update(|v| v["settings"] = settings);
-                                            ui.message.set(
-                                                if next {
-                                                    "已开启 FakeIP"
-                                                } else {
-                                                    "已关闭 FakeIP"
-                                                }
-                                                .into(),
+                                    ui.request_notice(
+                                        "/api/v1/tun/service/install",
+                                        json!({}),
+                                        "正在请求系统管理员授权以安装 TUN 服务...",
+                                        move |data| {
+                                            apply_tun_service_result(
+                                                ui,
+                                                data,
+                                                "独立提权 TUN 服务已安装并启动",
                                             );
                                         },
                                     );
                                 },
                             ))
-                            .child(button(
-                                if plan_open {
-                                    "收起提权服务安装命令"
-                                } else {
-                                    "查看提权服务安装命令"
-                                },
-                                false,
-                                move || ui.tun_plan_open.update(|v| *v = !*v),
-                            )),
-                    );
+                            .child(button("一键安装并开启 TUN", false, move || {
+                                ui.request_notice(
+                                    "/api/v1/tun/service/install",
+                                    json!({"enableTun": true}),
+                                    "正在请求系统管理员授权以安装并开启 TUN...",
+                                    move |data| {
+                                        apply_tun_service_result(
+                                            ui,
+                                            data,
+                                            "已安装提权服务并开启 TUN + FakeIP",
+                                        );
+                                    },
+                                );
+                            }))
+                            .child(fake_ip_toggle);
+                    } else {
+                        actions = actions.child(tun_toggle).child(fake_ip_toggle);
+                    }
+                    body = body.child(actions.child(plan_toggle));
                     if plan_open {
                         if install_cmds.is_empty() && uninstall_cmds.is_empty() {
                             body = body.child(dashed_note("当前平台没有可用的安装命令"));

@@ -33,18 +33,38 @@ fn endpoint(path: &str) -> Result<String, String> {
     Ok(format!("http://127.0.0.1:{port}{path}"))
 }
 
+/// Endpoints that may block on a native macOS admin password / Touch ID
+/// prompt for a long time; they get a much longer timeout than normal calls.
 #[cfg(not(target_arch = "wasm32"))]
-fn request(method: &str, path: &str, body: Value) -> Result<Value, String> {
-    static CLIENT: OnceLock<ureq::Agent> = OnceLock::new();
-    let client = CLIENT.get_or_init(|| {
+fn is_long_running(path: &str) -> bool {
+    matches!(
+        path,
+        "/api/v1/tun/service/install" | "/api/v1/tun/service/uninstall"
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn agent(cell: &'static OnceLock<ureq::Agent>, timeout_secs: u64) -> &'static ureq::Agent {
+    cell.get_or_init(|| {
         ureq::Agent::config_builder()
             .proxy(None)
             .max_redirects(0)
             .http_status_as_error(false)
-            .timeout_global(Some(Duration::from_secs(25)))
+            .timeout_global(Some(Duration::from_secs(timeout_secs)))
             .build()
             .into()
-    });
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn request(method: &str, path: &str, body: Value) -> Result<Value, String> {
+    static CLIENT: OnceLock<ureq::Agent> = OnceLock::new();
+    static LONG_CLIENT: OnceLock<ureq::Agent> = OnceLock::new();
+    let client = if is_long_running(path) {
+        agent(&LONG_CLIENT, 120)
+    } else {
+        agent(&CLIENT, 25)
+    };
     let url = endpoint(path)?;
     let mut res = match method {
         "GET" => client.get(&url).call(),
@@ -149,4 +169,13 @@ fn only_local_api_paths() {
     assert!(endpoint("/api/v1/logs?after=123&limit=50").is_ok());
     assert!(endpoint("/api/v1/logs?after=2024-01-01T00%3A00%3A00Z").is_ok());
     assert!(endpoint("/api/v1/status").is_ok());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn admin_prompt_endpoints_use_long_timeout() {
+    assert!(is_long_running("/api/v1/tun/service/install"));
+    assert!(is_long_running("/api/v1/tun/service/uninstall"));
+    assert!(!is_long_running("/api/v1/status"));
+    assert!(!is_long_running("/api/v1/settings"));
 }
