@@ -15,15 +15,32 @@ Loopback only (default 127.0.0.1:1080). Timeout: 1..86400000 ms (default 15000).
 Set RILL_VLESS_UUID, RILL_HY2_AUTH or RILL_SS_PASSWORD. Rates are positive integer Mbit/s.
 --plain requires a loopback server IP and excludes --ca and --sni.";
 
+#[allow(dead_code)]
 pub fn parse(
     args: pico_args::Arguments,
 ) -> Result<(SocketAddr, Outbound, Duration, super::lumi::Protocol), &'static str> {
-    parse_with(args, &Registry::builtins())
+    parse_with_lan(args, &Registry::builtins(), false)
 }
 
+pub fn parse_lan(
+    args: pico_args::Arguments,
+    allow_lan: bool,
+) -> Result<(SocketAddr, Outbound, Duration, super::lumi::Protocol), &'static str> {
+    parse_with_lan(args, &Registry::builtins(), allow_lan)
+}
+
+#[allow(dead_code)]
 pub fn parse_with(
+    args: pico_args::Arguments,
+    registry: &Registry,
+) -> Result<(SocketAddr, Outbound, Duration, super::lumi::Protocol), &'static str> {
+    parse_with_lan(args, registry, false)
+}
+
+pub fn parse_with_lan(
     mut args: pico_args::Arguments,
     registry: &Registry,
+    allow_lan: bool,
 ) -> Result<(SocketAddr, Outbound, Duration, super::lumi::Protocol), &'static str> {
     let invalid = "invalid arguments";
     // pico-args otherwise accepts the next flag as a missing string value.
@@ -38,8 +55,12 @@ pub fn parse_with(
         .opt_value_from_str("--listen")
         .map_err(|_| invalid)?
         .unwrap_or(([127, 0, 0, 1], 1080).into());
-    if !listen.ip().is_loopback() {
-        return Err("listen IP must be loopback");
+    if !rill::bind_ip_allowed(listen.ip(), allow_lan) {
+        return Err(if allow_lan {
+            "listen IP must be loopback or private LAN"
+        } else {
+            "listen IP must be loopback"
+        });
     }
     let name = args.opt_value_from_str("--name").map_err(|_| invalid)?;
     let timeout = args

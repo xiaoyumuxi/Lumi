@@ -1,5 +1,6 @@
 //! Shared SOCKS entry point. The caller selects a driver once, not per packet.
-use crate::socks::{self, Request, Target};
+use crate::{forward::udp::scope_allow_lan, socks::{self, Request, Target}};
+pub use crate::is_allowed_client;
 use std::{io, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -41,19 +42,26 @@ pub trait Driver: Sync {
     }
 }
 
-/// Serve one accepted connection. `deadline` bounds negotiation and opening,
-/// not the lifetime of established, possibly idle streams.
-pub async fn handle(
+/// Serve one accepted connection (loopback only).
+pub async fn handle(socket: TcpStream, driver: &impl Driver, deadline: Duration) -> io::Result<()> {
+    handle_with_lan(socket, driver, deadline, false).await
+}
+
+/// Serve one accepted connection with the configured LAN sharing policy.
+/// `deadline` bounds negotiation and opening, not the lifetime of established,
+/// possibly idle streams.
+pub async fn handle_with_lan(
     mut socket: TcpStream,
     driver: &impl Driver,
     deadline: Duration,
+    allow_lan: bool,
 ) -> io::Result<()> {
-    if !socket.local_addr()?.ip().is_loopback() || !socket.peer_addr()?.ip().is_loopback() {
-        return Err(io::ErrorKind::PermissionDenied.into());
-    }
+    crate::socks::check_inbound(&socket, allow_lan)?;
     let target = match timeout(deadline, socks::handshake(&mut socket)).await?? {
         Request::Connect(target) => target,
-        Request::Associate(hint) => return driver.associate(socket, hint, deadline).await,
+        Request::Associate(hint) => {
+            return scope_allow_lan(allow_lan, driver.associate(socket, hint, deadline)).await;
+        }
     };
     let remote = match timeout(deadline, driver.open(&target)).await {
         Ok(Ok(stream)) => stream,

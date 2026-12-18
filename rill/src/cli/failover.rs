@@ -414,7 +414,7 @@ impl Fallbacks {
         primary: &Outbound,
         deadline: Duration,
     ) -> io::Result<()> {
-        self.handle_tracked(socket, primary, "", deadline, None).await
+        self.handle_tracked(socket, primary, "", deadline, None, false).await
     }
 
     pub(crate) async fn handle_tracked(
@@ -424,12 +424,11 @@ impl Fallbacks {
         primary_name: &str,
         deadline: Duration,
         track: Option<TrackContext>,
+        allow_lan: bool,
     ) -> io::Result<()> {
         // Match mixed::handle, passing the post-peek budget to both the inbound
         // timeout and the open attempts. Driver::open itself has no deadline arg.
-        if !socket.local_addr()?.ip().is_loopback() || !socket.peer_addr()?.ip().is_loopback() {
-            return Err(ErrorKind::PermissionDenied.into());
-        }
+        rill::socks::check_inbound(&socket, allow_lan)?;
         let start = Instant::now();
         let mut first = [0];
         if timeout(deadline, socket.peek(&mut first)).await?? == 0 {
@@ -448,8 +447,8 @@ impl Fallbacks {
             guard: OnceLock::new(),
         };
         match first[0] {
-            5 => dispatch::handle(socket, &driver, deadline).await,
-            b'A'..=b'Z' => http::handle(socket, &driver, deadline).await,
+            5 => dispatch::handle_with_lan(socket, &driver, deadline, allow_lan).await,
+            b'A'..=b'Z' => http::handle_with_lan(socket, &driver, deadline, allow_lan).await,
             _ => Err(ErrorKind::InvalidData.into()),
         }
     }

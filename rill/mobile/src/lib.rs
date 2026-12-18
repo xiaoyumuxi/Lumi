@@ -3,6 +3,7 @@
 #[allow(dead_code)]
 mod config;
 mod profile;
+mod rulesets;
 mod tun;
 
 use axum::{Json, Router, routing::get};

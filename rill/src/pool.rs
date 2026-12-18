@@ -195,7 +195,7 @@ impl<'de> Deserialize<'de> for PoolSpec {
         let value = Value::deserialize(d)?;
         let object = value.as_object().ok_or_else(|| serde::de::Error::custom("pool must be an object"))?;
         for key in object.keys() {
-            if !matches!(key.as_str(), "primary" | "nodes" | "groups" | "routing") {
+            if !matches!(key.as_str(), "primary" | "nodes" | "groups" | "routing" | "dns") {
                 return Err(serde::de::Error::custom("unknown pool field"));
             }
         }

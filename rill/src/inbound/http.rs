@@ -11,13 +11,20 @@ const MAX_HEADER: usize = 16 * 1024;
 const BAD_REQUEST: &str = "400 Bad Request";
 
 pub async fn handle(
-    mut socket: TcpStream,
+    socket: TcpStream,
     driver: &impl crate::dispatch::Driver,
     deadline: Duration,
 ) -> io::Result<()> {
-    if !socket.local_addr()?.ip().is_loopback() || !socket.peer_addr()?.ip().is_loopback() {
-        return Err(io::ErrorKind::PermissionDenied.into());
-    }
+    handle_with_lan(socket, driver, deadline, false).await
+}
+
+pub async fn handle_with_lan(
+    mut socket: TcpStream,
+    driver: &impl crate::dispatch::Driver,
+    deadline: Duration,
+    allow_lan: bool,
+) -> io::Result<()> {
+    crate::socks::check_inbound(&socket, allow_lan)?;
     let target = match timeout(deadline, handshake(&mut socket)).await {
         Ok(Ok(target)) => target,
         Ok(Err(status)) => return reject(&mut socket, status).await,

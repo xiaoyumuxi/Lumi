@@ -3,12 +3,13 @@ mod cli {
     pub(crate) mod failover;
     pub(crate) mod lumi;
     pub(super) mod preset;
-    pub(super) use args::{USAGE, parse};
+    pub(super) use args::{USAGE, parse_lan};
 }
 use cli::preset;
 
 use rill::{
     core::{Registry, Runtime},
+    dns::{DnsConfig, DnsResolver},
     dispatch, http,
     pool::OutboundPool,
     reactor::{ConnHandler, ShardPool},
@@ -16,7 +17,7 @@ use rill::{
     tracker::{TrackContext, Tracker, TrackedOutbound},
 };
 use std::{io, net::SocketAddr, pin::Pin, sync::Arc, time::Duration};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
 const OPTIONS: &str = "Select --inbound socks5|http|mixed (default socks5), or replace MODE and --inbound with --preset FILE.json.
 --buffer-kib N       Initial TCP read window per direction (1..256, default 16)
@@ -24,6 +25,8 @@ const OPTIONS: &str = "Select --inbound socks5|http|mixed (default socks5), or r
 --max-connections N  Concurrent inbound tasks (1..65535, default 4096)
 --shards N           Reactor shards (1..64 or auto, default 1)
 --lumi-pool-stdin    Read bounded outbound pool JSON from stdin at startup
+--allow-lan          Allow private LAN clients (loopback + RFC1918/ULA/link-local); rejects public IPs
+--dns-listen ADDR    Serve built-in DNS/FakeIP UDP listener (loopback, or private LAN with --allow-lan)
 --lumi-ipc ADDR --lumi-api ADDR  Local Lumi control (mixed only; set RILL_LUMI_NODE)
 --lumi-failover     Enable explicit TCP fallback policy from RILL_LUMI_PLAN (Lumi only)";
 
@@ -62,6 +65,32 @@ fn pool_stdin(args: &mut pico_args::Arguments) -> Result<bool, &'static str> {
     Ok(enabled)
 }
 
+fn allow_lan_flag(args: &mut pico_args::Arguments) -> Result<bool, &'static str> {
+    let enabled = args.contains("--allow-lan");
+    if enabled && args.contains("--allow-lan") {
+        return Err("duplicate --allow-lan");
+    }
+    Ok(enabled)
+}
+
+fn dns_listen_arg(
+    args: &mut pico_args::Arguments,
+    allow_lan: bool,
+) -> Result<Option<SocketAddr>, &'static str> {
+    let addr: Option<SocketAddr> = args
+        .opt_value_from_str("--dns-listen")
+        .map_err(|_| "invalid --dns-listen")?;
+    if args.contains("--dns-listen") {
+        return Err("duplicate --dns-listen");
+    }
+    if let Some(addr) = addr
+        && !rill::bind_ip_allowed(addr.ip(), allow_lan)
+    {
+        return Err("invalid --dns-listen");
+    }
+    Ok(addr)
+}
+
 fn read_pool_stdin() -> Result<String, &'static str> {
     use std::io::Read;
     const LIMIT: usize = 2 * 1024 * 1024;
@@ -87,6 +116,8 @@ struct Route {
     shards: usize,
     direct: Arc<rill::outbound::Outbound>,
     direct_available: bool,
+    allow_lan: bool,
+    dns: Arc<DnsResolver>,
 }
 
 /// Placeholder used when built-in Direct is not compiled in. It fails closed
@@ -145,14 +176,19 @@ fn tracked_for(stream: &TcpStream, route: &Route, shard: usize) -> TrackedOutbou
 fn stdin_route_args(
     args: &pico_args::Arguments,
     pool: &OutboundPool,
+    allow_lan: bool,
 ) -> Result<(SocketAddr, Duration, cli::lumi::Protocol), &'static str> {
     let mut copy = args.clone();
     let listen: SocketAddr = copy
         .opt_value_from_str("--listen")
         .map_err(|_| "invalid arguments")?
         .unwrap_or(([127, 0, 0, 1], 1080).into());
-    if !listen.ip().is_loopback() {
-        return Err("listen IP must be loopback");
+    if !rill::bind_ip_allowed(listen.ip(), allow_lan) {
+        return Err(if allow_lan {
+            "listen IP must be loopback or private LAN"
+        } else {
+            "listen IP must be loopback"
+        });
     }
     let timeout_ms: Option<u64> = copy
         .opt_value_from_str("--timeout-ms")
@@ -178,6 +214,8 @@ fn assemble(
     plan: Option<cli::failover::Plan>,
     pool_raw: Option<String>,
     shards: usize,
+    allow_lan: bool,
+    dns_config: DnsConfig,
 ) -> Result<(Runtime<'static>, String), Box<dyn std::error::Error>> {
     let (root, args) = preset::resolve(args)?;
     let enabled = plan.is_some();
@@ -190,9 +228,9 @@ fn assemble(
         let tracker = Tracker::new(shards);
         let (listen, deadline, protocol, pool) = if let Some(raw) = pool_raw {
             let pool = OutboundPool::from_json(&raw)?;
-            let (listen, deadline, protocol) = match cli::parse(args.clone()) {
+            let (listen, deadline, protocol) = match cli::parse_lan(args.clone(), allow_lan) {
                 Ok((listen, _driver, deadline, protocol)) => (listen, deadline, protocol),
-                Err(_) => stdin_route_args(&args, &pool)?,
+                Err(_) => stdin_route_args(&args, &pool, allow_lan)?,
             };
             if enabled && protocol.name == "Other" {
                 return Err("invalid Lumi primary".into());
@@ -204,7 +242,7 @@ fn assemble(
                 .opt_value_from_str("--name")
                 .ok()
                 .flatten();
-            let (listen, driver, deadline, protocol) = cli::parse(args)?;
+            let (listen, driver, deadline, protocol) = cli::parse_lan(args, allow_lan)?;
             if enabled && protocol.name == "Other" {
                 return Err("invalid Lumi primary".into());
             }
@@ -231,6 +269,12 @@ fn assemble(
         };
         let fallbacks = plan.map(|p| p.build(deadline)).transpose()?;
         let (direct, direct_available) = build_shared_direct();
+        let dns = DnsResolver::new(
+            dns_config.clone(),
+            pool.router(),
+            pool.clone(),
+            direct_available,
+        )?;
         Ok(Arc::new(Route {
             listen,
             pool,
@@ -241,6 +285,8 @@ fn assemble(
             shards,
             direct,
             direct_available,
+            allow_lan,
+            dns: Arc::new(dns),
         }))
     })?;
     let mut register = |id: &str,
@@ -259,7 +305,7 @@ fn assemble(
             let router = r.pool.router();
             if router.mode() == RoutingMode::Global {
                 let tracked = tracked_for(&s, &r, shard);
-                dispatch::handle(s, &tracked, r.deadline).await
+                dispatch::handle_with_lan(s, &tracked, r.deadline, r.allow_lan).await
             } else {
                 let source = s
                     .peer_addr()
@@ -274,7 +320,7 @@ fn assemble(
                     shard,
                     source,
                 );
-                dispatch::handle(s, &routed, r.deadline).await
+                dispatch::handle_with_lan(s, &routed, r.deadline, r.allow_lan).await
             }
         })
     })?;
@@ -283,7 +329,7 @@ fn assemble(
             let router = r.pool.router();
             if router.mode() == RoutingMode::Global {
                 let tracked = tracked_for(&s, &r, shard);
-                http::handle(s, &tracked, r.deadline).await
+                http::handle_with_lan(s, &tracked, r.deadline, r.allow_lan).await
             } else {
                 let source = s
                     .peer_addr()
@@ -298,7 +344,7 @@ fn assemble(
                     shard,
                     source,
                 );
-                http::handle(s, &routed, r.deadline).await
+                http::handle_with_lan(s, &routed, r.deadline, r.allow_lan).await
             }
         })
     })?;
@@ -320,7 +366,7 @@ fn assemble(
                         shard,
                         source,
                     );
-                    return rill::mixed::handle(s, &routed, r.deadline).await;
+                    return rill::mixed::handle_with_lan(s, &routed, r.deadline, r.allow_lan).await;
                 }
                 let source = s
                     .peer_addr()
@@ -335,7 +381,7 @@ fn assemble(
                 r.fallbacks
                     .as_ref()
                     .expect("assembled plan")
-                    .handle_tracked(s, &outbound, &name, r.deadline, Some(track))
+                    .handle_tracked(s, &outbound, &name, r.deadline, Some(track), r.allow_lan)
                     .await
             })
         })?;
@@ -345,7 +391,7 @@ fn assemble(
                 let router = r.pool.router();
                 if router.mode() == RoutingMode::Global {
                     let tracked = tracked_for(&s, &r, shard);
-                    rill::mixed::handle(s, &tracked, r.deadline).await
+                    rill::mixed::handle_with_lan(s, &tracked, r.deadline, r.allow_lan).await
                 } else {
                     let source = s
                         .peer_addr()
@@ -360,7 +406,7 @@ fn assemble(
                         shard,
                         source,
                     );
-                    rill::mixed::handle(s, &routed, r.deadline).await
+                    rill::mixed::handle_with_lan(s, &routed, r.deadline, r.allow_lan).await
                 }
             })
         })?;
@@ -372,6 +418,7 @@ async fn serve(
     endpoint: &Endpoint,
     connections: usize,
     control: Option<cli::lumi::Control>,
+    dns_listen: Option<(UdpSocket, Arc<DnsResolver>, bool)>,
 ) -> io::Result<()> {
     if control.is_some() && endpoint.label != "Mixed" {
         return Err(io::Error::other("Lumi requires mixed inbound"));
@@ -379,6 +426,16 @@ async fn serve(
     let listener = TcpListener::bind(endpoint.route.listen).await?;
     eprintln!("{} listening on {}", endpoint.label, listener.local_addr()?);
     let addr = listener.local_addr()?;
+    let mut dns_session = None;
+    let mut dns_addr = None;
+    if let Some((socket, resolver, allow_lan)) = dns_listen {
+        let local = socket.local_addr()?;
+        dns_addr = Some(local);
+        eprintln!("DNS listening on {local}");
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+        let handle = tokio::spawn(rill::dns::serve_udp(socket, resolver, allow_lan, stop_rx));
+        dns_session = Some((stop_tx, handle));
+    }
     let route = endpoint.route.clone();
     let accept = endpoint.accept;
     let handler: ConnHandler = Arc::new(move |stream, shard| accept(stream, route.clone(), shard));
@@ -396,6 +453,9 @@ async fn serve(
                         endpoint.route.tracker.clone(),
                         endpoint.route.pool.clone(),
                         shards,
+                        endpoint.route.allow_lan,
+                        endpoint.route.dns.config().fake_ip,
+                        dns_addr,
                     )
                     .await
             }
@@ -442,6 +502,10 @@ async fn serve(
     drop(listener);
     drop(pending);
     pool.shutdown().await;
+    if let Some((stop, handle)) = dns_session {
+        let _ = stop.send(());
+        let _ = handle.await;
+    }
     result
 }
 
@@ -468,6 +532,14 @@ async fn main() -> io::Result<()> {
         eprintln!("{err}");
         std::process::exit(2)
     });
+    let allow_lan = allow_lan_flag(&mut args).unwrap_or_else(|err| {
+        eprintln!("{err}\n{OPTIONS}");
+        std::process::exit(2)
+    });
+    let dns_listen = dns_listen_arg(&mut args, allow_lan).unwrap_or_else(|err| {
+        eprintln!("{err}\n{OPTIONS}");
+        std::process::exit(2)
+    });
     let pool_raw = if pool_stdin {
         Some(read_pool_stdin().unwrap_or_else(|err| {
             eprintln!("{err}");
@@ -476,20 +548,38 @@ async fn main() -> io::Result<()> {
     } else {
         None
     };
+    let dns_config = match &pool_raw {
+        Some(raw) => DnsConfig::from_pool_json(raw).unwrap_or_else(|err| {
+            eprintln!("{err}");
+            std::process::exit(2)
+        }),
+        None => DnsConfig::default(),
+    };
     let plan = control.as_mut().and_then(|c| c.plan.take());
-    let (runtime, root) = assemble(args, plan, pool_raw, shards).unwrap_or_else(|err| {
-        eprintln!("{err}\n{}\n{OPTIONS}", cli::USAGE);
-        std::process::exit(2)
-    });
+    let (runtime, root) = assemble(args, plan, pool_raw, shards, allow_lan, dns_config)
+        .unwrap_or_else(|err| {
+            eprintln!("{err}\n{}\n{OPTIONS}", cli::USAGE);
+            std::process::exit(2)
+        });
     rill_loader::freeze();
-    let result = serve(
-        runtime
-            .get(&root)
-            .map_err(|e| io::Error::other(e.to_string()))?,
-        connections,
-        control,
-    )
-    .await;
+    let endpoint: &Endpoint = runtime
+        .get(&root)
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    let dns_binding = match dns_listen {
+        Some(addr) => match UdpSocket::bind(addr).await {
+            Ok(socket) => Some((
+                socket,
+                endpoint.route.dns.clone(),
+                endpoint.route.allow_lan,
+            )),
+            Err(error) => {
+                runtime.shutdown();
+                return Err(error);
+            }
+        },
+        None => None,
+    };
+    let result = serve(endpoint, connections, control, dns_binding).await;
     runtime.shutdown();
     result
 }

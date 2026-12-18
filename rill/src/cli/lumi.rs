@@ -120,6 +120,7 @@ impl Control {
         }))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn run(
         self,
         mixed: SocketAddr,
@@ -128,8 +129,14 @@ impl Control {
         tracker: Arc<Tracker>,
         pool: Arc<OutboundPool>,
         shards: usize,
+        allow_lan: bool,
+        fake_ip: bool,
+        dns_listen: Option<SocketAddr>,
     ) -> io::Result<()> {
-        if protocol.name == "Other" || !local(mixed) || mixed == self.ipc || mixed == self.api {
+        let mixed_ok = local(mixed)
+            || (allow_lan
+                && (mixed.ip().is_unspecified() || rill::is_private_lan_ip(mixed.ip())));
+        if protocol.name == "Other" || !mixed_ok || mixed == self.ipc || mixed == self.api {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "invalid Lumi mixed address",
@@ -145,6 +152,9 @@ impl Control {
             tracker,
             pool,
             shards,
+            allow_lan,
+            fake_ip,
+            dns_listen,
         }
         .serve(ipc, api)
         .await
@@ -159,6 +169,9 @@ struct State {
     tracker: Arc<Tracker>,
     pool: Arc<OutboundPool>,
     shards: usize,
+    allow_lan: bool,
+    fake_ip: bool,
+    dns_listen: Option<SocketAddr>,
 }
 
 fn respond_result(result: Result<Value, &'static str>) -> (&'static str, Value, bool) {
@@ -410,6 +423,9 @@ impl State {
                     "poolSize": self.pool.size(),
                     "mode": plan.mode.as_str(),
                     "ruleCount": plan.rules.len(),
+                    "allowLan": self.allow_lan,
+                    "fakeIp": self.fake_ip,
+                    "dnsListen": self.dns_listen.map(|addr| addr.to_string()),
                 }),
                 false,
             ),
@@ -459,7 +475,7 @@ impl State {
                 json!({
                     "mode": plan.mode.as_str(),
                     "mixed-port": self.mixed.port(),
-                    "allow-lan": false,
+                    "allow-lan": self.allow_lan,
                 }),
                 false,
             ),
@@ -811,6 +827,9 @@ mod tests {
             tracker: Tracker::new(1),
             pool: test_pool(),
             shards: 1,
+            allow_lan: false,
+            fake_ip: true,
+            dns_listen: None,
         }
     }
 
@@ -1006,6 +1025,9 @@ mod tests {
                 Tracker::new(1),
                 test_pool(),
                 1,
+                false,
+                true,
+                None,
             )
             .await
             .unwrap_err();

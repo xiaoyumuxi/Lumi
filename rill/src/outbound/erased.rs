@@ -21,6 +21,7 @@ trait Erased: Send + Sync {
         remote: Box<dyn Stream>,
     ) -> Operation<'_, ()>;
     fn relay_duplex(&self, local: DuplexStream, remote: Box<dyn Stream>) -> Operation<'_, ()>;
+    fn relay_boxed(&self, local: Box<dyn Stream>, remote: Box<dyn Stream>) -> Operation<'_, ()>;
     fn associate(&self, control: TcpStream, hint: Target, deadline: Duration) -> Operation<'_, ()>;
 }
 
@@ -62,6 +63,15 @@ where
             Driver::relay_stream(self, local, *remote).await
         })
     }
+    fn relay_boxed(&self, local: Box<dyn Stream>, remote: Box<dyn Stream>) -> Operation<'_, ()> {
+        Box::pin(async move {
+            let remote: Box<dyn Any> = remote;
+            let remote = remote
+                .downcast::<D::Connection>()
+                .map_err(|_| io::ErrorKind::InvalidInput)?;
+            Driver::relay_stream(self, local, *remote).await
+        })
+    }
     fn associate(&self, control: TcpStream, hint: Target, deadline: Duration) -> Operation<'_, ()> {
         Box::pin(Driver::associate(self, control, hint, deadline))
     }
@@ -94,6 +104,17 @@ impl Outbound {
         remote: Box<dyn Stream>,
     ) -> impl Future<Output = io::Result<()>> + Send + '_ {
         self.0.relay_duplex(local, remote)
+    }
+
+    /// Run the driver's own framing relay over any boxed local stream.
+    /// Used by the shared TUN engine so netstack streams never need a loopback
+    /// TCP socket pair.
+    pub fn relay_boxed(
+        &self,
+        local: Box<dyn Stream>,
+        remote: Box<dyn Stream>,
+    ) -> impl Future<Output = io::Result<()>> + Send + '_ {
+        self.0.relay_boxed(local, remote)
     }
 }
 

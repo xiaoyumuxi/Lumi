@@ -11,6 +11,15 @@ use tokio::{
 
 tokio::task_local! {
     pub(crate) static UDP_COUNTERS: Arc<ConnCounters>;
+    static INBOUND_ALLOW_LAN: bool;
+}
+
+pub(crate) fn allow_lan_enabled() -> bool {
+    INBOUND_ALLOW_LAN.try_with(|value| *value).unwrap_or(false)
+}
+
+pub(crate) async fn scope_allow_lan<F: Future>(allow_lan: bool, future: F) -> F::Output {
+    INBOUND_ALLOW_LAN.scope(allow_lan, future).await
 }
 
 pub(crate) async fn scope_udp<F: Future>(
@@ -30,7 +39,10 @@ pub(crate) const BUFFER: usize = 65536;
 // The hint describes the sender, never a destination. Do not resolve it.
 fn source(peer: SocketAddr, hint: Target) -> Option<SocketAddr> {
     let Host::Ip(ip) = hint.host else { return None };
-    if !peer.ip().is_loopback() || (!ip.is_unspecified() && ip != peer.ip()) {
+    let allow_lan = allow_lan_enabled();
+    if !crate::is_allowed_client(peer.ip(), allow_lan)
+        || (!ip.is_unspecified() && ip != peer.ip())
+    {
         return None;
     }
     Some(SocketAddr::new(peer.ip(), hint.port))
@@ -61,8 +73,9 @@ pub async fn serve<F: Future<Output = io::Result<()>> + Send>(
     deadline: Duration,
 ) -> io::Result<()> {
     let local = socket.local_addr()?;
-    let Some(client) = source(socket.peer_addr()?, hint).filter(|_| local.ip().is_loopback())
-    else {
+    let local_ok = local.ip().is_loopback()
+        || (allow_lan_enabled() && crate::bind_ip_allowed(local.ip(), true));
+    let Some(client) = source(socket.peer_addr()?, hint).filter(|_| local_ok) else {
         return socks::reply(&mut socket, 2).await;
     };
     let Ok(_permit) = ASSOCIATIONS.try_acquire() else {

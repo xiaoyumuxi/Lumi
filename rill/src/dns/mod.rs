@@ -1,0 +1,860 @@
+//! Built-in DNS resolver with FakeIP allocation and DNS wire handling.
+#![forbid(unsafe_code)]
+
+pub mod fakeip;
+pub mod wire;
+
+pub use fakeip::FakeIpPool;
+pub use wire::{
+    CLASS_IN, DnsQuery, RCODE_NXDOMAIN, RCODE_REFUSED, RCODE_SERVFAIL, TYPE_A, TYPE_AAAA,
+    TYPE_HTTPS, TYPE_SVCB,
+};
+
+use crate::{
+    dispatch::Driver,
+    pool::OutboundPool,
+    router::{NetProto, Router, RuleAction},
+    socks::{Host, Target},
+};
+use serde_json::Value;
+use std::{
+    collections::HashMap,
+    io,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::UdpSocket,
+    sync::{Semaphore, oneshot},
+    time::timeout,
+};
+
+pub const DNS_TIMEOUT: Duration = Duration::from_secs(3);
+const HOST_TTL: u32 = 300;
+const FAKEIP_TTL: u32 = 1;
+const MAX_DNS_UDP: usize = 65535;
+const DNS_QUERY_CONCURRENCY: usize = 64;
+const MAX_HOST_ENTRIES: usize = 4096;
+const MAX_HOST_ADDRESSES: usize = 16;
+const DEFAULT_EXCLUDES: [&str; 5] = ["localhost", "local", "lan", "arpa", "ts.net"];
+
+#[derive(Clone, Debug)]
+pub struct DnsConfig {
+    pub enabled: bool,
+    pub fake_ip: bool,
+    pub fake_ip_v4_cidr: String,
+    pub fake_ip_v6_cidr: String,
+    pub direct_server: SocketAddr,
+    pub remote_server: SocketAddr,
+    pub hosts: HashMap<String, Vec<IpAddr>>,
+    pub fake_ip_exclude: Vec<String>,
+}
+
+impl Default for DnsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            fake_ip: true,
+            fake_ip_v4_cidr: fakeip::DEFAULT_V4_CIDR.to_string(),
+            fake_ip_v6_cidr: fakeip::DEFAULT_V6_CIDR.to_string(),
+            direct_server: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5)), 53),
+            remote_server: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53),
+            hosts: HashMap::new(),
+            fake_ip_exclude: DEFAULT_EXCLUDES.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+}
+
+fn normalize_domain_name(name: &str) -> Result<String, String> {
+    let normalized = name.trim_end_matches('.').to_ascii_lowercase();
+    if normalized.is_empty()
+        || normalized.len() > 253
+        || !normalized
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+        || normalized.split('.').any(str::is_empty)
+    {
+        return Err("invalid DNS domain".to_string());
+    }
+    Ok(normalized)
+}
+
+fn parse_socket_addr(value: &Value, field: &str) -> Result<SocketAddr, String> {
+    let text = value
+        .as_str()
+        .ok_or_else(|| format!("invalid dns {field}"))?;
+    let addr: SocketAddr = text
+        .parse()
+        .map_err(|_| format!("invalid dns {field}"))?;
+    if addr.port() == 0 {
+        return Err(format!("invalid dns {field}"));
+    }
+    Ok(addr)
+}
+
+impl DnsConfig {
+    /// Parse an optional `"dns"` block from the `--lumi-pool-stdin` document.
+    pub fn from_pool_json(raw: &str) -> Result<Self, String> {
+        let value: Value = serde_json::from_str(raw).map_err(|_| "invalid pool JSON".to_string())?;
+        let object = value
+            .as_object()
+            .ok_or_else(|| "invalid pool JSON".to_string())?;
+        match object.get("dns") {
+            None | Some(Value::Null) => Ok(Self::default()),
+            Some(value) => Self::from_value(value),
+        }
+    }
+
+    pub fn from_value(value: &Value) -> Result<Self, String> {
+        let object = value
+            .as_object()
+            .ok_or_else(|| "invalid dns config".to_string())?;
+        for key in object.keys() {
+            if !matches!(
+                key.as_str(),
+                "fakeIp" | "fakeIpRange" | "directServer" | "remoteServer" | "hosts"
+            ) {
+                return Err(format!("unknown dns field: {key}"));
+            }
+        }
+        let mut config = Self::default();
+        if let Some(value) = object.get("fakeIp") {
+            config.fake_ip = value
+                .as_bool()
+                .ok_or_else(|| "invalid dns fakeIp".to_string())?;
+        }
+        if let Some(value) = object.get("fakeIpRange") {
+            let range = value
+                .as_str()
+                .ok_or_else(|| "invalid dns fakeIpRange".to_string())?;
+            config.fake_ip_v4_cidr = range.trim().to_string();
+        }
+        if let Some(value) = object.get("directServer") {
+            config.direct_server = parse_socket_addr(value, "directServer")?;
+        }
+        if let Some(value) = object.get("remoteServer") {
+            config.remote_server = parse_socket_addr(value, "remoteServer")?;
+        }
+        if let Some(value) = object.get("hosts") {
+            let hosts = value
+                .as_object()
+                .ok_or_else(|| "invalid dns hosts".to_string())?;
+            if hosts.len() > MAX_HOST_ENTRIES {
+                return Err("too many dns hosts".to_string());
+            }
+            for (name, raw) in hosts {
+                let name = normalize_domain_name(name)?;
+                let mut ips = Vec::new();
+                match raw {
+                    Value::String(text) => {
+                        ips.push(
+                            text.parse::<IpAddr>()
+                                .map_err(|_| "invalid dns host address".to_string())?,
+                        );
+                    }
+                    Value::Array(items) => {
+                        if items.len() > MAX_HOST_ADDRESSES {
+                            return Err("too many dns host addresses".to_string());
+                        }
+                        for item in items {
+                            let text = item
+                                .as_str()
+                                .ok_or_else(|| "invalid dns host address".to_string())?;
+                            ips.push(
+                                text.parse::<IpAddr>()
+                                    .map_err(|_| "invalid dns host address".to_string())?,
+                            );
+                        }
+                    }
+                    _ => return Err("invalid dns host address".to_string()),
+                }
+                if ips.is_empty() {
+                    return Err("empty dns host address".to_string());
+                }
+                config.hosts.insert(name, ips);
+            }
+        }
+        // Validate the configured FakeIP ranges eagerly.
+        FakeIpPool::from_cidrs(
+            &config.fake_ip_v4_cidr,
+            &config.fake_ip_v6_cidr,
+            FakeIpPool::DEFAULT_CAPACITY,
+        )?;
+        Ok(config)
+    }
+}
+
+struct DnsInner {
+    config: DnsConfig,
+    hosts: HashMap<String, Vec<IpAddr>>,
+    exclude: Vec<String>,
+    fake: FakeIpPool,
+    router: Router,
+    pool: Arc<OutboundPool>,
+    direct_available: bool,
+}
+
+enum Action {
+    Reply(Vec<u8>),
+    Direct(SocketAddr),
+    Proxy {
+        server: SocketAddr,
+        outbound: String,
+    },
+}
+
+#[derive(Clone)]
+pub struct DnsResolver {
+    inner: Arc<DnsInner>,
+}
+
+impl DnsResolver {
+    pub fn new(
+        config: DnsConfig,
+        router: Router,
+        pool: Arc<OutboundPool>,
+        direct_available: bool,
+    ) -> Result<Self, String> {
+        let fake = FakeIpPool::from_cidrs(
+            &config.fake_ip_v4_cidr,
+            &config.fake_ip_v6_cidr,
+            FakeIpPool::DEFAULT_CAPACITY,
+        )?;
+        let mut hosts = HashMap::with_capacity(config.hosts.len());
+        for (name, ips) in &config.hosts {
+            let name = normalize_domain_name(name)?;
+            hosts.insert(name, ips.clone());
+        }
+        let exclude = config
+            .fake_ip_exclude
+            .iter()
+            .map(|suffix| suffix.trim_matches('.').to_ascii_lowercase())
+            .filter(|suffix| !suffix.is_empty())
+            .collect();
+        Ok(Self {
+            inner: Arc::new(DnsInner {
+                config,
+                hosts,
+                exclude,
+                fake,
+                router,
+                pool,
+                direct_available,
+            }),
+        })
+    }
+
+    pub fn config(&self) -> &DnsConfig {
+        &self.inner.config
+    }
+
+    pub fn fake_ip(&self) -> &FakeIpPool {
+        &self.inner.fake
+    }
+
+    fn excluded(&self, qname: &str) -> bool {
+        self.inner.exclude.iter().any(|suffix| {
+            qname == suffix
+                || qname
+                    .strip_suffix(suffix.as_str())
+                    .is_some_and(|prefix| prefix.ends_with('.'))
+        })
+    }
+
+    fn classify(&self, packet: &[u8]) -> io::Result<(DnsQuery, Action)> {
+        let query = wire::parse_query(packet)?;
+        let inner = &*self.inner;
+        if !inner.config.enabled {
+            return Ok((
+                query.clone(),
+                Action::Reply(wire::build_rcode(&query, RCODE_REFUSED)),
+            ));
+        }
+        if query.qclass != CLASS_IN {
+            return Ok((
+                query.clone(),
+                Action::Reply(wire::build_rcode(&query, RCODE_REFUSED)),
+            ));
+        }
+        if let Some(ips) = inner.hosts.get(&query.qname) {
+            let reply = match query.qtype {
+                TYPE_A => match ips.iter().find_map(|ip| match ip {
+                    IpAddr::V4(v4) => Some(*v4),
+                    IpAddr::V6(_) => None,
+                }) {
+                    Some(ip) => wire::build_a_response(&query, ip, HOST_TTL),
+                    None => wire::build_empty_noerror(&query),
+                },
+                TYPE_AAAA => match ips.iter().find_map(|ip| match ip {
+                    IpAddr::V6(v6) => Some(*v6),
+                    IpAddr::V4(_) => None,
+                }) {
+                    Some(ip) => wire::build_aaaa_response(&query, ip, HOST_TTL),
+                    None => wire::build_empty_noerror(&query),
+                },
+                _ => wire::build_empty_noerror(&query),
+            };
+            return Ok((query, Action::Reply(reply)));
+        }
+
+        let target = Target {
+            host: Host::Domain(query.qname.clone()),
+            port: 53,
+        };
+        let decision = inner.router.snapshot().evaluate(NetProto::Udp, &target);
+        match decision.action {
+            RuleAction::Reject => Ok((
+                query.clone(),
+                Action::Reply(wire::build_rcode(&query, RCODE_NXDOMAIN)),
+            )),
+            RuleAction::Direct => {
+                if !inner.direct_available {
+                    return Ok((
+                        query.clone(),
+                        Action::Reply(wire::build_rcode(&query, RCODE_SERVFAIL)),
+                    ));
+                }
+                Ok((query, Action::Direct(inner.config.direct_server)))
+            }
+            RuleAction::Outbound(name) => {
+                if inner.config.fake_ip && !self.excluded(&query.qname) {
+                    match query.qtype {
+                        TYPE_A => {
+                            let ip: Ipv4Addr = inner.fake.allocate_v4(&query.qname);
+                            let reply = wire::build_a_response(&query, ip, FAKEIP_TTL);
+                            return Ok((query, Action::Reply(reply)));
+                        }
+                        TYPE_AAAA => {
+                            let ip: Ipv6Addr = inner.fake.allocate_v6(&query.qname);
+                            let reply = wire::build_aaaa_response(&query, ip, FAKEIP_TTL);
+                            return Ok((query, Action::Reply(reply)));
+                        }
+                        TYPE_SVCB | TYPE_HTTPS => {
+                            return Ok((
+                                query.clone(),
+                                Action::Reply(wire::build_empty_noerror(&query)),
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+                Ok((
+                    query,
+                    Action::Proxy {
+                        server: inner.config.remote_server,
+                        outbound: name,
+                    },
+                ))
+            }
+        }
+    }
+
+    /// Resolve one DNS query datagram. Local answers return synchronously;
+    /// upstream lookups block on a dedicated runtime for compatibility.
+    pub fn resolve_packet(&self, query: &[u8]) -> io::Result<Vec<u8>> {
+        let (parsed, action) = self.classify(query)?;
+        match action {
+            Action::Reply(reply) => Ok(reply),
+            Action::Direct(server) => {
+                Ok(self
+                    .exchange_direct_blocking(query, &parsed, server)
+                    .unwrap_or_else(|_| wire::build_rcode(&parsed, RCODE_SERVFAIL)))
+            }
+            Action::Proxy { server, outbound } => {
+                Ok(self
+                    .exchange_proxy_blocking(query, &parsed, server, &outbound)
+                    .unwrap_or_else(|_| wire::build_rcode(&parsed, RCODE_SERVFAIL)))
+            }
+        }
+    }
+
+    /// Async counterpart used by the server paths (TUN, UDP listener).
+    pub async fn resolve_packet_async(&self, query: &[u8]) -> io::Result<Vec<u8>> {
+        let (parsed, action) = self.classify(query)?;
+        match action {
+            Action::Reply(reply) => Ok(reply),
+            Action::Direct(server) => Ok(self
+                .exchange_direct_async(query, &parsed, server)
+                .await
+                .unwrap_or_else(|_| wire::build_rcode(&parsed, RCODE_SERVFAIL))),
+            Action::Proxy { server, outbound } => Ok(self
+                .exchange_proxy(query.to_vec(), parsed.clone(), server, &outbound)
+                .await
+                .unwrap_or_else(|_| wire::build_rcode(&parsed, RCODE_SERVFAIL))),
+        }
+    }
+
+    fn valid_response(query: &DnsQuery, answer: &[u8]) -> bool {
+        wire::response_id(answer) == Some(query.id)
+    }
+
+    async fn exchange_direct_async(
+        &self,
+        packet: &[u8],
+        query: &DnsQuery,
+        server: SocketAddr,
+    ) -> io::Result<Vec<u8>> {
+        let bind = if server.is_ipv4() {
+            "0.0.0.0:0"
+        } else {
+            "[::]:0"
+        };
+        let exchange = async {
+            let socket = UdpSocket::bind(bind).await?;
+            socket.connect(server).await?;
+            socket.send(packet).await?;
+            let mut buf = vec![0u8; MAX_DNS_UDP];
+            let n = socket.recv(&mut buf).await?;
+            Ok::<_, io::Error>(buf[..n].to_vec())
+        };
+        let answer = match timeout(DNS_TIMEOUT, exchange).await {
+            Ok(result) => result?,
+            Err(_) => return Err(io::ErrorKind::TimedOut.into()),
+        };
+        if !Self::valid_response(query, &answer) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid upstream DNS response",
+            ));
+        }
+        Ok(answer)
+    }
+
+    fn exchange_direct_blocking(
+        &self,
+        packet: &[u8],
+        query: &DnsQuery,
+        server: SocketAddr,
+    ) -> io::Result<Vec<u8>> {
+        let bind = if server.is_ipv4() {
+            "0.0.0.0:0"
+        } else {
+            "[::]:0"
+        };
+        let socket = std::net::UdpSocket::bind(bind)?;
+        socket.set_read_timeout(Some(DNS_TIMEOUT))?;
+        socket.connect(server)?;
+        socket.send(packet)?;
+        let mut buf = vec![0u8; MAX_DNS_UDP];
+        let n = socket.recv(&mut buf)?;
+        let answer = &buf[..n];
+        if !Self::valid_response(query, answer) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid upstream DNS response",
+            ));
+        }
+        Ok(answer.to_vec())
+    }
+
+    async fn exchange_proxy(
+        &self,
+        packet: Vec<u8>,
+        query: DnsQuery,
+        server: SocketAddr,
+        outbound: &str,
+    ) -> io::Result<Vec<u8>> {
+        let Some((_resolved, driver)) = self.inner.pool.resolve(outbound) else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "dns outbound not found",
+            ));
+        };
+        let exchange = async {
+            let target = Target::from(server);
+            let remote = driver.open(&target).await?;
+            let (local, mut peer) = tokio::io::duplex(8192);
+            let exchange = async {
+                let len = u16::try_from(packet.len())
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "DNS query too large"))?;
+                peer.write_all(&len.to_be_bytes()).await?;
+                peer.write_all(&packet).await?;
+                peer.flush().await?;
+                let length = peer.read_u16().await? as usize;
+                if !(wire::HEADER_LEN..=65507).contains(&length) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid DNS response length",
+                    ));
+                }
+                let mut answer = vec![0u8; length];
+                peer.read_exact(&mut answer).await?;
+                Ok::<_, io::Error>(answer)
+            };
+            let relay = driver.relay_duplex(local, remote);
+            tokio::pin!(exchange);
+            tokio::pin!(relay);
+            let answer = tokio::select! {
+                result = &mut exchange => result?,
+                result = &mut relay => {
+                    result?;
+                    exchange.await?
+                }
+            };
+            Ok::<_, io::Error>(answer)
+        };
+        let answer = match timeout(DNS_TIMEOUT, exchange).await {
+            Ok(result) => result?,
+            Err(_) => return Err(io::ErrorKind::TimedOut.into()),
+        };
+        if !Self::valid_response(&query, &answer) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid upstream DNS response",
+            ));
+        }
+        Ok(answer)
+    }
+
+    fn exchange_proxy_blocking(
+        &self,
+        packet: &[u8],
+        query: &DnsQuery,
+        server: SocketAddr,
+        outbound: &str,
+    ) -> io::Result<Vec<u8>> {
+        let resolver = self.clone();
+        let packet = packet.to_vec();
+        let query = query.clone();
+        let outbound = outbound.to_string();
+        let handle = std::thread::Builder::new()
+            .name("rill-dns".into())
+            .spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                rt.block_on(resolver.exchange_proxy(packet, query, server, &outbound))
+            })
+            .map_err(|_| io::Error::other("dns worker spawn failed"))?;
+        match handle.join() {
+            Ok(result) => result,
+            Err(_) => Err(io::Error::other("dns worker panicked")),
+        }
+    }
+}
+
+/// Serve DNS queries on a bound UDP socket until `stop` fires or the socket
+/// errors. Idle waits only on the socket and the stop signal.
+pub async fn serve_udp(
+    socket: UdpSocket,
+    resolver: Arc<DnsResolver>,
+    allow_lan: bool,
+    mut stop: oneshot::Receiver<()>,
+) -> io::Result<()> {
+    let socket = Arc::new(socket);
+    let permits = Arc::new(Semaphore::new(DNS_QUERY_CONCURRENCY));
+    let mut buf = vec![0u8; 4096];
+    loop {
+        let (n, from) = tokio::select! {
+            biased;
+            _ = &mut stop => return Ok(()),
+            result = socket.recv_from(&mut buf) => result?,
+        };
+        if !crate::is_allowed_client(from.ip(), allow_lan) {
+            continue;
+        }
+        let Ok(permit) = permits.clone().try_acquire_owned() else {
+            continue;
+        };
+        let query = buf[..n].to_vec();
+        let resolver = resolver.clone();
+        let socket = socket.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            if let Ok(answer) = resolver.resolve_packet_async(&query).await {
+                let _ = socket.send_to(&answer, from).await;
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        outbound::Outbound,
+        pool::OutboundPool,
+        router::{RulePlan, RuleSpec, RoutingMode},
+        socks::Host,
+    };
+    use std::collections::HashMap;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+
+    fn make_query(name: &str, qtype: u16) -> Vec<u8> {
+        let mut packet = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        for label in name.split('.') {
+            packet.push(label.len() as u8);
+            packet.extend_from_slice(label.as_bytes());
+        }
+        packet.push(0);
+        packet.extend_from_slice(&qtype.to_be_bytes());
+        packet.extend_from_slice(&CLASS_IN.to_be_bytes());
+        packet
+    }
+
+    fn rcode(answer: &[u8]) -> u8 {
+        answer[3] & 0x0F
+    }
+
+    fn answer_ipv4(answer: &[u8]) -> Ipv4Addr {
+        let len = answer.len();
+        Ipv4Addr::new(
+            answer[len - 4],
+            answer[len - 3],
+            answer[len - 2],
+            answer[len - 1],
+        )
+    }
+
+    struct ProxyDns {
+        opened: Arc<std::sync::Mutex<Vec<String>>>,
+        answer: Ipv4Addr,
+    }
+
+    impl Driver for ProxyDns {
+        type Connection = DuplexStream;
+
+        async fn open(&self, target: &Target) -> io::Result<Self::Connection> {
+            self.opened.lock().unwrap().push(target.address());
+            Ok(tokio::io::duplex(64).0)
+        }
+
+        async fn relay_stream<L: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send>(
+            &self,
+            mut local: L,
+            _: Self::Connection,
+        ) -> io::Result<()> {
+            loop {
+                let mut len = [0u8; 2];
+                if local.read_exact(&mut len).await.is_err() {
+                    return Ok(());
+                }
+                let mut query = vec![0u8; u16::from_be_bytes(len) as usize];
+                local.read_exact(&mut query).await?;
+                let parsed = wire::parse_query(&query)?;
+                let answer = wire::build_a_response(&parsed, self.answer, 60);
+                local.write_all(&(answer.len() as u16).to_be_bytes()).await?;
+                local.write_all(&answer).await?;
+                local.flush().await?;
+            }
+        }
+    }
+
+    fn resolver_with(
+        config: DnsConfig,
+        mode: RoutingMode,
+        rules: Vec<RuleSpec>,
+        driver: Option<Arc<Outbound>>,
+        direct_available: bool,
+    ) -> (DnsResolver, Arc<OutboundPool>) {
+        let driver = driver.unwrap_or_else(|| Arc::new(Outbound::new(ProxyDns {
+            opened: Arc::new(std::sync::Mutex::new(Vec::new())),
+            answer: Ipv4Addr::new(9, 9, 9, 9),
+        })));
+        let pool = OutboundPool::new("node".into(), "Other", true, driver);
+        let router = pool.router();
+        let plan = RulePlan::compile(mode, &rules, &HashMap::new()).unwrap();
+        router.replace_plan(plan);
+        let resolver = DnsResolver::new(config, router, pool.clone(), direct_available).unwrap();
+        (resolver, pool)
+    }
+
+    #[test]
+    fn dns_config_parses_pool_block_and_rejects_bad_input() {
+        let default = DnsConfig::from_pool_json(r#"{"primary":"A","nodes":[],"groups":[]}"#)
+            .unwrap();
+        assert!(default.enabled);
+        assert!(default.fake_ip);
+        assert_eq!(default.fake_ip_v4_cidr, "198.18.0.0/15");
+        assert_eq!(default.fake_ip_v6_cidr, "fc00:198:18::/48");
+        assert!(default.fake_ip_exclude.contains(&"ts.net".to_string()));
+
+        let raw = r#"{
+            "primary": "A",
+            "nodes": [],
+            "groups": [],
+            "dns": {
+                "fakeIp": false,
+                "fakeIpRange": "198.18.0.0/16",
+                "directServer": "127.0.0.1:5353",
+                "remoteServer": "1.1.1.1:5353",
+                "hosts": {"Host.Test": ["127.0.0.2", "::1"], "single.test": "10.0.0.2"}
+            }
+        }"#;
+        let parsed = DnsConfig::from_pool_json(raw).unwrap();
+        assert!(!parsed.fake_ip);
+        assert_eq!(parsed.fake_ip_v4_cidr, "198.18.0.0/16");
+        assert_eq!(parsed.direct_server.port(), 5353);
+        assert_eq!(parsed.remote_server.port(), 5353);
+        assert_eq!(parsed.hosts["host.test"].len(), 2);
+        assert_eq!(parsed.hosts["single.test"].len(), 1);
+
+        for bad in [
+            r#"{"dns": {"unknown": 1}}"#,
+            r#"{"dns": {"fakeIpRange": "not-a-cidr"}}" ,
+            r#"{"dns": {"directServer": "1.1.1.1"}}"#,
+            r#"{"dns": {"directServer": "1.1.1.1:0"}}"#,
+            r#"{"dns": {"hosts": {"a.test": "not-an-ip"}}}"#,
+            r#"{"dns": {"hosts": {"": "127.0.0.1"}}}"#,
+        ] {
+            assert!(DnsConfig::from_pool_json(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn hosts_fakeip_aaaa_and_reject() {
+        let mut config = DnsConfig::default();
+        config
+            .hosts
+            .insert("host.test".into(), vec!["127.0.0.9".parse().unwrap()]);
+        let rules = vec![RuleSpec::new("DOMAIN-SUFFIX", "blocked.invalid", "REJECT")];
+        let (resolver, _) =
+            resolver_with(config, RoutingMode::Rule, rules, None, true);
+
+        let query = make_query("host.test", TYPE_A);
+        let answer = resolver.resolve_packet(&query).unwrap();
+        assert_eq!(answer_ipv4(&answer), Ipv4Addr::new(127, 0, 0, 9));
+        assert_eq!(rcode(&answer), 0);
+        // AAAA for a v4-only host is an empty NOERROR.
+        let aaaa = resolver
+            .resolve_packet_async(&make_query("host.test", TYPE_AAAA))
+            .await
+            .unwrap();
+        assert_eq!(u16::from_be_bytes([aaaa[6], aaaa[7]]), 0);
+        assert_eq!(rcode(&aaaa), 0);
+
+        let rejected = resolver
+            .resolve_packet(&make_query("sub.blocked.invalid", TYPE_A))
+            .unwrap();
+        assert_eq!(rcode(&rejected), RCODE_NXDOMAIN);
+
+        // FakeIP A/AAAA with TTL 1.
+        let a = resolver
+            .resolve_packet(&make_query("demo.invalid", TYPE_A))
+            .unwrap();
+        let ip = answer_ipv4(&a);
+        assert!(resolver.fake_ip().is_fake_ip(IpAddr::V4(ip)));
+        assert_eq!(resolver.fake_ip().lookup(IpAddr::V4(ip)).unwrap(), "demo.invalid");
+        assert_eq!(u32::from_be_bytes([a[a.len() - 10], a[a.len() - 9], a[a.len() - 8], a[a.len() - 7]]), 1);
+        let v6 = resolver
+            .resolve_packet(&make_query("demo.invalid", TYPE_AAAA))
+            .unwrap();
+        let bytes: [u8; 16] = v6[v6.len() - 16..].try_into().unwrap();
+        let ip6 = IpAddr::V6(Ipv6Addr::from(bytes));
+        assert!(resolver.fake_ip().is_fake_ip(ip6));
+        assert_eq!(resolver.fake_ip().lookup(ip6).unwrap(), "demo.invalid");
+
+        // HTTPS/SVCB queries return an empty NOERROR.
+        for qtype in [TYPE_HTTPS, TYPE_SVCB] {
+            let empty = resolver
+                .resolve_packet(&make_query("demo.invalid", qtype))
+                .unwrap();
+            assert_eq!(u16::from_be_bytes([empty[6], empty[7]]), 0);
+            assert_eq!(rcode(&empty), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_udp_upstream_and_excluded_suffix() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            loop {
+                let Ok((n, from)) = server.recv_from(&mut buf).await else {
+                    break;
+                };
+                let parsed = wire::parse_query(&buf[..n]).unwrap();
+                let answer = wire::build_a_response(&parsed, Ipv4Addr::new(10, 1, 2, 3), 60);
+                let _ = server.send_to(&answer, from).await;
+            }
+        });
+        let mut config = DnsConfig::default();
+        config.direct_server = addr;
+        config.remote_server = addr;
+        let (resolver, _) = resolver_with(config, RoutingMode::Global, vec![], None, true);
+
+        // Excluded suffix is not FakeIP; in Global mode it goes through the proxy,
+        // but force DIRECT mode for the upstream path here.
+        let (resolver, _) = resolver_with(resolver.config().clone(), RoutingMode::Direct, vec![], None, true);
+        let answer = resolver
+            .resolve_packet_async(&make_query("foo.local", TYPE_A))
+            .await
+            .unwrap();
+        assert_eq!(answer_ipv4(&answer), Ipv4Addr::new(10, 1, 2, 3));
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn proxy_tcp_dns_fallback_without_loopback_pair() {
+        let opened = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let driver = Arc::new(Outbound::new(ProxyDns {
+            opened: opened.clone(),
+            answer: Ipv4Addr::new(6, 7, 8, 9),
+        }));
+        let config = DnsConfig::default();
+        let (resolver, _) = resolver_with(config, RoutingMode::Global, vec![], Some(driver), true);
+        // `foo.local` is excluded from FakeIP even in Global mode, so it must be
+        // forwarded over the outbound's TCP DNS relay.
+        let answer = resolver
+            .resolve_packet_async(&make_query("foo.local", TYPE_A))
+            .await
+            .unwrap();
+        assert_eq!(rcode(&answer), 0);
+        assert_eq!(answer_ipv4(&answer), Ipv4Addr::new(6, 7, 8, 9));
+        assert_eq!(*opened.lock().unwrap(), vec!["1.1.1.1:53".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn udp_listener_serves_hosts_fakeip_and_reject() {
+        let mut config = DnsConfig::default();
+        config
+            .hosts
+            .insert("host.test".into(), vec!["127.0.0.42".parse().unwrap()]);
+        let rules = vec![RuleSpec::new("DOMAIN-SUFFIX", "blocked.invalid", "REJECT")];
+        let (resolver, _) = resolver_with(config, RoutingMode::Rule, rules, None, true);
+        let resolver = Arc::new(resolver);
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let (stop, stop_rx) = oneshot::channel();
+        let server = tokio::spawn(serve_udp(socket, resolver.clone(), false, stop_rx));
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut buf = [0u8; 4096];
+
+        client
+            .send_to(&make_query("host.test", TYPE_A), addr)
+            .await
+            .unwrap();
+        let (n, _) = timeout(DNS_TIMEOUT, client.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(answer_ipv4(&buf[..n]), Ipv4Addr::new(127, 0, 0, 42));
+
+        client
+            .send_to(&make_query("blocked.invalid", TYPE_A), addr)
+            .await
+            .unwrap();
+        let (n, _) = timeout(DNS_TIMEOUT, client.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rcode(&buf[..n]), RCODE_NXDOMAIN);
+
+        client
+            .send_to(&make_query("demo.invalid", TYPE_A), addr)
+            .await
+            .unwrap();
+        let (n, _) = timeout(DNS_TIMEOUT, client.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let ip = answer_ipv4(&buf[..n]);
+        assert!(resolver.fake_ip().is_fake_ip(IpAddr::V4(ip)));
+        let _ = stop.send(());
+        timeout(DNS_TIMEOUT, server).await.unwrap().unwrap().unwrap();
+        let _ = Host::Domain("unused".into());
+    }
+}

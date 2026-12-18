@@ -32,6 +32,21 @@ impl Target {
     }
 }
 
+
+pub fn check_inbound(socket: &TcpStream, allow_lan: bool) -> io::Result<()> {
+    let local = socket.local_addr()?;
+    let peer = socket.peer_addr()?;
+    let local_ok = if allow_lan {
+        crate::bind_ip_allowed(local.ip(), true)
+    } else {
+        local.ip().is_loopback()
+    };
+    if !crate::is_allowed_client(peer.ip(), allow_lan) || !local_ok {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
+}
+
 pub async fn reply(socket: &mut TcpStream, code: u8) -> io::Result<()> {
     socket.write_all(&[5, code, 0, 1, 0, 0, 0, 0, 0, 0]).await
 }
