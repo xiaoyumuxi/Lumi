@@ -2,6 +2,12 @@
 
 日期按北京时间首次发布计算。未发布内容不包含在当前安装包中。
 
+## v0.1.2 · 2026-12-19
+
+- Android：新增应用内检查更新、BSDIFF40 增量补丁合成、全量回退与 SHA-256 校验，支持校验后直接唤起系统安装器更新。
+- Android：新增设置页配置备份导出（JSON）与校验恢复，以及更新日志展示。
+- 桌面端与发布流程：NSH 签名更新清单（`latest.json`）与 GitHub Release 自动同步 `CHANGELOG.md` 更新日志；macOS 检测到只读隔离挂载（AppTranslocation）时在设置页给出修复指引。
+
 ## v0.1.1 · 2026-12-19
 
 - Android：内置 Tailscale 辅助进程（`liblumi_tailscale.so`），支持 Android 网络回调与切网同步、快捷磁贴（Quick Settings Tile）及桌面快捷方式。
