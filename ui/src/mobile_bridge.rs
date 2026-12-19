@@ -156,6 +156,9 @@ impl Ui {
             .set(self.revision.get_untracked().wrapping_add(1));
         req["revision"] = self.status.get_untracked()["revision"].clone();
         self.message.set(match string(&req, "op") {
+            "probe_all" => "正在并发测速全部节点…".into(),
+            "probe" => "正在测速…".into(),
+            "probe_connectivity_all" => "正在并发检测连通性…".into(),
             "update_check" => "正在检查更新…".into(),
             "update_download" => "正在下载并校验更新，请稍候…".into(),
             _ => "处理中…".into(),
@@ -229,7 +232,8 @@ impl Ui {
                             } else if data["loggedIn"] == true {
                                 self.message.set("已登录 Tailnet".into());
                             } else {
-                                self.message.set("正在等待 Tailscale 登录链接，请稍后重试".into());
+                                self.message
+                                    .set("正在等待 Tailscale 登录链接，请稍后重试".into());
                             }
                         }
                         "tailscale_logout" => {
@@ -238,8 +242,15 @@ impl Ui {
                         }
                         "tailscale_ping" => {
                             self.message.set(if data["ok"] == true {
-                                let via = if data["direct"] == true { "直连" } else { "中继" };
-                                format!("Tailscale {via} · {:.1} ms", data["latencyMs"].as_f64().unwrap_or(0.0))
+                                let via = if data["direct"] == true {
+                                    "直连"
+                                } else {
+                                    "中继"
+                                };
+                                format!(
+                                    "Tailscale {via} · {:.1} ms",
+                                    data["latencyMs"].as_f64().unwrap_or(0.0)
+                                )
                             } else {
                                 format!("Ping 失败：{}", string(&data, "error"))
                             });
@@ -271,13 +282,15 @@ impl Ui {
                                 info["releaseUrl"] = data["releaseUrl"].clone();
                             }
                             self.mobile_update.set(info);
-                            self.message.set("更新已校验完成，正在打开系统安装器…".into());
+                            self.message
+                                .set("更新已校验完成，正在打开系统安装器…".into());
                             self.open("lumi://update/install");
                         }
                         "backup_export" => {
                             let raw = string(&data, "backup").to_owned();
                             self.backup.set(raw);
-                            self.message.set("已导出配置备份，可点击「复制备份」保存".into());
+                            self.message
+                                .set("已导出配置备份，可点击「复制备份」保存".into());
                         }
                         "backup_import" => {
                             self.backup.set(String::new());

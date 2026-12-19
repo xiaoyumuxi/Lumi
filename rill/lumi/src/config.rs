@@ -1497,10 +1497,61 @@ fn sing_tls<'a>(m: &'a Value, server: &'a str, allow_reality: bool) -> Option<Op
     }))
 }
 
-fn sing_ws(m: &Value) -> Option<Option<&Value>> {
+#[derive(Clone, Copy)]
+enum TransportOpt<'a> {
+    None,
+    Ws(&'a Value),
+    Grpc { service: &'a str },
+}
+
+impl TransportOpt<'_> {
+    fn is_some(self) -> bool {
+        !matches!(self, Self::None)
+    }
+    fn is_ws(self) -> bool {
+        matches!(self, Self::Ws(_))
+    }
+}
+
+fn grpc_service_name(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim_start_matches('/');
+    if trimmed.is_empty()
+        || trimmed.len() > 256
+        || trimmed.ends_with('/')
+        || trimmed.contains("..")
+        || trimmed.bytes().any(|b| {
+            b <= 0x20
+                || b == 0x7f
+                || matches!(b, b'?' | b'#' | b'\\')
+                || (!b.is_ascii_alphanumeric() && !b"-._~!$&'()*+,;=:@/".contains(&b))
+        })
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
+fn sing_transport(m: &Value) -> Option<TransportOpt<'_>> {
     match m.get("transport") {
-        None | Some(Value::Null) => Some(None),
-        Some(w) if allowed(w, &["type", "path", "headers"]) && w["type"] == "ws" => Some(Some(w)),
+        None | Some(Value::Null) => Some(TransportOpt::None),
+        Some(w) if allowed(w, &["type", "path", "headers"]) && w["type"] == "ws" => {
+            Some(TransportOpt::Ws(w))
+        }
+        Some(g)
+            if allowed(
+                g,
+                &[
+                    "type",
+                    "service_name",
+                    "idle_timeout",
+                    "ping_timeout",
+                    "permit_without_stream",
+                ],
+            ) && g["type"] == "grpc" =>
+        {
+            let service = g["service_name"].as_str().and_then(grpc_service_name)?;
+            Some(TransportOpt::Grpc { service })
+        }
         _ => None,
     }
 }
@@ -1554,19 +1605,34 @@ fn parse_uuid(s: &str) -> Option<&str> {
     (id != uuid::Uuid::nil() && id.to_string().eq_ignore_ascii_case(s)).then_some(s)
 }
 
-fn ws_value(m: &Value, sing: bool) -> Option<Option<&Value>> {
+fn transport_value(m: &Value, sing: bool) -> Option<TransportOpt<'_>> {
     if sing {
-        return sing_ws(m);
+        return sing_transport(m);
     }
     let ws = m.get("ws-opts").filter(|v| !v.is_null());
+    let grpc = m.get("grpc-opts").filter(|v| !v.is_null());
     let network = match m.get("network") {
         None | Some(Value::Null) => "tcp",
         Some(Value::String(s)) => s.as_str(),
         _ => return None,
     };
     match network {
-        "tcp" if ws.is_none() => Some(None),
-        "ws" if ws.is_some_and(|w| only(w, &["path", "headers"])) => Some(ws),
+        "tcp" if ws.is_none() && grpc.is_none() => Some(TransportOpt::None),
+        "ws" if grpc.is_none() && ws.is_some_and(|w| only(w, &["path", "headers"])) => {
+            Some(TransportOpt::Ws(ws?))
+        }
+        "grpc"
+            if ws.is_none()
+                && grpc.is_some_and(|g| only(g, &["grpc-service-name", "service-name"])) =>
+        {
+            let g = grpc?;
+            let raw = g
+                .get("grpc-service-name")
+                .or_else(|| g.get("service-name"))
+                .and_then(Value::as_str)?;
+            let service = grpc_service_name(raw)?;
+            Some(TransportOpt::Grpc { service })
+        }
         _ => None,
     }
 }
@@ -1651,12 +1717,12 @@ fn clash_tls<'a>(
 struct VlessOpts<'a> {
     tls: bool,
     tls_info: SingTls<'a>,
-    ws: Option<&'a Value>,
+    transport: TransportOpt<'a>,
     flow: Option<&'a str>,
 }
 
 fn vless_options<'a>(m: &'a Value, server: &'a str, sing: bool) -> Option<VlessOpts<'a>> {
-    let ws = ws_value(m, sing)?;
+    let transport = transport_value(m, sing)?;
     if sing {
         if !allowed(
             m,
@@ -1682,11 +1748,11 @@ fn vless_options<'a>(m: &'a Value, server: &'a str, sing: bool) -> Option<VlessO
         };
         let tls_on = tls.is_some();
         if let Some(flow) = flow
-            && (flow != "xtls-rprx-vision" || !tls_on)
+            && (flow != "xtls-rprx-vision" || !tls_on || transport.is_some())
         {
             return None;
         }
-        if ws.is_some() && !tls_on {
+        if transport.is_some() && !tls_on {
             return None;
         }
         let tls_info = match tls {
@@ -1697,13 +1763,13 @@ fn vless_options<'a>(m: &'a Value, server: &'a str, sing: bool) -> Option<VlessO
                 reality: None,
             },
         };
-        if tls_info.reality.is_some() && ws.is_some() {
+        if tls_info.reality.is_some() && transport.is_ws() {
             return None;
         }
         return Some(VlessOpts {
             tls: tls_on,
             tls_info,
-            ws,
+            transport,
             flow,
         });
     }
@@ -1721,6 +1787,7 @@ fn vless_options<'a>(m: &'a Value, server: &'a str, sing: bool) -> Option<VlessO
             "skip-cert-verify",
             "network",
             "ws-opts",
+            "grpc-opts",
             "flow",
             "reality-opts",
         ],
@@ -1735,20 +1802,20 @@ fn vless_options<'a>(m: &'a Value, server: &'a str, sing: bool) -> Option<VlessO
         _ => return None,
     };
     if let Some(flow) = flow
-        && (flow != "xtls-rprx-vision" || !tls_on)
+        && (flow != "xtls-rprx-vision" || !tls_on || transport.is_some())
     {
         return None;
     }
-    if ws.is_some() && !tls_on {
+    if transport.is_some() && !tls_on {
         return None;
     }
-    if tls_info.reality.is_some() && ws.is_some() {
+    if tls_info.reality.is_some() && transport.is_ws() {
         return None;
     }
     Some(VlessOpts {
         tls: tls_on,
         tls_info,
-        ws,
+        transport,
         flow,
     })
 }
@@ -1898,11 +1965,11 @@ fn hy2_options<'a>(m: &'a Value, server: &'a str, sing: bool) -> Option<Hy2Opts<
 struct TrojanOpts<'a> {
     sni: &'a str,
     insecure: bool,
-    ws: Option<&'a Value>,
+    transport: TransportOpt<'a>,
 }
 
 fn trojan_options<'a>(m: &'a Value, server: &'a str, sing: bool) -> Option<TrojanOpts<'a>> {
-    let ws = ws_value(m, sing)?;
+    let transport = transport_value(m, sing)?;
     if sing {
         if !allowed(
             m,
@@ -1922,7 +1989,7 @@ fn trojan_options<'a>(m: &'a Value, server: &'a str, sing: bool) -> Option<Troja
         Some(TrojanOpts {
             sni: tls.sni,
             insecure: tls.insecure,
-            ws,
+            transport,
         })
     } else {
         if !allowed(
@@ -1938,6 +2005,7 @@ fn trojan_options<'a>(m: &'a Value, server: &'a str, sing: bool) -> Option<Troja
                 "skip-cert-verify",
                 "network",
                 "ws-opts",
+                "grpc-opts",
             ],
         ) {
             return None;
@@ -1949,14 +2017,14 @@ fn trojan_options<'a>(m: &'a Value, server: &'a str, sing: bool) -> Option<Troja
         Some(TrojanOpts {
             sni: tls.sni,
             insecure: tls.insecure,
-            ws,
+            transport,
         })
     }
 }
 
 struct VmessOpts<'a> {
     tls: Option<SingTls<'a>>,
-    ws: Option<&'a Value>,
+    transport: TransportOpt<'a>,
     cipher: &'static str,
 }
 
@@ -1996,7 +2064,7 @@ fn vmess_legacy_alter_id(m: &Value, sing: bool) -> bool {
 }
 
 fn vmess_options<'a>(m: &'a Value, server: &'a str, sing: bool) -> Option<VmessOpts<'a>> {
-    let ws = ws_value(m, sing)?;
+    let transport = transport_value(m, sing)?;
     if sing {
         if !allowed(
             m,
@@ -2017,7 +2085,11 @@ fn vmess_options<'a>(m: &'a Value, server: &'a str, sing: bool) -> Option<VmessO
         let tls = sing_tls(m, server, false)?;
         let cipher = vmess_cipher(m, "security")?;
         vmess_alter_id(m, true)?;
-        Some(VmessOpts { tls, ws, cipher })
+        Some(VmessOpts {
+            tls,
+            transport,
+            cipher,
+        })
     } else {
         if !allowed(
             m,
@@ -2035,6 +2107,7 @@ fn vmess_options<'a>(m: &'a Value, server: &'a str, sing: bool) -> Option<VmessO
                 "skip-cert-verify",
                 "network",
                 "ws-opts",
+                "grpc-opts",
             ],
         ) {
             return None;
@@ -2043,27 +2116,37 @@ fn vmess_options<'a>(m: &'a Value, server: &'a str, sing: bool) -> Option<VmessO
         let tls = tls_on.then_some(tls_info);
         let cipher = vmess_cipher(m, "cipher")?;
         vmess_alter_id(m, false)?;
-        Some(VmessOpts { tls, ws, cipher })
+        Some(VmessOpts {
+            tls,
+            transport,
+            cipher,
+        })
     }
 }
 
-fn append_ws_args(
+fn append_transport_args(
     args: &mut Vec<String>,
     env: &mut Vec<(String, String)>,
-    ws: Option<&Value>,
+    transport: TransportOpt<'_>,
 ) -> Option<()> {
-    let Some(ws) = ws else {
-        return Some(());
-    };
-    let headers = &ws["headers"];
-    let h = headers["Host"].as_str()?;
-    let path = ws["path"].as_str()?;
-    if !only(headers, &["Host"]) || !host(h) || h.contains(':') || !ws_path(path) {
-        return None;
+    match transport {
+        TransportOpt::None => Some(()),
+        TransportOpt::Ws(ws) => {
+            let headers = &ws["headers"];
+            let h = headers["Host"].as_str()?;
+            let path = ws["path"].as_str()?;
+            if !only(headers, &["Host"]) || !host(h) || h.contains(':') || !ws_path(path) {
+                return None;
+            }
+            args.extend(["--ws-host".into(), h.into(), "--ws-path-env".into()]);
+            env.push(("RILL_WS_PATH".into(), path.into()));
+            Some(())
+        }
+        TransportOpt::Grpc { service } => {
+            args.extend(["--grpc-service".into(), service.into()]);
+            Some(())
+        }
     }
-    args.extend(["--ws-host".into(), h.into(), "--ws-path-env".into()]);
-    env.push(("RILL_WS_PATH".into(), path.into()));
-    Some(())
 }
 
 fn parse_node(m: &Value, name: &str, sing: bool, dir: Option<&str>) -> Option<Node> {
@@ -2187,13 +2270,13 @@ fn parse_node_info(
                 }
             }
             let mut env = vec![("RILL_VLESS_UUID".into(), uuid.into())];
-            append_ws_args(&mut args, &mut env, opts.ws)?;
+            append_transport_args(&mut args, &mut env, opts.transport)?;
             let summary = NodeSummary {
                 name: name.into(),
                 protocol: "VLESS",
-                udp: opts.ws.is_none(),
+                udp: !opts.transport.is_some(),
                 tls: opts.tls,
-                ws: opts.ws.is_some(),
+                ws: opts.transport.is_ws(),
             };
             Some((
                 Node {
@@ -2254,13 +2337,13 @@ fn parse_node_info(
                 args.push("--insecure".into());
             }
             let mut env = vec![("RILL_TROJAN_PASSWORD".into(), password.into())];
-            append_ws_args(&mut args, &mut env, opts.ws)?;
+            append_transport_args(&mut args, &mut env, opts.transport)?;
             let summary = NodeSummary {
                 name: name.into(),
                 protocol: "Trojan",
-                udp: opts.ws.is_none(),
+                udp: !opts.transport.is_some(),
                 tls: true,
-                ws: opts.ws.is_some(),
+                ws: opts.transport.is_ws(),
             };
             Some((
                 Node {
@@ -2284,13 +2367,13 @@ fn parse_node_info(
             }
             args.extend(["--cipher".into(), opts.cipher.into()]);
             let mut env = vec![("RILL_VMESS_UUID".into(), uuid.into())];
-            append_ws_args(&mut args, &mut env, opts.ws)?;
+            append_transport_args(&mut args, &mut env, opts.transport)?;
             let summary = NodeSummary {
                 name: name.into(),
                 protocol: "VMess",
-                udp: opts.ws.is_none(),
+                udp: !opts.transport.is_some(),
                 tls: opts.tls.is_some(),
-                ws: opts.ws.is_some(),
+                ws: opts.transport.is_ws(),
             };
             Some((
                 Node {
@@ -3521,5 +3604,95 @@ proxy-groups: []";
             rules[4],
             json!({"type":"MATCH","payload":"","target":"DIRECT"})
         );
+    }
+
+    #[test]
+    fn grpc_transport_parses_for_trojan_vmess_and_vless() {
+        let clash = r#"
+proxies:
+  - name: TJ-GRPC
+    type: trojan
+    server: tj.example.com
+    port: 443
+    password: secret-password
+    sni: tj.example.com
+    network: grpc
+    grpc-opts:
+      grpc-service-name: GunService
+  - name: VM-GRPC
+    type: vmess
+    server: vm.example.com
+    port: 443
+    uuid: 11111111-1111-1111-1111-111111111111
+    alterId: 0
+    cipher: auto
+    tls: true
+    servername: vm.example.com
+    network: grpc
+    grpc-opts:
+      grpc-service-name: /vm/gun
+  - name: VL-GRPC
+    type: vless
+    server: vl.example.com
+    port: 443
+    uuid: 22222222-2222-2222-2222-222222222222
+    tls: true
+    servername: vl.example.com
+    network: grpc
+    grpc-opts:
+      grpc-service-name: vless-svc
+"#;
+        let report = inspect_import(clash).unwrap();
+        assert_eq!(report.accepted.len(), 3);
+        assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+        let doc: Value = serde_json::from_str(&report.sanitized_payload).unwrap();
+        let proxies = doc["proxies"].as_array().unwrap();
+        for (item, expected_svc) in proxies.iter().zip(["GunService", "vm/gun", "vless-svc"]) {
+            let name = item["name"].as_str().unwrap();
+            let node = parse_node(item, name, false, None).unwrap();
+            assert!(
+                node.args
+                    .windows(2)
+                    .any(|w| w == ["--grpc-service", expected_svc]),
+                "{:?}",
+                node.args
+            );
+            if item["type"] != "vless" {
+                rill::pool::build_node(&node.args, &node.env).unwrap();
+            }
+        }
+
+        let sing = json!({
+            "outbounds": [
+                {
+                    "tag": "SB-TJ-GRPC",
+                    "type": "trojan",
+                    "server": "tj.example.com",
+                    "server_port": 443,
+                    "password": "secret-password",
+                    "tls": {"enabled": true, "server_name": "tj.example.com"},
+                    "transport": {
+                        "type": "grpc",
+                        "service_name": "GunService",
+                        "idle_timeout": "15s",
+                        "ping_timeout": "15s",
+                        "permit_without_stream": false
+                    }
+                }
+            ]
+        })
+        .to_string();
+        let sb_report = inspect_import(&sing).unwrap();
+        assert_eq!(sb_report.accepted.len(), 1);
+        assert!(sb_report.skipped.is_empty(), "{:?}", sb_report.skipped);
+        let sb_doc: Value = serde_json::from_str(&sb_report.sanitized_payload).unwrap();
+        let sb_node = parse_node(&sb_doc["outbounds"][0], "SB-TJ-GRPC", true, None).unwrap();
+        assert!(
+            sb_node
+                .args
+                .windows(2)
+                .any(|w| w == ["--grpc-service", "GunService"])
+        );
+        rill::pool::build_node(&sb_node.args, &sb_node.env).unwrap();
     }
 }

@@ -1,5 +1,9 @@
 //! Trojan client driver: SHA-224 password preamble over TLS (TCP and UDP).
-use super::{Outbound, Parameters, ws::WsEndpoint};
+use super::{
+    Outbound, Parameters,
+    grpc::{GrpcEndpoint, GrpcStream},
+    ws::WsEndpoint,
+};
 use crate::{
     dispatch::Driver,
     model::{Proxy, Secret, Server, Tls},
@@ -27,7 +31,16 @@ pub(crate) fn factory(p: &mut Parameters) -> Result<Outbound, &'static str> {
     for pair in args.windows(2) {
         if matches!(
             pair[0].to_str(),
-            Some("--module-dir" | "--server" | "--sni" | "--ca" | "--ws-host" | "--ws-path")
+            Some(
+                "--module-dir"
+                    | "--server"
+                    | "--sni"
+                    | "--ca"
+                    | "--ws-host"
+                    | "--ws-path"
+                    | "--grpc-service"
+                    | "--grpc-authority",
+            )
         ) && pair[1].as_encoded_bytes().starts_with(b"--")
         {
             return Err("invalid arguments");
@@ -39,6 +52,10 @@ pub(crate) fn factory(p: &mut Parameters) -> Result<Outbound, &'static str> {
         .filter(|value| valid_password(value))
         .ok_or("missing or invalid RILL_TROJAN_PASSWORD")?;
     let ws = WsEndpoint::parse(&mut p.args)?;
+    let grpc = GrpcEndpoint::parse(&mut p.args)?;
+    if ws.is_some() && grpc.is_some() {
+        return Err("WS conflicts with gRPC");
+    }
     let node = p.remote_node(
         server.clone(),
         Some(tls.clone()),
@@ -47,7 +64,7 @@ pub(crate) fn factory(p: &mut Parameters) -> Result<Outbound, &'static str> {
         },
     );
     node.validate()?;
-    build(server, tls, password, ws)
+    build(server, tls, password, ws, grpc)
 }
 
 fn valid_password(value: &str) -> bool {
@@ -59,9 +76,13 @@ pub(crate) fn build(
     tls: Tls,
     password: String,
     ws: Option<WsEndpoint>,
+    grpc: Option<GrpcEndpoint>,
 ) -> Result<Outbound, &'static str> {
     if !valid_password(&password) {
         return Err("invalid Trojan password");
+    }
+    if ws.is_some() && grpc.is_some() {
+        return Err("WS conflicts with gRPC");
     }
     let Server { host, port } = server;
     let address = if host.contains(':') {
@@ -69,33 +90,47 @@ pub(crate) fn build(
     } else {
         format!("{host}:{port}")
     };
-    let (connector, peer) = super::tls_client(&tls, &host)?;
+    let authority = tls.sni.clone().unwrap_or_else(|| host.clone());
+    let alpn: &[&[u8]] = if grpc.is_some() { &[b"h2"] } else { &[] };
+    let (connector, peer) = super::tls_client_alpn(&tls, &host, alpn)?;
     let hash = hex_lower(&sha224(password.as_bytes()));
     Ok(Outbound::new(Trojan {
         address,
+        authority,
         hash,
         connector,
         peer,
         ws,
+        grpc,
     }))
 }
 
 #[derive(Clone)]
 struct Trojan {
     address: String,
+    authority: String,
     hash: String,
     connector: TlsConnector,
     peer: ServerName<'static>,
     ws: Option<WsEndpoint>,
+    grpc: Option<GrpcEndpoint>,
 }
 
 impl Trojan {
     async fn dial(&self) -> io::Result<Conn> {
         let tcp = TcpStream::connect(&self.address).await?;
+        let _ = tcp.set_nodelay(true);
         let tls = self.connector.connect(self.peer.clone(), tcp).await?;
-        match &self.ws {
-            Some(ws) => Ok(Conn::Ws(ws.clone().upgrade(tls, true).await?)),
-            None => Ok(Conn::Tls(tls)),
+        match (&self.ws, &self.grpc) {
+            (Some(ws), None) => Ok(Conn::Ws(ws.clone().upgrade(tls, true).await?)),
+            (None, Some(grpc)) => Ok(Conn::Grpc(
+                grpc.clone().upgrade(tls, &self.authority, true).await?,
+            )),
+            (None, None) => Ok(Conn::Tls(tls)),
+            (Some(_), Some(_)) => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "WS conflicts with gRPC",
+            )),
         }
     }
 
@@ -160,6 +195,7 @@ impl Driver for Trojan {
 enum Conn {
     Tls(TlsStream<TcpStream>),
     Ws(super::ws::Binary<TlsStream<TcpStream>>),
+    Grpc(GrpcStream),
 }
 
 impl AsyncRead for Conn {
@@ -171,6 +207,7 @@ impl AsyncRead for Conn {
         match self.get_mut() {
             Conn::Tls(inner) => Pin::new(inner).poll_read(cx, buf),
             Conn::Ws(inner) => Pin::new(inner).poll_read(cx, buf),
+            Conn::Grpc(inner) => Pin::new(inner).poll_read(cx, buf),
         }
     }
 }
@@ -184,6 +221,7 @@ impl AsyncWrite for Conn {
         match self.get_mut() {
             Conn::Tls(inner) => Pin::new(inner).poll_write(cx, buf),
             Conn::Ws(inner) => Pin::new(inner).poll_write(cx, buf),
+            Conn::Grpc(inner) => Pin::new(inner).poll_write(cx, buf),
         }
     }
 
@@ -191,6 +229,7 @@ impl AsyncWrite for Conn {
         match self.get_mut() {
             Conn::Tls(inner) => Pin::new(inner).poll_flush(cx),
             Conn::Ws(inner) => Pin::new(inner).poll_flush(cx),
+            Conn::Grpc(inner) => Pin::new(inner).poll_flush(cx),
         }
     }
 
@@ -198,6 +237,7 @@ impl AsyncWrite for Conn {
         match self.get_mut() {
             Conn::Tls(inner) => Pin::new(inner).poll_shutdown(cx),
             Conn::Ws(inner) => Pin::new(inner).poll_shutdown(cx),
+            Conn::Grpc(inner) => Pin::new(inner).poll_shutdown(cx),
         }
     }
 }

@@ -34,6 +34,9 @@ pico-args = "0.5"
 tokio-tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 ring = "0.17"
+h2 = "0.4"
+http = "1"
+bytes = "1"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["process"] }

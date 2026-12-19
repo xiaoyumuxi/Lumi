@@ -246,6 +246,33 @@ fn mutate(
     Ok(())
 }
 
+fn probe_runtime() -> Result<&'static tokio::runtime::Runtime, String> {
+    static RT: std::sync::OnceLock<Result<tokio::runtime::Runtime, String>> =
+        std::sync::OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .map_err(|_| INVALID.to_owned())
+    })
+    .as_ref()
+    .map_err(Clone::clone)
+}
+
+fn probe_pool(
+    db: &Value,
+    live_pool: Option<Arc<OutboundPool>>,
+    name: Option<&str>,
+) -> Result<Arc<OutboundPool>, String> {
+    if let Some(pool) = live_pool
+        && name.is_none_or(|n| pool.node_names().iter().any(|item| item == n))
+    {
+        return Ok(pool);
+    }
+    store::pool(db, name)
+}
+
 pub fn request(dir: &Path, q: &Value) -> Result<Value, String> {
     let op = text(q, "op")?;
     let mut guard = SESSION.lock().map_err(|_| INVALID)?;
@@ -343,47 +370,37 @@ pub fn request(dir: &Path, q: &Value) -> Result<Value, String> {
         return Ok(json!({"action":decision.action.label(),"rule":decision.rule_label}));
     }
     if op == "probe_all" {
+        let live_pool = guard.as_ref().map(|s| s.live.pool.clone());
         drop(guard);
         let url = CHECKS[0].1;
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|_| INVALID)?;
+        let rt = probe_runtime()?;
         return rt.block_on(async {
-            let pool = store::pool(&db, None)?;
+            let pool = probe_pool(&db, live_pool, None)?;
             let names: Vec<String> = pool
                 .node_names()
                 .into_iter()
                 .filter(|n| n != "TAILSCALE")
                 .collect();
             let total = names.len();
-            let sem = Arc::new(tokio::sync::Semaphore::new(8));
-            let mut set = tokio::task::JoinSet::new();
-            for name in names {
-                let pool = pool.clone();
-                let sem = sem.clone();
-                set.spawn(async move {
-                    let _permit = sem.acquire_owned().await.ok();
-                    let res = pool.probe_delay(&name, url, 5000).await;
-                    let item = match res {
-                        Ok(r) => json!({
-                            "ok": r["ok"] == true,
-                            "delayMs": r["delayMs"],
-                            "httpStatus": r["httpStatus"],
-                        }),
-                        Err(_) => json!({"ok": false}),
-                    };
-                    (name, item)
-                });
-            }
+            let response = pool.probe_delays(Some(names), url, 5000).await;
             let mut results = serde_json::Map::new();
             let mut ok_count = 0usize;
-            while let Some(joined) = set.join_next().await {
-                if let Ok((name, item)) = joined {
-                    if item["ok"] == true {
+            for entry in response["results"].as_array().into_iter().flatten() {
+                if let Some(name) = entry["node"].as_str() {
+                    let ok = entry["ok"] == true;
+                    if ok {
                         ok_count += 1;
                     }
-                    results.insert(name, item);
+                    let item = if ok {
+                        json!({
+                            "ok": true,
+                            "delayMs": entry["delayMs"],
+                            "httpStatus": entry["httpStatus"],
+                        })
+                    } else {
+                        json!({"ok": false})
+                    };
+                    results.insert(name.to_owned(), item);
                 }
             }
             log("info", "已完成全量节点测速");
@@ -395,6 +412,7 @@ pub fn request(dir: &Path, q: &Value) -> Result<Value, String> {
         });
     }
     if op == "probe_connectivity_all" {
+        let live_pool = guard.as_ref().map(|s| s.live.pool.clone());
         drop(guard);
         let name = q["name"]
             .as_str()
@@ -407,12 +425,9 @@ pub fn request(dir: &Path, q: &Value) -> Result<Value, String> {
                     .map(ToOwned::to_owned)
             })
             .ok_or_else(|| "请先激活配置并选择节点".to_owned())?;
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|_| INVALID)?;
+        let rt = probe_runtime()?;
         return rt.block_on(async {
-            let pool = store::pool(&db, Some(&name))?;
+            let pool = probe_pool(&db, live_pool, Some(&name))?;
             let mut set = tokio::task::JoinSet::new();
             for (id, url) in CHECKS {
                 let pool = pool.clone();
@@ -449,18 +464,16 @@ pub fn request(dir: &Path, q: &Value) -> Result<Value, String> {
         });
     }
     if op == "probe" {
+        let live_pool = guard.as_ref().map(|s| s.live.pool.clone());
         drop(guard);
         let name = text(q, "name")?;
         let (_, url) = CHECKS
             .iter()
             .find(|(id, _)| q["target"] == *id)
             .ok_or(INVALID)?;
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|_| INVALID)?;
+        let rt = probe_runtime()?;
         return rt.block_on(async {
-            let pool = store::pool(&db, Some(name))?;
+            let pool = probe_pool(&db, live_pool, Some(name))?;
             let result = pool
                 .probe_delay(name, url, 6000)
                 .await

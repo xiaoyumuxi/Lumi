@@ -225,6 +225,7 @@ impl Driver for Ss {
     async fn open(&self, target: &Target) -> io::Result<SsStream> {
         let (kind, address) = target_parts(target)?;
         let stream = TcpStream::connect(&self.server).await?;
+        let _ = stream.set_nodelay(true);
         let session = self.config.create_session(kind, &address, target.port)?;
         Ok(SsStream::new(stream, session))
     }
