@@ -1,18 +1,34 @@
-//! Mobile builds do not persist `.rrs` rule sets; config parsing shares the
-//! desktop config module and only needs this boundary to compile.
-use rill::router::{RuleSet, RuleSpec};
-use serde_json::{Value, json};
-use std::{collections::HashMap, path::Path, sync::Arc};
+//! Mobile builds support built-in compiled `.rrs` rule sets (such as `cn-direct`);
+//! user-persisted `.rrs` files remain desktop-only for now.
+use rill::router::{RuleSet, RuleSpec, builtin_rule_set_bytes, encode_base64};
+use serde_json::Value;
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    sync::Arc,
+};
 
 pub fn load_referenced(
     _data_dir: &Path,
     rules: &[RuleSpec],
 ) -> Result<(HashMap<String, Arc<RuleSet>>, Value), String> {
-    if rules
-        .iter()
-        .any(|spec| spec.kind.eq_ignore_ascii_case("RULE-SET"))
-    {
-        return Err("rule sets are not supported on mobile".to_string());
+    let mut seen = HashSet::new();
+    let mut sets = HashMap::new();
+    let mut encoded = serde_json::Map::new();
+    for spec in rules {
+        if !spec.kind.eq_ignore_ascii_case("RULE-SET") {
+            continue;
+        }
+        if !seen.insert(spec.payload.clone()) {
+            continue;
+        }
+        let Some(bytes) = builtin_rule_set_bytes(&spec.payload) else {
+            return Err(format!("rule set {} is not supported on mobile", spec.payload));
+        };
+        let set = RuleSet::from_bytes(bytes)
+            .map_err(|error| format!("invalid rule set {}: {error}", spec.payload))?;
+        encoded.insert(spec.payload.clone(), Value::String(encode_base64(bytes)));
+        sets.insert(spec.payload.clone(), Arc::new(set));
     }
-    Ok((HashMap::new(), json!({})))
+    Ok((sets, Value::Object(encoded)))
 }

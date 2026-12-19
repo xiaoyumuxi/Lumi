@@ -3,10 +3,15 @@
 //! format conversion, and zero-downtime hot swapping.
 #![forbid(unsafe_code)]
 
+pub mod builtin;
 pub mod convert;
 pub mod rrs;
 
-pub use convert::{ConvertReport, convert_to_rrs};
+pub use builtin::{
+    BUILTIN_CN_DIRECT_PROFILE, BUILTIN_CN_DIRECT_SET, builtin_rule_profiles, builtin_rule_set,
+    builtin_rule_set_bytes, builtin_rule_set_summaries, is_builtin_rule_set,
+};
+pub use convert::{ConvertReport, convert_bytes_to_rrs, convert_to_rrs};
 pub use rrs::{MAX_RRS_BYTES, RrsBuilder, RrsStats, RuleSet, decode_base64, encode_base64};
 
 use crate::{
