@@ -1,5 +1,7 @@
+#[cfg(target_os = "macos")]
+use lumi_tun_helper::launchd_plist;
 use lumi_tun_helper::{
-    DEFAULT_SOCKET, HELPER_VERSION, StartParams, json_response, launchd_plist, parse_http_request,
+    DEFAULT_SOCKET, HELPER_VERSION, StartParams, json_response, parse_http_request,
     print_install_plan,
 };
 use serde_json::json;
@@ -1099,7 +1101,7 @@ mod platform {
                     "127.0.0.1".into(),
                 ],
             ];
-            let mut applied = Vec::new();
+            let mut applied: Vec<Vec<String>> = Vec::new();
             for cmd in commands {
                 let status = Command::new(&cmd[0])
                     .args(&cmd[1..])

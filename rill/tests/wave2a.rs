@@ -19,7 +19,15 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-const UUID: &str = "11111111-1111-1111-1111-111111111111";
+// Preserve live TCP flows across rule updates even without static Direct.
+const TCP_ROUTE: &str = if cfg!(feature = "static-direct") {
+    "DIRECT"
+} else {
+    "A"
+};
+
+#[path = "support/echo.rs"]
+mod echo;
 
 fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
@@ -27,78 +35,6 @@ fn free_port() -> u16 {
         .local_addr()
         .unwrap()
         .port()
-}
-
-async fn spawn_vless_echo() -> (SocketAddr, tokio::task::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let handle = tokio::spawn(async move {
-        loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
-                break;
-            };
-            tokio::spawn(async move {
-                let mut head = [0u8; 17];
-                if stream.read_exact(&mut head).await.is_err() {
-                    return;
-                }
-                let mut addons_len = [0u8; 1];
-                if stream.read_exact(&mut addons_len).await.is_err() {
-                    return;
-                }
-                if addons_len[0] > 0 {
-                    let mut skip = vec![0u8; addons_len[0] as usize];
-                    if stream.read_exact(&mut skip).await.is_err() {
-                        return;
-                    }
-                }
-                let mut fixed = [0u8; 4];
-                if stream.read_exact(&mut fixed).await.is_err() {
-                    return;
-                }
-                match fixed[3] {
-                    1 => {
-                        let mut b = [0u8; 4];
-                        if stream.read_exact(&mut b).await.is_err() {
-                            return;
-                        }
-                    }
-                    2 => {
-                        let mut len = [0u8; 1];
-                        if stream.read_exact(&mut len).await.is_err() {
-                            return;
-                        }
-                        let mut domain = vec![0u8; len[0] as usize];
-                        if stream.read_exact(&mut domain).await.is_err() {
-                            return;
-                        }
-                    }
-                    3 => {
-                        let mut b = [0u8; 16];
-                        if stream.read_exact(&mut b).await.is_err() {
-                            return;
-                        }
-                    }
-                    _ => return,
-                }
-                if stream.write_all(&[0, 0]).await.is_err() {
-                    return;
-                }
-                let mut buf = [0u8; 4096];
-                loop {
-                    match stream.read(&mut buf).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            if stream.write_all(&buf[..n]).await.is_err() {
-                                break;
-                            }
-                        }
-                    }
-                }
-            });
-        }
-    });
-    (addr, handle)
 }
 
 async fn spawn_tcp_echo() -> (SocketAddr, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
@@ -203,7 +139,8 @@ async fn spawn_lumi(pool_json: String, extra: Vec<String>) -> Running {
     let api: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_rill"));
     cmd.kill_on_drop(true);
-    cmd.env("RILL_VLESS_UUID", UUID).env("RILL_LUMI_NODE", "A");
+    cmd.env("RILL_VLESS_UUID", echo::UUID)
+        .env("RILL_LUMI_NODE", "A");
     cmd.arg("--listen")
         .arg("127.0.0.1:0")
         .arg("--inbound")
@@ -400,8 +337,7 @@ async fn http_connect_status(proxy: SocketAddr, target: &str) -> String {
         .to_string()
 }
 
-fn pool_document(vless_addr: SocketAddr, rules: Value, rule_sets: Option<Value>) -> String {
-    let node_args = json!(["vless", "--server", vless_addr.to_string(), "--plain"]);
+fn pool_document(echo_addr: SocketAddr, rules: Value, rule_sets: Option<Value>) -> String {
     let mut routing = json!({
         "mode": "rule",
         "rules": rules,
@@ -412,8 +348,8 @@ fn pool_document(vless_addr: SocketAddr, rules: Value, rule_sets: Option<Value>)
     json!({
         "primary": "A",
         "nodes": [
-            {"name": "A", "args": node_args, "env": [["RILL_VLESS_UUID", UUID]]},
-            {"name": "B", "args": node_args, "env": [["RILL_VLESS_UUID", UUID]]},
+            echo::node("A", echo_addr),
+            echo::node("B", echo_addr),
         ],
         "groups": [
             {"name": "Auto", "kind": "UrlTest", "all": ["A", "B"]},
@@ -426,7 +362,7 @@ fn pool_document(vless_addr: SocketAddr, rules: Value, rule_sets: Option<Value>)
 #[tokio::test]
 async fn rule_mode_tcp_udp_match_rule_set_and_hot_mode_switch() {
     timeout(Duration::from_secs(25), async {
-        let (vless_addr, vless_server) = spawn_vless_echo().await;
+        let (echo_addr, echo_server) = echo::spawn().await;
         let (tcp_addr, tcp_accepts, tcp_server) = spawn_tcp_echo().await;
         let (udp_echo_addr, udp_echo_server) = spawn_udp_echo(&[tcp_addr.port()]).await;
         let (udp_reject_addr, reject_hits, reject_server) =
@@ -447,14 +383,14 @@ async fn rule_mode_tcp_udp_match_rule_set_and_hot_mode_switch() {
 
         let rules = json!([
             {"type": "DOMAIN", "payload": "blocked.test", "target": "REJECT"},
-            {"type": "DOMAIN", "payload": "localhost", "target": "DIRECT"},
+            {"type": "DOMAIN", "payload": "localhost", "target": TCP_ROUTE},
             {"type": "DOMAIN-SUFFIX", "payload": "node.test", "target": "Auto"},
             {"type": "DST-PORT", "payload": udp_echo_addr.port().to_string(), "target": "DIRECT"},
             {"type": "DST-PORT", "payload": udp_reject_addr.port().to_string(), "target": "REJECT"},
             {"type": "DST-PORT", "payload": udp_node_addr.port().to_string(), "target": "Auto"},
-            {"type": "RULE-SET", "payload": "cn", "target": "DIRECT"}
+            {"type": "RULE-SET", "payload": "cn", "target": TCP_ROUTE}
         ]);
-        let pool = pool_document(vless_addr, rules, Some(json!({"cn": rule_set})));
+        let pool = pool_document(echo_addr, rules, Some(json!({"cn": rule_set})));
         let mut running = spawn_lumi(pool, vec!["--shards".into(), "2".into()]).await;
 
         let (status, health) = http(running.ipc, "GET", "/internal/health", None).await;
@@ -511,8 +447,8 @@ async fn rule_mode_tcp_udp_match_rule_set_and_hot_mode_switch() {
         .await;
         assert_eq!(matched["ruleIndex"], 6);
         assert_eq!(matched["rule"], "RULE-SET,cn");
-        assert_eq!(matched["action"], "DIRECT");
-        assert_eq!(matched["resolvedOutbound"], "DIRECT");
+        assert_eq!(matched["action"], TCP_ROUTE);
+        assert_eq!(matched["resolvedOutbound"], TCP_ROUTE);
 
         let (_, matched) = http(
             running.ipc,
@@ -547,24 +483,24 @@ async fn rule_mode_tcp_udp_match_rule_set_and_hot_mode_switch() {
             assert_eq!(status, 400, "{bad}");
         }
 
-        // TCP: domain DIRECT.
+        // TCP: domain rule.
         let known = known_ids(running.ipc).await;
-        let mut direct_before =
+        let mut live_before =
             socks_connect(running.proxy, &format!("localhost:{}", tcp_addr.port())).await;
-        echo_roundtrip(&mut direct_before, b"via-domain-direct").await;
+        echo_roundtrip(&mut live_before, b"via-domain-direct").await;
         let entry = wait_for_new_connection(running.ipc, &known).await;
         assert_eq!(entry["network"], "tcp");
-        assert_eq!(entry["outbound"], "DIRECT");
+        assert_eq!(entry["outbound"], TCP_ROUTE);
         assert_eq!(entry["rule"], "DOMAIN,localhost");
         assert_eq!(entry["target"], format!("localhost:{}", tcp_addr.port()));
 
-        // TCP: IP via RULE-SET DIRECT.
+        // TCP: IP via RULE-SET.
         let known = known_ids(running.ipc).await;
         let mut via_set =
             socks_connect(running.proxy, &format!("127.0.0.1:{}", tcp_addr.port())).await;
         echo_roundtrip(&mut via_set, b"via-rule-set").await;
         let entry = wait_for_new_connection(running.ipc, &known).await;
-        assert_eq!(entry["outbound"], "DIRECT");
+        assert_eq!(entry["outbound"], TCP_ROUTE);
         assert_eq!(entry["rule"], "RULE-SET,cn");
 
         // TCP: REJECT -> SOCKS code 2 and HTTP 403.
@@ -606,18 +542,27 @@ async fn rule_mode_tcp_udp_match_rule_set_and_hot_mode_switch() {
             .await
             .unwrap();
         let mut buf = [0u8; 2048];
-        let (n, _) = timeout(Duration::from_secs(3), udp.recv_from(&mut buf))
-            .await
-            .unwrap()
-            .unwrap();
-        let (_, payload) = rill::socks::datagram(&buf[..n]).unwrap();
-        assert_eq!(payload, b"hello-udp");
-        let entry = wait_for_new_connection(running.ipc, &known).await;
-        assert_eq!(entry["network"], "udp");
-        assert_eq!(entry["outbound"], "DIRECT");
-        assert_eq!(entry["rule"], format!("DST-PORT,{}", udp_echo_addr.port()));
-        assert_eq!(entry["upload"], 9);
-        assert_eq!(entry["download"], 9);
+        if cfg!(feature = "static-direct") {
+            let (n, _) = timeout(Duration::from_secs(3), udp.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            let (_, payload) = rill::socks::datagram(&buf[..n]).unwrap();
+            assert_eq!(payload, b"hello-udp");
+            let entry = wait_for_new_connection(running.ipc, &known).await;
+            assert_eq!(entry["network"], "udp");
+            assert_eq!(entry["outbound"], "DIRECT");
+            assert_eq!(entry["rule"], format!("DST-PORT,{}", udp_echo_addr.port()));
+            assert_eq!(entry["upload"], 9);
+            assert_eq!(entry["download"], 9);
+        } else {
+            assert!(
+                timeout(Duration::from_millis(400), udp.recv_from(&mut buf))
+                    .await
+                    .is_err(),
+                "unavailable Direct must drop UDP"
+            );
+        }
 
         let reject_target = format!("127.0.0.1:{}", udp_reject_addr.port());
         udp.send_to(&udp_packet(&reject_target, b"drop-me"), relay)
@@ -658,15 +603,22 @@ async fn rule_mode_tcp_udp_match_rule_set_and_hot_mode_switch() {
         let (_, health) = http(running.ipc, "GET", "/internal/health", None).await;
         assert_eq!(health["mode"], "direct");
         assert_eq!(health["ruleCount"], 7);
-        echo_roundtrip(&mut direct_before, b"still-alive-direct").await;
+        echo_roundtrip(&mut live_before, b"still-alive-direct").await;
 
-        let known = known_ids(running.ipc).await;
-        let mut direct_mode =
-            socks_connect(running.proxy, &format!("localhost:{}", tcp_addr.port())).await;
-        echo_roundtrip(&mut direct_mode, b"mode-direct").await;
-        let entry = wait_for_new_connection(running.ipc, &known).await;
-        assert_eq!(entry["outbound"], "DIRECT");
-        assert_eq!(entry["rule"], "DIRECT");
+        let target = format!("localhost:{}", tcp_addr.port());
+        let direct_mode = if cfg!(feature = "static-direct") {
+            let known = known_ids(running.ipc).await;
+            let mut stream = socks_connect(running.proxy, &target).await;
+            echo_roundtrip(&mut stream, b"mode-direct").await;
+            let entry = wait_for_new_connection(running.ipc, &known).await;
+            assert_eq!(entry["outbound"], "DIRECT");
+            assert_eq!(entry["rule"], "DIRECT");
+            Some(stream)
+        } else {
+            let (_, code) = socks_connect_code(running.proxy, &target).await;
+            assert_eq!(code, 7, "unavailable Direct must fail closed");
+            None
+        };
         let (_, matched) = http(
             running.ipc,
             "POST",
@@ -688,7 +640,7 @@ async fn rule_mode_tcp_udp_match_rule_set_and_hot_mode_switch() {
         .await;
         assert_eq!(status, 200);
         assert_eq!(body["mode"], "global");
-        echo_roundtrip(&mut direct_before, b"still-alive-global").await;
+        echo_roundtrip(&mut live_before, b"still-alive-global").await;
         let (_, health) = http(running.ipc, "GET", "/internal/health", None).await;
         assert_eq!(health["mode"], "global");
         assert_eq!(health["ruleCount"], 7);
@@ -722,13 +674,13 @@ async fn rule_mode_tcp_udp_match_rule_set_and_hot_mode_switch() {
         )
         .await;
         assert_eq!(status, 200);
-        echo_roundtrip(&mut direct_before, b"still-alive-rule").await;
+        echo_roundtrip(&mut live_before, b"still-alive-rule").await;
         let known = known_ids(running.ipc).await;
         let mut rule_again =
             socks_connect(running.proxy, &format!("localhost:{}", tcp_addr.port())).await;
         echo_roundtrip(&mut rule_again, b"mode-rule-again").await;
         let entry = wait_for_new_connection(running.ipc, &known).await;
-        assert_eq!(entry["outbound"], "DIRECT");
+        assert_eq!(entry["outbound"], TCP_ROUTE);
         assert_eq!(entry["rule"], "DOMAIN,localhost");
 
         drop(control);
@@ -742,15 +694,17 @@ async fn rule_mode_tcp_udp_match_rule_set_and_hot_mode_switch() {
         ));
         let exit = running.shutdown().await;
         assert!(exit.success());
-        vless_server.abort();
+        echo_server.abort();
         tcp_server.abort();
         udp_echo_server.abort();
         reject_server.abort();
         node_server.abort();
-        assert!(
-            tcp_accepts.load(Ordering::SeqCst) >= 1,
-            "direct TCP path never reached echo"
-        );
+        let accepts = tcp_accepts.load(Ordering::SeqCst);
+        if cfg!(feature = "static-direct") {
+            assert!(accepts >= 1, "direct TCP path never reached echo");
+        } else {
+            assert_eq!(accepts, 0, "unexpected direct TCP fallback");
+        }
         let _ = known_before_direct;
     })
     .await
@@ -760,13 +714,13 @@ async fn rule_mode_tcp_udp_match_rule_set_and_hot_mode_switch() {
 #[tokio::test]
 async fn hot_rule_updates_rule_sets_api_configs_and_fail_closed() {
     timeout(Duration::from_secs(25), async {
-        let (vless_addr, vless_server) = spawn_vless_echo().await;
+        let (echo_addr, echo_server) = echo::spawn().await;
         let (tcp_addr, tcp_accepts, tcp_server) = spawn_tcp_echo().await;
         let rules = json!([
-            {"type": "DOMAIN", "payload": "localhost", "target": "DIRECT"}
+            {"type": "DOMAIN", "payload": "localhost", "target": TCP_ROUTE}
         ]);
         // Routing comes from /internal/rules, but an initial plan is required.
-        let pool = pool_document(vless_addr, rules, None);
+        let pool = pool_document(echo_addr, rules, None);
         let mut running = spawn_lumi(pool, Vec::new()).await;
 
         let known = known_ids(running.ipc).await;
@@ -854,7 +808,7 @@ async fn hot_rule_updates_rule_sets_api_configs_and_fail_closed() {
         let fresh = encode_base64(&builder.compile().unwrap());
         let update = json!({
             "mode": "rule",
-            "rules": [{"type": "RULE-SET", "payload": "fresh", "target": "DIRECT"}],
+            "rules": [{"type": "RULE-SET", "payload": "fresh", "target": TCP_ROUTE}],
             "ruleSets": {"fresh": fresh}
         });
         let (status, body) = http(
@@ -876,15 +830,15 @@ async fn hot_rule_updates_rule_sets_api_configs_and_fail_closed() {
         assert_eq!(matched["matched"], true);
         assert_eq!(matched["ruleIndex"], 0);
         assert_eq!(matched["rule"], "RULE-SET,fresh");
-        assert_eq!(matched["action"], "DIRECT");
-        assert_eq!(matched["resolvedOutbound"], "DIRECT");
+        assert_eq!(matched["action"], TCP_ROUTE);
+        assert_eq!(matched["resolvedOutbound"], TCP_ROUTE);
 
         let known = known_ids(running.ipc).await;
         let mut fresh_conn =
             socks_connect(running.proxy, &format!("localhost:{}", tcp_addr.port())).await;
         echo_roundtrip(&mut fresh_conn, b"fresh-set").await;
         let entry = wait_for_new_connection(running.ipc, &known).await;
-        assert_eq!(entry["outbound"], "DIRECT");
+        assert_eq!(entry["outbound"], TCP_ROUTE);
         assert_eq!(entry["rule"], "RULE-SET,fresh");
         // The pre-existing connection is still on the old plan.
         echo_roundtrip(&mut live, b"live-still-ok").await;
@@ -933,7 +887,7 @@ async fn hot_rule_updates_rule_sets_api_configs_and_fail_closed() {
         drop(fresh_conn);
         let exit = running.shutdown().await;
         assert!(exit.success());
-        vless_server.abort();
+        echo_server.abort();
         tcp_server.abort();
     })
     .await

@@ -277,6 +277,22 @@ impl Registry {
         registry
     }
 
+    // Only pool fixtures opt into in-process drivers. Keep builtins() and
+    // typed construction feature-accurate even in unit tests.
+    #[cfg(test)]
+    pub(crate) fn for_pool_tests() -> Self {
+        let mut registry = Self::default();
+        registry
+            .register("direct", &[], |_| Ok(Outbound::new(direct::Direct)))
+            .unwrap();
+        #[cfg(feature = "static-vless")]
+        let vless = vless::factory;
+        #[cfg(not(feature = "static-vless"))]
+        let vless = vless::test_factory;
+        registry.register("vless", &[], vless).unwrap();
+        registry
+    }
+
     /// Reject the whole registration on any invalid or conflicting spelling.
     pub fn register(
         &mut self,

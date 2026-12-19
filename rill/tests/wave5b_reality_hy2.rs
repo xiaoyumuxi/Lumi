@@ -39,8 +39,24 @@ fn command() -> Command {
     cmd
 }
 
-async fn start(args: &[&str]) -> (Child, SocketAddr) {
-    start_command(command(), "SOCKS5", args).await
+async fn start(args: &[&str]) -> Option<(Child, SocketAddr)> {
+    let compiled = match args[0] {
+        "vless" => cfg!(feature = "static-vless"),
+        "hy2" => cfg!(feature = "static-hy2"),
+        other => panic!("unexpected protocol {other}"),
+    };
+    if compiled {
+        Some(start_command(command(), "SOCKS5", args).await)
+    } else {
+        // Without a signed module, even otherwise valid nodes must fail at startup.
+        let (code, stderr) = run_output(args, None, None).await;
+        assert_eq!(code, 2, "{stderr}");
+        assert!(
+            stderr.starts_with("failed to start outbound: invalid arguments"),
+            "{stderr}"
+        );
+        None
+    }
 }
 
 async fn start_command(mut cmd: Command, label: &str, args: &[&str]) -> (Child, SocketAddr) {
@@ -836,7 +852,7 @@ async fn reality_large_payload_flow_and_suites() {
         // TLS_AES_128_GCM_SHA256, no flow addons.
         let (server, pbk) =
             spawn_reality_server(Suite::Aes128Sha256, [1, 2, 3, 4, 0, 0, 0, 0], false, None).await;
-        let (child, local) = start(&[
+        if let Some((_child, local)) = start(&[
             "vless",
             "--server",
             &server.to_string(),
@@ -847,20 +863,21 @@ async fn reality_large_payload_flow_and_suites() {
             "--reality-sid",
             "01020304",
         ])
-        .await;
-        let stream = socks_open(local, "example.test", 443).await.unwrap();
-        let (mut rd, mut wr) = tokio::io::split(stream);
-        let payload: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
-        let expected = payload.clone();
-        let writer = tokio::spawn(async move {
-            wr.write_all(&payload).await.unwrap();
-            wr.shutdown().await.unwrap();
-        });
-        let mut echoed = vec![0u8; expected.len()];
-        rd.read_exact(&mut echoed).await.unwrap();
-        writer.await.unwrap();
-        assert_eq!(echoed, expected);
-        drop(child);
+        .await
+        {
+            let stream = socks_open(local, "example.test", 443).await.unwrap();
+            let (mut rd, mut wr) = tokio::io::split(stream);
+            let payload: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+            let expected = payload.clone();
+            let writer = tokio::spawn(async move {
+                wr.write_all(&payload).await.unwrap();
+                wr.shutdown().await.unwrap();
+            });
+            let mut echoed = vec![0u8; expected.len()];
+            rd.read_exact(&mut echoed).await.unwrap();
+            writer.await.unwrap();
+            assert_eq!(echoed, expected);
+        }
 
         // TLS_AES_256_GCM_SHA384, URL-safe unpadded key, vision flow addons.
         let (server, pbk) = spawn_reality_server(
@@ -876,7 +893,7 @@ async fn reality_large_payload_flow_and_suites() {
                 .replace('+', "-")
                 .replace('/', "_")
         };
-        let (child, local) = start(&[
+        if let Some((_child, local)) = start(&[
             "vless",
             "--server",
             &server.to_string(),
@@ -889,20 +906,21 @@ async fn reality_large_payload_flow_and_suites() {
             "--flow",
             "xtls-rprx-vision",
         ])
-        .await;
-        let mut stream = socks_open(local, "example.test", 80).await.unwrap();
-        let body = vec![0x5au8; 40_000];
-        stream.write_all(&body).await.unwrap();
-        let mut echoed = vec![0u8; body.len()];
-        stream.read_exact(&mut echoed).await.unwrap();
-        assert_eq!(echoed, body);
-        drop(child);
+        .await
+        {
+            let mut stream = socks_open(local, "example.test", 80).await.unwrap();
+            let body = vec![0x5au8; 40_000];
+            stream.write_all(&body).await.unwrap();
+            let mut echoed = vec![0u8; body.len()];
+            stream.read_exact(&mut echoed).await.unwrap();
+            assert_eq!(echoed, body);
+        }
 
         // TLS_CHACHA20_POLY1305_SHA256.
         let (server, pbk) =
             spawn_reality_server(Suite::Chacha20Sha256, [9, 9, 0, 0, 0, 0, 0, 0], false, None)
                 .await;
-        let (child, local) = start(&[
+        if let Some((_child, local)) = start(&[
             "vless",
             "--server",
             &server.to_string(),
@@ -913,13 +931,14 @@ async fn reality_large_payload_flow_and_suites() {
             "--reality-sid",
             "0909",
         ])
-        .await;
-        let mut stream = socks_open(local, "example.test", 80).await.unwrap();
-        stream.write_all(b"chacha").await.unwrap();
-        let mut echoed = [0u8; 6];
-        stream.read_exact(&mut echoed).await.unwrap();
-        assert_eq!(&echoed, b"chacha");
-        drop(child);
+        .await
+        {
+            let mut stream = socks_open(local, "example.test", 80).await.unwrap();
+            stream.write_all(b"chacha").await.unwrap();
+            let mut echoed = [0u8; 6];
+            stream.read_exact(&mut echoed).await.unwrap();
+            assert_eq!(&echoed, b"chacha");
+        }
     })
     .await
     .unwrap();
@@ -932,7 +951,7 @@ async fn reality_rejects_bad_key_short_id_and_certificate() {
         let (server, _pbk) =
             spawn_reality_server(Suite::Aes128Sha256, [1, 0, 0, 0, 0, 0, 0, 0], false, None).await;
         let wrong_key = base64_encode(&[7u8; 32], false, true);
-        let (child, local) = start(&[
+        if let Some((_child, local)) = start(&[
             "vless",
             "--server",
             &server.to_string(),
@@ -943,14 +962,15 @@ async fn reality_rejects_bad_key_short_id_and_certificate() {
             "--reality-sid",
             "01",
         ])
-        .await;
-        expect_rejected(local, "example.test", 443).await;
-        drop(child);
+        .await
+        {
+            expect_rejected(local, "example.test", 443).await;
+        }
 
         // Wrong short id: server rejects after decrypting the auth block.
         let (server, pbk) =
             spawn_reality_server(Suite::Aes128Sha256, [1, 0, 0, 0, 0, 0, 0, 0], false, None).await;
-        let (child, local) = start(&[
+        if let Some((_child, local)) = start(&[
             "vless",
             "--server",
             &server.to_string(),
@@ -961,14 +981,15 @@ async fn reality_rejects_bad_key_short_id_and_certificate() {
             "--reality-sid",
             "02",
         ])
-        .await;
-        expect_rejected(local, "example.test", 443).await;
-        drop(child);
+        .await
+        {
+            expect_rejected(local, "example.test", 443).await;
+        }
 
         // Tampered temporary certificate: HMAC check must fail.
         let (server, pbk) =
             spawn_reality_server(Suite::Aes128Sha256, [1, 0, 0, 0, 0, 0, 0, 0], true, None).await;
-        let (child, local) = start(&[
+        if let Some((_child, local)) = start(&[
             "vless",
             "--server",
             &server.to_string(),
@@ -979,9 +1000,10 @@ async fn reality_rejects_bad_key_short_id_and_certificate() {
             "--reality-sid",
             "01",
         ])
-        .await;
-        expect_rejected(local, "example.test", 443).await;
-        drop(child);
+        .await
+        {
+            expect_rejected(local, "example.test", 443).await;
+        }
     })
     .await
     .unwrap();
@@ -1134,7 +1156,7 @@ async fn reality_cli_validation() {
         .await;
         assert_eq!(code, 2);
         assert!(stderr.contains("insecure conflicts with --ca"), "{stderr}");
-        let (_child, _local) = start(&[
+        let _started = start(&[
             "vless",
             "--server",
             "127.0.0.1:1",
@@ -1327,6 +1349,15 @@ fn salamander_standard_vector_and_roundtrip() {
 #[tokio::test]
 async fn hy2_obfs_and_insecure_cli_validation() {
     timeout(LIMIT, async {
+        // The native factory rejects unsupported static options before
+        // parsing obfuscation credentials or TLS flags.
+        let expected_error = |static_error| {
+            if cfg!(feature = "static-hy2") {
+                static_error
+            } else {
+                "failed to start outbound: invalid arguments"
+            }
+        };
         // --insecure conflicts with --ca.
         let (code, stderr) = run_output(
             &[
@@ -1344,7 +1375,10 @@ async fn hy2_obfs_and_insecure_cli_validation() {
         )
         .await;
         assert_eq!(code, 2);
-        assert!(stderr.contains("insecure conflicts with --ca"), "{stderr}");
+        assert!(
+            stderr.contains(expected_error("insecure conflicts with --ca")),
+            "{stderr}"
+        );
 
         // Salamander password is only read from the environment.
         let (code, stderr) = run_output(
@@ -1354,7 +1388,10 @@ async fn hy2_obfs_and_insecure_cli_validation() {
         )
         .await;
         assert_eq!(code, 2);
-        assert!(stderr.contains("RILL_HY2_OBFS_PASSWORD"), "{stderr}");
+        assert!(
+            stderr.contains(expected_error("RILL_HY2_OBFS_PASSWORD")),
+            "{stderr}"
+        );
 
         // Too short (< 4 bytes) is rejected.
         let (code, stderr) = run_output(
@@ -1364,7 +1401,7 @@ async fn hy2_obfs_and_insecure_cli_validation() {
         )
         .await;
         assert_eq!(code, 2);
-        assert!(stderr.contains("obfs"), "{stderr}");
+        assert!(stderr.contains(expected_error("obfs")), "{stderr}");
 
         // Unknown obfuscation mode is rejected.
         let (code, _) = run_output(
@@ -1393,7 +1430,7 @@ async fn hy2_obfs_and_insecure_cli_validation() {
         assert_eq!(code, 2);
 
         // Valid Salamander + insecure starts (HY2 connects lazily).
-        let (_child, _local) = start(&[
+        let _started = start(&[
             "hy2",
             "--server",
             "127.0.0.1:1",

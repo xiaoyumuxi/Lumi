@@ -25,6 +25,26 @@ pub(crate) fn factory(p: &mut Parameters) -> Result<Outbound, &'static str> {
     super::build_node(node, ws)
 }
 
+#[cfg(all(test, not(feature = "static-vless")))]
+pub(crate) fn test_factory(p: &mut Parameters) -> Result<Outbound, &'static str> {
+    let (node, ws) = parse(p)?;
+    let Route::Remote {
+        server,
+        tls,
+        proxy: Proxy::Vless {
+            uuid,
+            reality,
+            flow,
+        },
+    } = node.route
+    else {
+        return Err("invalid VLESS node");
+    };
+    build_with(server, tls, uuid.into_inner(), ws, reality, flow, || {
+        Ok(Codec::Static)
+    })
+}
+
 pub(super) fn native_factory(p: &mut Parameters) -> Result<Outbound, &'static str> {
     // Check option boundaries before pico_args removes flags out of order.
     let args = p.args.clone().finish();

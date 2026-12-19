@@ -800,14 +800,7 @@ mod tests {
     }
 
     fn test_pool() -> Arc<OutboundPool> {
-        let driver = rill::builtin::Registry::builtins()
-            .build(
-                "direct",
-                None,
-                Duration::from_secs(1),
-                pico_args::Arguments::from_vec(vec![]),
-            )
-            .unwrap();
+        let driver = rill::builtin::Outbound::new(crate::NoDirect);
         OutboundPool::new("节点 A".into(), "VLESS", true, Arc::new(driver))
     }
 

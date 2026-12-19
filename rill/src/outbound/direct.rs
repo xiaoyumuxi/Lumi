@@ -1,4 +1,4 @@
-#[cfg(feature = "static-direct")]
+#[cfg(any(feature = "static-direct", test))]
 use crate::dispatch::Driver;
 use crate::{
     dns,
@@ -81,9 +81,9 @@ async fn resolve_ips(target: &Target) -> io::Result<Vec<IpAddr>> {
     }
 }
 
-#[cfg(feature = "static-direct")]
+#[cfg(any(feature = "static-direct", test))]
 pub(super) struct Direct;
-#[cfg(feature = "static-direct")]
+#[cfg(any(feature = "static-direct", test))]
 impl Driver for Direct {
     type Connection = TcpStream;
     async fn open(&self, target: &Target) -> io::Result<TcpStream> {
@@ -138,7 +138,7 @@ where
     .await
 }
 
-#[cfg(feature = "static-direct")]
+#[cfg(any(feature = "static-direct", test))]
 async fn connect_direct(peer: SocketAddr) -> io::Result<UdpSocket> {
     let bind = if peer.is_ipv4() {
         "0.0.0.0:0"

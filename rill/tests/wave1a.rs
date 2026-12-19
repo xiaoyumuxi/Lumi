@@ -3,12 +3,13 @@ use serde_json::{Value, json};
 use std::{net::SocketAddr, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::{TcpListener, TcpStream},
+    net::TcpStream,
     process::{Child, Command},
     time::{sleep, timeout},
 };
 
-const UUID: &str = "11111111-1111-1111-1111-111111111111";
+#[path = "support/echo.rs"]
+mod echo;
 
 fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
@@ -16,78 +17,6 @@ fn free_port() -> u16 {
         .local_addr()
         .unwrap()
         .port()
-}
-
-async fn spawn_vless_echo() -> (SocketAddr, tokio::task::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let handle = tokio::spawn(async move {
-        loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
-                break;
-            };
-            tokio::spawn(async move {
-                let mut head = [0u8; 17];
-                if stream.read_exact(&mut head).await.is_err() {
-                    return;
-                }
-                let mut addons_len = [0u8; 1];
-                if stream.read_exact(&mut addons_len).await.is_err() {
-                    return;
-                }
-                if addons_len[0] > 0 {
-                    let mut skip = vec![0u8; addons_len[0] as usize];
-                    if stream.read_exact(&mut skip).await.is_err() {
-                        return;
-                    }
-                }
-                let mut fixed = [0u8; 4];
-                if stream.read_exact(&mut fixed).await.is_err() {
-                    return;
-                }
-                match fixed[3] {
-                    1 => {
-                        let mut b = [0u8; 4];
-                        if stream.read_exact(&mut b).await.is_err() {
-                            return;
-                        }
-                    }
-                    2 => {
-                        let mut len = [0u8; 1];
-                        if stream.read_exact(&mut len).await.is_err() {
-                            return;
-                        }
-                        let mut domain = vec![0u8; len[0] as usize];
-                        if stream.read_exact(&mut domain).await.is_err() {
-                            return;
-                        }
-                    }
-                    3 => {
-                        let mut b = [0u8; 16];
-                        if stream.read_exact(&mut b).await.is_err() {
-                            return;
-                        }
-                    }
-                    _ => return,
-                }
-                if stream.write_all(&[0, 0]).await.is_err() {
-                    return;
-                }
-                let mut buf = [0u8; 4096];
-                loop {
-                    match stream.read(&mut buf).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            if stream.write_all(&buf[..n]).await.is_err() {
-                                break;
-                            }
-                        }
-                    }
-                }
-            });
-        }
-    });
-    (addr, handle)
 }
 
 struct Running {
@@ -126,7 +55,8 @@ async fn spawn_lumi(
     let api: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_rill"));
     cmd.kill_on_drop(true);
-    cmd.env("RILL_VLESS_UUID", UUID).env("RILL_LUMI_NODE", "A");
+    cmd.env("RILL_VLESS_UUID", echo::UUID)
+        .env("RILL_LUMI_NODE", "A");
     cmd.arg("--listen")
         .arg("127.0.0.1:0")
         .arg("--inbound")
@@ -258,14 +188,9 @@ async fn wait_active(addr: SocketAddr, expected: usize) {
 #[tokio::test]
 async fn shards_track_exact_tcp_bytes_and_graceful_shutdown() {
     timeout(Duration::from_secs(15), async {
-        let (vless_addr, vless_server) = spawn_vless_echo().await;
+        let (echo_addr, echo_server) = echo::spawn().await;
         let mut running = spawn_lumi(
-            vec![
-                "vless".into(),
-                "--server".into(),
-                vless_addr.to_string(),
-                "--plain".into(),
-            ],
+            echo::args(echo_addr),
             vec!["--shards".into(), "4".into()],
             None,
         )
@@ -310,7 +235,7 @@ async fn shards_track_exact_tcp_bytes_and_graceful_shutdown() {
         wait_active(running.ipc, 0).await;
         let exit = running.shutdown().await;
         assert!(exit.success());
-        vless_server.abort();
+        echo_server.abort();
     })
     .await
     .unwrap();
@@ -319,13 +244,12 @@ async fn shards_track_exact_tcp_bytes_and_graceful_shutdown() {
 #[tokio::test]
 async fn pool_stdin_hot_switch_preserves_existing_connections() {
     timeout(Duration::from_secs(15), async {
-        let (vless_addr, vless_server) = spawn_vless_echo().await;
-        let node_args = json!(["vless", "--server", vless_addr.to_string(), "--plain"]);
+        let (echo_addr, echo_server) = echo::spawn().await;
         let pool_json = json!({
             "primary": "A",
             "nodes": [
-                {"name": "A", "args": node_args, "env": [["RILL_VLESS_UUID", UUID]]},
-                {"name": "B", "args": node_args, "env": [["RILL_VLESS_UUID", UUID]]}
+                echo::node("A", echo_addr),
+                echo::node("B", echo_addr)
             ]
         })
         .to_string();
@@ -337,8 +261,16 @@ async fn pool_stdin_hot_switch_preserves_existing_connections() {
         assert_eq!(health["shards"], 2);
         let (_, proxies) = http(running.api, "GET", "/proxies", None).await;
         assert_eq!(proxies["proxies"]["GLOBAL"]["all"], json!(["A", "B"]));
-        assert_eq!(proxies["proxies"]["A"]["type"], "VLESS");
-        assert_eq!(proxies["proxies"]["B"]["udp"], true);
+        let protocol = if cfg!(feature = "static-vless") {
+            "VLESS"
+        } else {
+            "Tailscale"
+        };
+        assert_eq!(proxies["proxies"]["A"]["type"], protocol);
+        assert_eq!(
+            proxies["proxies"]["B"]["udp"],
+            cfg!(feature = "static-vless")
+        );
         assert_eq!(proxies["proxies"]["A"]["history"], json!([]));
 
         let mut conn1 = socks_connect(running.proxy, "127.0.0.1:80").await;
@@ -430,7 +362,7 @@ async fn pool_stdin_hot_switch_preserves_existing_connections() {
         assert_eq!(health["downloadTotal"], 24);
         let exit = running.shutdown().await;
         assert!(exit.success());
-        vless_server.abort();
+        echo_server.abort();
     })
     .await
     .unwrap();
@@ -439,14 +371,9 @@ async fn pool_stdin_hot_switch_preserves_existing_connections() {
 #[tokio::test]
 async fn ipc_security_validation_api_parity_and_cli_guards() {
     timeout(Duration::from_secs(15), async {
-        let (vless_addr, vless_server) = spawn_vless_echo().await;
+        let (echo_addr, echo_server) = echo::spawn().await;
         let mut running = spawn_lumi(
-            vec![
-                "vless".into(),
-                "--server".into(),
-                vless_addr.to_string(),
-                "--plain".into(),
-            ],
+            echo::args(echo_addr),
             vec!["--shards".into(), "auto".into()],
             None,
         )
@@ -541,7 +468,7 @@ async fn ipc_security_validation_api_parity_and_cli_guards() {
         assert_eq!(status, 501);
         let exit = running.shutdown().await;
         assert!(exit.success());
-        vless_server.abort();
+        echo_server.abort();
 
         // CLI guards: shard bounds, duplicates, and malformed pool input.
         for args in [

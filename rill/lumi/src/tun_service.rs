@@ -146,7 +146,7 @@ pub fn find_bundled_helper() -> Option<std::path::PathBuf> {
     candidate.is_file().then_some(candidate)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 fn macos_install_script(helper_src: &str) -> String {
     format!(
         "/bin/launchctl bootout system/com.lumi.tun 2>/dev/null || /bin/launchctl bootout system /Library/LaunchDaemons/com.lumi.tun.plist 2>/dev/null || true\n\
@@ -710,11 +710,9 @@ mod tests {
         );
         assert_eq!(applescript_quote("a \"b\" \\ c"), "\"a \\\"b\\\" \\\\ c\"");
         // A path containing a single quote is quoted safely in the install script.
-        if cfg!(target_os = "macos") {
-            let script = macos_install_script("/Applications/Lumi's App/lumi-tun-helper");
-            assert!(script.contains("'/Applications/Lumi'\\''s App/lumi-tun-helper'"));
-            assert!(!script.contains("Lumi's App/lumi-tun-helper "));
-        }
+        let script = macos_install_script("/Applications/Lumi's App/lumi-tun-helper");
+        assert!(script.contains("'/Applications/Lumi'\\''s App/lumi-tun-helper'"));
+        assert!(!script.contains("Lumi's App/lumi-tun-helper "));
     }
 
     #[test]

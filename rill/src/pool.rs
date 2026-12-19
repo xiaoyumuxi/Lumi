@@ -170,6 +170,14 @@ pub fn protocol_info(args: &[String]) -> (&'static str, bool) {
 
 /// Build one outbound from a node descriptor using an isolated credential set.
 pub fn build_node(args: &[String], env: &[(String, String)]) -> Result<Outbound, &'static str> {
+    build_node_with(&crate::builtin::Registry::builtins(), args, env)
+}
+
+fn build_node_with(
+    registry: &crate::builtin::Registry,
+    args: &[String],
+    env: &[(String, String)],
+) -> Result<Outbound, &'static str> {
     let mut credentials = HashMap::new();
     for (key, value) in env {
         if key.is_empty()
@@ -188,7 +196,6 @@ pub fn build_node(args: &[String], env: &[(String, String)]) -> Result<Outbound,
     let timeout = timeout_ms
         .map(Duration::from_millis)
         .unwrap_or(crate::model::DEFAULT_TIMEOUT);
-    let registry = crate::builtin::Registry::builtins();
     registry.build_with_credentials(&mode, timeout, pargs, credentials)
 }
 
@@ -422,6 +429,13 @@ impl OutboundPool {
 
     /// Construct a pool from the bounded `--lumi-pool-stdin` document.
     pub fn from_json(raw: &str) -> Result<Arc<Self>, &'static str> {
+        Self::from_json_with(raw, &crate::builtin::Registry::builtins())
+    }
+
+    fn from_json_with(
+        raw: &str,
+        registry: &crate::builtin::Registry,
+    ) -> Result<Arc<Self>, &'static str> {
         if raw.len() > MAX_POOL_JSON {
             return Err("pool document too large");
         }
@@ -443,7 +457,7 @@ impl OutboundPool {
         let mut primary_built = false;
         for node in &spec.nodes {
             let is_primary = node.name == spec.primary;
-            match build_node(&node.args, &node.env) {
+            match build_node_with(registry, &node.args, &node.env) {
                 Ok(driver) => {
                     let (protocol, udp) = protocol_info(&node.args);
                     if is_primary {
@@ -1271,8 +1285,41 @@ mod tests {
     use tokio_rustls::rustls::ServerConfig;
     use tokio_rustls::rustls::pki_types::PrivatePkcs8KeyDer;
 
+    fn test_pool_from_json(raw: &str) -> Result<Arc<OutboundPool>, &'static str> {
+        if cfg!(all(feature = "static-direct", feature = "static-vless")) {
+            OutboundPool::from_json(raw)
+        } else {
+            OutboundPool::from_json_with(raw, &crate::builtin::Registry::for_pool_tests())
+        }
+    }
+
+    #[test]
+    fn production_pool_respects_static_features() {
+        for (args, env, available) in [
+            (
+                json!(["direct"]),
+                json!([]),
+                cfg!(feature = "static-direct"),
+            ),
+            (
+                json!(["vless", "--server", "127.0.0.1:1", "--plain"]),
+                json!([["RILL_VLESS_UUID", "11111111-1111-1111-1111-111111111111"]]),
+                cfg!(feature = "static-vless"),
+            ),
+        ] {
+            let raw = json!({"primary": "A", "nodes": [{"name": "A", "args": args, "env": env}]})
+                .to_string();
+            let pool = OutboundPool::from_json(&raw);
+            if available {
+                assert_eq!(pool.unwrap().size(), 1);
+            } else {
+                assert_eq!(pool.err(), Some("invalid primary node"));
+            }
+        }
+    }
+
     fn direct_driver() -> Arc<Outbound> {
-        let driver = crate::builtin::Registry::builtins()
+        let driver = crate::builtin::Registry::for_pool_tests()
             .build(
                 "direct",
                 None,
@@ -1458,7 +1505,7 @@ mod tests {
             ]
         })
         .to_string();
-        let pool = OutboundPool::from_json(&raw).unwrap();
+        let pool = test_pool_from_json(&raw).unwrap();
         assert_eq!(pool.size(), 2);
         let proxies = pool.proxies_value();
         assert_eq!(proxies["GLOBAL"]["all"], json!(["A", "B"]));
@@ -1475,13 +1522,13 @@ mod tests {
             "nodes": [{"name": "A", "args": ["vless", "--server", "bad"]}]
         })
         .to_string();
-        assert!(OutboundPool::from_json(&bad_primary).is_err());
+        assert!(test_pool_from_json(&bad_primary).is_err());
         let missing_primary = json!({
             "primary": "C",
             "nodes": [{"name": "A", "args": ["direct"]}]
         })
         .to_string();
-        assert!(OutboundPool::from_json(&missing_primary).is_err());
+        assert!(test_pool_from_json(&missing_primary).is_err());
         let duplicate = json!({
             "primary": "A",
             "nodes": [
@@ -1490,7 +1537,7 @@ mod tests {
             ]
         })
         .to_string();
-        assert!(OutboundPool::from_json(&duplicate).is_err());
+        assert!(test_pool_from_json(&duplicate).is_err());
     }
 
     #[tokio::test]
@@ -1621,7 +1668,7 @@ mod tests {
             ]
         })
         .to_string();
-        let pool = OutboundPool::from_json(&raw).unwrap();
+        let pool = test_pool_from_json(&raw).unwrap();
         assert_eq!(pool.size(), 3);
         let url = format!("https://localhost:{}/probe", addr.port());
 
@@ -1675,7 +1722,7 @@ mod tests {
             vless_addr.to_string().into(),
             "--plain".into(),
         ]);
-        let driver = crate::outbound::Registry::builtins()
+        let driver = crate::builtin::Registry::for_pool_tests()
             .build_with_credentials("vless", Duration::from_secs(2), args, credentials)
             .unwrap();
         let pool = OutboundPool::new("V".into(), "VLESS", true, Arc::new(driver));
