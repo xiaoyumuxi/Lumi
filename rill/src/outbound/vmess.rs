@@ -469,7 +469,6 @@ async fn frame_udp(
 }
 
 #[allow(clippy::large_enum_variant)]
-#[allow(clippy::large_enum_variant)]
 enum VmessConn {
     Tcp(TcpStream),
     Tls(TlsStream<TcpStream>),

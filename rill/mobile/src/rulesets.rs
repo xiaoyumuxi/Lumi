@@ -23,7 +23,10 @@ pub fn load_referenced(
             continue;
         }
         let Some(bytes) = builtin_rule_set_bytes(&spec.payload) else {
-            return Err(format!("rule set {} is not supported on mobile", spec.payload));
+            return Err(format!(
+                "rule set {} is not supported on mobile",
+                spec.payload
+            ));
         };
         let set = RuleSet::from_bytes(bytes)
             .map_err(|error| format!("invalid rule set {}: {error}", spec.payload))?;

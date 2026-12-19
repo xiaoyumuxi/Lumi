@@ -1456,10 +1456,11 @@ async fn rule_profiles_delete(State(s): State<Shared>, RoutePath(id): RoutePath<
     }
     if d.worker.is_some() {
         let ts_route = d.tailscale().route_config();
-        if let Ok((_, routing)) =
-            compiled_routing_for(&d.dir, &d.settings, &d.profiles, ts_route.as_ref())
-        {
-            let _ = d.worker.as_ref().unwrap().update_rules(routing).await;
+        if let (Ok((_, routing)), Some(worker)) = (
+            compiled_routing_for(&d.dir, &d.settings, &d.profiles, ts_route.as_ref()),
+            d.worker.as_ref(),
+        ) {
+            let _ = worker.update_rules(routing).await;
         }
     }
     Ok(Json(json!({"deleted": id})))

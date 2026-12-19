@@ -276,7 +276,13 @@ mod tests {
         let restored = validate_import(&body).unwrap();
         assert_eq!(restored.active_profile, "tailscale");
         assert_eq!(restored.profiles.len(), 2);
-        assert!(config::active_is_tailscale(&restored.settings, &restored.profiles));
-        assert!(config::no_active_profile(&restored.settings, &restored.profiles));
+        assert!(config::active_is_tailscale(
+            &restored.settings,
+            &restored.profiles
+        ));
+        assert!(config::no_active_profile(
+            &restored.settings,
+            &restored.profiles
+        ));
     }
 }

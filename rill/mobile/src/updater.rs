@@ -144,10 +144,7 @@ fn fetch_asset_digest(
     parse_sha256_file(&text, target_name)
 }
 
-fn fetch_manifest_notes(
-    client: &reqwest::blocking::Client,
-    assets: &[ReleaseAsset],
-) -> String {
+fn fetch_manifest_notes(client: &reqwest::blocking::Client, assets: &[ReleaseAsset]) -> String {
     let Some(manifest_asset) = assets.iter().find(|a| a.name == "latest.json") else {
         return String::new();
     };
@@ -174,13 +171,13 @@ fn fetch_release_plan(client: &reqwest::blocking::Client) -> Result<ReleasePlan,
         .send()
         .map_err(|_| "无法连接更新服务器，请检查网络连接".to_owned())?;
     if !resp.status().is_success() {
-        return Err(format!("获取最新版本失败（HTTP {}）", resp.status().as_u16()));
+        return Err(format!(
+            "获取最新版本失败（HTTP {}）",
+            resp.status().as_u16()
+        ));
     }
-    let raw = resp
-        .text()
-        .map_err(|_| "更新元数据读取失败".to_owned())?;
-    let body: Value =
-        serde_json::from_str(&raw).map_err(|_| "更新元数据解析失败".to_owned())?;
+    let raw = resp.text().map_err(|_| "更新元数据读取失败".to_owned())?;
+    let body: Value = serde_json::from_str(&raw).map_err(|_| "更新元数据解析失败".to_owned())?;
     let tag = body["tag_name"]
         .as_str()
         .ok_or_else(|| "发布信息缺少版本号".to_owned())?;
@@ -367,11 +364,7 @@ pub fn apply_bsdiff(old: &[u8], patch: &[u8]) -> Result<Vec<u8>, String> {
     let ctrl_len = read_offtin(patch[8..16].try_into().unwrap());
     let diff_len = read_offtin(patch[16..24].try_into().unwrap());
     let new_size = read_offtin(patch[24..32].try_into().unwrap());
-    if ctrl_len < 0
-        || diff_len < 0
-        || new_size < 0
-        || (new_size as u64) > MAX_APK_BYTES
-    {
+    if ctrl_len < 0 || diff_len < 0 || new_size < 0 || (new_size as u64) > MAX_APK_BYTES {
         return Err("补丁头部长度无效".to_owned());
     }
     let ctrl_end = 32usize
@@ -477,9 +470,9 @@ pub fn check_update(dir: &Path) -> Result<Value, String> {
     let plan = fetch_release_plan(&client)?;
     let staged = staged_apk_path(dir);
     let ready = plan.full.as_ref().is_some_and(|full| {
-        full.sha256
-            .as_deref()
-            .is_some_and(|expected| staged.is_file() && sha256_file(&staged).ok().as_deref() == Some(expected))
+        full.sha256.as_deref().is_some_and(|expected| {
+            staged.is_file() && sha256_file(&staged).ok().as_deref() == Some(expected)
+        })
     });
     let (mode, download_size, full_size) = match (&plan.patch, &plan.full) {
         (Some(p), Some(f)) => ("delta", p.size, f.size),

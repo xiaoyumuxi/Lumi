@@ -266,7 +266,11 @@ pub fn plan_with_tailscale(
         ];
         if ts.accept_routes {
             for cidr in &ts.advertised_subnets {
-                let kind = if cidr.contains(':') { "IP-CIDR6" } else { "IP-CIDR" };
+                let kind = if cidr.contains(':') {
+                    "IP-CIDR6"
+                } else {
+                    "IP-CIDR"
+                };
                 rules.push(json!({"type": kind, "payload": cidr, "target": "TAILSCALE"}));
             }
         }
@@ -291,13 +295,14 @@ pub fn plan_with_tailscale(
     } else {
         db["routing"].clone()
     };
-    let plan = compile_routing_value(&routing, RoutingMode::Global, true)
-        .map_err(|_| "规则或模式无效")?;
-    if plan
-        .rules
-        .iter()
-        .any(|r| !matches!(r.action.label(), "DIRECT" | "GLOBAL" | "REJECT" | "TAILSCALE"))
-    {
+    let plan =
+        compile_routing_value(&routing, RoutingMode::Global, true).map_err(|_| "规则或模式无效")?;
+    if plan.rules.iter().any(|r| {
+        !matches!(
+            r.action.label(),
+            "DIRECT" | "GLOBAL" | "REJECT" | "TAILSCALE"
+        )
+    }) {
         return Err("规则目标无效".into());
     }
     Ok(plan)
@@ -317,8 +322,7 @@ pub fn pool(db: &Value, only: Option<&str>) -> Result<Arc<OutboundPool>, String>
                 continue;
             }
             let (protocol, udp) = protocol_info(&node.args);
-            let driver =
-                Arc::new(build_node(&node.args, &node.env).map_err(|_| "节点初始化失败")?);
+            let driver = Arc::new(build_node(&node.args, &node.env).map_err(|_| "节点初始化失败")?);
             match &pool {
                 None => pool = Some(OutboundPool::new(node.name, protocol, udp, driver)),
                 Some(pool) => pool
@@ -334,7 +338,8 @@ pub fn pool(db: &Value, only: Option<&str>) -> Result<Arc<OutboundPool>, String>
             "--server".to_owned(),
             ts.socks_addr.clone(),
         ];
-        let ts_driver = Arc::new(build_node(&ts_args, &[]).map_err(|_| "Tailscale 出站初始化失败")?);
+        let ts_driver =
+            Arc::new(build_node(&ts_args, &[]).map_err(|_| "Tailscale 出站初始化失败")?);
         match &pool {
             None => {
                 // Tailscale-only mode without an active proxy subscription.
@@ -358,7 +363,10 @@ pub fn pool(db: &Value, only: Option<&str>) -> Result<Arc<OutboundPool>, String>
     } else {
         pool.select("GLOBAL", "TAILSCALE").map_err(|_| INVALID)?;
     }
-    pool.router()
-        .replace_plan(plan_with_tailscale(db, ts_route.as_ref(), active_proxy.is_none())?);
+    pool.router().replace_plan(plan_with_tailscale(
+        db,
+        ts_route.as_ref(),
+        active_proxy.is_none(),
+    )?);
     Ok(pool)
 }

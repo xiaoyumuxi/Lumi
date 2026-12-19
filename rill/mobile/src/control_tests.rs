@@ -238,17 +238,28 @@ fn tailscale_profile_card_switches_and_disables_helper() {
     let rev = db["revision"].as_u64().unwrap();
 
     // Add Tailscale profile card and activate it.
-    request(dir, &json!({"op": "add_tailscale_profile", "revision": rev})).unwrap();
+    request(
+        dir,
+        &json!({"op": "add_tailscale_profile", "revision": rev}),
+    )
+    .unwrap();
     let db = store::read(dir).unwrap();
     assert!(store::active_is_tailscale(&db));
     assert_eq!(db["profiles"].as_array().unwrap().len(), 2);
     let ts_id = db["active"].as_str().unwrap().to_owned();
-    assert_eq!(store::active(&db).unwrap()["format"], store::TAILSCALE_FORMAT);
+    assert_eq!(
+        store::active(&db).unwrap()["format"],
+        store::TAILSCALE_FORMAT
+    );
     assert!(tailscale::load_config(dir).enabled);
 
     // Calling add_tailscale_profile again reuses the existing card.
     let rev = db["revision"].as_u64().unwrap();
-    request(dir, &json!({"op": "add_tailscale_profile", "revision": rev})).unwrap();
+    request(
+        dir,
+        &json!({"op": "add_tailscale_profile", "revision": rev}),
+    )
+    .unwrap();
     let db = store::read(dir).unwrap();
     assert_eq!(db["profiles"].as_array().unwrap().len(), 2);
     assert_eq!(db["active"], ts_id);
@@ -281,14 +292,20 @@ fn tailscale_profile_card_switches_and_disables_helper() {
     let plan_no_exit = store::plan_with_tailscale(&db, Some(&ts_no_exit), true).unwrap();
     assert_eq!(
         plan_no_exit
-            .evaluate(NetProto::Tcp, &Target::from_address("global.example:443").unwrap())
+            .evaluate(
+                NetProto::Tcp,
+                &Target::from_address("global.example:443").unwrap()
+            )
             .action
             .label(),
         "DIRECT"
     );
     assert_eq!(
         plan_no_exit
-            .evaluate(NetProto::Tcp, &Target::from_address("box.tail.ts.net:443").unwrap())
+            .evaluate(
+                NetProto::Tcp,
+                &Target::from_address("box.tail.ts.net:443").unwrap()
+            )
             .action
             .label(),
         "TAILSCALE"
@@ -301,14 +318,20 @@ fn tailscale_profile_card_switches_and_disables_helper() {
     let plan_with_exit = store::plan_with_tailscale(&db, Some(&ts_with_exit), true).unwrap();
     assert_eq!(
         plan_with_exit
-            .evaluate(NetProto::Tcp, &Target::from_address("sub.cn.example:443").unwrap())
+            .evaluate(
+                NetProto::Tcp,
+                &Target::from_address("sub.cn.example:443").unwrap()
+            )
             .action
             .label(),
         "DIRECT"
     );
     assert_eq!(
         plan_with_exit
-            .evaluate(NetProto::Tcp, &Target::from_address("global.example:443").unwrap())
+            .evaluate(
+                NetProto::Tcp,
+                &Target::from_address("global.example:443").unwrap()
+            )
             .action
             .label(),
         "GLOBAL"
@@ -325,7 +348,11 @@ fn tailscale_profile_card_switches_and_disables_helper() {
 
     // Re-activating then deleting the Tailscale card cleans up and disables helper.
     let rev = db["revision"].as_u64().unwrap();
-    request(dir, &json!({"op": "activate", "id": ts_id, "revision": rev})).unwrap();
+    request(
+        dir,
+        &json!({"op": "activate", "id": ts_id, "revision": rev}),
+    )
+    .unwrap();
     assert!(tailscale::load_config(dir).enabled);
     let rev = store::read(dir).unwrap()["revision"].as_u64().unwrap();
     request(dir, &json!({"op": "delete", "id": ts_id, "revision": rev})).unwrap();

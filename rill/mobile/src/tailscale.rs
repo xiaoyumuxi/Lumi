@@ -186,7 +186,8 @@ pub fn save_config(dir: &Path, cfg: &TailscaleConfig) -> Result<(), String> {
     }))
     .map_err(|_| "无法序列化 Tailscale 配置")?;
     let mut tmp = NamedTempFile::new_in(&root).map_err(|_| "无法保存 Tailscale 配置")?;
-    tmp.write_all(&data).map_err(|_| "无法写入 Tailscale 配置")?;
+    tmp.write_all(&data)
+        .map_err(|_| "无法写入 Tailscale 配置")?;
     tmp.as_file()
         .sync_all()
         .map_err(|_| "无法落盘 Tailscale 配置")?;
@@ -266,10 +267,7 @@ fn start_helper(dir: &Path, cfg: &TailscaleConfig) -> Result<(), String> {
     // tsnet's netmon reads interfaces synchronously during startup; hand it the
     // latest ConnectivityManager snapshot before spawning so the first link
     // state already has a default route.
-    let seeded = state()
-        .lock()
-        .ok()
-        .and_then(|st| st.last_networks.clone());
+    let seeded = state().lock().ok().and_then(|st| st.last_networks.clone());
     let mut cmd = Command::new(&bin);
     cmd.arg("--state-dir")
         .arg(&state_dir)
