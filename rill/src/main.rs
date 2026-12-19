@@ -449,6 +449,19 @@ async fn serve(
     if control.is_some() && endpoint.label != "Mixed" {
         return Err(io::Error::other("Lumi requires mixed inbound"));
     }
+    // Register before advertising readiness: ctrl_c() alone is lazy, and a
+    // supervisor may send SIGINT immediately after reading the first line.
+    #[cfg(unix)]
+    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    #[cfg(unix)]
+    let stop = async {
+        interrupt
+            .recv()
+            .await
+            .ok_or_else(|| io::Error::other("SIGINT stream closed"))
+    };
+    #[cfg(not(unix))]
+    let stop = tokio::signal::ctrl_c();
     let listener = TcpListener::bind(endpoint.route.listen).await?;
     eprintln!("{} listening on {}", endpoint.label, listener.local_addr()?);
     let addr = listener.local_addr()?;
@@ -489,7 +502,6 @@ async fn serve(
         }
     };
     tokio::pin!(control_loop);
-    let stop = tokio::signal::ctrl_c();
     tokio::pin!(stop);
     let mut pending: Option<TcpStream> = None;
     let result = loop {

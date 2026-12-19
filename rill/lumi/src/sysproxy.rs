@@ -161,7 +161,7 @@ impl SysProxyManager {
         if mixed_port == 0 {
             return Err("无效的系统代理端口".into());
         }
-        if !self.is_supported() {
+        if !self.dry_run && !self.is_supported() {
             return Err("当前平台不支持系统代理".into());
         }
         let mut guard = self
@@ -179,7 +179,7 @@ impl SysProxyManager {
     }
 
     pub fn clear(&self) -> Result<(), String> {
-        if !self.is_supported() {
+        if !self.dry_run && !self.is_supported() {
             return Ok(());
         }
         let mut guard = self
@@ -567,7 +567,9 @@ USB 10/100/1000 LAN\n\
         let expected = cfg!(any(target_os = "macos", target_os = "windows"));
         assert_eq!(manager.is_supported(), expected);
         if !expected {
+            let manager = SysProxyManager::with_dry_run(false);
             assert!(manager.apply(7890).is_err());
+            assert!(!manager.is_active());
         }
     }
 }

@@ -1342,7 +1342,9 @@ mod tests {
         tempfile::NamedTempFile,
         tokio::task::JoinHandle<()>,
     ) {
-        let key = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        // Direct connects to the IPv4 listener; VLESS also tests domain forwarding.
+        let key = rcgen::generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()])
+            .unwrap();
         let mut ca = tempfile::NamedTempFile::new().unwrap();
         ca.write_all(key.cert.pem().as_bytes()).unwrap();
         ca.flush().unwrap();
@@ -1600,7 +1602,7 @@ mod tests {
     async fn direct_probe_records_history_and_never_switches_global() {
         let (addr, ca, server) = spawn_tls_http("204 No Content", Duration::ZERO).await;
         let pool = direct_pool();
-        let url = format!("https://localhost:{}/probe", addr.port());
+        let url = format!("https://{addr}/probe");
         let value = pool
             .probe_delay_with_policy("A", &url, 2000, true, Some(ca.path()))
             .await
@@ -1630,7 +1632,7 @@ mod tests {
             let _ = pool
                 .probe_delay_with_policy(
                     "A",
-                    &format!("https://localhost:{port}/"),
+                    &format!("https://127.0.0.1:{port}/"),
                     500,
                     true,
                     Some(ca.path()),
@@ -1670,7 +1672,7 @@ mod tests {
         .to_string();
         let pool = test_pool_from_json(&raw).unwrap();
         assert_eq!(pool.size(), 3);
-        let url = format!("https://localhost:{}/probe", addr.port());
+        let url = format!("https://{addr}/probe");
 
         let auto = pool
             .test_group_with_policy("Auto", &url, 2000, true, Some(ca.path()))

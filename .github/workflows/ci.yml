@@ -88,24 +88,19 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: ./packaging/build-windows.ps1 -Mode test
-      - name: Verify update archive layout
-        shell: bash
-        run: |
-          set -euo pipefail
-          zips=(packaging/out/*.update.zip)
-          test "${#zips[@]}" -eq 1
-          zip="${zips[0]}"
-          test -s "$zip"
-          unzip -t "$zip" >/dev/null
-          if unzip -Z1 "$zip" | grep -E '^(\./|/)'; then
-            echo "Unexpected leading ./ or / in $zip" >&2
-            exit 1
-          fi
-          echo "Verified update archive: $zip ($(wc -c < "$zip" | tr -d ' ') bytes)"
       - uses: actions/setup-python@v5
-        if: matrix.os == 'windows-2025'
         with:
           python-version: '3.12'
+      - name: Verify update archive layout
+        shell: python
+        run: |
+          from pathlib import Path
+          from zipfile import ZipFile
+          archive, = Path('packaging/out').glob('*.update.zip')
+          with ZipFile(archive) as z:
+              if not z.namelist() or z.testzip() or any(n.startswith(('./', '/')) for n in z.namelist()):
+                  raise SystemExit('Invalid update archive')
+          print('Verified', archive)
       - name: Verify Windows launcher and offline NSH full-package handoff
         if: matrix.os == 'windows-2025' && runner.environment == 'github-hosted'
         shell: pwsh
