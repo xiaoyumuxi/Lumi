@@ -107,6 +107,16 @@ func run(args []string) error {
 	ctx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
 
+	// Android app UIDs cannot enumerate interfaces via netlink, and tsnet's
+	// netmon takes its initial interface state synchronously in StartTS. Seed
+	// it from the ConnectivityManager snapshot passed by the host so the very
+	// first link state includes a default route.
+	if raw := os.Getenv("LUMI_TSNET_NETWORKS"); raw != "" {
+		if err := server.SeedNetworks(raw); err != nil {
+			return fmt.Errorf("seed networks: %w", err)
+		}
+	}
+
 	if err := mgr.StartTS(ctx); err != nil {
 		_ = mgr.Close()
 		return err

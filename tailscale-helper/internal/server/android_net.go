@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"reflect"
 	"strings"
 	"sync"
 
@@ -128,6 +129,21 @@ func updateInjectedNetworks(rows []NetworkInterfaceInput) (int, error) {
 	return len(ifaces), nil
 }
 
+// notifyNetmon wakes tsnet's link monitor after a connectivity snapshot update.
+// Android's netmon polling loop only wakes every 10 minutes, and tsnet does not
+// expose its monitor, so without this wake-up new interfaces/routes would be
+// ignored until the next poll (control login, DERP and WireGuard rebinding stall).
+func (m *Manager) notifyNetmon() {
+	if m == nil || m.ts == nil {
+		return
+	}
+	field := reflect.ValueOf(m.ts).Elem().FieldByName("netMon")
+	if !field.IsValid() || field.Kind() != reflect.Pointer || field.IsNil() {
+		return
+	}
+	(*netmon.Monitor)(field.UnsafePointer()).InjectEvent()
+}
+
 func getInjectedInterfaces() []netmon.Interface {
 	androidNetStore.mu.RLock()
 	defer androidNetStore.mu.RUnlock()
@@ -139,34 +155,54 @@ func getInjectedInterfaces() []netmon.Interface {
 	return res
 }
 
-func (m *Manager) handleNetworks(w http.ResponseWriter, r *http.Request) {
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBodyBytes))
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "failed to read request body")
-		return
-	}
-	trimmed := strings.TrimSpace(string(body))
+func parseNetworkRows(raw string) ([]NetworkInterfaceInput, error) {
+	trimmed := strings.TrimSpace(raw)
 	var rows []NetworkInterfaceInput
 	if strings.HasPrefix(trimmed, "[") {
 		if err := json.Unmarshal([]byte(trimmed), &rows); err != nil {
-			writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid networks JSON: %v", err))
-			return
+			return nil, fmt.Errorf("invalid networks JSON: %v", err)
 		}
 	} else {
 		var envelope struct {
 			Interfaces []NetworkInterfaceInput `json:"interfaces"`
 		}
 		if err := json.Unmarshal([]byte(trimmed), &envelope); err != nil {
-			writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid networks JSON: %v", err))
-			return
+			return nil, fmt.Errorf("invalid networks JSON: %v", err)
 		}
 		rows = envelope.Interfaces
+	}
+	return rows, nil
+}
+
+// SeedNetworks installs the initial Android interface snapshot before tsnet
+// starts. netmon reads the interface list synchronously when tsnet creates its
+// monitor; a later /networks update cannot retroactively fix that initial state.
+func SeedNetworks(raw string) error {
+	rows, err := parseNetworkRows(raw)
+	if err != nil {
+		return err
+	}
+	_, err = updateInjectedNetworks(rows)
+	return err
+}
+
+func (m *Manager) handleNetworks(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBodyBytes))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "failed to read request body")
+		return
+	}
+	rows, err := parseNetworkRows(string(body))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
 	}
 	count, err := updateInjectedNetworks(rows)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	m.notifyNetmon()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":    true,
 		"count": count,

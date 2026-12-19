@@ -1512,6 +1512,7 @@ fn endpoint_port(m: &Value, sing: bool) -> Option<u16> {
     }
     let raw = m
         .get("ports")
+        .or_else(|| m.get("mport"))
         .or_else(|| sing.then(|| m.get("server_ports")).flatten())?;
     let raw = raw.as_str()?;
     let first = raw.split(',').next()?.trim();
@@ -1675,6 +1676,7 @@ fn vless_options<'a>(m: &'a Value, server: &'a str, sing: bool) -> Option<VlessO
         let tls = sing_tls(m, server, true)?;
         let flow = match m.get("flow") {
             None | Some(Value::Null) => None,
+            Some(Value::String(s)) if s.trim().is_empty() => None,
             Some(Value::String(s)) => Some(s.as_str()),
             _ => return None,
         };
@@ -1728,6 +1730,7 @@ fn vless_options<'a>(m: &'a Value, server: &'a str, sing: bool) -> Option<VlessO
     let (tls_info, tls_on) = clash_tls(m, server, true, false)?;
     let flow = match m.get("flow") {
         None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s.trim().is_empty() => None,
         Some(Value::String(s)) => Some(s.as_str()),
         _ => return None,
     };
@@ -1785,6 +1788,7 @@ fn hy2_options<'a>(m: &'a Value, server: &'a str, sing: bool) -> Option<Hy2Opts<
                 "down_mbps",
                 "ports",
                 "server_ports",
+                "mport",
                 "tls",
             ],
         ) {
@@ -1854,6 +1858,7 @@ fn hy2_options<'a>(m: &'a Value, server: &'a str, sing: bool) -> Option<Hy2Opts<
             "up",
             "down",
             "ports",
+            "mport",
         ],
     ) {
         return None;
@@ -2069,7 +2074,11 @@ const SS_CIPHERS: [&str; 3] = ["aes-256-gcm", "aes-128-gcm", "chacha20-poly1305"
 
 fn ss_cipher(m: &Value, sing: bool) -> Option<String> {
     let raw = m[if sing { "method" } else { "cipher" }].as_str()?;
-    let normalized = raw.to_ascii_lowercase();
+    let normalized = match raw.to_ascii_lowercase().as_str() {
+        // Clash Meta/sing-box name for the same ChaCha20-Poly1305 AEAD cipher.
+        "chacha20-ietf-poly1305" => "chacha20-poly1305".to_owned(),
+        other => other.to_owned(),
+    };
     SS_CIPHERS
         .contains(&normalized.as_str())
         .then_some(normalized)
@@ -2763,6 +2772,31 @@ proxy-groups: []";
         );
         assert!(
             list_nodes(&json!({"format":"Clash","rawConfig":report.sanitized_payload})).is_ok()
+        );
+    }
+
+    #[test]
+    fn tolerant_import_accepts_empty_flow_cipher_alias_and_mport() {
+        let raw = "proxies:
+  - {name: EmptyFlow, type: vless, server: edge.example, port: 443, uuid: 11111111-2222-4333-8444-555555555555, tls: true, servername: tls.example, flow: ''}
+  - {name: ChaCha, type: ss, server: 192.0.2.5, port: 8388, cipher: chacha20-ietf-poly1305, password: synthetic-auth}
+  - {name: Hopping, type: hysteria2, server: edge.example, port: 50000, ports: 50000-60000, mport: 50000-60000, password: synthetic-auth, sni: edge.example}";
+        let report = inspect_import(raw).unwrap();
+        assert_eq!(report.accepted.len(), 3);
+        let pairs = subscription(&report.sanitized_payload).unwrap();
+        let flow = pairs.iter().find(|(n, _)| n.name == "EmptyFlow").unwrap();
+        assert!(!flow.0.args.iter().any(|a| a == "--flow"));
+        let ss = pairs.iter().find(|(n, _)| n.name == "ChaCha").unwrap();
+        assert!(
+            ss.0.args
+                .windows(2)
+                .any(|w| w[0] == "--cipher" && w[1] == "chacha20-poly1305")
+        );
+        let hy = pairs.iter().find(|(n, _)| n.name == "Hopping").unwrap();
+        assert!(
+            hy.0.args
+                .windows(2)
+                .any(|w| w[0] == "--server" && w[1] == "edge.example:50000")
         );
     }
 

@@ -263,6 +263,13 @@ fn start_helper(dir: &Path, cfg: &TailscaleConfig) -> Result<(), String> {
     fs::create_dir_all(&state_dir).map_err(|_| "无法创建 Tailscale 状态目录")?;
 
     let token = random_token();
+    // tsnet's netmon reads interfaces synchronously during startup; hand it the
+    // latest ConnectivityManager snapshot before spawning so the first link
+    // state already has a default route.
+    let seeded = state()
+        .lock()
+        .ok()
+        .and_then(|st| st.last_networks.clone());
     let mut cmd = Command::new(&bin);
     cmd.arg("--state-dir")
         .arg(&state_dir)
@@ -282,6 +289,9 @@ fn start_helper(dir: &Path, cfg: &TailscaleConfig) -> Result<(), String> {
     }
     if !cfg.exit_node.is_empty() {
         cmd.arg("--exit-node").arg(&cfg.exit_node);
+    }
+    if let Some(snap) = &seeded {
+        cmd.env("LUMI_TSNET_NETWORKS", snap);
     }
     cmd.env("LUMI_TSNET_TOKEN", &token)
         .stdin(Stdio::null())
@@ -359,7 +369,9 @@ fn start_helper(dir: &Path, cfg: &TailscaleConfig) -> Result<(), String> {
         });
         st.last_networks.clone()
     };
-    if let Some(snap) = snapshot {
+    if let Some(snap) = snapshot
+        && seeded.as_deref() != Some(snap.as_str())
+    {
         post_networks(&control_addr, &token, &snap);
     }
     Ok(())

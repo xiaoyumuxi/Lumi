@@ -66,12 +66,25 @@ class SetupActivity : Activity() {
                 if (name.isNotBlank()) names.add(name)
             }
             require(payload.isNotBlank() && names.isNotEmpty())
-            return Preview(report, names.toList(), json.optJSONArray("warnings")?.length() ?: 0,
-                json.optJSONArray("skipped")?.length() ?: 0)
+            val skippedArray = json.optJSONArray("skipped")
+            val skipped = ArrayList<Skipped>()
+            if (skippedArray != null) {
+                for (i in 0 until skippedArray.length()) {
+                    val item = skippedArray.optJSONObject(i) ?: continue
+                    skipped.add(Skipped(
+                        item.optString("name").ifBlank { "未命名节点" },
+                        item.optString("protocol"),
+                        item.optString("reason").ifBlank { "不支持" }
+                    ))
+                }
+            }
+            return Preview(report, names.toList(), json.optJSONArray("warnings")?.length() ?: 0, skipped)
         }
     }
 
-    private class Preview(val report: String, val names: List<String>, val warnings: Int, val skipped: Int)
+    private class Skipped(val name: String, val protocol: String, val reason: String)
+    private class Row(val name: String, val detail: String, val accepted: Boolean)
+    private class Preview(val report: String, val names: List<String>, val warnings: Int, val skipped: List<Skipped>)
 
     // Retain only in memory across configuration changes. No Bundle or disk cache.
     private class Session {
@@ -251,7 +264,7 @@ class SetupActivity : Activity() {
         page.item(ScrollView(this).apply { addView(body) })
         body.item(label("LUMI VPN     /     第 1 步，共 2 步", 13, accent, true), 8)
         body.item(label("导入订阅", 28, ink, true), 14)
-        body.item(label("粘贴 HTTPS 订阅或 Clash / sing-box 配置。Rust 核心仅列出兼容的 VLESS、Hysteria2 和 Shadowsocks AEAD 节点。订阅中的分流策略不导入。", 15, muted), 8)
+        body.item(label("粘贴 HTTPS 订阅或 Clash / sing-box 配置。可导入节点与未导入节点都会列出；不支持的协议或传输会标记原因。订阅中的分流策略不导入。", 15, muted), 8)
         val input = field("HTTPS 地址或配置原文").apply {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or
                 InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS or InputType.TYPE_TEXT_VARIATION_PASSWORD
@@ -306,7 +319,10 @@ class SetupActivity : Activity() {
         header.addView(label("选择节点  ·  2/2", if (compact) 17 else 21, ink, true), LinearLayout.LayoutParams(0, -2, 1f))
         header.addView(button("重新导入", false) { onBackPressed() })
         page.item(header)
-        val search = field("搜索 ${preview.names.size} 个节点").apply {
+        val rows = preview.names.map { Row(it, "", true) } + preview.skipped.map {
+            Row(it.name, listOf(it.protocol, it.reason).filter { part -> part.isNotBlank() }.joinToString(" · "), false)
+        }
+        val search = field("搜索 ${rows.size} 个节点").apply {
             setSingleLine()
             setText(session.query)
             imeOptions = imeOptions or EditorInfo.IME_ACTION_DONE
@@ -327,8 +343,11 @@ class SetupActivity : Activity() {
         }
         page.item(chosen, if (compact) 2 else 12)
         page.item(errorLabel(), 4)
-        if (preview.warnings + preview.skipped > 0) {
-            page.item(label("跳过 ${preview.skipped} 项 · 安全警告 ${preview.warnings} 项（可能关闭证书校验），请核对来源", 13, muted))
+        if (preview.warnings > 0 || preview.skipped.isNotEmpty()) {
+            val parts = ArrayList<String>()
+            if (preview.skipped.isNotEmpty()) parts.add("可导入 ${preview.names.size} 个 · 未导入 ${preview.skipped.size} 个（见列表原因）")
+            if (preview.warnings > 0) parts.add("安全警告 ${preview.warnings} 项（可能关闭证书校验）")
+            page.item(label(parts.joinToString(" · "), 13, muted))
         }
         val connect = button("保存配置 · 下一步确认 VPN") {
             val name = session.selected ?: return@button
@@ -341,14 +360,29 @@ class SetupActivity : Activity() {
             connect.isEnabled = session.selected != null
             connect.alpha = if (connect.isEnabled) 1f else 0.45f
         }
-        var visible = preview.names
+        var visible = rows
         val adapter = object : BaseAdapter() {
             override fun getCount() = visible.size
             override fun getItem(position: Int) = visible[position]
             override fun getItemId(position: Int) = position.toLong()
+            override fun getViewTypeCount() = 2
+            override fun getItemViewType(position: Int) = if (visible[position].accepted) 0 else 1
             override fun getView(position: Int, recycled: View?, parent: ViewGroup): View {
-                val name = getItem(position)
-                val checked = session.selected == name
+                val row = getItem(position)
+                if (!row.accepted) {
+                    return (recycled as? TextView ?: TextView(this@SetupActivity).apply {
+                        isClickable = false
+                        isFocusable = false
+                        minHeight = dp(52)
+                        setPadding(dp(10), dp(8), dp(10), dp(8))
+                        textSize = 13f
+                        setTextColor(muted)
+                    }).apply {
+                        text = if (row.detail.isEmpty()) row.name else "${row.name}\n${row.detail}"
+                        background = rounded(surface)
+                    }
+                }
+                val checked = session.selected == row.name
                 return (recycled as? RadioButton ?: RadioButton(this@SetupActivity).apply {
                     isClickable = false
                     isFocusable = false
@@ -356,7 +390,7 @@ class SetupActivity : Activity() {
                     setPadding(dp(10), dp(8), dp(10), dp(8))
                     buttonTintList = android.content.res.ColorStateList.valueOf(accent)
                 }).apply {
-                    text = name
+                    text = row.name
                     isChecked = checked
                     setTextColor(if (checked) accent else ink)
                     background = rounded(if (checked) tint else surface)
@@ -365,14 +399,18 @@ class SetupActivity : Activity() {
         }
         list.adapter = adapter
         list.setOnItemClickListener { _, _, position, _ ->
+            val row = adapter.getItem(position)
+            if (!row.accepted) return@setOnItemClickListener
             hideKeyboard()
-            session.selected = adapter.getItem(position)
+            session.selected = row.name
             adapter.notifyDataSetChanged()
             updateSelection()
         }
         fun filter() {
             val key = session.query.trim()
-            visible = if (key.isEmpty()) preview.names else preview.names.filter { it.contains(key, true) }
+            visible = if (key.isEmpty()) rows else rows.filter {
+                it.name.contains(key, true) || it.detail.contains(key, true)
+            }
             adapter.notifyDataSetChanged()
             list.setSelection(0)
         }
