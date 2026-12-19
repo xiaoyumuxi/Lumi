@@ -850,11 +850,12 @@ impl Ui {
         );
     }
 
-    pub fn open(self, url: &'static str) {
+    pub fn open(self, url: impl Into<String>) {
+        let url = url.into();
         self.owner.run(|| {
             spawn(async move {
                 self.message.set(
-                    if open_url(url).await {
+                    if open_url(&url).await {
                         "已交给系统处理"
                     } else {
                         "无法打开，请检查系统配置"

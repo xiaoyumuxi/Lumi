@@ -20,7 +20,7 @@ pub fn text<'a>(v: &'a Value, key: &str) -> Result<&'a str, String> {
 const LEGACY: &str = "rill-mobile-node.json";
 
 // JNI and NSH both pass Context.filesDir. Keep secrets out of Auto Backup.
-fn private_dir(dir: &Path) -> Result<PathBuf, String> {
+pub fn private_dir(dir: &Path) -> Result<PathBuf, String> {
     if !dir.ends_with("files") {
         return Ok(dir.to_owned());
     }
@@ -197,12 +197,49 @@ pub fn active(db: &Value) -> Result<&Value, String> {
 }
 
 pub fn plan(db: &Value) -> Result<RulePlan, String> {
-    let plan = compile_routing_value(&db["routing"], RoutingMode::Global, true)
+    plan_with_tailscale(db, None, false)
+}
+
+pub fn plan_with_tailscale(
+    db: &Value,
+    ts: Option<&crate::tailscale::TailscaleRoute>,
+    tailscale_only: bool,
+) -> Result<RulePlan, String> {
+    let routing = if let Some(ts) = ts {
+        let mut rules = vec![
+            json!({"type": "IP-CIDR", "payload": "100.64.0.0/10", "target": "TAILSCALE"}),
+            json!({"type": "IP-CIDR6", "payload": "fd7a:115c:a1e0::/48", "target": "TAILSCALE"}),
+            json!({"type": "DOMAIN-SUFFIX", "payload": "ts.net", "target": "TAILSCALE"}),
+        ];
+        if ts.accept_routes {
+            for cidr in &ts.advertised_subnets {
+                let kind = if cidr.contains(':') { "IP-CIDR6" } else { "IP-CIDR" };
+                rules.push(json!({"type": kind, "payload": cidr, "target": "TAILSCALE"}));
+            }
+        }
+        if let Some(existing) = db["routing"]["rules"].as_array() {
+            rules.extend(existing.iter().cloned());
+        }
+        // In Tailscale-only mode without an Exit Node, keep non-tailnet
+        // traffic DIRECT so general internet access stays reachable.
+        let mode = if tailscale_only && !ts.exit_node {
+            json!("direct")
+        } else {
+            db["routing"]["mode"].clone()
+        };
+        json!({
+            "mode": mode,
+            "rules": rules,
+        })
+    } else {
+        db["routing"].clone()
+    };
+    let plan = compile_routing_value(&routing, RoutingMode::Global, true)
         .map_err(|_| "规则或模式无效")?;
     if plan
         .rules
         .iter()
-        .any(|r| !matches!(r.action.label(), "DIRECT" | "GLOBAL" | "REJECT"))
+        .any(|r| !matches!(r.action.label(), "DIRECT" | "GLOBAL" | "REJECT" | "TAILSCALE"))
     {
         return Err("规则目标无效".into());
     }
@@ -210,24 +247,61 @@ pub fn plan(db: &Value) -> Result<RulePlan, String> {
 }
 
 pub fn pool(db: &Value, only: Option<&str>) -> Result<Arc<OutboundPool>, String> {
-    let p = active(db)?;
+    let ts_route = if only.is_none() {
+        crate::tailscale::active_route()
+    } else {
+        None
+    };
+    let active_profile = active(db).ok();
     let mut pool: Option<Arc<OutboundPool>> = None;
-    for (node, _) in profile::subscription::nodes(text(p, "payload")?)? {
-        if only.is_some_and(|name| name != node.name) {
-            continue;
-        }
-        let (protocol, udp) = protocol_info(&node.args);
-        let driver = Arc::new(build_node(&node.args, &node.env).map_err(|_| "节点初始化失败")?);
-        match &pool {
-            None => pool = Some(OutboundPool::new(node.name, protocol, udp, driver)),
-            Some(pool) => pool
-                .add_node(node.name, driver, protocol, udp)
-                .map_err(|_| INVALID)?,
+    if let Some(p) = active_profile {
+        for (node, _) in profile::subscription::nodes(text(p, "payload")?)? {
+            if only.is_some_and(|name| name != node.name) {
+                continue;
+            }
+            let (protocol, udp) = protocol_info(&node.args);
+            let driver =
+                Arc::new(build_node(&node.args, &node.env).map_err(|_| "节点初始化失败")?);
+            match &pool {
+                None => pool = Some(OutboundPool::new(node.name, protocol, udp, driver)),
+                Some(pool) => pool
+                    .add_node(node.name, driver, protocol, udp)
+                    .map_err(|_| INVALID)?,
+            }
         }
     }
+
+    if let Some(ref ts) = ts_route {
+        let ts_args = vec![
+            "socks5".to_owned(),
+            "--server".to_owned(),
+            ts.socks_addr.clone(),
+        ];
+        let ts_driver = Arc::new(build_node(&ts_args, &[]).map_err(|_| "Tailscale 出站初始化失败")?);
+        match &pool {
+            None => {
+                // Tailscale-only mode without an active proxy subscription.
+                pool = Some(OutboundPool::new(
+                    "TAILSCALE".to_owned(),
+                    "Tailscale",
+                    true,
+                    ts_driver,
+                ));
+            }
+            Some(pool) => {
+                let _ = pool.add_node("TAILSCALE".to_owned(), ts_driver, "Tailscale", true);
+            }
+        }
+    }
+
     let pool = pool.ok_or(INVALID)?;
-    pool.select("GLOBAL", only.unwrap_or(text(p, "selected")?))
-        .map_err(|_| INVALID)?;
-    pool.router().replace_plan(plan(db)?);
+    if let Some(p) = active_profile {
+        pool.select("GLOBAL", only.unwrap_or(text(p, "selected")?))
+            .map_err(|_| INVALID)?;
+    } else {
+        pool.select("GLOBAL", "TAILSCALE").map_err(|_| INVALID)?;
+    }
+    pool.router()
+        .replace_plan(plan_with_tailscale(db, ts_route.as_ref(), active_profile.is_none())?);
     Ok(pool)
 }

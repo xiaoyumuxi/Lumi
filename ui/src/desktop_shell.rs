@@ -9,7 +9,7 @@ use crate::state::Ui;
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
     use super::*;
-    use nsh_core::desktop::QuitMode;
+    use nsh_core::desktop::{QuitMode, WindowPlacement};
     use nsh_core::element::desktop::{
         MenuItem, current_window, on_reopen, quit, register_global_shortcut, set_quit_mode,
         set_tray, tray, unregister_all_global_shortcuts,
@@ -17,8 +17,49 @@ mod native {
     use nsh_core::element::{effect, signal, spawn};
     use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
     use nsh_core::notifications::Notification;
-    use nsh_core::prelude::{blocking, pick_paths, pick_save_path, show_notification};
+    use nsh_core::prelude::{blocking, data_dir, pick_paths, pick_save_path, show_notification};
     use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+
+    const WINDOW_PLACEMENT_FILE: &str = "window-placement.json";
+    const MIN_WINDOW_WIDTH: f32 = 380.0;
+    const MIN_WINDOW_HEIGHT: f32 = 560.0;
+
+    fn window_placement_path() -> Option<PathBuf> {
+        data_dir().map(|d| d.join(WINDOW_PLACEMENT_FILE))
+    }
+
+    pub(super) fn valid_placement(p: &WindowPlacement) -> bool {
+        let b = p.bounds;
+        b.origin.x.0.is_finite()
+            && b.origin.y.0.is_finite()
+            && b.size.width.0.is_finite()
+            && b.size.height.0.is_finite()
+            && b.size.width.0 >= MIN_WINDOW_WIDTH
+            && b.size.height.0 >= MIN_WINDOW_HEIGHT
+    }
+
+    pub(super) fn load_window_placement_from(path: &Path) -> Option<WindowPlacement> {
+        let bytes = std::fs::read(path).ok()?;
+        let placement: WindowPlacement = serde_json::from_slice(&bytes).ok()?;
+        valid_placement(&placement).then_some(placement)
+    }
+
+    pub(super) fn save_window_placement_to(path: &Path, placement: &WindowPlacement) {
+        if !valid_placement(placement) {
+            return;
+        }
+        let Ok(bytes) = serde_json::to_vec(placement) else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, bytes).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
 
     thread_local! {
         /// The main window handle captured while rendering `App`, so shortcut
@@ -100,6 +141,37 @@ mod native {
         let main_window = current_window();
         MAIN_WINDOW.with(|cell| {
             *cell.borrow_mut() = Some(main_window.clone());
+        });
+
+        // Restore the last remembered window size, position and mode, and
+        // persist subsequent user adjustments automatically.
+        let last_saved_placement: RefCell<Option<WindowPlacement>> = RefCell::new(None);
+        if let Some(path) = window_placement_path()
+            && let Some(saved) = load_window_placement_from(&path)
+        {
+            main_window.set_placement(saved);
+            *last_saved_placement.borrow_mut() = Some(saved);
+        }
+        let tracked_window = main_window.clone();
+        effect(move || {
+            let Some(st) = tracked_window.state() else {
+                return;
+            };
+            if st.minimized || !st.visible || !valid_placement(&st.placement) {
+                return;
+            }
+            let changed = {
+                let mut last = last_saved_placement.borrow_mut();
+                if last.as_ref() == Some(&st.placement) {
+                    false
+                } else {
+                    *last = Some(st.placement);
+                    true
+                }
+            };
+            if changed && let Some(path) = window_placement_path() {
+                save_window_placement_to(&path, &st.placement);
+            }
         });
 
         effect(move || {
@@ -539,7 +611,11 @@ pub fn import_backup_file(ui: Ui) {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
-    use super::native::base64_encode;
+    use super::native::{
+        base64_encode, load_window_placement_from, save_window_placement_to, valid_placement,
+    };
+    use nsh_core::desktop::{WindowMode, WindowPlacement};
+    use nsh_core::geometry::{Bounds, Point, Points, Size};
 
     #[test]
     fn base64_matches_rfc_vectors() {
@@ -552,5 +628,37 @@ mod tests {
         assert_eq!(base64_encode(b"foobar"), ["Zm9v", "YmFy"].concat());
         assert_eq!(base64_encode(&[0x00, 0xff, 0x10]), "AP8Q");
         assert_eq!(base64_encode(&[0xff, 0xfe, 0xfd]), "//79");
+    }
+
+    #[test]
+    fn window_placement_round_trip_and_rejects_degenerate_bounds() {
+        let dir = std::env::temp_dir().join(format!("lumi-win-test-{}", std::process::id()));
+        let path = dir.join("window-placement.json");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let good = WindowPlacement::new(
+            WindowMode::Normal,
+            Bounds::new(
+                Point { x: Points(120.0), y: Points(80.0) },
+                Size { width: Points(1024.0), height: Points(718.0) },
+            ),
+        );
+        assert!(valid_placement(&good));
+        save_window_placement_to(&path, &good);
+        assert_eq!(load_window_placement_from(&path), Some(good));
+
+        let tiny = WindowPlacement::new(
+            WindowMode::Normal,
+            Bounds::new(
+                Point { x: Points(0.0), y: Points(0.0) },
+                Size { width: Points(100.0), height: Points(100.0) },
+            ),
+        );
+        assert!(!valid_placement(&tiny));
+        save_window_placement_to(&path, &tiny);
+        // Must not overwrite valid saved placement with degenerate bounds.
+        assert_eq!(load_window_placement_from(&path), Some(good));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

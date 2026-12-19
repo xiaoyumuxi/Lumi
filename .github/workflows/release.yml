@@ -124,6 +124,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rill/mobile
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tailscale-helper/go.mod
+          cache-dependency-path: tailscale-helper/go.sum
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -175,7 +179,7 @@ jobs:
           test "$(grep -c 'certificate SHA-256 digest' <<< "$certs")" = 1
           grep -qx "Signer #1 certificate SHA-256 digest: $LUMI_ANDROID_CERT_SHA256" <<< "$certs" || {
             echo 'APK is not signed with the pinned Lumi release certificate' >&2; exit 1; }
-          for lib in liblumi_mobile libnsh; do
+          for lib in liblumi_mobile liblumi_tailscale libnsh; do
             unzip -t "$apk" "lib/arm64-v8a/$lib.so"
           done
           entries=$(unzip -Z1 "$apk")

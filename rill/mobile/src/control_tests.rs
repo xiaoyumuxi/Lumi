@@ -118,17 +118,17 @@ fn session_snapshot_limits_history_and_connection_visibility() {
         let _ = rx.blocking_recv();
     });
     let session = Session { live, stop, task };
-    let home = snapshot(&db, Some(&session), 0);
+    let home = snapshot(tmp.path(), &db, Some(&session), 0);
     assert_eq!(home["status"]["coreState"], "running");
     assert_eq!(home["status"]["samples"].as_array().unwrap().len(), 24);
     assert_eq!(home["status"]["samples"][0][0], 3);
     assert_eq!(home["status"]["uploadSpeed"], 26);
     assert!(!home.to_string().contains("destination.invalid"));
-    let rows = snapshot(&db, Some(&session), 5);
+    let rows = snapshot(tmp.path(), &db, Some(&session), 5);
     assert_eq!(rows["connections"]["connections"][0]["upload"], 42);
     drop(flow);
     assert_eq!(
-        snapshot(&db, Some(&session), 5)["connections"]["connections"],
+        snapshot(tmp.path(), &db, Some(&session), 5)["connections"]["connections"],
         json!([])
     );
     session.stop.send(()).unwrap();

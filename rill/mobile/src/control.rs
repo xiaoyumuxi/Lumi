@@ -20,9 +20,11 @@ mod tests;
 
 const STOP: &str = "请先断开 VPN";
 const INVALID: &str = "无效操作";
-const CHECKS: [(&str, &str); 2] = [
+const CHECKS: [(&str, &str); 4] = [
     ("Google", "https://www.gstatic.com/generate_204"),
     ("Cloudflare", "https://www.cloudflare.com/cdn-cgi/trace"),
+    ("GitHub", "https://github.com/robots.txt"),
+    ("Apple", "https://captive.apple.com/hotspot-detect.html"),
 ];
 
 pub struct Live {
@@ -88,9 +90,22 @@ fn public_nodes(profile: &Value) -> Value {
     )
 }
 
-fn snapshot(db: &Value, session: Option<&Session>, tab: u64) -> Value {
+fn snapshot(dir: &Path, db: &Value, session: Option<&Session>, tab: u64) -> Value {
     let active = store::active(db).unwrap_or(&Value::Null);
-    let mut status = json!({"supervisor":"lumi-android-rust","engine":"rill","version":env!("CARGO_PKG_VERSION"),"coreState":"stopped","activeProfileId":db["active"],"selectedNode":active["selected"],"settings":{"mode":db["routing"]["mode"],"dns":db["dns"]},"revision":db["revision"]});
+    let ts_status = if tab == 3 || tab == 0 {
+        Some(tailscale::status_json(dir))
+    } else {
+        None
+    };
+    let ts_state = ts_status
+        .as_ref()
+        .and_then(|v| v["backendState"].as_str())
+        .unwrap_or(if tailscale::active_route().is_some() {
+            "Running"
+        } else {
+            "Stopped"
+        });
+    let mut status = json!({"supervisor":"lumi-android-rust","engine":"rill","version":env!("CARGO_PKG_VERSION"),"coreState":"stopped","activeProfileId":db["active"],"selectedNode":active["selected"],"tailscaleState":ts_state,"settings":{"mode":db["routing"]["mode"],"dns":db["dns"]},"revision":db["revision"]});
     let mut connections = json!({"connections":[]});
     if let Some(s) = session {
         let live = &s.live;
@@ -123,7 +138,15 @@ fn snapshot(db: &Value, session: Option<&Session>, tab: u64) -> Value {
     let mut out = json!({"status":status,"profiles":{"profiles":profiles,"activeProfileId":db["active"]},"connections":connections});
     match tab {
         0..=2 => {
-            out["nodes"] = json!({"nodes":public_nodes(active),"selectedNode":active["selected"]})
+            out["nodes"] = json!({"nodes":public_nodes(active),"selectedNode":active["selected"]});
+            if let Some(ts) = ts_status {
+                out["tailscale"] = ts;
+            }
+        }
+        3 => {
+            if let Some(ts) = ts_status {
+                out["tailscale"] = ts;
+            }
         }
         4 => out["rules"] = db["routing"].clone(),
         6 => out["logs"] = json!({"entries":*LOG.lock().unwrap()}),
@@ -195,7 +218,11 @@ fn mutate(
         }
         _ => return Err(INVALID.into()),
     }
-    let plan = store::plan(db)?;
+    let plan = store::plan_with_tailscale(
+        db,
+        tailscale::active_route().as_ref(),
+        store::active(db).is_err(),
+    )?;
     store::save(dir, db)?;
     if let Some(live) = live {
         // The session lock serializes all mutations. Membership was checked before commit.
@@ -225,10 +252,46 @@ pub fn request(dir: &Path, q: &Value) -> Result<Value, String> {
     let mut db = store::read(dir)?;
     if op == "snapshot" {
         return Ok(snapshot(
+            dir,
             &db,
             guard.as_ref(),
             q["tab"].as_u64().unwrap_or(0),
         ));
+    }
+    match op {
+        "tailscale_config" => {
+            let live = guard.as_ref().map(|s| s.live.clone());
+            drop(guard);
+            let res = tailscale::apply_config(dir, q)?;
+            if let Some(live) = live
+                && let Ok(plan) = store::plan_with_tailscale(
+                    &db,
+                    tailscale::active_route().as_ref(),
+                    store::active(&db).is_err(),
+                )
+            {
+                live.pool.router().replace_plan(plan);
+            }
+            log("info", "已更新内置 Tailscale 配置");
+            return Ok(res);
+        }
+        "tailscale_login" => {
+            drop(guard);
+            let res = tailscale::login(dir)?;
+            log("info", "已发起内置 Tailscale 登录");
+            return Ok(res);
+        }
+        "tailscale_logout" => {
+            drop(guard);
+            let res = tailscale::logout(dir)?;
+            log("info", "已退出内置 Tailscale");
+            return Ok(res);
+        }
+        "tailscale_ping" => {
+            drop(guard);
+            return tailscale::ping(text(q, "ip")?);
+        }
+        _ => {}
     }
     if q["revision"] != db["revision"] {
         return Err("配置已变化，请刷新后重试".into());
@@ -241,6 +304,112 @@ pub fn request(dir: &Path, q: &Value) -> Result<Value, String> {
         let target = Target::from_address(&format!("{host}:443")).ok_or(INVALID)?;
         let decision = store::plan(&db)?.evaluate(NetProto::Tcp, &target);
         return Ok(json!({"action":decision.action.label(),"rule":decision.rule_label}));
+    }
+    if op == "probe_all" {
+        drop(guard);
+        let url = CHECKS[0].1;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| INVALID)?;
+        return rt.block_on(async {
+            let pool = store::pool(&db, None)?;
+            let names: Vec<String> = pool
+                .node_names()
+                .into_iter()
+                .filter(|n| n != "TAILSCALE")
+                .collect();
+            let total = names.len();
+            let sem = Arc::new(tokio::sync::Semaphore::new(8));
+            let mut set = tokio::task::JoinSet::new();
+            for name in names {
+                let pool = pool.clone();
+                let sem = sem.clone();
+                set.spawn(async move {
+                    let _permit = sem.acquire_owned().await.ok();
+                    let res = pool.probe_delay(&name, url, 5000).await;
+                    let item = match res {
+                        Ok(r) => json!({
+                            "ok": r["ok"] == true,
+                            "delayMs": r["delayMs"],
+                            "httpStatus": r["httpStatus"],
+                        }),
+                        Err(_) => json!({"ok": false}),
+                    };
+                    (name, item)
+                });
+            }
+            let mut results = serde_json::Map::new();
+            let mut ok_count = 0usize;
+            while let Some(joined) = set.join_next().await {
+                if let Ok((name, item)) = joined {
+                    if item["ok"] == true {
+                        ok_count += 1;
+                    }
+                    results.insert(name, item);
+                }
+            }
+            log("info", "已完成全量节点测速");
+            Ok(json!({
+                "results": Value::Object(results),
+                "okCount": ok_count,
+                "total": total,
+            }))
+        });
+    }
+    if op == "probe_connectivity_all" {
+        drop(guard);
+        let name = q["name"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                store::active(&db)
+                    .ok()
+                    .and_then(|p| p["selected"].as_str())
+                    .map(ToOwned::to_owned)
+            })
+            .ok_or_else(|| "请先激活配置并选择节点".to_owned())?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| INVALID)?;
+        return rt.block_on(async {
+            let pool = store::pool(&db, Some(&name))?;
+            let mut set = tokio::task::JoinSet::new();
+            for (id, url) in CHECKS {
+                let pool = pool.clone();
+                let node = name.clone();
+                set.spawn(async move {
+                    let res = pool.probe_delay(&node, url, 6000).await;
+                    let item = match res {
+                        Ok(r) => json!({
+                            "ok": r["ok"] == true,
+                            "delayMs": r["delayMs"],
+                            "httpStatus": r["httpStatus"],
+                        }),
+                        Err(_) => json!({"ok": false}),
+                    };
+                    (id, item)
+                });
+            }
+            let mut results = serde_json::Map::new();
+            let mut ok_count = 0usize;
+            while let Some(joined) = set.join_next().await {
+                if let Ok((id, item)) = joined {
+                    if item["ok"] == true {
+                        ok_count += 1;
+                    }
+                    results.insert(id.to_owned(), item);
+                }
+            }
+            log("info", "已完成批量连通性检测");
+            Ok(json!({
+                "results": Value::Object(results),
+                "okCount": ok_count,
+                "total": CHECKS.len(),
+            }))
+        });
     }
     if op == "probe" {
         drop(guard);

@@ -12,6 +12,7 @@ class LumiVpnService : VpnService() {
         const val START = "io.github.xiaoyumuxi.lumi.START"
         const val STOP = "io.github.xiaoyumuxi.lumi.STOP"
         private const val CHANNEL = "lumi_vpn"
+        @Volatile var activeRunning: Boolean = false
         // Serialize native calls even across service recreation.
         private val worker = Executors.newSingleThreadExecutor()
     }
@@ -34,6 +35,8 @@ class LumiVpnService : VpnService() {
                                 android.net.NetworkCapabilities.NET_CAPABILITY_NOT_VPN) == true
                         }
                         setUnderlyingNetworks(external?.let { arrayOf(it) })
+                        val snapshot = connectivity.networkSnapshot() ?: "[]"
+                        runCatching { nativeCall { Rill.updateNetworks(snapshot) } }
                     } catch (_: RuntimeException) {
                         Log.w("LumiVPN", "Cannot refresh underlying network")
                     }
@@ -41,6 +44,14 @@ class LumiVpnService : VpnService() {
             }
             override fun onAvailable(network: android.net.Network) = refresh()
             override fun onLost(network: android.net.Network) = refresh()
+            override fun onLinkPropertiesChanged(
+                network: android.net.Network,
+                link: android.net.LinkProperties
+            ) = refresh()
+            override fun onCapabilitiesChanged(
+                network: android.net.Network,
+                caps: android.net.NetworkCapabilities
+            ) = refresh()
         }
         try {
             connectivity.registerDefaultNetworkCallback(callback)
@@ -89,8 +100,17 @@ class LumiVpnService : VpnService() {
                                 .establish() ?: error("VPN permission revoked")
                             // Keep a master FD until explicit disconnect, even on packet-loop failure.
                             tunnel = tun
+                            runCatching {
+                                nativeCall { Rill.setNativeLibDir(applicationInfo.nativeLibraryDir) }
+                                connectivity.networkSnapshot()?.let { snap ->
+                                    nativeCall { Rill.updateNetworks(snap) }
+                                }
+                            }
                             nativeCall { Rill.start(filesDir.absolutePath, tun.fd) }
                             running = true
+                            activeRunning = true
+                            LumiTileService.requestSync(this)
+                            LumiShortcuts.sync(this)
                         } catch (e: Exception) {
                             stopObserving()
                             runCatching { tunnel?.close() }
@@ -122,8 +142,11 @@ class LumiVpnService : VpnService() {
             Log.e("LumiVPN", "VPN shutdown failed", e)
         } finally {
             running = false
+            activeRunning = false
             runCatching { tunnel?.close() }
             tunnel = null
+            LumiTileService.requestSync(this)
+            LumiShortcuts.sync(this)
         }
     }
 

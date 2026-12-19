@@ -8,6 +8,7 @@ mod tun;
 
 mod control;
 mod store;
+mod tailscale;
 use jni::{
     JNIEnv,
     objects::{JClass, JString},
@@ -47,6 +48,7 @@ fn start(dir: PathBuf, fd: OwnedFd) -> Result<(), String> {
                 return;
             };
             rt.block_on(async move {
+                let _ = tailscale::ensure_running_if_enabled(&dir);
                 let Ok(db)=store::read(&dir) else{return};
                 let Ok(pool)=store::pool(&db,None) else{return};
                 let Ok(config)=rill::dns::DnsConfig::from_value(&db["dns"]) else{return};
@@ -152,4 +154,30 @@ extern "system" fn Java_io_github_xiaoyumuxi_lumi_Rill_start(
 #[unsafe(no_mangle)]
 extern "system" fn Java_io_github_xiaoyumuxi_lumi_Rill_stop(env: JNIEnv, _: JClass) {
     bridge(env, |_| stop())
+}
+#[unsafe(no_mangle)]
+extern "system" fn Java_io_github_xiaoyumuxi_lumi_Rill_setNativeLibDir(
+    env: JNIEnv,
+    _: JClass,
+    dir: JString,
+) {
+    bridge(env, |e| {
+        let p = input(e, dir)?;
+        if !p.is_empty() {
+            tailscale::set_native_lib_dir(PathBuf::from(p));
+        }
+        Ok(())
+    })
+}
+#[unsafe(no_mangle)]
+extern "system" fn Java_io_github_xiaoyumuxi_lumi_Rill_updateNetworks(
+    env: JNIEnv,
+    _: JClass,
+    snapshot: JString,
+) {
+    bridge(env, |e| {
+        let s = input(e, snapshot)?;
+        tailscale::update_networks(s);
+        Ok(())
+    })
 }

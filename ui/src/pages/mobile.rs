@@ -276,11 +276,20 @@ fn node_rows(ui: Ui, mut nodes: Vec<Value>, query: &str, quick: bool) -> View {
     if nodes.is_empty() {
         return dashed_note("没有匹配的节点");
     }
+    let delays = ui.node_delays.get();
     if quick {
         nodes.sort_by_key(|n| n["name"] != selected);
         nodes.truncate(2);
+    } else if ui.node_sort_mode.get() == 1 {
+        nodes.sort_by_key(|n| {
+            let name = string(n, "name");
+            match node_delay_result(&delays, name) {
+                Some(d) if d["ok"] == true => (0u8, d["delayMs"].as_u64().unwrap_or(u64::MAX)),
+                Some(_) => (1u8, u64::MAX),
+                None => (2u8, u64::MAX),
+            }
+        });
     }
-    let delays = ui.node_delays.get();
     let mut rows = view().gap_1();
     for n in nodes {
         let name = string(&n, "name");
@@ -326,7 +335,22 @@ fn node_page(ui: Ui) -> View {
         .child(
             line()
                 .child(title("代理节点"))
-                .child(button("Tailscale", false, move || ui.navigate(3))),
+                .child(
+                    line()
+                        .child(button("全量测速", true, move || {
+                            command(ui, json!({"op": "probe_all"}));
+                        }))
+                        .child(dynamic(move || {
+                            let by_delay = ui.node_sort_mode.get() == 1;
+                            button(
+                                if by_delay { "按延迟 ✓" } else { "延迟排序" },
+                                false,
+                                move || {
+                                    ui.node_sort_mode.set(if by_delay { 0 } else { 1 });
+                                },
+                            )
+                        })),
+                ),
         )
         .child(field(ui.node_query, "搜索节点名称或协议", false))
         .child(panel().p_2().child(dynamic(move || {
@@ -502,47 +526,187 @@ fn tailscale(ui: Ui) -> View {
     view().child(dynamic(move || {
         let tail = ui.tail.get();
         let s = ui.status.get();
+        let installed = tail["installed"].as_bool().unwrap_or(true);
+        let enabled = tail["enabled"] == true;
+        let running = tail["running"] == true;
+        let logged_in = tail["loggedIn"] == true;
         let state = value(&tail, "backendState", string(&s, "tailscaleState"));
-        let mut peers = panel().child(title("Tailnet 设备"));
-        if let Some(list) = tail["peers"].as_array().filter(|a| !a.is_empty()) {
-            for p in list {
-                peers = peers.child(
-                    line()
-                        .child(
-                            view()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .child(title(string(p, "name")))
-                                .child(note(string(p, "ip"))),
-                        )
-                        .child(note(if p["online"] == true {
-                            "在线"
-                        } else {
-                            "离线"
-                        })),
-                );
-            }
+        let auth_url = string(&tail, "authUrl").to_owned();
+        let err_text = string(&tail, "error").to_owned();
+        let accept_routes = tail["acceptRoutes"] == true;
+        let current_exit = string(&tail, "exitNode").to_owned();
+        let ips: Vec<String> = tail["tailscaleIPs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+            .collect();
+        let ip_display = if ips.is_empty() {
+            "未分配".to_owned()
         } else {
-            peers = peers.child(dashed_note(
-                "暂无内置设备数据，系统 Tailscale 设备请在其应用中查看",
+            ips.join(" · ")
+        };
+
+        let mut card = panel()
+            .child(line().child(title("内置 Tailscale 小核")).child(match state {
+                "Running" => badge("已连接", Tone::Green, false),
+                "NeedsLogin" => badge("待登录", Tone::Amber, false),
+                "Starting" => badge("启动中", Tone::Slate, false),
+                "Stopped" => badge("已停止", Tone::Slate, false),
+                _ => badge("未连接", Tone::Slate, false),
+            }))
+            .child(detail_row("节点名称", value(&tail, "hostname", "lumi-android")))
+            .child(detail_row("Tailnet", value(&tail, "tailnet", "未登录")))
+            .child(detail_row("本机 IP", ip_display))
+            .child(detail_row(
+                "出口节点",
+                if current_exit.is_empty() {
+                    "未使用"
+                } else {
+                    current_exit.as_str()
+                },
+            ))
+            .child(detail_row("接收子网路由", flag(&tail["acceptRoutes"])));
+
+        if !installed {
+            card = card.child(dashed_note(
+                "未找到内置 Tailscale 小核（liblumi_tailscale.so），请重新安装完整 APK。",
             ));
         }
-        view()
-            .gap_3()
-            .child(
-                panel()
-                    .child(line().child(title("内置 Tailscale")).child(match state {
-                        "Running" => badge("已连接", Tone::Green, false),
-                        "Stopped" => badge("已停止", Tone::Slate, false),
-                        _ => badge("未连接", Tone::Slate, false),
-                    }))
-                    .child(detail_row("出口节点", value(&tail, "exitNode", "未提供")))
-                    .child(detail_row("接收子网路由", flag(&tail["acceptRoutes"])))
-                    .child(button("打开 Tailscale 设置", true, move || {
-                        ui.open("lumi://vpn/tailscale")
-                    })),
-            )
-            .child(peers)
+        if !err_text.is_empty() {
+            card = card.child(dashed_note(err_text));
+        }
+
+        let mut actions = line().child(button(
+            if enabled { "停用小核" } else { "启用内置 Tailscale" },
+            !enabled,
+            move || {
+                command(ui, json!({"op": "tailscale_config", "enabled": !enabled}));
+            },
+        ));
+        if enabled {
+            if logged_in {
+                actions = actions.child(button("退出登录", false, move || {
+                    command(ui, json!({"op": "tailscale_logout"}));
+                }));
+            } else {
+                actions = actions.child(button("登录 Tailnet", true, move || {
+                    command(ui, json!({"op": "tailscale_login"}));
+                }));
+            }
+            actions = actions.child(button(
+                if accept_routes {
+                    "关闭子网路由"
+                } else {
+                    "接收子网路由"
+                },
+                false,
+                move || {
+                    command(
+                        ui,
+                        json!({"op": "tailscale_config", "acceptRoutes": !accept_routes}),
+                    );
+                },
+            ));
+        }
+        card = card.child(actions);
+
+        if !auth_url.is_empty() && !logged_in {
+            let link = auth_url.clone();
+            card = card.child(button("打开登录授权链接", true, move || ui.open(link.clone())));
+        }
+        if enabled && running {
+            card = card.child(note(
+                "开启 Lumi VPN 后，100.64.0.0/10、*.ts.net 及子网路由自动分流至内置小核，无需官方客户端。",
+            ));
+        }
+
+        let peer_list = tail["peers"].as_array().cloned().unwrap_or_default();
+        let exit_options: Vec<_> = peer_list
+            .iter()
+            .filter(|p| p["exitNodeOption"] == true)
+            .cloned()
+            .collect();
+
+        let mut root = view().gap_3().child(card);
+
+        if enabled && (!exit_options.is_empty() || !current_exit.is_empty()) {
+            let mut exit_panel = panel()
+                .child(title("出口节点（Exit Node）"))
+                .child(button("不使用出口节点", current_exit.is_empty(), move || {
+                    command(ui, json!({"op": "tailscale_config", "exitNode": ""}));
+                }));
+            for p in exit_options {
+                let name = string(&p, "name").to_owned();
+                let target_ip = p["ips"]
+                    .as_array()
+                    .and_then(|a| a.first())
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                let target = if target_ip.is_empty() {
+                    string(&p, "id").to_owned()
+                } else {
+                    target_ip.clone()
+                };
+                let selected = !current_exit.is_empty()
+                    && (current_exit == target || p["exitNode"] == true);
+                let label = if target_ip.is_empty() {
+                    name
+                } else {
+                    format!("{name} · {target_ip}")
+                };
+                exit_panel = exit_panel.child(button(label, selected, move || {
+                    command(ui, json!({"op": "tailscale_config", "exitNode": target}));
+                }));
+            }
+            root = root.child(exit_panel);
+        }
+
+        let mut peers = panel().child(title(format!("Tailnet 设备 · {}", peer_list.len())));
+        if !peer_list.is_empty() {
+            for p in peer_list {
+                let peer_ip = p["ips"]
+                    .as_array()
+                    .and_then(|a| a.first())
+                    .and_then(|v| v.as_str())
+                    .or_else(|| p["ip"].as_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                let mut meta = peer_ip.clone();
+                let relay = string(&p, "relay");
+                if !relay.is_empty() {
+                    meta = format!("{meta} · {relay}");
+                }
+                let ping_ip = peer_ip.clone();
+                let mut row = line()
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(title(string(&p, "name")))
+                            .child(note(meta)),
+                    )
+                    .child(note(if p["online"] == true {
+                        "在线"
+                    } else {
+                        "离线"
+                    }));
+                if p["online"] == true && !ping_ip.is_empty() {
+                    row = row.child(button("Ping", false, move || {
+                        command(ui, json!({"op": "tailscale_ping", "ip": ping_ip}));
+                    }));
+                }
+                peers = peers.child(row);
+            }
+        } else {
+            peers = peers.child(dashed_note(if enabled {
+                "暂无 Tailnet 设备，请先完成登录后刷新查看。"
+            } else {
+                "启用内置 Tailscale 小核后即可接入 Tailnet 并与代理共存分流。"
+            }));
+        }
+        root.child(peers)
     }))
 }
 
@@ -699,7 +863,19 @@ fn logs_page(ui: Ui) -> View {
 fn tests(ui: Ui) -> View {
     let targets = ui.conn_targets.get();
     let results = ui.conn_results.get();
-    let mut rows = panel().child(title("所选节点 · HTTPS 连通性"));
+    let mut rows = panel().child(
+        line()
+            .child(title("所选节点 · HTTPS 连通性"))
+            .child(button("全部测试", true, move || {
+                command(
+                    ui,
+                    json!({
+                        "op": "probe_connectivity_all",
+                        "name": ui.status.get_untracked()["selectedNode"],
+                    }),
+                );
+            })),
+    );
     let status = ui.status.get();
     if string(&status, "selectedNode").is_empty() {
         return rows.child(note("请先激活配置"));

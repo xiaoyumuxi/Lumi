@@ -134,6 +134,7 @@ pub(super) fn refresh(ui: Ui) {
                 ("logs", ui.logs),
                 ("connections", ui.connections),
                 ("targets", ui.conn_targets),
+                ("tailscale", ui.tail),
             ] {
                 if let Some(v) = data.get(key) {
                     set_changed(signal, v);
@@ -166,6 +167,32 @@ impl Ui {
                             self.rule_match.set(data);
                             self.message.set(String::new());
                         }
+                        "probe_all" => {
+                            if let Some(map) = data["results"].as_object() {
+                                let mut delays = self.node_delays.get_untracked();
+                                for (k, v) in map {
+                                    delays[k] = v.clone();
+                                }
+                                self.node_delays.set(delays);
+                            }
+                            let ok = data["okCount"].as_u64().unwrap_or(0);
+                            let total = data["total"].as_u64().unwrap_or(0);
+                            self.message
+                                .set(format!("全量测速完成 · {ok}/{total} 个节点可用"));
+                        }
+                        "probe_connectivity_all" => {
+                            if let Some(map) = data["results"].as_object() {
+                                let mut results = self.conn_results.get_untracked();
+                                for (k, v) in map {
+                                    results[k] = v.clone();
+                                }
+                                self.conn_results.set(results);
+                            }
+                            let ok = data["okCount"].as_u64().unwrap_or(0);
+                            let total = data["total"].as_u64().unwrap_or(0);
+                            self.message
+                                .set(format!("连通性检测完成 · {ok}/{total} 项可达"));
+                        }
                         "probe" => {
                             let mut delays = self.node_delays.get_untracked();
                             delays[string(&req, "name")] = data.clone();
@@ -179,6 +206,38 @@ impl Ui {
                                 format!("{} ms · HTTP {}", data["delayMs"], data["httpStatus"])
                             } else {
                                 "探测失败或超时".into()
+                            });
+                        }
+                        "tailscale_config" => {
+                            set_changed(self.tail, &data);
+                            self.message.set(if data["enabled"] == true {
+                                "内置 Tailscale 已更新".into()
+                            } else {
+                                "内置 Tailscale 已停用".into()
+                            });
+                        }
+                        "tailscale_login" => {
+                            set_changed(self.tail, &data);
+                            let auth_url = string(&data, "authUrl");
+                            if !auth_url.is_empty() {
+                                self.open(auth_url);
+                                self.message.set("已打开登录页面，完成后返回 Lumi".into());
+                            } else if data["loggedIn"] == true {
+                                self.message.set("已登录 Tailnet".into());
+                            } else {
+                                self.message.set("正在等待 Tailscale 登录链接，请稍后重试".into());
+                            }
+                        }
+                        "tailscale_logout" => {
+                            set_changed(self.tail, &data);
+                            self.message.set("已退出 Tailscale 登录".into());
+                        }
+                        "tailscale_ping" => {
+                            self.message.set(if data["ok"] == true {
+                                let via = if data["direct"] == true { "直连" } else { "中继" };
+                                format!("Tailscale {via} · {:.1} ms", data["latencyMs"].as_f64().unwrap_or(0.0))
+                            } else {
+                                format!("Ping 失败：{}", string(&data, "error"))
                             });
                         }
                         op => {

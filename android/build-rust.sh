@@ -42,5 +42,21 @@ XML
 # Empty ZIP End of Central Directory (22 bytes) — valid empty classes.jar without python.
 printf '\x50\x4b\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0' > "$aar_stage/classes.jar"
 cp "$out/target/$target/$profile/liblumi_mobile.so" "$aar_stage/jni/arm64-v8a/liblumi_mobile.so"
+
+# Build embedded userspace Tailscale helper (lumi-tailscale) as an arm64-v8a
+# executable packaged under jni/arm64-v8a/ so Android 10+ W^X allows execve
+# from nativeLibraryDir without gomobile.
+command -v go >/dev/null 2>&1 || fail '找不到 go；构建内置 Tailscale 小核需要 Go 工具链。'
+tsnet_dir=$PWD/../tailscale-helper
+[[ -d "$tsnet_dir" ]] || fail "找不到 $tsnet_dir"
+(
+    cd "$tsnet_dir"
+    CC="$cc" GOOS=android GOARCH=arm64 CGO_ENABLED=1 \
+        go build -trimpath \
+        -ldflags="-s -w -extldflags=-Wl,-z,max-page-size=16384" \
+        -o "$aar_stage/jni/arm64-v8a/liblumi_tailscale.so" \
+        ./cmd/lumi-tailscale
+)
+
 rm -f "$out/lumi-mobile.aar"
-(cd "$aar_stage" && zip -q -r "$out/lumi-mobile.aar" AndroidManifest.xml classes.jar jni/arm64-v8a/liblumi_mobile.so)
+(cd "$aar_stage" && zip -q -r "$out/lumi-mobile.aar" AndroidManifest.xml classes.jar jni/arm64-v8a/liblumi_mobile.so jni/arm64-v8a/liblumi_tailscale.so)

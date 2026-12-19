@@ -557,6 +557,7 @@ func (m *Manager) routes() http.Handler {
 	mux.HandleFunc("POST /logout", m.handleLogout)
 	mux.HandleFunc("POST /ping", m.handlePing)
 	mux.HandleFunc("POST /prefs", m.handlePrefs)
+	mux.HandleFunc("POST /networks", m.handleNetworks)
 	mux.HandleFunc("POST /stop", m.handleStop)
 	return mux
 }
