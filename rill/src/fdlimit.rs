@@ -10,6 +10,7 @@ use std::time::Duration;
 
 /// Soft limit we aim for; enough for `--max-connections 4096` relays plus
 /// DNS, pools and control sockets.
+#[cfg(unix)]
 const TARGET: u64 = 65_536;
 
 /// Raise the soft `RLIMIT_NOFILE` towards [`TARGET`], bounded by the hard

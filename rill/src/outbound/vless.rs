@@ -628,7 +628,7 @@ mod tests {
     fn typed_build_never_falls_back_to_a_module() {
         let server = "127.0.0.1:443".parse().unwrap();
         assert!(matches!(
-            build(server, None, Uuid::from_u128(1), None, None, None),
+            build(server, None, Uuid::from_u128(1), None, None, None, None),
             Err("static VLESS not compiled")
         ));
     }
