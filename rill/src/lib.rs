@@ -10,6 +10,7 @@ mod forward {
 }
 pub mod dns;
 pub mod exit_route;
+pub mod fdlimit;
 pub mod outbound;
 pub mod pool;
 pub mod reactor;

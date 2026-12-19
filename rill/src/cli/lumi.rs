@@ -240,7 +240,10 @@ impl State {
                 result = api.accept() => (result, false),
             };
             let (stream, peer) = match accepted {
-                Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => continue,
+                Err(e) if rill::fdlimit::transient_accept_error(&e) => {
+                    tokio::time::sleep(rill::fdlimit::ACCEPT_BACKOFF).await;
+                    continue;
+                }
                 other => other?,
             };
             if local(peer) && clients.len() < MAX_CLIENTS {

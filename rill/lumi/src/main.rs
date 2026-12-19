@@ -28,6 +28,8 @@ async fn quit() {
 }
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // The Rill worker and Tailscale helper inherit this limit.
+    let _ = rill::fdlimit::raise_fd_limit();
     let mut args = pico_args::Arguments::from_env();
     if args.subcommand()?.as_deref() != Some("daemon") {
         return Err("expected daemon --data-dir DIR [--listen ADDR --ipc ADDR]".into());

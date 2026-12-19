@@ -1325,6 +1325,7 @@ dependencies = [
  "h3",
  "h3-quinn",
  "http",
+ "libc",
  "pico-args",
  "quinn",
  "rcgen",

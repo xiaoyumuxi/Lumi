@@ -522,6 +522,10 @@ async fn serve(
                         pending = Some(socket);
                     }
                 }
+                Err(e) if rill::fdlimit::transient_accept_error(&e) => {
+                    eprintln!("accept failed, retrying: {e}");
+                    tokio::time::sleep(rill::fdlimit::ACCEPT_BACKOFF).await;
+                }
                 Err(e) => break Err(e),
             },
             _ = pool.wait_for_capacity(), if waiting => {
@@ -549,6 +553,9 @@ async fn serve(
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> io::Result<()> {
+    if let Err(e) = rill::fdlimit::raise_fd_limit() {
+        eprintln!("could not raise open-file limit: {e}");
+    }
     let mut args = pico_args::Arguments::from_env();
     if args.contains(["-h", "--help"]) {
         println!("{}\n{OPTIONS}", cli::USAGE);

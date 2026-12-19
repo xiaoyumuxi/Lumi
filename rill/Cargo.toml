@@ -39,6 +39,9 @@ http = "1"
 bytes = "1"
 zstd = { version = "0.14", default-features = false }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 tokio = { version = "1", features = ["process"] }
 tempfile = "3"
