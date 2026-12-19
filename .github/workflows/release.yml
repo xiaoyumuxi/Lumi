@@ -309,3 +309,29 @@ jobs:
       tag: ${{ needs.prepare.outputs.tag }}
     secrets:
       LUMI_UPDATE_KEY: ${{ secrets.LUMI_UPDATE_KEY }}
+
+  mirror-release:
+    needs: [prepare, publish]
+    runs-on: ubuntu-24.04
+    permissions: {}
+    timeout-minutes: 3
+    steps: &dispatch-mirror
+      - name: Request verified public mirror for this tag
+        env:
+          GH_TOKEN: ${{ secrets.LUMI_MIRROR_DISPATCH }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$GH_TOKEN" ]]; then
+            echo '::warning::Instant mirror dispatch not configured; hourly pull remains enabled.'
+            exit 0
+          fi
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          gh workflow run mirror.yml --repo xiaoyumuxi/Lumi-release --ref main -f "tag=$TAG"
+
+  mirror-deltas:
+    needs: [prepare, deltas]
+    runs-on: ubuntu-24.04
+    permissions: {}
+    timeout-minutes: 3
+    steps: *dispatch-mirror
