@@ -8,6 +8,16 @@
 - Android：新增批量节点测速与控制面状态优化。
 - 桌面端：持久化窗口位置与尺寸，重启后恢复上次窗口状态。
 
+## v0.1.0 · 2026-12-19
+
+> **升级提示**：v0.1.0 全面切换至自研 Rust 内核（Rill）与新数据目录，不会自动迁移 v0.0.7 及更早版本的配置。请先在旧版导出备份，使用完整安装包安装后再导入恢复。
+
+- **全新 Rill Rust 内核与多协议支持**：原生支持 VLESS（TLS / WSS / REALITY）、Hysteria 2（Salamander）、Shadowsocks（AEAD）、Trojan、VMess（AEAD）及动态协议模块（ABI v3），新增节点热切换、批量测速、实时连接追踪与流量监控。
+- **规则引擎、TUN 与内置 DNS**：新增编译型规则引擎、`.rrs` 规则集管理与零重启路由模式切换，支持内置 DNS / FakeIP、局域网共享、系统代理，以及支持 macOS 一键安装的特权 TUN 助手（`lumi-tun-helper`）。
+- **内嵌用户态 Tailscale**：桌面端内置基于 `tsnet` 的 `lumi-tailscale`，支持无订阅 Tailscale-only 模式与代理共存分流。
+- **原生「晨光」桌面界面与更新机制**：基于 NSH 重写原生桌面 UI，支持托盘 / Dock / 快捷键重新唤起窗口，引入签名更新清单（`latest.json` + `.sig`）。
+- **Android 纯 Rust 重构**：切换至静态 Rust 移动核心（`rill/mobile`），移除 Go / gomobile 依赖，安装包体积大幅缩减，新增原生导入、节点搜索与连接前确认流程。
+
 ## v0.0.7 · 2026-12-16
 
 - Android：通过系统网络接口和默认网络回调初始化 Tailscale，处理切网和断网。
