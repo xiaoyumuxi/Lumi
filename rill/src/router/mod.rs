@@ -12,7 +12,10 @@ pub use builtin::{
     builtin_rule_set_bytes, builtin_rule_set_summaries, is_builtin_rule_set,
 };
 pub use convert::{ConvertReport, convert_bytes_to_rrs, convert_to_rrs};
-pub use rrs::{MAX_RRS_BYTES, RrsBuilder, RrsStats, RuleSet, decode_base64, encode_base64};
+pub use rrs::{
+    MAX_RRS_BYTES, RrsBuilder, RrsStats, RuleSet, compress_rrs, decode_base64, decompress_rrs,
+    encode_base64,
+};
 
 use crate::{
     dispatch::Driver,

@@ -4,7 +4,7 @@
 use reqwest::{Url, blocking::Client, redirect::Policy};
 use rill::router::{
     MAX_RRS_BYTES, RuleSet, RuleSpec, builtin_rule_set_bytes, builtin_rule_set_summaries,
-    convert_bytes_to_rrs, convert_to_rrs, decode_base64, encode_base64,
+    compress_rrs, convert_bytes_to_rrs, convert_to_rrs, decode_base64, encode_base64,
     is_builtin_rule_set,
 };
 use serde_json::{Value, json};
@@ -103,7 +103,10 @@ fn summary(name: &str, stats: &rill::router::RrsStats, meta: Option<&Value>) -> 
     out
 }
 
-fn atomic_write(data_dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
+/// Persist a rule set zstd-compressed; returns the on-disk size.
+fn atomic_write(data_dir: &Path, name: &str, bytes: &[u8]) -> Result<usize, String> {
+    let bytes = compress_rrs(bytes).map_err(str::to_string)?;
+    let bytes = bytes.as_slice();
     let dir = rulesets_dir(data_dir);
     fs::create_dir_all(&dir).map_err(|e| format!("cannot create rulesets directory: {e}"))?;
     let path = dir.join(format!("{name}.rrs"));
@@ -116,7 +119,7 @@ fn atomic_write(data_dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String>
         .map_err(|e| format!("cannot sync rule set: {e}"))?;
     tmp.persist(&path)
         .map_err(|e| format!("cannot replace rule set: {}", e.error))?;
-    Ok(())
+    Ok(bytes.len())
 }
 
 /// List built-in and persisted `.rrs` files as compact summaries; corrupt files are skipped.
@@ -180,9 +183,10 @@ pub fn save_from_source(data_dir: &Path, name: &str, source: &str) -> Result<Val
     if bytes.len() > MAX_RRS_BYTES {
         return Err("rule set too large".into());
     }
-    atomic_write(data_dir, name, &bytes)?;
+    let size = atomic_write(data_dir, name, &bytes)?;
     remove_meta(data_dir, name);
     let mut out = report.to_json();
+    out["bytes"] = json!(size);
     out["name"] = json!(name);
     out["builtin"] = json!(false);
     Ok(out)
@@ -249,7 +253,7 @@ pub fn fetch_and_save_from_url(data_dir: &Path, name: &str, link: &str) -> Resul
     if bytes.len() > MAX_RRS_BYTES {
         return Err("rule set too large".into());
     }
-    atomic_write(data_dir, name, &bytes)?;
+    let size = atomic_write(data_dir, name, &bytes)?;
     let updated_at = now_ms();
     write_meta(
         data_dir,
@@ -262,6 +266,7 @@ pub fn fetch_and_save_from_url(data_dir: &Path, name: &str, link: &str) -> Resul
     let mut out = report.to_json();
     out["name"] = json!(name);
     out["builtin"] = json!(false);
+    out["bytes"] = json!(size);
     out["sourceUrl"] = json!(canonical_url);
     out["updatedAt"] = json!(updated_at);
     Ok(out)
@@ -296,10 +301,11 @@ pub fn save_from_base64(data_dir: &Path, name: &str, b64: &str) -> Result<Value,
     let set = RuleSet::from_bytes(&bytes).map_err(|error| format!("invalid rule set: {error}"))?;
     // Persist in the current format so legacy v1 uploads get the compact encoding.
     let bytes = set.to_bytes().map_err(str::to_string)?;
-    let set = RuleSet::from_bytes(&bytes).map_err(|error| format!("invalid rule set: {error}"))?;
-    atomic_write(data_dir, name, &bytes)?;
+    let size = atomic_write(data_dir, name, &bytes)?;
     remove_meta(data_dir, name);
-    Ok(summary(name, &set.stats(), None))
+    let mut stats = set.stats();
+    stats.total_bytes = size;
+    Ok(summary(name, &stats, None))
 }
 
 /// Delete one persisted rule set.

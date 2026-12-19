@@ -20,12 +20,20 @@
 //!
 //! At load time string sections stay in this encoded form; only a `u32`
 //! offset per block is built, so resident memory is close to the file size.
+//!
+//! Compressed container (`.rrs` on disk / in transit): magic `b"RRSZ"`,
+//! `u32` uncompressed length, then one zstd frame holding a plain `.rrs`
+//! file. [`RuleSet::from_bytes`] accepts both forms.
 #![forbid(unsafe_code)]
 
 use crate::socks::Host;
+use std::borrow::Cow;
 use std::net::IpAddr;
 
 pub const RRS_MAGIC: &[u8; 4] = b"RRS1";
+pub const RRS_ZSTD_MAGIC: &[u8; 4] = b"RRSZ";
+const ZSTD_HEADER_LEN: usize = 8;
+const ZSTD_LEVEL: i32 = 9;
 pub const RRS_VERSION: u16 = 2;
 const RRS_VERSION_V1: u16 = 1;
 pub const MAX_RRS_BYTES: usize = 16 * 1024 * 1024;
@@ -400,6 +408,48 @@ fn assemble(
     Ok(out)
 }
 
+/// Wrap a plain `.rrs` file in the zstd container. Already-compressed input
+/// is returned unchanged.
+pub fn compress_rrs(raw: &[u8]) -> Result<Vec<u8>, &'static str> {
+    if raw.starts_with(RRS_ZSTD_MAGIC) {
+        return Ok(raw.to_vec());
+    }
+    if !raw.starts_with(RRS_MAGIC) || raw.len() > MAX_RRS_BYTES {
+        return Err(INVALID);
+    }
+    let frame = zstd::bulk::compress(raw, ZSTD_LEVEL).map_err(|_| "rule set compression failed")?;
+    let mut out = Vec::with_capacity(ZSTD_HEADER_LEN + frame.len());
+    out.extend_from_slice(RRS_ZSTD_MAGIC);
+    out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+    out.extend_from_slice(&frame);
+    Ok(out)
+}
+
+/// Unwrap the zstd container if present; plain `.rrs` bytes are borrowed.
+/// Decompressed output is capped at [`MAX_RRS_BYTES`] and must match the
+/// declared length exactly.
+pub fn decompress_rrs(bytes: &[u8]) -> Result<Cow<'_, [u8]>, &'static str> {
+    if !bytes.starts_with(RRS_ZSTD_MAGIC) {
+        return Ok(Cow::Borrowed(bytes));
+    }
+    if bytes.len() > MAX_RRS_BYTES {
+        return Err("rule set too large");
+    }
+    if bytes.len() < ZSTD_HEADER_LEN {
+        return Err(INVALID);
+    }
+    let declared = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+    if declared > MAX_RRS_BYTES {
+        return Err("rule set too large");
+    }
+    let raw = zstd::bulk::decompress(&bytes[ZSTD_HEADER_LEN..], declared)
+        .map_err(|_| "invalid compressed rule set")?;
+    if raw.len() != declared || raw.starts_with(RRS_ZSTD_MAGIC) {
+        return Err("invalid compressed rule set");
+    }
+    Ok(Cow::Owned(raw))
+}
+
 const INVALID: &str = "invalid rule set";
 
 fn write_varint(out: &mut Vec<u8>, mut value: usize) {
@@ -669,7 +719,15 @@ pub struct RuleSet {
 }
 
 impl RuleSet {
+    /// Load a plain or zstd-compressed `.rrs` file.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, &'static str> {
+        let plain = decompress_rrs(bytes)?;
+        let mut set = Self::from_plain_bytes(&plain)?;
+        set.stats.total_bytes = bytes.len();
+        Ok(set)
+    }
+
+    fn from_plain_bytes(bytes: &[u8]) -> Result<Self, &'static str> {
         let invalid = "invalid rule set";
         if bytes.len() > MAX_RRS_BYTES {
             return Err("rule set too large");
@@ -874,6 +932,11 @@ impl RuleSet {
             &self.ipv6_ranges,
             &self.port_ranges,
         )
+    }
+
+    /// Re-serialize as a zstd-compressed v2 `.rrs` file.
+    pub fn to_compressed_bytes(&self) -> Result<Vec<u8>, &'static str> {
+        compress_rrs(&self.to_bytes()?)
     }
 
     fn matches_v4(&self, ip: u32) -> bool {
@@ -1312,6 +1375,64 @@ mod tests {
         let checksum = crc32(&out);
         out.extend_from_slice(&checksum.to_le_bytes());
         out
+    }
+
+    #[test]
+    fn zstd_container_roundtrip_and_hardening() {
+        let mut builder = RrsBuilder::new();
+        for i in 0..2000 {
+            builder
+                .add_domain_suffix(&format!("site{i}.example.cn"))
+                .unwrap();
+        }
+        builder.add_ip_cidr("10.0.0.0/8").unwrap();
+        let plain = builder.compile().unwrap();
+        let packed = compress_rrs(&plain).unwrap();
+        assert!(packed.starts_with(RRS_ZSTD_MAGIC));
+        assert!(
+            packed.len() * 3 < plain.len(),
+            "{} vs {}",
+            packed.len(),
+            plain.len()
+        );
+        assert_eq!(compress_rrs(&packed).unwrap(), packed, "idempotent");
+        assert_eq!(decompress_rrs(&packed).unwrap().as_ref(), plain.as_slice());
+
+        let set = RuleSet::from_bytes(&packed).unwrap();
+        assert_eq!(set.stats().total_bytes, packed.len());
+        assert_eq!(set.stats().domain_suffixes, 2000);
+        assert!(set.matches(&domain("www.site1999.example.cn"), 1));
+        assert!(set.matches(&ip("10.1.2.3"), 1));
+        assert_eq!(set.to_bytes().unwrap(), plain);
+        assert_eq!(set.to_compressed_bytes().unwrap(), packed);
+
+        // Declared length must match exactly (both smaller and larger).
+        for declared in [plain.len() as u32 - 1, plain.len() as u32 + 1] {
+            let mut bad = packed.clone();
+            bad[4..8].copy_from_slice(&declared.to_le_bytes());
+            assert!(RuleSet::from_bytes(&bad).is_err(), "{declared}");
+        }
+        // Oversized declared length is refused before decompressing.
+        let mut huge = packed.clone();
+        huge[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(
+            RuleSet::from_bytes(&huge).unwrap_err(),
+            "rule set too large"
+        );
+        // Corrupt frame / truncated input / nested container.
+        let mut corrupt = packed.clone();
+        let mid = corrupt.len() / 2;
+        corrupt[mid] ^= 0xFF;
+        assert!(RuleSet::from_bytes(&corrupt).is_err());
+        assert!(RuleSet::from_bytes(&packed[..packed.len() - 3]).is_err());
+        assert!(RuleSet::from_bytes(b"RRSZ").is_err());
+        assert!(compress_rrs(b"not a rule set").is_err());
+        let nested_inner = packed.clone();
+        let frame = zstd::bulk::compress(&nested_inner, 3).unwrap();
+        let mut nested = RRS_ZSTD_MAGIC.to_vec();
+        nested.extend_from_slice(&(nested_inner.len() as u32).to_le_bytes());
+        nested.extend_from_slice(&frame);
+        assert!(RuleSet::from_bytes(&nested).is_err());
     }
 
     #[test]

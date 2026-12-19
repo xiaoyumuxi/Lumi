@@ -68,7 +68,7 @@ pub fn convert_bytes_to_rrs(raw: &[u8]) -> Result<(Vec<u8>, ConvertReport), Stri
     if raw.len() > super::rrs::MAX_RRS_BYTES * 2 {
         return Err("rule set source too large".to_string());
     }
-    if raw.starts_with(super::rrs::RRS_MAGIC) {
+    if raw.starts_with(super::rrs::RRS_MAGIC) || raw.starts_with(super::rrs::RRS_ZSTD_MAGIC) {
         let set = RuleSet::from_bytes(raw).map_err(|error| format!("invalid .rrs: {error}"))?;
         // Always emit the current format (upgrades legacy v1 files).
         let bytes = set.to_bytes().map_err(str::to_string)?;
