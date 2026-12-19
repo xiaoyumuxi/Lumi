@@ -275,17 +275,7 @@ jobs:
           set -euo pipefail
           notes="$INPUT_NOTES"
           if [[ -z "$notes" ]] && [[ -f CHANGELOG.md ]]; then
-            notes=$(python3 - "$TAG" CHANGELOG.md <<'PY'
-import re, sys
-tag, path = sys.argv[1], sys.argv[2]
-text = open(path, encoding="utf-8").read()
-m = re.search(rf"^##\s+{re.escape(tag)}(?:\b[^\n]*)?\n(.*?)(?=^##\s+|\Z)", text, re.M | re.S)
-if m:
-    body = m.group(1).strip()
-    if body:
-        print(body)
-PY
-            )
+            notes=$(python3 -c 'import pathlib, sys; sys.path.insert(0, "packaging"); import nsh_release as nr; print(nr.changelog_notes(pathlib.Path("."), sys.argv[1]) or "")' "$TAG")
           fi
           if [[ -z "$notes" ]] && git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
             if [[ "$(git cat-file -t "refs/tags/$TAG")" == "tag" ]]; then
