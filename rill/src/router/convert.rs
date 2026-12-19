@@ -70,6 +70,8 @@ pub fn convert_bytes_to_rrs(raw: &[u8]) -> Result<(Vec<u8>, ConvertReport), Stri
     }
     if raw.starts_with(super::rrs::RRS_MAGIC) {
         let set = RuleSet::from_bytes(raw).map_err(|error| format!("invalid .rrs: {error}"))?;
+        // Always emit the current format (upgrades legacy v1 files).
+        let bytes = set.to_bytes().map_err(str::to_string)?;
         let stats = set.stats();
         let total = stats.exact_domains
             + stats.domain_suffixes
@@ -77,8 +79,9 @@ pub fn convert_bytes_to_rrs(raw: &[u8]) -> Result<(Vec<u8>, ConvertReport), Stri
             + stats.ipv4_ranges
             + stats.ipv6_ranges
             + stats.port_ranges;
+        let size = bytes.len();
         return Ok((
-            raw.to_vec(),
+            bytes,
             ConvertReport {
                 accepted: total,
                 skipped: 0,
@@ -88,7 +91,7 @@ pub fn convert_bytes_to_rrs(raw: &[u8]) -> Result<(Vec<u8>, ConvertReport), Stri
                 ipv4_ranges: stats.ipv4_ranges,
                 ipv6_ranges: stats.ipv6_ranges,
                 port_ranges: stats.port_ranges,
-                bytes: stats.total_bytes,
+                bytes: size,
             },
         ));
     }

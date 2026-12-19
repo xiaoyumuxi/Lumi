@@ -554,6 +554,7 @@ pub fn builtin_rule_set_summaries() -> Vec<Value> {
         "builtin": true,
         "description": "内置：局域网与中国大陆域名 / IP 段直连",
         "bytes": stats.total_bytes,
+        "memoryBytes": stats.memory_bytes,
         "exactDomains": stats.exact_domains,
         "domainSuffixes": stats.domain_suffixes,
         "domainKeywords": stats.domain_keywords,

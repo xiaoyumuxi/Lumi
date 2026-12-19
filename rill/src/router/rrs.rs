@@ -1,23 +1,41 @@
-//! Compact binary rule set format (Rill Rule Set v1, `.rrs`).
+//! Compact binary rule set format (Rill Rule Set, `.rrs`).
 //!
 //! Layout (all integers little-endian):
 //! - magic `b"RRS1"` (4 B)
-//! - version `u16 = 1`, flags `u16 = 0`
+//! - version `u16` (1 or 2; writers emit 2), flags `u16 = 0`
 //! - 6 section descriptors: `(count: u32, offset: u32)` in fixed order
 //! - section data: exact_domains, domain_suffixes, domain_keywords,
 //!   ipv4_ranges, ipv6_ranges, port_ranges
 //! - trailing CRC32 (IEEE) of every preceding byte (4 B)
+//!
+//! String sections:
+//! - v1: sorted `u16 len + bytes` entries (legacy, still readable).
+//! - v2: front-coded blocks of [`BLOCK_SIZE`] entries. The first entry of a
+//!   block is `varint len + bytes`; every other entry is
+//!   `varint shared_prefix + varint suffix_len + suffix bytes` relative to the
+//!   previous entry. Domain sections (exact / suffix) store each domain with
+//!   its bytes reversed (`www.example.com` → `moc.elpmaxe.www`), so the common
+//!   TLD / registrable-domain tails become shared prefixes. Keywords are stored
+//!   forward.
+//!
+//! At load time string sections stay in this encoded form; only a `u32`
+//! offset per block is built, so resident memory is close to the file size.
 #![forbid(unsafe_code)]
 
 use crate::socks::Host;
 use std::net::IpAddr;
 
 pub const RRS_MAGIC: &[u8; 4] = b"RRS1";
-pub const RRS_VERSION: u16 = 1;
+pub const RRS_VERSION: u16 = 2;
+const RRS_VERSION_V1: u16 = 1;
 pub const MAX_RRS_BYTES: usize = 16 * 1024 * 1024;
 const HEADER_LEN: usize = 8 + 6 * 8;
 const CHECKSUM_LEN: usize = 4;
 const MAX_SECTION_ENTRIES: usize = 1_000_000;
+/// Entries per front-coded block in v2 string sections.
+const BLOCK_SIZE: usize = 16;
+/// Longest stored string (keywords may be 256 B, domains 253 B).
+const MAX_ENTRY_LEN: usize = 256;
 
 const CRC_TABLE: [u32; 256] = {
     let mut table = [0u32; 256];
@@ -56,7 +74,10 @@ pub struct RrsStats {
     pub ipv4_ranges: usize,
     pub ipv6_ranges: usize,
     pub port_ranges: usize,
+    /// Size of the `.rrs` file this set was loaded from.
     pub total_bytes: usize,
+    /// Approximate heap memory held by the loaded set.
+    pub memory_bytes: usize,
 }
 
 impl RrsStats {
@@ -307,88 +328,286 @@ impl RrsBuilder {
         Ok(())
     }
 
-    pub fn compile(mut self) -> Result<Vec<u8>, &'static str> {
-        self.exact_domains.sort();
-        self.exact_domains.dedup();
-        self.domain_suffixes.sort();
-        self.domain_suffixes.dedup();
-        self.domain_keywords.sort();
-        self.domain_keywords.dedup();
-        let v4 = merge_ranges(std::mem::take(&mut self.ipv4_ranges));
-        let v6 = merge_ranges(std::mem::take(&mut self.ipv6_ranges));
-        let ports = merge_ranges(std::mem::take(&mut self.port_ranges));
-
-        let exact = encode_strings(&self.exact_domains)?;
-        let suffixes = encode_strings(&self.domain_suffixes)?;
-        let keywords = encode_strings(&self.domain_keywords)?;
-        let mut ipv4 = Vec::with_capacity(v4.len() * 8);
-        for (start, end) in &v4 {
-            ipv4.extend_from_slice(&start.to_le_bytes());
-            ipv4.extend_from_slice(&end.to_le_bytes());
-        }
-        let mut ipv6 = Vec::with_capacity(v6.len() * 32);
-        for (start, end) in &v6 {
-            ipv6.extend_from_slice(&start.to_le_bytes());
-            ipv6.extend_from_slice(&end.to_le_bytes());
-        }
-        let mut ports_bytes = Vec::with_capacity(ports.len() * 4);
-        for (start, end) in &ports {
-            ports_bytes.extend_from_slice(&start.to_le_bytes());
-            ports_bytes.extend_from_slice(&end.to_le_bytes());
-        }
-
-        let sections: [(&[u8], usize); 6] = [
-            (&exact, self.exact_domains.len()),
-            (&suffixes, self.domain_suffixes.len()),
-            (&keywords, self.domain_keywords.len()),
-            (&ipv4, v4.len()),
-            (&ipv6, v6.len()),
-            (&ports_bytes, ports.len()),
-        ];
-        let mut total = HEADER_LEN + CHECKSUM_LEN;
-        for (data, _) in &sections {
-            total = total.checked_add(data.len()).ok_or("rule set too large")?;
-        }
-        if total > MAX_RRS_BYTES {
-            return Err("rule set too large");
-        }
-
-        let mut out = Vec::with_capacity(total);
-        out.extend_from_slice(RRS_MAGIC);
-        out.extend_from_slice(&RRS_VERSION.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        let mut offset = HEADER_LEN;
-        for (data, count) in &sections {
-            let count = u32::try_from(*count).map_err(|_| "rule set too large")?;
-            let off = u32::try_from(offset).map_err(|_| "rule set too large")?;
-            out.extend_from_slice(&count.to_le_bytes());
-            out.extend_from_slice(&off.to_le_bytes());
-            offset += data.len();
-        }
-        for (data, _) in &sections {
-            out.extend_from_slice(data);
-        }
-        let checksum = crc32(&out);
-        out.extend_from_slice(&checksum.to_le_bytes());
-        Ok(out)
+    pub fn compile(self) -> Result<Vec<u8>, &'static str> {
+        let exact = StrSection::from_strings(&self.exact_domains, true)?;
+        let suffixes = StrSection::from_strings(&self.domain_suffixes, true)?;
+        let keywords = StrSection::from_strings(&self.domain_keywords, false)?;
+        let v4 = merge_ranges(self.ipv4_ranges);
+        let v6 = merge_ranges(self.ipv6_ranges);
+        let ports = merge_ranges(self.port_ranges);
+        assemble(&exact, &suffixes, &keywords, &v4, &v6, &ports)
     }
 }
 
-fn encode_strings(items: &[String]) -> Result<Vec<u8>, &'static str> {
-    let mut total = 0usize;
-    for item in items {
-        let len = u16::try_from(item.len()).map_err(|_| "rule set too large")?;
-        total = total
-            .checked_add(2 + len as usize)
-            .ok_or("rule set too large")?;
+/// Serialize sections into a v2 `.rrs` file.
+fn assemble(
+    exact: &StrSection,
+    suffixes: &StrSection,
+    keywords: &StrSection,
+    v4: &[(u32, u32)],
+    v6: &[(u128, u128)],
+    ports: &[(u16, u16)],
+) -> Result<Vec<u8>, &'static str> {
+    let mut ipv4 = Vec::with_capacity(v4.len() * 8);
+    for (start, end) in v4 {
+        ipv4.extend_from_slice(&start.to_le_bytes());
+        ipv4.extend_from_slice(&end.to_le_bytes());
     }
+    let mut ipv6 = Vec::with_capacity(v6.len() * 32);
+    for (start, end) in v6 {
+        ipv6.extend_from_slice(&start.to_le_bytes());
+        ipv6.extend_from_slice(&end.to_le_bytes());
+    }
+    let mut ports_bytes = Vec::with_capacity(ports.len() * 4);
+    for (start, end) in ports {
+        ports_bytes.extend_from_slice(&start.to_le_bytes());
+        ports_bytes.extend_from_slice(&end.to_le_bytes());
+    }
+
+    let sections: [(&[u8], usize); 6] = [
+        (&exact.data, exact.count),
+        (&suffixes.data, suffixes.count),
+        (&keywords.data, keywords.count),
+        (&ipv4, v4.len()),
+        (&ipv6, v6.len()),
+        (&ports_bytes, ports.len()),
+    ];
+    let mut total = HEADER_LEN + CHECKSUM_LEN;
+    for (data, _) in &sections {
+        total = total.checked_add(data.len()).ok_or("rule set too large")?;
+    }
+    if total > MAX_RRS_BYTES {
+        return Err("rule set too large");
+    }
+
     let mut out = Vec::with_capacity(total);
-    for item in items {
-        let len = u16::try_from(item.len()).map_err(|_| "rule set too large")?;
-        out.extend_from_slice(&len.to_le_bytes());
-        out.extend_from_slice(item.as_bytes());
+    out.extend_from_slice(RRS_MAGIC);
+    out.extend_from_slice(&RRS_VERSION.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    let mut offset = HEADER_LEN;
+    for (data, count) in &sections {
+        let count = u32::try_from(*count).map_err(|_| "rule set too large")?;
+        let off = u32::try_from(offset).map_err(|_| "rule set too large")?;
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&off.to_le_bytes());
+        offset += data.len();
     }
+    for (data, _) in &sections {
+        out.extend_from_slice(data);
+    }
+    let checksum = crc32(&out);
+    out.extend_from_slice(&checksum.to_le_bytes());
     Ok(out)
+}
+
+const INVALID: &str = "invalid rule set";
+
+fn write_varint(out: &mut Vec<u8>, mut value: usize) {
+    while value >= 0x80 {
+        out.push((value as u8 & 0x7F) | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+/// Read a LEB128 length (at most 2 bytes, value ≤ [`MAX_ENTRY_LEN`]).
+fn read_varint(data: &[u8], pos: &mut usize) -> Option<usize> {
+    let mut value = 0usize;
+    for shift in [0u32, 7] {
+        let byte = *data.get(*pos)?;
+        *pos += 1;
+        value |= ((byte & 0x7F) as usize) << shift;
+        if byte & 0x80 == 0 {
+            if shift > 0 && byte == 0 {
+                return None; // overlong encoding
+            }
+            return (value <= MAX_ENTRY_LEN).then_some(value);
+        }
+    }
+    None
+}
+
+fn take<'a>(data: &'a [u8], pos: &mut usize, len: usize) -> Option<&'a [u8]> {
+    let end = pos.checked_add(len)?;
+    let slice = data.get(*pos..end)?;
+    *pos = end;
+    Some(slice)
+}
+
+/// Decode one front-coded entry: `(shared_prefix_len, suffix)`.
+fn decode_entry<'a>(data: &'a [u8], pos: &mut usize, head: bool) -> Option<(usize, &'a [u8])> {
+    let shared = if head { 0 } else { read_varint(data, pos)? };
+    let len = read_varint(data, pos)?;
+    let suffix = take(data, pos, len)?;
+    Some((shared, suffix))
+}
+
+fn key_of(value: &[u8], reversed: bool) -> Vec<u8> {
+    if reversed {
+        value.iter().rev().copied().collect()
+    } else {
+        value.to_vec()
+    }
+}
+
+/// A sorted, front-coded string section kept in its encoded form.
+#[derive(Debug, Default)]
+struct StrSection {
+    data: Box<[u8]>,
+    /// Byte offset of every block head inside `data`.
+    blocks: Box<[u32]>,
+    count: usize,
+}
+
+impl StrSection {
+    fn from_strings(items: &[String], reversed: bool) -> Result<Self, &'static str> {
+        let mut keys: Vec<Vec<u8>> = items
+            .iter()
+            .map(|item| key_of(item.as_bytes(), reversed))
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+        if keys.len() > MAX_SECTION_ENTRIES {
+            return Err("rule set too large");
+        }
+        let mut data = Vec::new();
+        let mut blocks = Vec::with_capacity(keys.len().div_ceil(BLOCK_SIZE));
+        let mut prev: &[u8] = &[];
+        for (index, key) in keys.iter().enumerate() {
+            if key.is_empty() || key.len() > MAX_ENTRY_LEN {
+                return Err("invalid rule set entry");
+            }
+            if index % BLOCK_SIZE == 0 {
+                blocks.push(u32::try_from(data.len()).map_err(|_| "rule set too large")?);
+                write_varint(&mut data, key.len());
+                data.extend_from_slice(key);
+            } else {
+                let shared = prev
+                    .iter()
+                    .zip(key.iter())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                write_varint(&mut data, shared);
+                write_varint(&mut data, key.len() - shared);
+                data.extend_from_slice(&key[shared..]);
+            }
+            if data.len() > MAX_RRS_BYTES {
+                return Err("rule set too large");
+            }
+            prev = key;
+        }
+        Ok(Self {
+            data: data.into_boxed_slice(),
+            blocks: blocks.into_boxed_slice(),
+            count: keys.len(),
+        })
+    }
+
+    /// Validate a v2 section: well-formed entries, strictly increasing keys
+    /// and valid characters. Builds the block index on the way.
+    fn parse(data: &[u8], count: usize, valid: fn(&str) -> bool) -> Result<Self, &'static str> {
+        if count > MAX_SECTION_ENTRIES || count > data.len() / 2 {
+            return Err(INVALID);
+        }
+        let mut blocks = Vec::with_capacity(count.div_ceil(BLOCK_SIZE));
+        let mut buf = [0u8; MAX_ENTRY_LEN];
+        let mut len = 0usize;
+        let mut pos = 0usize;
+        for index in 0..count {
+            let head = index % BLOCK_SIZE == 0;
+            if head {
+                blocks.push(u32::try_from(pos).map_err(|_| INVALID)?);
+            }
+            let (shared, suffix) = decode_entry(data, &mut pos, head).ok_or(INVALID)?;
+            let new_len = shared + suffix.len();
+            if suffix.is_empty() || shared > len || new_len > MAX_ENTRY_LEN {
+                return Err(INVALID);
+            }
+            // The new key shares `shared` bytes with the previous one, so it
+            // is greater iff its suffix is greater than the previous tail.
+            if index > 0 && suffix <= &buf[shared..len] {
+                return Err(INVALID);
+            }
+            buf[shared..new_len].copy_from_slice(suffix);
+            len = new_len;
+            let text = std::str::from_utf8(&buf[..len]).map_err(|_| INVALID)?;
+            if !valid(text) {
+                return Err(INVALID);
+            }
+        }
+        if pos != data.len() {
+            return Err(INVALID);
+        }
+        Ok(Self {
+            data: data.into(),
+            blocks: blocks.into_boxed_slice(),
+            count,
+        })
+    }
+
+    fn head_at(&self, offset: u32) -> &[u8] {
+        let mut pos = offset as usize;
+        decode_entry(&self.data, &mut pos, true)
+            .map(|(_, key)| key)
+            .unwrap_or(&[])
+    }
+
+    fn contains(&self, key: &[u8]) -> bool {
+        let block = self
+            .blocks
+            .partition_point(|&offset| self.head_at(offset) <= key);
+        if block == 0 {
+            return false;
+        }
+        let block = block - 1;
+        let entries = BLOCK_SIZE.min(self.count - block * BLOCK_SIZE);
+        let mut pos = self.blocks[block] as usize;
+        let mut buf = [0u8; MAX_ENTRY_LEN];
+        for index in 0..entries {
+            let Some((shared, suffix)) = decode_entry(&self.data, &mut pos, index == 0) else {
+                return false;
+            };
+            let len = shared + suffix.len();
+            buf[shared..len].copy_from_slice(suffix);
+            match buf[..len].cmp(key) {
+                std::cmp::Ordering::Equal => return true,
+                std::cmp::Ordering::Greater => return false,
+                std::cmp::Ordering::Less => {}
+            }
+        }
+        false
+    }
+
+    /// Visit every stored key in order; stops early when `f` returns true.
+    fn any(&self, mut f: impl FnMut(&[u8]) -> bool) -> bool {
+        let mut pos = 0usize;
+        let mut buf = [0u8; MAX_ENTRY_LEN];
+        for index in 0..self.count {
+            let Some((shared, suffix)) =
+                decode_entry(&self.data, &mut pos, index % BLOCK_SIZE == 0)
+            else {
+                return false;
+            };
+            let len = shared + suffix.len();
+            buf[shared..len].copy_from_slice(suffix);
+            if f(&buf[..len]) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn memory_bytes(&self) -> usize {
+        self.data.len() + self.blocks.len() * std::mem::size_of::<u32>()
+    }
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && needle.len() <= haystack.len()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
 }
 
 fn merge_ranges<T: Copy + Ord + NextValue>(mut ranges: Vec<(T, T)>) -> Vec<(T, T)> {
@@ -437,9 +656,12 @@ impl NextValue for u128 {
 
 #[derive(Debug)]
 pub struct RuleSet {
-    exact_domains: Vec<String>,
-    domain_suffixes: Vec<String>,
-    domain_keywords: Vec<String>,
+    /// Reversed-byte keys.
+    exact_domains: StrSection,
+    /// Reversed-byte keys.
+    domain_suffixes: StrSection,
+    /// Forward keys.
+    domain_keywords: StrSection,
     ipv4_ranges: Vec<(u32, u32)>,
     ipv6_ranges: Vec<(u128, u128)>,
     port_ranges: Vec<(u16, u16)>,
@@ -459,7 +681,7 @@ impl RuleSet {
             return Err("invalid rule set magic");
         }
         let version = u16::from_le_bytes([bytes[4], bytes[5]]);
-        if version != RRS_VERSION {
+        if version != RRS_VERSION && version != RRS_VERSION_V1 {
             return Err("unsupported rule set version");
         }
         let flags = u16::from_le_bytes([bytes[6], bytes[7]]);
@@ -503,24 +725,20 @@ impl RuleSet {
             (start, end)
         };
 
-        let (start, end) = bounds(0);
-        let exact_domains = parse_string_section(
-            &bytes[start..end],
-            descriptors[0].0 as usize,
-            valid_stored_domain,
-        )?;
-        let (start, end) = bounds(1);
-        let domain_suffixes = parse_string_section(
-            &bytes[start..end],
-            descriptors[1].0 as usize,
-            valid_stored_domain,
-        )?;
-        let (start, end) = bounds(2);
-        let domain_keywords = parse_string_section(
-            &bytes[start..end],
-            descriptors[2].0 as usize,
-            valid_stored_keyword,
-        )?;
+        let strings = |i: usize, valid: fn(&str) -> bool, reversed: bool| {
+            let (start, end) = bounds(i);
+            let data = &bytes[start..end];
+            let count = descriptors[i].0 as usize;
+            if version == RRS_VERSION_V1 {
+                let items = parse_v1_string_section(data, count, valid)?;
+                StrSection::from_strings(&items, reversed)
+            } else {
+                StrSection::parse(data, count, valid)
+            }
+        };
+        let exact_domains = strings(0, valid_stored_domain, true)?;
+        let domain_suffixes = strings(1, valid_stored_domain, true)?;
+        let domain_keywords = strings(2, valid_stored_keyword, false)?;
 
         let (start, end) = bounds(3);
         let v4_count = descriptors[3].0 as usize;
@@ -582,15 +800,23 @@ impl RuleSet {
             port_ranges.push((a, b));
         }
 
+        let memory_bytes = std::mem::size_of::<Self>()
+            + exact_domains.memory_bytes()
+            + domain_suffixes.memory_bytes()
+            + domain_keywords.memory_bytes()
+            + ipv4_ranges.capacity() * std::mem::size_of::<(u32, u32)>()
+            + ipv6_ranges.capacity() * std::mem::size_of::<(u128, u128)>()
+            + port_ranges.capacity() * std::mem::size_of::<(u16, u16)>();
         Ok(Self {
             stats: RrsStats {
-                exact_domains: exact_domains.len(),
-                domain_suffixes: domain_suffixes.len(),
-                domain_keywords: domain_keywords.len(),
+                exact_domains: exact_domains.count,
+                domain_suffixes: domain_suffixes.count,
+                domain_keywords: domain_keywords.count,
                 ipv4_ranges: ipv4_ranges.len(),
                 ipv6_ranges: ipv6_ranges.len(),
                 port_ranges: port_ranges.len(),
                 total_bytes: bytes.len(),
+                memory_bytes,
             },
             exact_domains,
             domain_suffixes,
@@ -615,30 +841,39 @@ impl RuleSet {
         if domain.is_empty() {
             return false;
         }
-        if self
-            .exact_domains
-            .binary_search_by(|entry| entry.as_str().cmp(domain.as_str()))
-            .is_ok()
-        {
-            return true;
-        }
-        let mut rest = domain.as_str();
-        loop {
-            if self
-                .domain_suffixes
-                .binary_search_by(|entry| entry.as_str().cmp(rest))
-                .is_ok()
-            {
+        let bytes = domain.as_bytes();
+        if bytes.len() <= MAX_ENTRY_LEN {
+            let mut reversed = [0u8; MAX_ENTRY_LEN];
+            for (slot, &byte) in reversed.iter_mut().zip(bytes.iter().rev()) {
+                *slot = byte;
+            }
+            let reversed = &reversed[..bytes.len()];
+            if self.exact_domains.contains(reversed) || self.domain_suffixes.contains(reversed) {
                 return true;
             }
-            match rest.find('.') {
-                Some(i) => rest = &rest[i + 1..],
-                None => break,
+            // `a.b.com` reversed is `moc.b.a`; its parent suffixes `b.com` and
+            // `com` are the reversed prefixes that end right before a dot.
+            for (index, &byte) in reversed.iter().enumerate() {
+                if byte == b'.' && self.domain_suffixes.contains(&reversed[..index]) {
+                    return true;
+                }
             }
         }
         self.domain_keywords
-            .iter()
-            .any(|keyword| domain.contains(keyword.as_str()))
+            .any(|keyword| contains_bytes(bytes, keyword))
+    }
+
+    /// Re-serialize as a current-version (v2) `.rrs` file. Loading a v2 file
+    /// and calling this returns identical bytes; v1 files are upgraded.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, &'static str> {
+        assemble(
+            &self.exact_domains,
+            &self.domain_suffixes,
+            &self.domain_keywords,
+            &self.ipv4_ranges,
+            &self.ipv6_ranges,
+            &self.port_ranges,
+        )
     }
 
     fn matches_v4(&self, ip: u32) -> bool {
@@ -663,18 +898,18 @@ impl RuleSet {
     }
 }
 
-fn parse_string_section(
+/// Parse a legacy v1 string section (`u16 len + bytes`, sorted forward).
+fn parse_v1_string_section(
     data: &[u8],
     count: usize,
     valid: fn(&str) -> bool,
 ) -> Result<Vec<String>, &'static str> {
-    let invalid = "invalid rule set";
+    let invalid = INVALID;
     if count > data.len() / 2 || count > MAX_SECTION_ENTRIES {
         return Err(invalid);
     }
-    let mut items = Vec::with_capacity(count);
+    let mut items: Vec<String> = Vec::with_capacity(count);
     let mut position = 0usize;
-    let mut previous: Option<String> = None;
     for _ in 0..count {
         if position + 2 > data.len() {
             return Err(invalid);
@@ -688,15 +923,11 @@ fn parse_string_section(
         if !valid(text) {
             return Err(invalid);
         }
-        if let Some(prev) = &previous
-            && prev.as_str() >= text
-        {
+        if items.last().is_some_and(|prev| prev.as_str() >= text) {
             return Err(invalid);
         }
         position += len;
-        let owned = text.to_string();
-        previous = Some(owned.clone());
-        items.push(owned);
+        items.push(text.to_string());
     }
     if position != data.len() {
         return Err(invalid);
@@ -927,7 +1158,7 @@ mod tests {
         assert!(RuleSet::from_bytes(&bad_magic).is_err());
 
         let mut bad_version = bytes.clone();
-        bad_version[4] = 2;
+        bad_version[4] = 3;
         assert_eq!(
             RuleSet::from_bytes(&bad_version).unwrap_err(),
             "unsupported rule set version"
@@ -967,21 +1198,140 @@ mod tests {
         assert!(set.matches(&domain("a.com"), 80));
         assert!(set.matches(&domain("b.com"), 80));
 
-        let mut broken = {
+        let original = {
             let mut b = RrsBuilder::new();
             b.add_domain("a.com").unwrap();
             b.add_domain("b.com").unwrap();
             b.compile().unwrap()
         };
-        // Swap the two equal-length domain entries, then fix the checksum.
-        let pos_a = broken.windows(5).position(|w| w == b"a.com").unwrap();
-        let pos_b = broken.windows(5).position(|w| w == b"b.com").unwrap();
-        broken[pos_a..pos_a + 5].copy_from_slice(b"b.com");
-        broken[pos_b..pos_b + 5].copy_from_slice(b"a.com");
-        let end = broken.len() - 4;
-        let checksum = crc32(&broken[..end]);
-        broken[end..].copy_from_slice(&checksum.to_le_bytes());
-        assert!(RuleSet::from_bytes(&broken).is_err());
+        // v2 stores `moc.a` (head) then `shared=4, suffix="b"`.
+        let head = original.windows(6).position(|w| w == b"\x05moc.a").unwrap();
+        assert_eq!(&original[head + 6..head + 9], b"\x04\x01b");
+        let fix_crc = |bytes: &mut Vec<u8>| {
+            let end = bytes.len() - 4;
+            let checksum = crc32(&bytes[..end]);
+            bytes[end..].copy_from_slice(&checksum.to_le_bytes());
+        };
+        // Second key smaller than the first (`moc.0` < `moc.a`).
+        let mut unsorted = original.clone();
+        unsorted[head + 8] = b'0';
+        fix_crc(&mut unsorted);
+        assert!(RuleSet::from_bytes(&unsorted).is_err());
+        // Duplicate key.
+        let mut duplicate = original.clone();
+        duplicate[head + 8] = b'a';
+        fix_crc(&mut duplicate);
+        assert!(RuleSet::from_bytes(&duplicate).is_err());
+        // Shared prefix longer than the previous key.
+        let mut overshared = original.clone();
+        overshared[head + 6] = 9;
+        fix_crc(&mut overshared);
+        assert!(RuleSet::from_bytes(&overshared).is_err());
+        // Invalid character smuggled into a suffix.
+        let mut bad_char = original.clone();
+        bad_char[head + 8] = b'/';
+        fix_crc(&mut bad_char);
+        assert!(RuleSet::from_bytes(&bad_char).is_err());
+    }
+
+    #[test]
+    fn front_coded_blocks_lookup_every_entry_and_reject_neighbours() {
+        let mut builder = RrsBuilder::new();
+        let mut names = Vec::new();
+        for i in 0..1000 {
+            let name = format!("host{i}.example{}.cn", i % 7);
+            builder.add_domain_suffix(&name).unwrap();
+            names.push(name);
+        }
+        for i in 0..40 {
+            builder.add_domain(&format!("exact{i}.com")).unwrap();
+            builder.add_domain_keyword(&format!("kw{i}x")).unwrap();
+        }
+        let bytes = builder.compile().unwrap();
+        let set = RuleSet::from_bytes(&bytes).unwrap();
+        assert_eq!(set.stats().domain_suffixes, 1000);
+        assert_eq!(
+            set.to_bytes().unwrap(),
+            bytes,
+            "v2 round-trips byte-exactly"
+        );
+        for name in &names {
+            assert!(set.matches(&domain(name), 1), "{name}");
+            assert!(
+                set.matches(&domain(&format!("sub.{name}")), 1),
+                "sub.{name}"
+            );
+            assert!(!set.matches(&domain(&format!("x{name}")), 1), "x{name}");
+        }
+        for host in ["example0.cn", "cn", "host1000.example6.cn", "aaa", "zzz.zz"] {
+            assert!(!set.matches(&domain(host), 1), "{host}");
+        }
+        for i in 0..40 {
+            assert!(set.matches(&domain(&format!("exact{i}.com")), 1));
+            assert!(!set.matches(&domain(&format!("a.exact{i}.com")), 1));
+            assert!(set.matches(&domain(&format!("pre-kw{i}x-post.org")), 1));
+        }
+        assert!(!set.matches(&domain("kw41x.org"), 1));
+        // Encoded form is held in memory, not one String per entry.
+        let stats = set.stats();
+        assert!(stats.memory_bytes < bytes.len() + 1024, "{stats:?}");
+    }
+
+    fn build_v1(exact: &[&str], suffixes: &[&str], keywords: &[&str]) -> Vec<u8> {
+        let encode = |items: &[&str]| {
+            let mut sorted: Vec<&str> = items.to_vec();
+            sorted.sort();
+            let mut out = Vec::new();
+            for item in sorted {
+                out.extend_from_slice(&(item.len() as u16).to_le_bytes());
+                out.extend_from_slice(item.as_bytes());
+            }
+            out
+        };
+        let sections = [
+            (encode(exact), exact.len()),
+            (encode(suffixes), suffixes.len()),
+            (encode(keywords), keywords.len()),
+            ([10u32.to_le_bytes(), 20u32.to_le_bytes()].concat(), 1),
+            (Vec::new(), 0),
+            (Vec::new(), 0),
+        ];
+        let mut out = Vec::new();
+        out.extend_from_slice(RRS_MAGIC);
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        let mut offset = HEADER_LEN;
+        for (data, count) in &sections {
+            out.extend_from_slice(&(*count as u32).to_le_bytes());
+            out.extend_from_slice(&(offset as u32).to_le_bytes());
+            offset += data.len();
+        }
+        for (data, _) in &sections {
+            out.extend_from_slice(data);
+        }
+        let checksum = crc32(&out);
+        out.extend_from_slice(&checksum.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn legacy_v1_files_load_and_upgrade_to_v2() {
+        let v1 = build_v1(&["exact.com"], &["baidu.com", "qq.com", "cn"], &["ads"]);
+        let set = RuleSet::from_bytes(&v1).unwrap();
+        assert!(set.matches(&domain("exact.com"), 1));
+        assert!(set.matches(&domain("www.baidu.com"), 1));
+        assert!(set.matches(&domain("gov.cn"), 1));
+        assert!(set.matches(&domain("myads.net"), 1));
+        assert!(!set.matches(&domain("google.com"), 1));
+        assert!(set.matches(&ip("0.0.0.15"), 1));
+
+        let v2 = set.to_bytes().unwrap();
+        assert_eq!(u16::from_le_bytes([v2[4], v2[5]]), RRS_VERSION);
+        let upgraded = RuleSet::from_bytes(&v2).unwrap();
+        assert_eq!(upgraded.stats().domain_suffixes, 3);
+        assert!(upgraded.matches(&domain("www.baidu.com"), 1));
+        assert!(upgraded.matches(&domain("myads.net"), 1));
+        assert!(upgraded.matches(&ip("0.0.0.15"), 1));
     }
 
     #[test]

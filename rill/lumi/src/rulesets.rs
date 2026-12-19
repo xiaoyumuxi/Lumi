@@ -84,6 +84,7 @@ fn summary(name: &str, stats: &rill::router::RrsStats, meta: Option<&Value>) -> 
         "name": name,
         "builtin": false,
         "bytes": stats.total_bytes,
+        "memoryBytes": stats.memory_bytes,
         "exactDomains": stats.exact_domains,
         "domainSuffixes": stats.domain_suffixes,
         "domainKeywords": stats.domain_keywords,
@@ -292,6 +293,9 @@ pub fn save_from_base64(data_dir: &Path, name: &str, b64: &str) -> Result<Value,
     if bytes.len() > MAX_RRS_BYTES {
         return Err("rule set too large".into());
     }
+    let set = RuleSet::from_bytes(&bytes).map_err(|error| format!("invalid rule set: {error}"))?;
+    // Persist in the current format so legacy v1 uploads get the compact encoding.
+    let bytes = set.to_bytes().map_err(str::to_string)?;
     let set = RuleSet::from_bytes(&bytes).map_err(|error| format!("invalid rule set: {error}"))?;
     atomic_write(data_dir, name, &bytes)?;
     remove_meta(data_dir, name);
