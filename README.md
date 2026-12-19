@@ -89,7 +89,7 @@ Android arm64 构建见 [rill/README.md](rill/README.md) 与 [android/build-rust
 
 发版前更新[更新日志](CHANGELOG.md)，将「未发布」改为发布日期，注明新功能、修复和升级注意事项。只为审核过的提交打标签。通过 Release Lumi 工作流传入中文说明或使用附注标签，不要用自动生成的提交对比链接代替更新日志。
 
-增量任务和镜像同步完成后，核对源仓库与公开下载页的版本、正文、安装包和校验文件。单独补写镜像的中文说明，保留校验指引，不要复制内部链接或未发布内容。更多打包、签名、增量与镜像细节见 [CI](.github/workflows/ci.yml)、[桌面发布](.github/workflows/release.yml)、[Android 构建](.github/workflows/android.yml)、[增量任务](.github/workflows/delta.yml) 和 [发布说明](packaging/RELEASES.md)。
+增量任务和镜像同步完成后，核对源仓库与公开下载页的版本、正文、安装包和校验文件。镜像自动追加已验签的 latest.json 更新说明，保留校验指引和手写正文。请勿在更新日志中加入内部链接或未发布内容。更多打包、签名、增量与镜像细节见 [CI](.github/workflows/ci.yml)、[桌面发布](.github/workflows/release.yml)、[Android 构建](.github/workflows/android.yml)、[增量任务](.github/workflows/delta.yml) 和 [发布说明](packaging/RELEASES.md)。
 
 ## 提交前检查
 

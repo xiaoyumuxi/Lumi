@@ -89,7 +89,7 @@ For Android arm64 builds, see [rill/README.md](rill/README.md) and [android/buil
 
 Update the [changelog](CHANGELOG.md) with the release date, features, fixes, and upgrade notes. Tag only reviewed commits. Supply Chinese release notes to the Release Lumi workflow or use an annotated tag instead of an automatically generated comparison link.
 
-After delta generation and mirroring, verify the version, notes, installers, and checksums on both the source and public download pages. Add Chinese notes to the mirror separately, retaining verification instructions and excluding internal links and unreleased material. See [CI](.github/workflows/ci.yml), [desktop release](.github/workflows/release.yml), [Android build](.github/workflows/android.yml), [delta workflow](.github/workflows/delta.yml), and the [release guide](packaging/RELEASES.md) for details.
+After delta generation and mirroring, verify the version, notes, installers, and checksums on both the source and public download pages. The mirror appends notes from the verified latest.json to the default instructions, preserving custom descriptions. Exclude internal links and unreleased material from the changelog. See [CI](.github/workflows/ci.yml), [desktop release](.github/workflows/release.yml), [Android build](.github/workflows/android.yml), [delta workflow](.github/workflows/delta.yml), and the [release guide](packaging/RELEASES.md) for details.
 
 ## Before contributing
 

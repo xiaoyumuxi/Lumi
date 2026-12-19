@@ -94,10 +94,43 @@ class ReleaseTests(unittest.TestCase):
             result = next(r for r in releases.values() if r['id'] == int(endpoint[1:]))
             if '-X' in args:
                 self.assertEqual(repo, ra.PUBLIC)
-                self.assertIn('draft=false', args)
-                result.update(draft=False, published_at='2026-01-01T00:00:00Z')
+                if 'draft=false' in args:
+                    result.update(draft=False, published_at='2026-01-01T00:00:00Z')
+                else:
+                    self.assertFalse(result['draft'])
+                    self.assertTrue(args[-1].startswith('body='))
+                for arg in args:
+                    if arg.startswith('body='):
+                        result['body'] = arg[5:]
                 self.writes.append((repo, args[-1]))
         return subprocess.CompletedProcess(args, 0, stdout=json.dumps(result).encode())
+
+    def test_verified_notes_on_publish_and_backfill(self):
+        notes = '### 新功能（feat）\n\n- 新功能\n\n### 修复（fix）\n\n- 修复'
+        data = json.dumps({'notes': notes}).encode()
+        self.add(ra.SOURCE, self.new, ra.LATEST, data)
+
+        def verified(history, tag, root):
+            (root / ra.LATEST).write_bytes(data)
+            (root / ra.SUMS).write_bytes(self.data[self.new['assets'][-2]['id']])
+            return {a['name']: a for a in history[tag]['assets']}
+
+        with patch.object(ra, 'source_files', verified):
+            mirror.mirror(NEW)
+            item = self.repos[ra.PUBLIC][NEW]
+            expected = mirror.NOTES + '\n\n' + notes
+            self.assertEqual(item['body'], expected)
+            item['body'] = mirror.NOTES
+            self.writes.clear()
+            mirror.mirror(NEW)
+            self.assertEqual(item['body'], expected)
+            self.assertEqual(len(self.writes), 1)
+            self.writes.clear()
+            mirror.mirror(NEW)
+            item['body'] = '手写说明'
+            mirror.mirror(NEW)
+            self.assertEqual(item['body'], '手写说明')
+            self.assertFalse(self.writes)
 
     def test_end_to_end_late_patches_and_idempotence(self):
         mirror.mirror(None)
