@@ -4,8 +4,8 @@
   "root": "App",
   "icon": { "macos": "assets/lumi-mac.png", "windows": "assets/lumi.png", "linux": "assets/lumi.png", "web": "assets/lumi.png", "android": "assets/lumi.png" },
   "id": "io.github.xiaoyumuxi.lumi",
-  "version": "0.1.2",
-  "build": 10,
+  "version": "0.1.3",
+  "build": 11,
   "updater": {"github":"xiaoyumuxi/Lumi-release","publicKey":"7QHv0Qigj8MzyWcBDwsepd+cAeSHX6HuRKaBedEZsnY="},
   "android": {
     "usesCleartextTraffic": true,
