@@ -208,7 +208,7 @@ jobs:
     permissions:
       contents: write
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 45
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
@@ -235,11 +235,11 @@ jobs:
       - name: Stage official release assets and SHA256SUMS
         run: |
           set -euo pipefail
-          mkdir -p dist
-          mac=$(find stage/mac -name '*.dmg' -print -quit)
-          mac_zip=$(find stage/mac -name '*.update.zip' -print -quit)
-          win=$(find stage/win -name '*.exe' -print -quit)
-          win_zip=$(find stage/win -name '*.update.zip' -print -quit)
+          mkdir dist
+          mac="stage/mac/Lumi-${VERSION}-macOS-arm64-test.dmg"
+          mac_zip="stage/mac/Lumi-${VERSION}-macOS-arm64.update.zip"
+          win="stage/win/Lumi-${VERSION}-Windows-x64-test.exe"
+          win_zip="stage/win/Lumi-${VERSION}-Windows-x64.update.zip"
           apk=$(find stage/android -name '*.apk' -print -quit)
           test -s "$mac"
           test -s "$mac_zip"
@@ -257,6 +257,15 @@ jobs:
             "Lumi-${VERSION}-Windows-x64.exe" \
             "Lumi-${VERSION}-macOS-arm64.dmg" > SHA256SUMS
           cat SHA256SUMS
+      - uses: ./.github/actions/setup-nsh
+        with:
+          archive: nsh-linux-x86_64.tar.gz
+          sha256: e3cf02629ba3efc781f76a60a29b7a85d89c5fba700dc868f346136f987e7f01
+          cache: 'false'
+      - name: Sign and verify NSH full apps and optional patches
+        env:
+          NSH_UPDATER_KEY: ${{ secrets.NSH_UPDATER_KEY }}
+        run: python3 -B packaging/nsh_release.py build "$TAG"
       - name: Create draft release, verify uploads, and publish
         run: |
           set -euo pipefail
@@ -273,18 +282,14 @@ jobs:
           else
             notes_args=(--generate-notes)
           fi
+          mapfile -t assets < release-assets.txt
           gh release create "$TAG" \
-            "dist/Lumi-${VERSION}-Android-arm64.apk" \
-            "dist/Lumi-${VERSION}-Windows-x64.exe" \
-            "dist/Lumi-${VERSION}-Windows-x64.update.zip" \
-            "dist/Lumi-${VERSION}-macOS-arm64.dmg" \
-            "dist/Lumi-${VERSION}-macOS-arm64.update.zip" \
-            dist/SHA256SUMS \
+            "${assets[@]}" \
             --target "$GITHUB_SHA" \
             --draft \
             --title "Lumi ${TAG}" \
             "${notes_args[@]}"
-          gh release view "$TAG" --json assets | jq -e '(.assets | length) == 6 and all(.assets[]; .size > 0 and .state == "uploaded")'
+          python3 -B packaging/nsh_release.py verify-draft "$TAG"
           gh release edit "$TAG" --draft=false --latest
 
   # GITHUB_TOKEN publishing does not trigger a separate release event workflow.

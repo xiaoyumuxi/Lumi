@@ -1,76 +1,75 @@
 #[path = "../../lumi/src/subscription.rs"]
-mod subscription;
+pub(crate) mod subscription;
+use super::store;
+use serde_json::Value;
 #[cfg(test)]
-use base64::{Engine, engine::general_purpose::STANDARD};
-use pico_args::Arguments;
-#[cfg(test)]
-use reqwest::Url;
-use rill::builtin::{Outbound, Registry};
-#[cfg(test)]
-use serde_json::{Value, json};
-use std::{
-    fs::{self, File},
-    io::Write,
-    path::Path,
-    time::Duration,
-};
-#[cfg(test)]
-use subscription::allowed;
-use subscription::{INVALID, LIMIT, bounded, nodes};
-use tempfile::NamedTempFile;
+use serde_json::json;
+use std::path::Path;
 
-const FILE: &str = "rill-mobile-node.json";
-const SAVE: &str = "Rill: cannot save mobile node";
+pub fn report(input: &str) -> Result<Value, String> {
+    let mut report = subscription::preview(input)?;
+    // The shared parser accepts names (e.g. containing '/') that the live
+    // selector rejects. Keep the preview and the saved list identical.
+    let names = report["names"].as_array().ok_or(subscription::INVALID)?;
+    let keep = |name: &Value| name.as_str().is_some_and(rill::pool::valid_node_name);
+    if names.iter().all(keep) {
+        return Ok(report);
+    }
+    let mut payload: Value = serde_json::from_str(store::text(&report, "payload")?)
+        .map_err(|_| subscription::INVALID)?;
+    let (list, key) = if payload["outbounds"].is_array() {
+        ("outbounds", "tag")
+    } else {
+        ("proxies", "name")
+    };
+    payload[list]
+        .as_array_mut()
+        .ok_or(subscription::INVALID)?
+        .retain(|item| keep(&item[key]));
+    let skipped = names.iter().filter(|n| !keep(n)).count();
+    if skipped == names.len() {
+        return Err(subscription::INVALID.into());
+    }
+    report["names"].as_array_mut().unwrap().retain(keep);
+    report["skipped"]
+        .as_array_mut()
+        .ok_or(subscription::INVALID)?
+        .extend((0..skipped).map(|_| serde_json::json!({"reason":"节点名不适用于移动选择器"})));
+    report["payload"] = Value::String(payload.to_string());
+    Ok(report)
+}
 
 pub fn preview(input: &str) -> Result<String, String> {
-    subscription::preview(input).map(|value| value.to_string())
+    report(input).map(|v| v.to_string())
 }
 
-pub fn select(dir: &Path, payload: &str, name: &str) -> Result<(), String> {
-    // The UI is not a trust boundary. Revalidate the whole list without fetching.
-    let (_, selected) = nodes(payload)?
-        .into_iter()
-        .find(|(node, _)| node.name == name)
-        .ok_or(INVALID)?;
-    let data = selected.to_string();
-    if data.len() > LIMIT {
-        return Err(INVALID.into());
-    }
-    // Same-directory, owner-only temporary file; never open the Go store.
-    let mut temp = NamedTempFile::new_in(dir).map_err(|_| SAVE)?;
-    temp.write_all(data.as_bytes()).map_err(|_| SAVE)?;
-    temp.as_file().sync_all().map_err(|_| SAVE)?;
-    temp.persist(dir.join(FILE)).map_err(|_| SAVE)?;
-    Ok(())
+pub fn import(dir: &Path, preview: &str, name: &str) -> Result<(), String> {
+    let report: Value = serde_json::from_str(preview).map_err(|_| subscription::INVALID)?;
+    let mut db = store::read(dir)?;
+    store::insert(&mut db, &report, name, None)?;
+    store::save(dir, &mut db)
 }
 
-pub fn load(dir: &Path) -> Result<(String, Outbound), String> {
-    tokio::runtime::Handle::try_current().map_err(|_| "Rill: missing Tokio runtime")?;
-    let path = dir.join(FILE);
-    if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
-        return Err(INVALID.into());
+#[cfg(test)]
+mod test_support {
+    use super::*;
+    pub const FILE: &str = "rill-mobile-v2.json";
+    pub fn select(dir: &Path, payload: &str, name: &str) -> Result<(), String> {
+        import(dir, &json!({"payload":payload}).to_string(), name)
     }
-    let raw = bounded(File::open(path).map_err(|_| INVALID)?)?;
-    let [(node, _)]: [_; 1] = nodes(&raw)?.try_into().map_err(|_| INVALID)?;
-    let mut args = node.args.into_iter();
-    let mode = args.next().ok_or(INVALID)?;
-    if !matches!(mode.as_str(), "vless" | "hy2") {
-        return Err(INVALID.into());
+    pub fn load(dir: &Path) -> Result<(String, ()), String> {
+        Ok((store::pool(&store::read(dir)?, None)?.active_name(), ()))
     }
-    let outbound = Registry::builtins()
-        .build_with_credentials(
-            &mode,
-            Duration::from_secs(10),
-            Arguments::from_vec(args.map(Into::into).collect()),
-            node.env.into_iter().collect(),
-        )
-        .map_err(|_| INVALID)?;
-    Ok((node.name, outbound))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use reqwest::Url;
+    use std::fs;
+    use subscription::{LIMIT, allowed, bounded};
+    use test_support::*;
 
     const CLASH: &str = "proxies:
   - {name: A, type: hy2, server: a.example, port: 443, password: synthetic-auth}
@@ -94,7 +93,7 @@ mod tests {
         let payload = result["payload"].as_str().unwrap();
         select(dir, payload, "B").unwrap();
         let stored = dir.join(FILE);
-        assert!(!fs::read_to_string(&stored).unwrap().contains("a.example"));
+        assert!(fs::read_to_string(&stored).unwrap().contains("a.example"));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

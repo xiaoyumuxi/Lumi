@@ -4,7 +4,15 @@ package io.github.xiaoyumuxi.lumi
 internal object Rill {
     init { System.loadLibrary("lumi_mobile") }
     @JvmStatic external fun previewSubscription(input: String): String
-    @JvmStatic external fun selectSubscription(path: String, payload: String, name: String)
+    @JvmStatic external fun selectSubscription(path: String, report: String, name: String)
     @JvmStatic external fun start(path: String, fd: Int)
     @JvmStatic external fun stop()
+}
+
+// Class initialization and native method resolution may throw LinkageError,
+// which is not an Exception. Route those failures through normal UI cleanup.
+internal inline fun <T> nativeCall(block: () -> T): T = try {
+    block()
+} catch (_: LinkageError) {
+    throw IllegalStateException("Lumi native library unavailable")
 }

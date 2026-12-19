@@ -56,7 +56,8 @@ class SetupActivity : Activity() {
             val text = input.trim()
             require(text.isNotEmpty() && text.toByteArray().size <= LIMIT)
             require(!text.startsWith("http://", ignoreCase = true))
-            val json = JSONObject(Rill.previewSubscription(text))
+            val report = nativeCall { Rill.previewSubscription(text) }
+            val json = JSONObject(report)
             val payload = json.get("payload") as String
             val array = json.getJSONArray("names")
             val names = LinkedHashSet<String>()
@@ -65,11 +66,12 @@ class SetupActivity : Activity() {
                 if (name.isNotBlank()) names.add(name)
             }
             require(payload.isNotBlank() && names.isNotEmpty())
-            return Preview(payload, names.toList())
+            return Preview(report, names.toList(), json.optJSONArray("warnings")?.length() ?: 0,
+                json.optJSONArray("skipped")?.length() ?: 0)
         }
     }
 
-    private class Preview(val payload: String, val names: List<String>)
+    private class Preview(val report: String, val names: List<String>, val warnings: Int, val skipped: Int)
 
     // Retain only in memory across configuration changes. No Bundle or disk cache.
     private class Session {
@@ -105,19 +107,20 @@ class SetupActivity : Activity() {
             refresh?.invoke()
         }
 
-        fun select(path: String, payload: String, name: String) {
+        fun select(path: String, report: String, name: String) {
             val id = ++generation
             error = null
             task = writes.submit {
                 val success = try {
-                    Rill.selectSubscription(path, payload, name)
+                    nativeCall { Rill.selectSubscription(path, report, name) }
                     true
                 } catch (_: Exception) { false }
                 main.post {
                     if (generation != id) return@post
                     task = null
                     ready = success
-                    if (!success) error = "无法应用该节点，请重试或选择其他节点。"
+                    if (success) preview = null
+                    if (!success) error = "导入失败，请先断开 VPN，并检查配置。"
                     refresh?.invoke()
                 }
             }
@@ -202,6 +205,8 @@ class SetupActivity : Activity() {
 
     override fun onBackPressed() {
         if (!::session.isInitialized) return finish()
+        // Cancelling a Future cannot roll back an in-progress native commit.
+        if (session.task != null && session.preview != null) return
         if (session.task != null || session.preview != null) {
             session.cancel()
             session.preview = null
@@ -234,7 +239,7 @@ class SetupActivity : Activity() {
             session.task != null || session.ready -> {
                 page.addView(ProgressBar(this), LinearLayout.LayoutParams(-2, 0, 1f).apply { gravity = Gravity.CENTER })
                 page.item(label(if (preview == null) "正在读取节点…" else "正在应用节点…", 17).apply { gravity = Gravity.CENTER })
-                page.item(button("返回", false) { onBackPressed() }, 12)
+                if (preview == null) page.item(button("返回", false) { onBackPressed() }, 12)
             }
             preview == null -> showInput()
             else -> showNodes(preview)
@@ -246,10 +251,11 @@ class SetupActivity : Activity() {
         page.item(ScrollView(this).apply { addView(body) })
         body.item(label("LUMI VPN     /     第 1 步，共 2 步", 13, accent, true), 8)
         body.item(label("导入订阅", 28, ink, true), 14)
-        body.item(label("粘贴 HTTPS 订阅或 Clash / sing-box 配置。Rust 核心仅列出兼容的 VLESS 和 Hysteria2 节点。", 15, muted), 8)
+        body.item(label("粘贴 HTTPS 订阅或 Clash / sing-box 配置。Rust 核心仅列出兼容的 VLESS、Hysteria2 和 Shadowsocks AEAD 节点。订阅中的分流策略不导入。", 15, muted), 8)
         val input = field("HTTPS 地址或配置原文").apply {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or
                 InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            if (Build.VERSION.SDK_INT >= 26) imeOptions = imeOptions or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
             transformationMethod = android.text.method.PasswordTransformationMethod.getInstance()
             typeface = Typeface.DEFAULT
             gravity = Gravity.TOP or Gravity.START
@@ -257,7 +263,7 @@ class SetupActivity : Activity() {
         }
         draft = input
         body.item(input, 20)
-        body.item(label("输入内容已遮挡，不保存草稿。仅导入你信任的订阅。", 13, muted), 8)
+        body.item(label("输入内容已遮挡，不保存草稿。确认后在应用私有目录保存兼容节点及订阅地址（明文，不参与系统自动备份），供手动更新。", 13, muted), 8)
         val error = errorLabel()
         body.item(error, 10)
         body.item(button("预览节点") {
@@ -321,10 +327,13 @@ class SetupActivity : Activity() {
         }
         page.item(chosen, if (compact) 2 else 12)
         page.item(errorLabel(), 4)
-        val connect = button("连接 VPN · 下一步确认") {
+        if (preview.warnings + preview.skipped > 0) {
+            page.item(label("跳过 ${preview.skipped} 项 · 安全警告 ${preview.warnings} 项（可能关闭证书校验），请核对来源", 13, muted))
+        }
+        val connect = button("保存配置 · 下一步确认 VPN") {
             val name = session.selected ?: return@button
             hideKeyboard()
-            session.select(filesDir.absolutePath, preview.payload, name)
+            session.select(filesDir.absolutePath, preview.report, name)
         }
         page.item(connect, if (compact) 2 else 10)
         fun updateSelection() {

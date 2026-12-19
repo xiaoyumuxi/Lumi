@@ -89,14 +89,14 @@ class LumiVpnService : VpnService() {
                                 .establish() ?: error("VPN permission revoked")
                             // Keep a master FD until explicit disconnect, even on packet-loop failure.
                             tunnel = tun
-                            Rill.start(filesDir.absolutePath, tun.fd)
+                            nativeCall { Rill.start(filesDir.absolutePath, tun.fd) }
                             running = true
                         } catch (e: Exception) {
                             stopObserving()
                             runCatching { tunnel?.close() }
                             tunnel = null
                             android.os.Handler(mainLooper).post {
-                                android.widget.Toast.makeText(this, "无法启动 Rust 核心，请重新导入支持的节点并检查端口", android.widget.Toast.LENGTH_LONG).show()
+                                android.widget.Toast.makeText(this, "无法启动 Rust 核心，请检查活动配置与节点", android.widget.Toast.LENGTH_LONG).show()
                             }
                             Log.e("LumiVPN", "VPN startup failed", e)
                             stopSelfResult(startId)
@@ -117,7 +117,7 @@ class LumiVpnService : VpnService() {
         stopObserving()
         if (!running) return
         try {
-            Rill.stop()
+            nativeCall { Rill.stop() }
         } catch (e: Exception) {
             Log.e("LumiVPN", "VPN shutdown failed", e)
         } finally {

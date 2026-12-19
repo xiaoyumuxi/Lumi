@@ -257,6 +257,38 @@ class ReleaseTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'Replay SHA256'):
                     bsdiff_worker.generate(old, new, out)
 
+    def test_first_rust_update_skips_legacy_archives_not_installers(self):
+        history = self.repos[ra.SOURCE]
+        for name in ra.update_zips(NEW).values():
+            self.add(ra.SOURCE, self.new, name, b'legacy')
+        tag = 'v0.1.0'
+        self.assertEqual(ra.previous_update(history, tag), {})
+        self.assertEqual(ra.previous(history, tag), dict.fromkeys(ra.PLATFORMS, NEW))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prior = ra.source_files(history, NEW, root / 'legacy', baseline=True)
+            self.assertIn(ra.installers(NEW)['Windows-x64.exe'], prior)
+            full = ra.update_zips(tag)['Windows-x64']
+            app = dict(id=ra.APP_ID, version=tag[1:], name='Lumi')
+            with zipfile.ZipFile(root / full, 'x') as zf:
+                for name in ra.WINDOWS_EXES:
+                    info = zipfile.ZipInfo(name)
+                    info.external_attr = (stat.S_IFREG | 0o755) << 16
+                    zf.writestr(info, b'exe')
+                zf.writestr('nsh/app.json', json.dumps(app))
+                zf.writestr('nsh/assets/nsh-updater.json', json.dumps(dict(app, github=ra.PUBLIC, publicKey='test')))
+            item = self.release(tag)
+            self.add(ra.SOURCE, item, full, (root / full).read_bytes())
+            files = {full: item['assets'][-1]}
+            (root / full).unlink()
+            with patch.object(ra, 'updater_public', return_value='test'), \
+                    patch.object(delta, 'sign_manifest', side_effect=lambda obj, dst, _: dst.write_text(json.dumps(obj))):
+                outputs = delta.build_updates(history, tag, files, root)
+            self.assertEqual([p.name for p in outputs], [ra.update_manifests(tag)['Windows-x64'], ra.UPDATE_SUMS])
+            manifest = json.loads(outputs[0].read_bytes())
+            self.assertNotIn('delta', manifest)
+            self.assertIn('Lumi-ui.exe', {f['path'] for f in manifest['files']})
+
     def test_desktop_update_archive_and_signed_manifest(self):
         def make_zip(entries):
             buf = io.BytesIO()

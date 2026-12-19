@@ -10,7 +10,7 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-rill = { path = "..", default-features = false, features = ["static-vless", "static-hy2"] }
+rill = { path = "..", default-features = false, features = ["static-vless", "static-hy2", "static-direct", "static-ss"] }
 rill-relay = { path = "../relay" }
 jni = "0.21"
 tokio = { version = "1", features = ["full"] }
@@ -24,7 +24,6 @@ pico-args = "0.5"
 tempfile = "3"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 base64 = "0.22"
-axum = { version = "0.8", default-features = false, features = ["tokio", "http1", "json"] }
 
 [profile.release]
 strip = true

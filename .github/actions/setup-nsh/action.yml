@@ -5,6 +5,9 @@ inputs:
     description: NSH release version (without leading v)
     required: false
     default: '0.10.0'
+  cache:
+    description: Restore the CLI from cache (disable for signing)
+    default: 'true'
   archive:
     description: Release archive filename
     required: true
@@ -16,6 +19,7 @@ runs:
   using: composite
   steps:
     - name: Cache nsh binary
+      if: inputs.cache == 'true'
       id: cache
       uses: actions/cache@v4
       with:

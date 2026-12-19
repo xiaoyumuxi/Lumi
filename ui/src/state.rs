@@ -1,6 +1,10 @@
 use super::*;
 use std::time::Duration;
 
+#[cfg(target_os = "android")]
+#[path = "mobile_bridge.rs"]
+mod mobile_bridge;
+
 pub(super) const DEFAULT_LOG_LEVEL: &str = "info";
 pub(super) const DEFAULT_DELAY_URL: &str = "https://www.gstatic.com/generate_204";
 pub(super) const DEFAULT_DELAY_TIMEOUT: &str = "5000";
@@ -72,6 +76,18 @@ pub(super) fn dns_draft_defaults(settings: &Value) -> (String, String, String, S
     )
 }
 
+#[derive(Clone, PartialEq)]
+pub(super) enum ProfileLayer {
+    Paste,
+    Edit(String),
+    Preview(String),
+    Delete {
+        id: String,
+        name: String,
+        active: bool,
+    },
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Ui {
     pub(super) owner: Owner,
@@ -100,7 +116,17 @@ pub(super) struct Ui {
     pub edit_profile_id: Signal<Option<String>>,
     pub edit_profile_name: Signal<String>,
     pub edit_profile_raw: Signal<String>,
-    pub confirm_delete_profile: Signal<Option<String>>,
+    pub profile_url: Signal<String>,
+    pub profile_agent: Signal<String>,
+    pub profile_detach: Signal<bool>,
+    pub profile_injection: Signal<Option<bool>>,
+    pub loaded_injection: Signal<Option<bool>>,
+    pub profile_auto: Signal<bool>,
+    pub profile_hours: Signal<u64>,
+    pub profile_detail: Signal<Value>,
+    profile_detail_epoch: Signal<u64>,
+    pub profile_layer: Signal<Option<ProfileLayer>>,
+    pub profile_epoch: Signal<u64>,
     pub draft: Signal<String>,
     pub preview: Signal<Value>,
     pub limit: Signal<usize>,
@@ -152,6 +178,17 @@ pub(super) struct Ui {
     /// 最近 24 组 (uploadSpeed, downloadSpeed) 采样，随 refresh 轮询追加，不额外起定时器。
     pub traffic_history: Signal<Vec<(u64, u64)>>,
     pub confirm_ts_logout: Signal<bool>,
+    pub selected_profile_id: Signal<String>,
+    pub settings_tab: Signal<usize>,
+    pub update_auto_check: Signal<bool>,
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    pub release_status: Signal<updates::Status>,
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    pub update_pending: Signal<bool>,
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    pub update_mode: Signal<String>,
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    pub update_status: Signal<String>,
 }
 
 impl Ui {
@@ -183,7 +220,17 @@ impl Ui {
             edit_profile_id: signal(None),
             edit_profile_name: signal(String::new()),
             edit_profile_raw: signal(String::new()),
-            confirm_delete_profile: signal(None),
+            profile_url: signal(String::new()),
+            profile_agent: signal(String::new()),
+            profile_detach: signal(false),
+            profile_injection: signal(None),
+            loaded_injection: signal(None),
+            profile_auto: signal(false),
+            profile_hours: signal(12),
+            profile_detail: signal(Value::Null),
+            profile_detail_epoch: signal(0),
+            profile_layer: signal(None),
+            profile_epoch: signal(0),
             draft: signal(String::new()),
             preview: signal(Value::Null),
             limit: signal(30),
@@ -234,10 +281,21 @@ impl Ui {
             logs_paused: signal(false),
             traffic_history: signal(Vec::new()),
             confirm_ts_logout: signal(false),
+            selected_profile_id: signal(String::new()),
+            settings_tab: signal(0),
+            update_auto_check: signal(!is_desktop()),
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+            release_status: signal(updates::Status::Idle),
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+            update_pending: signal(false),
+            #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+            update_mode: signal("delta".into()),
+            #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+            update_status: signal("当前已是最新版本（待接入发布源检查接口）".into()),
         };
         if is_desktop() || cfg!(target_os = "android") {
             ui.refresh();
-            set_interval(Duration::from_secs(6), move || ui.refresh());
+            set_interval(Duration::from_secs(if cfg!(target_os = "android") { 1 } else { 6 }), move || ui.refresh());
         }
         ui
     }
@@ -247,7 +305,7 @@ impl Ui {
         self.confirm_close_conns.set(false);
         self.confirm_direct.set(false);
         self.confirm_clear.set(None);
-        self.confirm_delete_profile.set(None);
+        self.close_profile_layer();
         self.confirm_delete_ruleset.set(None);
         self.edit_profile_id.set(None);
         self.more_open.set(false);
@@ -262,6 +320,11 @@ impl Ui {
             || self.busy.get_untracked()
             || self.polling.get_untracked()
         {
+            return;
+        }
+        #[cfg(target_os = "android")]
+        if !is_desktop() {
+            mobile_bridge::refresh(self);
             return;
         }
         let tab = self.tab.get_untracked();
@@ -427,6 +490,21 @@ impl Ui {
                     }
                 }
                 if let Some(profiles) = profiles {
+                    if tab == 2 && self.tab.get_untracked() == 2 && is_desktop() {
+                        let selected = self.selected_profile_id.get_untracked();
+                        if let Some(items) = profiles["profiles"].as_array()
+                            && let Some(p) = items.iter().find(|p| p["id"] == selected)
+                                .or_else(|| items.iter().find(|p| p["id"] == profiles["activeProfileId"]))
+                                .or_else(|| items.first())
+                            && let Some(id) = p["id"].as_str()
+                            && (self.profile_detail.get_untracked()["id"] != id
+                                || self.profiles.get_untracked()["profiles"].as_array()
+                                    .and_then(|items| items.iter().find(|old| old["id"] == id))
+                                    .is_none_or(|old| old["updated"] != p["updated"]))
+                        {
+                            self.load_profile_detail(id.to_owned());
+                        }
+                    }
                     if profiles != self.profiles.get() {
                         self.profiles.set(profiles);
                     }
@@ -509,36 +587,81 @@ impl Ui {
             return;
         }
         let target = name.clone();
-        self.request("/api/v1/nodes/select", json!({"name": target}), move |status| {
-            self.status.set(status);
-            self.message.set(format!("已热切换节点 · {name}"));
-        });
+        self.request(
+            "/api/v1/nodes/select",
+            json!({"name": target}),
+            move |status| {
+                self.status.set(status);
+                self.message.set(format!("已热切换节点 · {name}"));
+            },
+        );
+    }
+
+    pub fn close_profile_layer(self) {
+        self.profile_epoch.update(|n| *n += 1);
+        self.profile_layer.set(None);
+        self.edit_profile_name.set(String::new());
+        self.edit_profile_raw.set(String::new());
+        self.profile_url.set(String::new());
+        self.profile_agent.set(String::new());
+        self.profile_detach.set(false);
+        self.profile_injection.set(None);
+        self.loaded_injection.set(None);
+        self.profile_auto.set(false);
+        self.profile_hours.set(12);
+    }
+
+    pub fn load_profile_detail(self, id: String) {
+        if !is_desktop() || !crate::pages::valid_profile_id(&id) {
+            return;
+        }
+        let epoch = self.profile_detail_epoch.get_untracked() + 1;
+        self.profile_detail_epoch.set(epoch);
+        self.profile_detail.set(json!({"id":id,"loading":true}));
+        self.owner.run(|| spawn(async move {
+            let result = backend::get(&format!("/api/v1/profiles/{id}/preview")).await;
+            if epoch == self.profile_detail_epoch.get_untracked() {
+                self.profile_detail.set(match result {
+                    Ok(data) if data["id"] == id => data,
+                    _ => json!({"id":id,"failed":true}),
+                });
+            }
+        }));
+    }
+
+    pub fn show_profile_layer(self, layer: ProfileLayer) {
+        self.close_profile_layer();
+        self.message.set(String::new());
+        self.profile_layer.set(Some(layer));
     }
 
     pub fn open_profile_editor(self, id: String) {
         if !is_desktop() || self.busy.get_untracked() {
             return;
         }
-        if id.is_empty()
-            || !id
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-        {
-            self.message.set("配置标识无效".into());
-            return;
-        }
+        self.close_profile_layer();
+        let epoch = self.profile_epoch.get_untracked();
         self.owner.run(|| {
             spawn(async move {
-                match backend::get(&format!("/api/v1/profiles/{id}/raw")).await {
-                    Ok(data) => {
-                        self.edit_profile_id.set(Some(id));
+                let result = backend::get(&format!("/api/v1/profiles/{id}/editor")).await;
+                if self.profile_epoch.get_untracked() != epoch || self.tab.get_untracked() != 2 {
+                    return;
+                }
+                match result {
+                    Ok(data) if data["id"] == id && data["rawConfig"].is_string() => {
+                        self.show_profile_layer(ProfileLayer::Edit(id));
+                        let injection = crate::pages::injection_choice(&data);
+                        self.loaded_injection.set(injection);
+                        self.profile_injection.set(injection);
+                        self.profile_agent.set(data["userAgent"].as_str().unwrap_or_default().to_owned());
+                        self.profile_auto.set(data["hasUrl"] == true && data["autoUpdate"] == true);
+                        self.profile_hours.set(data["intervalHours"].as_u64().unwrap_or(12));
                         self.edit_profile_name
                             .set(data["name"].as_str().unwrap_or_default().to_owned());
                         self.edit_profile_raw
                             .set(data["rawConfig"].as_str().unwrap_or_default().to_owned());
-                        self.message.set(String::new());
                     }
-                    Err(e) => self.message.set(format!("读取配置失败 · {e}")),
+                    _ => self.message.set("读取配置失败，请刷新后重试".into()),
                 }
             });
         });
@@ -749,13 +872,11 @@ impl Ui {
         }
         self.owner.run(|| {
             spawn(async move {
-                self.message.set(
-                    if open_url(url).await {
-                        "已打开 Tailscale 登录页面".into()
-                    } else {
-                        "无法打开浏览器，请复制登录链接手动打开".into()
-                    },
-                );
+                self.message.set(if open_url(url).await {
+                    "已打开 Tailscale 登录页面".into()
+                } else {
+                    "无法打开浏览器，请复制登录链接手动打开".into()
+                });
             });
         });
     }
@@ -810,27 +931,25 @@ impl Ui {
         }
         self.owner.run(|| {
             spawn(async move {
-                let result = match backend::post(
-                    "/api/v1/nodes/delay",
-                    json!({ "name": name.clone() }),
-                )
-                .await
-                {
-                    Ok(mut data) => {
-                        if data["node"].as_str().unwrap_or("").is_empty() {
-                            data["node"] = json!(name);
+                let result =
+                    match backend::post("/api/v1/nodes/delay", json!({ "name": name.clone() }))
+                        .await
+                    {
+                        Ok(mut data) => {
+                            if data["node"].as_str().unwrap_or("").is_empty() {
+                                data["node"] = json!(name);
+                            }
+                            data
                         }
-                        data
-                    }
-                    Err(e) => json!({
-                        "node": name.clone(),
-                        "ok": false,
-                        "delayMs": 0,
-                        "httpStatus": 0,
-                        "checkedAt": 0,
-                        "error": e,
-                    }),
-                };
+                        Err(e) => json!({
+                            "node": name.clone(),
+                            "ok": false,
+                            "delayMs": 0,
+                            "httpStatus": 0,
+                            "checkedAt": 0,
+                            "error": e,
+                        }),
+                    };
                 let key = result["node"].as_str().unwrap_or(&name).to_owned();
                 let current = self.status.get_untracked()["selectedNode"]
                     .as_str()
@@ -1013,22 +1132,20 @@ impl Ui {
                 // Probe one target at a time so the local daemon's proxy is not
                 // flooded, publishing each result as soon as it lands.
                 for key in list {
-                    let result = match backend::post(
-                        "/api/v1/connectivity",
-                        json!({"id": key.clone()}),
-                    )
-                    .await
-                    {
-                        Ok(v) => v,
-                        Err(e) => json!({
-                            "id": key.clone(),
-                            "status": "failed",
-                            "httpStatus": 0,
-                            "latencyMs": 0,
-                            "checkedAt": 0,
-                            "detail": e,
-                        }),
-                    };
+                    let result =
+                        match backend::post("/api/v1/connectivity", json!({"id": key.clone()}))
+                            .await
+                        {
+                            Ok(v) => v,
+                            Err(e) => json!({
+                                "id": key.clone(),
+                                "status": "failed",
+                                "httpStatus": 0,
+                                "latencyMs": 0,
+                                "checkedAt": 0,
+                                "detail": e,
+                            }),
+                        };
                     self.conn_results.update(|map| {
                         if !map.is_object() {
                             *map = json!({});

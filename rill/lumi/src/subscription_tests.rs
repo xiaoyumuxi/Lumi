@@ -397,6 +397,257 @@ async fn profile_raw_patch_and_delete() {
     assert!(!profiles.iter().any(|p| p["id"] == "p1"));
 }
 
+#[test]
+fn subscription_injection_startup_and_live_decisions_agree() {
+    use rill::router::{NetProto, RuleAction};
+    let dir = tempfile::tempdir().unwrap();
+    let ts = config::TailscaleRouteConfig {
+        socks_addr: "127.0.0.1:41000".into(),
+        subnets: vec!["10.1.0.0/16".into()],
+        exit_node: false,
+    };
+    let exit = config::TailscaleRouteConfig {
+        exit_node: true,
+        ..ts.clone()
+    };
+    let base = json!({"id":"p","format":"Clash","rawConfig":CLASH,"selectedNode":"A"});
+    for (preference, route, injected) in [
+        (json!({}), Some(&ts), true),
+        (json!({"injectTailscale":false}), Some(&ts), true),
+        (json!({"injectTailscale":true}), Some(&ts), true),
+        (json!({"injectTailscale":true}), None, false),
+        (
+            json!({"injectTailscale":false,"injectTailscaleOverride":true}),
+            Some(&ts),
+            false,
+        ),
+        (
+            json!({"injectTailscale":false,"injectTailscaleOverride":true}),
+            Some(&exit),
+            true,
+        ),
+    ] {
+        let mut p = base.clone();
+        p.as_object_mut()
+            .unwrap()
+            .extend(preference.as_object().unwrap().clone());
+        let profiles = [
+            json!({"id":"other","injectTailscale":false,"injectTailscaleOverride":true}),
+            p,
+        ];
+        for mode in ["global", "direct", "rule"] {
+            let mut settings = json!({"activeProfileId":"p", "mode":mode});
+            if mode == "rule" {
+                settings["rules"] = json!([{"type":"MATCH","payload":"","target":"REJECT"}]);
+            }
+            let (_, pool) = config::worker_plan(&settings, &profiles, dir.path(), route).unwrap();
+            assert_eq!(pool["primary"], "A");
+            assert_eq!(
+                pool["nodes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|node| node["name"] == "TAILSCALE")
+                    .count(),
+                usize::from(injected)
+            );
+            let (plan, doc) =
+                compiled_routing_for(dir.path(), &settings, &profiles, route).unwrap();
+            if let Some(startup) = pool.get("routing") {
+                assert_eq!(&doc, startup);
+            } else {
+                assert_eq!(doc["mode"], "global");
+                assert_eq!(doc["rules"], json!([]));
+            }
+            let decide = |host| {
+                plan.evaluate(NetProto::Tcp, &parse_target(host).unwrap())
+                    .action
+            };
+            let normal = decide("example.invalid");
+            assert_ne!(normal, RuleAction::Outbound("TAILSCALE".into()));
+            for host in [
+                "100.64.0.7",
+                "[fd7a:115c:a1e0::7]",
+                "peer.ts.net",
+                "10.1.1.2",
+            ] {
+                let expected = if injected {
+                    RuleAction::Outbound("TAILSCALE".into())
+                } else {
+                    normal.clone()
+                };
+                assert_eq!(decide(host), expected, "{host} {mode}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn subscription_injection_patch_persists_and_rejects_invalid_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = fixture(dir.path());
+    let path = || RoutePath("p".to_owned());
+    let patch = |body| patch_profile(State(s.clone()), path(), Json(body));
+    {
+        let mut d = s.lock().await;
+        d.settings["activeProfileId"] = json!("p");
+        d.profiles
+            .push(json!({"id":"p","format":"Clash","rawConfig":CLASH,
+            "selectedNode":"A","injectTailscale":false}));
+    }
+    for (body, choice) in [
+        (json!({"name":"rename"}), None),
+        (json!({"injectTailscale":true}), Some(true)),
+        (json!({"injectTailscale":false}), Some(false)),
+        (json!({"name":"other"}), Some(false)),
+        (json!({"injectTailscaleOverride":false}), None),
+    ] {
+        let Json(saved) = patch(body).await.unwrap();
+        public(&saved);
+        let Json(editor) = profile_editor(State(s.clone()), path()).await.unwrap();
+        assert_eq!(editor["injectTailscaleOverride"], choice.is_some());
+        assert_eq!(editor["injectTailscale"], choice.unwrap_or(false));
+        let stored = config::load(dir.path()).unwrap().1;
+        assert_eq!(config::injection_override(&stored[1]).unwrap(), choice);
+        assert_eq!(stored, s.lock().await.profiles);
+        assert!(s.lock().await.worker.is_none());
+    }
+    let before = s.lock().await.profiles.clone();
+    for body in [
+        json!({"injectTailscale":null}),
+        json!({"injectTailscale":"true"}),
+        json!({"injectTailscaleOverride":1}),
+        json!({"injectTailscale":true,"injectTailscaleOverride":false}),
+        json!({"injectTailscale":true,"rawConfig":CLASH.replace("name: A", "name: C")}),
+    ] {
+        assert!(patch(body).await.is_err());
+        assert_eq!(config::load(dir.path()).unwrap().1, before);
+        assert_eq!(s.lock().await.profiles, before);
+    }
+    s.lock().await.dir = dir.path().join("absent");
+    assert!(patch(json!({"injectTailscale":true})).await.is_err());
+    assert_eq!(s.lock().await.profiles, before);
+}
+
+#[tokio::test]
+async fn subscription_injection_refresh_cannot_change_user_preference() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = fixture(dir.path());
+    let remote = json!({"id":"r", "kind":"remote", "format":"Clash", "selectedNode":"A",
+        "rawConfig":CLASH, "url":"https://example.invalid/private-marker"});
+    s.lock().await.profiles.push(remote);
+    let path = || RoutePath("r".to_owned());
+    let Json(saved) = patch_profile(
+        State(s.clone()),
+        path(),
+        Json(json!({"injectTailscale": false})),
+    )
+    .await
+    .unwrap();
+    public(&saved);
+    assert_eq!(saved["injectTailscaleOverride"], true);
+    let before = s.lock().await.profiles[1].clone();
+    let payload = format!("{CLASH}\ninjectTailscale: true\ninjectTailscaleOverride: false");
+    let Json(updated) =
+        subscription_refresh::install(s.clone(), "r".into(), before, &payload, Default::default())
+            .await
+            .unwrap();
+    public(&updated);
+    for view in [
+        updated,
+        profile_preview(State(s.clone()), path()).await.unwrap().0,
+        profile_editor(State(s.clone()), path()).await.unwrap().0,
+    ] {
+        public(&view);
+        assert_eq!(view["injectTailscaleOverride"], true);
+        assert_eq!(view["injectTailscale"], false);
+    }
+    assert_eq!(
+        config::injection_override(&config::load(dir.path()).unwrap().1[1]).unwrap(),
+        Some(false)
+    );
+}
+
+#[tokio::test]
+async fn subscription_offline_edit_refresh_and_preview() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = fixture(dir.path());
+    subscription_refresh::check_reservation(&s);
+    let p = json!({"id":"r","kind":"remote","name":"Other","format":"Clash",
+        "nodes":2,"rawConfig":CLASH,"selectedNode":"A","updated":1,
+        "url":"https://example.invalid/private-marker"});
+    assert_eq!(summary(&p)["autoUpdate"], false);
+    s.lock().await.profiles.push(p.clone());
+    let path = || RoutePath("r".to_string());
+    for body in [
+        json!({"autoUpdate":1}),
+        json!({"intervalHours":0}),
+        json!({"intervalHours":7}),
+        json!({"userAgent":"bad\r\nheader"}),
+        json!({"url":"http://example.invalid"}),
+    ] {
+        assert!(
+            patch_profile(State(s.clone()), path(), Json(body))
+                .await
+                .is_err()
+        );
+    }
+    assert!(s.lock().await.profiles.last() == Some(&p));
+    let Json(saved) = patch_profile(
+        State(s.clone()),
+        path(),
+        Json(json!({
+        "autoUpdate":true,"intervalHours":6,"userAgent":"Desktop/2"})),
+    )
+    .await
+    .unwrap();
+    public(&saved);
+    assert_eq!(saved["autoUpdate"], true);
+    let (_, profiles) = config::load(dir.path()).unwrap();
+    let before = profiles.last().unwrap().clone();
+    assert_eq!(before["updated"], 1);
+    assert_eq!(subscription_refresh::agent(&before).unwrap(), "Desktop/2");
+    let install = |old, payload| {
+        subscription_refresh::install(s.clone(), "r".into(), old, payload, Default::default())
+    };
+    assert!(install(p, CLASH).await.is_err());
+    assert!(install(before.clone(), "proxies: []").await.is_err());
+    assert!(s.lock().await.profiles.last() == Some(&before));
+    let source = format!(
+        "{CLASH}\nproxy-groups: [{{name: Group, type: select}}]\nrule-providers: {{one: {{}}, two: {{}}}}\nrules: [MATCH]"
+    );
+    let stats = json!({"groups":1,"ruleSets":2,"rules":1});
+    assert_eq!(
+        subscription::preview(&source).unwrap()["sourceStats"],
+        stats
+    );
+    let Json(updated) = install(before, &source).await.unwrap();
+    assert_eq!(updated["sourceStats"], stats);
+    let Json(detail) = profile_preview(State(s.clone()), path()).await.unwrap();
+    public(&detail);
+    assert_eq!(detail["nodes"][1]["name"], "B");
+    assert!(!detail.to_string().contains("127.0.0.1"));
+    assert!(detail["config"].as_str().unwrap().contains("proxies"));
+    assert_ne!(s.lock().await.settings["activeProfileId"], "r");
+    let Json(editor) = profile_editor(State(s.clone()), path()).await.unwrap();
+    public(&editor);
+    assert_eq!(editor["userAgent"], "Desktop/2");
+    assert_eq!(editor["rawConfig"], "");
+    let Json(local) = patch_profile(State(s.clone()), path(), Json(json!({"url":""})))
+        .await
+        .unwrap();
+    assert_eq!(local["hasUrl"], false);
+    assert_eq!(local["kind"], "local");
+    assert!(local.get("autoUpdate").is_none());
+    assert!(
+        patch_profile(State(s.clone()), path(), Json(json!({"autoUpdate":true})))
+            .await
+            .is_err()
+    );
+    let Json(detail) = profile_preview(State(s.clone()), path()).await.unwrap();
+    assert_eq!(detail["count"], 2);
+}
+
 #[tokio::test]
 async fn remote_profile_summary_and_update_guards() {
     let dir = tempfile::tempdir().unwrap();

@@ -24,6 +24,12 @@ pub struct TailscaleRouteConfig {
     pub exit_node: bool,
 }
 
+impl TailscaleRouteConfig {
+    pub fn applies_to(&self, preference: Option<bool>) -> bool {
+        self.exit_node || preference != Some(false)
+    }
+}
+
 const TAILSCALE_OUTBOUND: &str = "TAILSCALE";
 
 fn tailscale_socks_valid(addr: &str) -> bool {
@@ -199,10 +205,6 @@ pub fn load(dir: &Path) -> Result<(Value, Vec<Value>), String> {
 fn only(v: &Value, keys: &[&str]) -> bool {
     v.as_object()
         .is_some_and(|m| m.keys().all(|k| keys.contains(&k.as_str())))
-}
-
-fn off(v: &Value, key: &str) -> bool {
-    matches!(v.get(key), None | Some(Value::Bool(false)))
 }
 
 fn port(v: &Value) -> Option<u16> {
@@ -477,6 +479,20 @@ fn policy(settings: &Value) -> Result<(bool, bool, &str), String> {
     Ok((switch, flag("directFallback")?, backup))
 }
 
+/// Legacy imports wrote false even while automatic split routing was active.
+/// Only an explicit override makes false an opt-out.
+pub fn injection_override(profile: &Value) -> Result<Option<bool>, String> {
+    match (
+        profile.get("injectTailscale"),
+        profile.get("injectTailscaleOverride"),
+    ) {
+        (Some(Value::Bool(value)), Some(Value::Bool(true))) => Ok(Some(*value)),
+        (Some(Value::Bool(true)), None) => Ok(Some(true)),
+        (None | Some(Value::Bool(false)), None | Some(Value::Bool(false))) => Ok(None),
+        _ => Err(PROFILE.into()),
+    }
+}
+
 fn active<'a>(settings: &Value, profiles: &'a [Value]) -> Result<&'a Value, String> {
     let id = settings["activeProfileId"]
         .as_str()
@@ -484,7 +500,8 @@ fn active<'a>(settings: &Value, profiles: &'a [Value]) -> Result<&'a Value, Stri
         .ok_or(PROFILE)?;
     let mut matches = profiles.iter().filter(|p| p["id"] == id);
     let profile = matches.next().ok_or(PROFILE)?;
-    if matches.next().is_some() || !off(profile, "injectTailscale") {
+    injection_override(profile)?;
+    if matches.next().is_some() {
         return Err(PROFILE.into());
     }
     Ok(profile)
@@ -644,13 +661,15 @@ pub fn pool_document_with_tailscale(
 ) -> Result<Value, String> {
     const POOL_LIMIT: usize = 2 * 1024 * 1024;
     let mut pool = pool_nodes(settings, profiles, primary)?;
+    let nodes = pool["nodes"].as_array().ok_or(NODE)?;
+    // Opting out must not let a provider impersonate the helper in user rules.
+    if tailscale_route.is_some() && nodes.iter().any(|node| node["name"] == TAILSCALE_OUTBOUND) {
+        return Err("Rill: node name TAILSCALE is reserved".into());
+    }
+    let tailscale_route = profile_route(settings, profiles, tailscale_route)?;
     if let Some(ts) = tailscale_route {
         if !tailscale_socks_valid(&ts.socks_addr) {
             return Err("Rill: invalid Tailscale route configuration".into());
-        }
-        let nodes = pool["nodes"].as_array().ok_or(NODE)?;
-        if nodes.iter().any(|node| node["name"] == TAILSCALE_OUTBOUND) {
-            return Err("Rill: node name TAILSCALE is reserved".into());
         }
         let mut nodes = nodes.clone();
         nodes.push(json!({
@@ -701,6 +720,20 @@ fn tailscale_only_routing(
     };
     routing_document(&source, data_dir, Some(tailscale_route))?
         .ok_or_else(|| "Rill: invalid Tailscale route configuration".to_string())
+}
+
+/// A subscription may suppress automatic coexistence, never start the helper
+/// or displace a configured exit node. Tailscale-only mode has no override.
+fn profile_route<'a>(
+    settings: &Value,
+    profiles: &[Value],
+    route: Option<&'a TailscaleRouteConfig>,
+) -> Result<Option<&'a TailscaleRouteConfig>, String> {
+    if route.is_none() || no_active_profile(settings, profiles) {
+        return Ok(route);
+    }
+    let preference = injection_override(active(settings, profiles)?)?;
+    Ok(route.filter(|ts| ts.applies_to(preference)))
 }
 
 /// Worker plan when only the embedded Tailscale helper is enabled and no
@@ -754,7 +787,7 @@ pub fn effective_routing_document(
     data_dir: &Path,
     tailscale_route: Option<&TailscaleRouteConfig>,
 ) -> Result<Option<Value>, String> {
-    match tailscale_route {
+    match profile_route(settings, profiles, tailscale_route)? {
         Some(route) if no_active_profile(settings, profiles) => {
             tailscale_only_routing(settings, data_dir, route).map(Some)
         }
@@ -2472,7 +2505,9 @@ mod tests {
         assert!(select(&s, &profiles[..1], None, None).is_err());
         let mut injected = profile(WS);
         injected["injectTailscale"] = json!(true);
-        assert!(select(&s, &[injected], None, None).is_err());
+        assert!(select(&s, &[injected.clone()], Some("demo"), None).is_ok());
+        injected["injectTailscale"] = json!("true");
+        assert!(select(&s, &[injected], Some("demo"), None).is_err());
     }
 
     #[test]
@@ -3241,6 +3276,20 @@ proxy-groups: []";
             pool_document_with_tailscale(
                 &json!({"activeProfileId":"p","mode":"global"}),
                 &[profile(&reserved_raw)],
+                &reserved,
+                Path::new("/nonexistent-lumi-data"),
+                Some(&ts_empty),
+            )
+            .is_err()
+        );
+
+        let mut opted_out = profile(&reserved_raw);
+        opted_out["injectTailscale"] = json!(false);
+        opted_out["injectTailscaleOverride"] = json!(true);
+        assert!(
+            pool_document_with_tailscale(
+                &settings,
+                &[opted_out],
                 &reserved,
                 Path::new("/nonexistent-lumi-data"),
                 Some(&ts_empty),

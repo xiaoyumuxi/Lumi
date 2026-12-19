@@ -27,6 +27,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: ./.github/actions/setup-nsh
+        with:
+          archive: nsh-linux-x86_64.tar.gz
+          sha256: e3cf02629ba3efc781f76a60a29b7a85d89c5fba700dc868f346136f987e7f01
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -98,6 +102,20 @@ jobs:
             exit 1
           fi
           echo "Verified update archive: $zip ($(wc -c < "$zip" | tr -d ' ') bytes)"
+      - uses: actions/setup-python@v5
+        if: matrix.os == 'windows-2025'
+        with:
+          python-version: '3.12'
+      - name: Verify Windows launcher and offline NSH full-package handoff
+        if: matrix.os == 'windows-2025' && runner.environment == 'github-hosted'
+        shell: pwsh
+        timeout-minutes: 8
+        env:
+          LUMI_VERIFY_RUNNER: ${{ runner.environment }}
+        run: |
+          python -m pip install --only-binary=:all: --no-deps psutil==7.0.0 pywin32==310
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -B packaging/verify-windows.py
       - uses: actions/upload-artifact@v4
         with:
           name: Lumi-${{ matrix.platform }}-test

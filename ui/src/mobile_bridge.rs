@@ -1,0 +1,199 @@
+//! In-process bridge to the same cdylib loaded by Android's Rill object.
+use super::*;
+use std::{
+    ffi::{c_char, c_void},
+    sync::OnceLock,
+};
+
+type Reply = extern "C" fn(*mut c_void, *const u8, usize);
+type Call = unsafe extern "C" fn(*const u8, usize, *mut c_void, Reply);
+
+#[link(name = "dl")]
+unsafe extern "C" {
+    fn dlopen(name: *const c_char, flags: i32) -> *mut c_void;
+    fn dlclose(handle: *mut c_void) -> i32;
+    fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
+}
+
+fn resolve() -> Option<Call> {
+    static CALL: OnceLock<Call> = OnceLock::new();
+    if let Some(call) = CALL.get() {
+        return Some(*call);
+    }
+    // Cache successes only: the Android class loader may load Rill later.
+    unsafe {
+        // RTLD_NOW. Keep the library resident for the process lifetime.
+        let handle = dlopen(c"liblumi_mobile.so".as_ptr(), 2);
+        if handle.is_null() {
+            return None;
+        }
+        let symbol = dlsym(handle, c"lumi_mobile_v1".as_ptr());
+        if symbol.is_null() {
+            dlclose(handle);
+            return None;
+        }
+        let call = std::mem::transmute::<*mut c_void, Call>(symbol);
+        if CALL.set(call).is_err() {
+            dlclose(handle);
+        }
+        CALL.get().copied()
+    }
+}
+
+extern "C" fn copy_reply(ctx: *mut c_void, ptr: *const u8, len: usize) {
+    // The v1 ABI invokes this synchronously with a borrowed byte slice.
+    unsafe {
+        *ctx.cast::<Vec<u8>>() = std::slice::from_raw_parts(ptr, len).to_vec();
+    }
+}
+
+async fn call(mut req: Value) -> Result<Value, String> {
+    // NSH's Android data directory is filesDir/nsh/<app id>.
+    let app = nsh_core::prelude::data_dir().ok_or("应用目录不可用")?;
+    let dir = app
+        .ancestors()
+        .find(|p| p.ends_with("files"))
+        .ok_or("无法定位应用私有目录")?;
+    req["dir"] = json!(dir);
+    blocking(move || -> Result<Value, String> {
+        let invoke = resolve().ok_or("无法加载 Rill 移动核心")?;
+        let request = req.to_string();
+        let mut bytes = Vec::<u8>::new();
+        unsafe {
+            invoke(
+                request.as_ptr(),
+                request.len(),
+                (&mut bytes as *mut Vec<u8>).cast(),
+                copy_reply,
+            )
+        };
+        let result: Value = serde_json::from_slice(&bytes).map_err(|_| "移动核心响应无效")?;
+        if let Some(message) = result["error"].as_str() {
+            return Err(message.to_owned());
+        }
+        Ok(result)
+    })
+    .await
+    .map_err(|_| "移动核心任务失败")?
+}
+
+fn string<'a>(v: &'a Value, key: &str) -> &'a str {
+    v[key].as_str().unwrap_or_default()
+}
+
+fn set_changed(signal: Signal<Value>, value: &Value) {
+    if signal.get_untracked() != *value {
+        signal.set(value.clone());
+    }
+}
+
+pub(super) fn refresh(ui: Ui) {
+    let tab = ui.tab.get_untracked();
+    let revision = ui.revision.get_untracked();
+    ui.polling.set(true);
+    ui.owner.run(|| {
+        spawn(async move {
+            let result = call(json!({"op":"snapshot","tab":tab})).await;
+            ui.polling.set(false);
+            if ui.tab.get_untracked() != tab || ui.revision.get_untracked() != revision {
+                ui.refresh();
+                return;
+            }
+            let data = match result {
+                Ok(data) => data,
+                Err(e) => {
+                    ui.message.set(e);
+                    return;
+                }
+            };
+            let status = &data["status"];
+            let old = ui.status.get_untracked();
+            if old["revision"] != status["revision"] {
+                if tab != 4 {
+                    ui.rules.set(Value::Null);
+                }
+                if tab > 2 {
+                    ui.nodes.set(Value::Null);
+                }
+                ui.node_delays.set(json!({}));
+                ui.conn_results.set(json!({}));
+                ui.rule_match.set(Value::Null);
+            }
+            if !ui.dns_synced.get_untracked() || old["settings"]["dns"] != status["settings"]["dns"]
+            {
+                let dns = &status["settings"]["dns"];
+                ui.dns_direct.set(string(dns, "directServer").into());
+                ui.dns_remote.set(string(dns, "remoteServer").into());
+                ui.dns_fake_range.set(string(dns, "fakeIpRange").into());
+                ui.dns_synced.set(true);
+            }
+            for (key, signal) in [
+                ("profiles", ui.profiles),
+                ("nodes", ui.nodes),
+                ("rules", ui.rules),
+                ("logs", ui.logs),
+                ("connections", ui.connections),
+                ("targets", ui.conn_targets),
+            ] {
+                if let Some(v) = data.get(key) {
+                    set_changed(signal, v);
+                }
+            }
+            set_changed(ui.status, status);
+        })
+    });
+}
+
+impl Ui {
+    pub(crate) fn mobile_command(self, mut req: Value) {
+        if self.busy.get_untracked() {
+            self.message.set("正在处理上一项操作".into());
+            return;
+        }
+        self.busy.set(true);
+        self.revision
+            .set(self.revision.get_untracked().wrapping_add(1));
+        req["revision"] = self.status.get_untracked()["revision"].clone();
+        self.message.set("处理中…".into());
+        self.owner.run(|| {
+            spawn(async move {
+                let result = call(req.clone()).await;
+                self.busy.set(false);
+                match result {
+                    Err(e) => self.message.set(e),
+                    Ok(data) => match string(&req, "op") {
+                        "match" => {
+                            self.rule_match.set(data);
+                            self.message.set(String::new());
+                        }
+                        "probe" => {
+                            let mut delays = self.node_delays.get_untracked();
+                            delays[string(&req, "name")] = data.clone();
+                            self.node_delays.set(delays);
+                            if req["connectivity"] == true {
+                                let mut results = self.conn_results.get_untracked();
+                                results[string(&req, "target")] = data.clone();
+                                self.conn_results.set(results);
+                            }
+                            self.message.set(if data["ok"] == true {
+                                format!("{} ms · HTTP {}", data["delayMs"], data["httpStatus"])
+                            } else {
+                                "探测失败或超时".into()
+                            });
+                        }
+                        op => {
+                            if op == "delete" {
+                                self.edit_profile_id.set(None);
+                            }
+                            if op == "rules" {
+                                self.new_rule_payload.set(String::new());
+                            }
+                            self.message.set("已保存".into());
+                        }
+                    },
+                }
+                self.refresh();
+            })
+        });
+    }
+}

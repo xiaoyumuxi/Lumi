@@ -10,6 +10,7 @@ LUMI_TIMESTAMP_URL (RFC 3161). No publishing or credential import.
 
 import argparse
 import filecmp
+import hashlib
 import http.client
 import json
 import os
@@ -103,12 +104,63 @@ def package_ui(work, mac):
         return app, bin_dir
     # Preserve the entire NSH directory and its relative resource paths, not
     # the intermediate zip that NSH emits alongside it.
+    return stage_windows(out, work / 'Lumi')
+
+
+WINDOWS_BINARIES = ('Lumi.exe', 'lumi-core.exe', 'rill.exe', 'lumi-tailscale.exe',
+                    'lumi-tun-helper.exe', 'Lumi-ui.exe')
+
+
+def windows_entries(root):
+    # Apply Windows collision rules even when cross-building on a case-sensitive host.
+    seen = set()
+    for path in root.rglob('*'):
+        rel = path.relative_to(root).as_posix().casefold()
+        require(not path.is_symlink() and not (getattr(path.lstat(), 'st_file_attributes', 0) & 0x400),
+                f'Unexpected NSH link: {path}')
+        require(rel != 'ui' and rel not in seen and not path.name.endswith((' ', '.')) and
+                not re.search(r'[<>:"/\\|?*]', path.name) and
+                not re.fullmatch(r'unins[0-9]{3}\.(exe|dat|msg)', rel),
+                f'Windows payload collision: {path}')
+        seen.add(rel)
+        yield path
+
+
+def stage_windows(out, app):
     runners = list(out.rglob('Lumi.exe'))
     require(len(runners) == 1 and runners[0].parent != out, 'Unexpected Windows NSH layout')
-    app = work / 'Lumi'
-    app.mkdir()
-    runners[0].parent.rename(app / 'ui')
+    runner = runners[0]
+    source = runner.parent
+    require(source.resolve() == source.absolute() and not os.path.lexists(app),
+            'Unsafe Windows staging directory')
+    reserved = {name.casefold() for name in WINDOWS_BINARIES} | {'ui'}
+    for path in windows_entries(source):
+        if path.parent == source and path != runner:
+            require(path.name.casefold() not in reserved, f'Windows payload collision: {path}')
+    require((source / 'nsh/app.json').is_file(), 'Missing NSH app.json')
+    runner.rename(source / 'Lumi-ui.exe')
+    source.rename(app)
     return app, app
+
+
+def windows_hashes(root):
+    hashes = {}
+    for path in windows_entries(root):
+        if path.is_file():
+            digest = hashlib.sha256()
+            with path.open('rb') as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+                    digest.update(chunk)
+            hashes[path.relative_to(root).as_posix()] = digest.hexdigest()
+    return hashes
+
+
+def copy_binary(source, destination, mac):
+    if mac:
+        shutil.copy2(source, destination)
+    else:
+        with source.open('rb') as src, destination.open('xb') as dst:
+            shutil.copyfileobj(src, dst)
 
 
 def build_rust(work, bin_dir, mac):
@@ -121,7 +173,7 @@ def build_rust(work, bin_dir, mac):
     run(*flags, '--bin', 'lumi-launcher', cwd=HERE / 'launcher')
     for name in ['lumi-launcher', 'lumi-core', 'rill', 'lumi-tun-helper']:
         dest = 'Lumi' if name == 'lumi-launcher' else name
-        shutil.copy2(target / triple / 'release' / (name + suffix), bin_dir / (dest + suffix))
+        copy_binary(target / triple / 'release' / (name + suffix), bin_dir / (dest + suffix), mac)
 
 
 def build_tailscale(work, bin_dir, mac):
@@ -134,7 +186,7 @@ def build_tailscale(work, bin_dir, mac):
     output.parent.mkdir(parents=True, exist_ok=True)
     run(go, 'build', '-trimpath', '-ldflags', '-s -w', '-o', str(output),
         './cmd/lumi-tailscale', cwd=ROOT / 'tailscale-helper', env=env)
-    shutil.copy2(output, bin_dir / output.name)
+    copy_binary(output, bin_dir / output.name, mac)
 
 
 def verify_mac(app, credentials):
@@ -179,9 +231,8 @@ def sign_mac(app, credentials):
 
 
 def windows_code(app):
-    files = [p for p in app.rglob('*') if p.suffix.lower() in {'.exe', '.dll'}]
-    for required in ['Lumi.exe', 'lumi-core.exe', 'rill.exe', 'lumi-tailscale.exe',
-                     'lumi-tun-helper.exe', 'ui/Lumi.exe']:
+    files = [p for p in windows_entries(app) if p.is_file() and p.suffix.lower() in {'.exe', '.dll'}]
+    for required in WINDOWS_BINARIES:
         require(app / required in files, f'Missing {required}')
     for path in files:
         with path.open('rb') as pe:
@@ -270,6 +321,7 @@ def build(work, mac, credentials):
             for path in windows_code(app):
                 run('signtool.exe', 'sign', '/s', 'My', '/sha1', thumb, '/fd', 'SHA256',
                     '/tr', timestamp, '/td', 'SHA256', path)
+        expected = windows_hashes(app)
         with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED) as output:
             for path in app.rglob('*'):
                 if path.is_file():
@@ -277,12 +329,17 @@ def build(work, mac, credentials):
         with zipfile.ZipFile(archive) as output:
             output.extractall(check)
         verified = verify_windows(check / app.name, credentials)
-    resources = check / app.name / ('Contents/Resources/nsh' if mac else 'ui/nsh')
+        require(windows_hashes(verified) == expected, 'Windows archive SHA256 mismatch')
+    resources = check / app.name / ('Contents/Resources/nsh' if mac else 'nsh')
     require(not (resources / 'bundle.nshc').exists(), 'Unexpected TSX bundle in Rust app')
     require((resources / 'app.json').is_file(), 'Missing NSH app.json')
     metadata = json.loads((resources / 'app.json').read_bytes())
     source = json.loads((work / 'source/nsh.json').read_bytes())
     require(all(metadata[k] == source[k] for k in ('id', 'name', 'version')), 'Wrong NSH app')
+    if not mac and 'updater' in source:
+        feed = json.loads((resources / 'assets/nsh-updater.json').read_bytes())
+        expected_feed = dict(source['updater'], id=source['id'], version=source['version'])
+        require(all(feed.get(k) == v for k, v in expected_feed.items()), 'Wrong NSH updater')
     # Compare *signed* payloads, including in cross-tests that cannot run PE files.
     for name in ['Lumi', 'lumi-core', 'rill', 'lumi-tailscale', 'lumi-tun-helper']:
         binary = name if mac else name + '.exe'

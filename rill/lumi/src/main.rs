@@ -53,7 +53,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let listener = tokio::net::TcpListener::bind(listen).await?;
     std::fs::create_dir_all(&dir)?;
-    let (settings, profiles) = config::load(&dir)?;
+    let (settings, mut profiles) = config::load(&dir)?;
+    // Older node-only imports have lost provider policy; keep their counts
+    // unknown until a successful refresh rather than inventing zeroes.
+    for profile in &mut profiles {
+        if profile["sourceStats"].is_null()
+            && let Some(raw) = profile["rawConfig"].as_str()
+            && config::list_nodes(profile).is_ok()
+        {
+            let stats = subscription::stats(raw);
+            if ["groups", "ruleSets", "rules"]
+                .iter()
+                .any(|key| stats[*key] != 0)
+            {
+                profile["sourceStats"] = stats;
+            }
+        }
+    }
     let mut d = Daemon {
         dir,
         listen,
@@ -79,7 +95,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let shared = Arc::new(Mutex::new(d));
     let server = axum::serve(listener, app(shared.clone(), listen)).into_future();
-    let result = tokio::select! {res=server=>res,_=quit()=>Ok(())};
+    let result = tokio::select! {
+        res = server => res,
+        _ = quit() => Ok(()),
+        _ = api::schedule_subscriptions(shared.clone()) => Ok(()),
+    };
     shared.lock().await.stop().await?;
     result?;
     Ok(())

@@ -20,7 +20,7 @@ use windows_sys::{
     core::w,
 };
 
-pub const UI: &str = "ui/Lumi.exe";
+pub use crate::windows_package::{UI, check_package};
 
 pub fn base() -> io::Result<PathBuf> {
     env::var_os("APPDATA")

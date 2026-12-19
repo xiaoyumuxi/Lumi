@@ -9,7 +9,37 @@ const FETCH: &str = "Rill: cannot download HTTPS subscription";
 const USERINFO: &str = "subscription-userinfo";
 // Many subscription providers gate requests by client User-Agent and answer
 // the default library UA with an error page; present a Clash-compatible one.
-const USER_AGENT: &str = "clash-verge/v2.0.3";
+pub(super) const USER_AGENT: &str = "clash-verge/v2.0.3";
+// Called only after config validation (including YAML alias rejection), before
+// Rill strips provider routing policy from the executable node document.
+pub fn stats(raw: &str) -> Value {
+    let text = raw.trim().trim_start_matches('\u{feff}');
+    let root: Value = if text.starts_with('{') {
+        serde_json::from_str(text).unwrap_or_default()
+    } else {
+        serde_yaml_ng::from_str(text).unwrap_or_default()
+    };
+    let count = |v: &Value| v.as_array().map_or(0, Vec::len);
+    let (groups, sets, rules) = if let Some(items) = root["outbounds"].as_array() {
+        let groups = items
+            .iter()
+            .filter(|v| matches!(v["type"].as_str(), Some("selector" | "urltest")))
+            .count();
+        (
+            groups,
+            count(&root["route"]["rule_set"]),
+            count(&root["route"]["rules"]),
+        )
+    } else {
+        (
+            count(&root["proxy-groups"]),
+            root["rule-providers"].as_object().map_or(0, |v| v.len()),
+            count(&root["rules"]),
+        )
+    };
+    json!({"groups":groups, "ruleSets":sets, "rules":rules})
+}
+
 pub(crate) fn allowed(url: &Url) -> bool {
     url.scheme() == "https"
         && url.host().is_some()
@@ -77,13 +107,12 @@ pub(crate) fn bounded(reader: impl Read) -> Result<String, String> {
     Ok(text)
 }
 
-/// Blocking: call on an import worker, never on a Tokio runtime thread.
-pub fn fetch_remote(link: &str) -> Result<(String, UserInfo), String> {
+fn download_request(link: &str, ua: &str) -> Result<reqwest::blocking::RequestBuilder, String> {
     let url = Url::parse(link).map_err(|_| FETCH)?;
     if !allowed(&url) {
         return Err(FETCH.into());
     }
-    let response = Client::builder()
+    let client = Client::builder()
         .use_rustls_tls()
         .https_only(true)
         .no_proxy()
@@ -97,13 +126,31 @@ pub fn fetch_remote(link: &str) -> Result<(String, UserInfo), String> {
             }
         }))
         .build()
-        .and_then(|client| {
-            client
-                .get(url)
-                .header(reqwest::header::USER_AGENT, USER_AGENT)
-                .send()
-        })
         .map_err(|_| FETCH)?;
+    Ok(client.get(url).header(reqwest::header::USER_AGENT, ua))
+}
+
+#[test]
+fn subscription_offline_agent_and_stats() {
+    let request = download_request("https://example.invalid/", "Desktop/1.2")
+        .unwrap()
+        .build()
+        .unwrap();
+    assert_eq!(
+        request.headers()[reqwest::header::USER_AGENT],
+        "Desktop/1.2"
+    );
+    let doc = json!({"outbounds":[{"type":"selector"},{"type":"urltest"},{"type":"direct"}],
+        "route":{"rule_set":[{}],"rules":[{},{},{}]}});
+    assert_eq!(
+        stats(&doc.to_string()),
+        json!({"groups":2,"ruleSets":1,"rules":3})
+    );
+}
+
+/// Blocking: call on an import worker, never on a Tokio runtime thread.
+pub fn fetch_remote(link: &str, ua: &str) -> Result<(String, UserInfo), String> {
+    let response = download_request(link, ua)?.send().map_err(|_| FETCH)?;
     if !response.status().is_success()
         || response.content_length().is_some_and(|n| n > LIMIT as u64)
     {
@@ -149,7 +196,7 @@ pub fn preview(input: &str) -> Result<Value, String> {
         .get(..8)
         .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
     {
-        let (payload, parsed) = fetch_remote(text)?;
+        let (payload, parsed) = fetch_remote(text, USER_AGENT)?;
         source = Url::parse(text).ok().map(|url| url.to_string());
         info = parsed;
         payload
@@ -185,6 +232,7 @@ pub fn preview(input: &str) -> Result<Value, String> {
         .collect();
     let mut result = json!({
         "names": names,
+        "sourceStats": stats(&payload),
         "payload": report.sanitized_payload,
         "skipped": skipped,
         "warnings": report.warnings,

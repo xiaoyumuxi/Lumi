@@ -272,7 +272,12 @@ impl TailscaleManager {
         let socks = st.socks?;
         Some(TailscaleRouteConfig {
             socks_addr: socks.to_string(),
-            subnets: st.advertised_subnets.clone(),
+            // Peers advertise subnets even when the user declined to accept them.
+            subnets: if st.config.accept_routes {
+                st.advertised_subnets.clone()
+            } else {
+                Vec::new()
+            },
             exit_node: !st.config.exit_node.is_empty(),
         })
     }
@@ -1773,6 +1778,10 @@ mod tests {
             let route = manager.route_config().expect("route config when running");
             assert_eq!(route.socks_addr, socks);
             assert!(route.subnets.is_empty());
+            manager.lock().advertised_subnets = vec!["192.168.5.0/24".into()];
+            assert_eq!(manager.route_config().unwrap().subnets.len(), 1);
+            manager.lock().config.accept_routes = false;
+            assert!(manager.route_config().unwrap().subnets.is_empty());
 
             // Ping resolves the synthetic self peer.
             let ping = manager.ping("100.64.0.1").await.unwrap();

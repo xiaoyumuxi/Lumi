@@ -1,14 +1,11 @@
+use crate::control::{Live, log};
 use futures_util::{SinkExt, StreamExt};
 use netstack_smoltcp::{StackBuilder, udp::UdpMsg};
 use rill::{
-    Target,
-    builtin::Outbound,
-    dispatch::Driver,
     dns::{DnsConfig, DnsResolver},
-    pool::OutboundPool,
-    tracker::Tracker,
     tun::TunEngine,
 };
+use std::sync::atomic::Ordering::Relaxed;
 use std::{
     fs::File,
     io::{self, Read, Write},
@@ -24,23 +21,11 @@ use tokio::{
 
 const OPEN: Duration = Duration::from_secs(10);
 
-struct NoDirect;
-
-impl Driver for NoDirect {
-    type Connection = tokio::io::DuplexStream;
-
-    async fn open(&self, _: &Target) -> io::Result<Self::Connection> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "direct outbound unavailable",
-        ))
-    }
-}
-
 pub async fn run(
     fd: OwnedFd,
-    driver: Arc<Outbound>,
-    ready: SyncSender<Result<(), String>>,
+    live: Arc<Live>,
+    config: DnsConfig,
+    ready: SyncSender<Arc<Live>>,
 ) -> io::Result<()> {
     // SAFETY: fd remains owned here; these commands take no pointer arguments.
     unsafe {
@@ -61,21 +46,34 @@ pub async fn run(
     else {
         return Err(io::Error::other("incomplete IP stack"));
     };
-    let pool = OutboundPool::new("mobile".into(), "Other", true, driver);
+    let pool = live.pool.clone();
     let router = pool.router();
-    let direct = Arc::new(Outbound::new(NoDirect));
+    let direct =
+        Arc::new(rill::pool::build_node(&["direct".into()], &[]).map_err(io::Error::other)?);
+    // The process-wide direct resolver must not retain a stopped VPN's proxy
+    // drivers, credentials or FakeIP history.
+    let direct_pool = rill::pool::OutboundPool::new("local".into(), "Direct", true, direct.clone());
+    let resolver = DnsResolver::new(config.clone(), direct_pool.router(), direct_pool, true)
+        .map_err(io::Error::other)?;
+    rill::dns::install_direct_resolver(Arc::new(resolver));
     let dns = Arc::new(
-        DnsResolver::new(DnsConfig::default(), router.clone(), pool.clone(), false)
-            .map_err(io::Error::other)?,
+        DnsResolver::new(config, router.clone(), pool.clone(), true).map_err(io::Error::other)?,
     );
-    let tracker = Tracker::new(1);
     let engine = Arc::new(TunEngine::new(
-        router, pool, direct, false, tracker, dns, OPEN,
+        router,
+        pool,
+        direct,
+        true,
+        live.tracker.clone(),
+        dns,
+        OPEN,
     ));
     let (mut sink, mut packets) = stack.split();
     let (rx, mut tx) = udp.split();
     let (replies, mut output) = mpsc::channel(64);
-    ready.send(Ok(())).map_err(|_| io::ErrorKind::BrokenPipe)?;
+    ready
+        .send(live.clone())
+        .map_err(|_| io::ErrorKind::BrokenPipe)?;
     drop(ready);
 
     // Keep both pumps independently pollable even when a stack queue is full.
@@ -95,6 +93,7 @@ pub async fn run(
             loop {
                 let n = tun.async_io(Interest::READABLE, |mut f| f.read(&mut buf)).await?;
                 if n == 0 { return Ok(()); }
+                live.up.fetch_add(n as u64,Relaxed);
                 if let Err(e) = sink.send(buf[..n].to_vec()).await
                     && e.kind() != io::ErrorKind::InvalidInput
                 {
@@ -106,6 +105,7 @@ pub async fn run(
             while let Some(packet) = packets.next().await {
                 let packet = packet?;
                 let n = tun.async_io(Interest::WRITABLE, |mut f| f.write(&packet)).await?;
+                live.down.fetch_add(n as u64,Relaxed);
                 if n != packet.len() { return Err(io::ErrorKind::WriteZero.into()); }
             }
             Ok(())
@@ -113,7 +113,10 @@ pub async fn run(
     }
 }
 
-async fn serve_tcp(mut tcp: netstack_smoltcp::TcpListener, engine: Arc<TunEngine>) -> io::Result<()> {
+async fn serve_tcp(
+    mut tcp: netstack_smoltcp::TcpListener,
+    engine: Arc<TunEngine>,
+) -> io::Result<()> {
     let mut tasks = JoinSet::new();
     loop {
         tokio::select! {
@@ -123,12 +126,41 @@ async fn serve_tcp(mut tcp: netstack_smoltcp::TcpListener, engine: Arc<TunEngine
                 if tasks.len() >= 128 { continue; }
                 let engine = engine.clone();
                 tasks.spawn(async move {
-                    let _ = engine.handle_tcp(stream, src, dst, 0).await;
+                    if let Err(e)=engine.handle_tcp(stream, src, dst, 0).await {
+                        log("warn",if e.kind()==io::ErrorKind::PermissionDenied {"TCP 被拒绝"}else{"TCP 转发失败"});
+                    }else{log("info","TCP 连接结束");}
                     Ok::<_, io::Error>(())
                 });
             }
         }
     }
+}
+
+// A real A answer for a DIRECT domain would lose the hostname before TCP
+// routing and fall through to GLOBAL. Preserve the domain until dial time.
+fn direct_fake_answer(engine: &TunEngine, packet: &[u8]) -> Option<Vec<u8>> {
+    use rill::{
+        Target,
+        dns::wire,
+        router::{NetProto, RoutingMode, RuleAction},
+    };
+    let plan = engine.router().snapshot();
+    if plan.mode != RoutingMode::Rule || !engine.dns().config().fake_ip {
+        return None;
+    }
+    let q = wire::parse_query(packet).ok()?;
+    if q.qclass != wire::CLASS_IN || q.qtype != wire::TYPE_A {
+        return None;
+    }
+    let target = Target::from_address(&format!("{}:53", q.qname))?;
+    if plan.evaluate(NetProto::Udp, &target).action != RuleAction::Direct {
+        return None;
+    }
+    Some(wire::build_a_response(
+        &q,
+        engine.dns().fake_ip().allocate_v4(&q.qname),
+        1,
+    ))
 }
 
 async fn serve_udp(
@@ -141,12 +173,14 @@ async fn serve_udp(
         tokio::select! {
             Some(_) = tasks.join_next(), if !tasks.is_empty() => (),
             packet = rx.next() => {
-                let Some((data, src, dst)) = packet else { continue };
+                let Some((data, src, dst)) = packet else { return Ok(()) };
                 if tasks.len() >= 64 { continue; }
                 let engine = engine.clone();
                 let replies = replies.clone();
                 tasks.spawn(async move {
-                    if let Ok(Some((from, answer))) =
+                    if dst.port()==53 && let Some(answer)=direct_fake_answer(&engine,&data){
+                        let _=replies.try_send((answer,dst,src));
+                    } else if let Ok(Some((from, answer))) =
                         engine.handle_udp_packet(src, dst, &data).await
                     {
                         let _ = replies.try_send((answer, from, src));
@@ -160,6 +194,7 @@ async fn serve_udp(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rill::{Target, builtin::Outbound, dispatch::Driver, pool::OutboundPool};
     use std::os::unix::net::UnixDatagram;
     use std::sync::Mutex;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -204,23 +239,49 @@ mod tests {
         query
     }
 
-    async fn udp_dns_fakeip(
-        peer: &tokio::net::UnixDatagram,
-    ) -> io::Result<[u8; 4]> {
+    async fn udp_dns_fakeip(peer: &tokio::net::UnixDatagram) -> io::Result<[u8; 4]> {
         let query = dns_query();
         let mut packet = vec![
-            0x45, 0, 0, (20 + 8 + query.len()) as u8, 0, 0, 0, 0, 64, 17, 0, 0, 10, 0, 0, 2, 10, 0,
-            0, 1, 0x12, 0x34, 0, 53, 0, 0, 0, 0,
+            0x45,
+            0,
+            0,
+            (20 + 8 + query.len()) as u8,
+            0,
+            0,
+            0,
+            0,
+            64,
+            17,
+            0,
+            0,
+            10,
+            0,
+            0,
+            2,
+            10,
+            0,
+            0,
+            1,
+            0x12,
+            0x34,
+            0,
+            53,
+            0,
+            0,
+            0,
+            0,
         ];
         packet.extend_from_slice(&query);
         let udp_len = (8 + query.len()) as u16;
         packet[24..26].copy_from_slice(&udp_len.to_be_bytes());
-        netstack_smoltcp::smoltcp::wire::Ipv4Packet::new_unchecked(&mut packet[..])
-            .fill_checksum();
+        netstack_smoltcp::smoltcp::wire::Ipv4Packet::new_unchecked(&mut packet[..]).fill_checksum();
         peer.send(&packet).await?;
         let mut answer = [0u8; 256];
         let n = tokio::time::timeout(Duration::from_secs(3), peer.recv(&mut answer)).await??;
-        assert_eq!(&answer[12..24], &[10, 0, 0, 1, 10, 0, 0, 2, 0, 53, 0x12, 0x34]);
+        assert_eq!(
+            &answer[12..24],
+            &[10, 0, 0, 1, 10, 0, 0, 2, 0, 53, 0x12, 0x34]
+        );
         assert_eq!(&answer[28..30], &[0x12, 0x34]);
         assert!(answer[30] & 0x80 != 0);
         let ip: [u8; 4] = answer[n - 4..n].try_into().unwrap();
@@ -232,8 +293,8 @@ mod tests {
         use netstack_smoltcp::smoltcp::wire::{IpAddress, Ipv4Packet, TcpPacket};
         let mut packet = vec![
             0x45, 0, 0, 40, 0, 0, 0, 0, 64, 6, 0, 0, 10, 0, 0, 2, fake_ip[0], fake_ip[1],
-            fake_ip[2], fake_ip[3], 0x12, 0x34, 0x01, 0xBB, 0, 0, 0, 1, 0, 0, 0, 0, 0x50, 2, 0x40, 0,
-            0, 0, 0, 0,
+            fake_ip[2], fake_ip[3], 0x12, 0x34, 0x01, 0xBB, 0, 0, 0, 1, 0, 0, 0, 0, 0x50, 2, 0x40,
+            0, 0, 0, 0, 0,
         ];
         let dst = IpAddress::v4(fake_ip[0], fake_ip[1], fake_ip[2], fake_ip[3]);
         let checksum = |frame: &mut [u8], dst: IpAddress| {
@@ -277,20 +338,37 @@ mod tests {
         let driver = Arc::new(Outbound::new(Mock {
             opened: opened.clone(),
         }));
-        let task = tokio::spawn(run(fd.into(), driver.clone(), ready));
+        let live = Live::new(OutboundPool::new(
+            "mock".into(),
+            "Other",
+            true,
+            driver.clone(),
+        ));
+        let task = tokio::spawn(run(fd.into(), live.clone(), DnsConfig::default(), ready));
         tokio::task::spawn_blocking(move || status.recv_timeout(Duration::from_secs(3)))
             .await
             .unwrap()
-            .unwrap()
             .unwrap();
+        let rules = serde_json::json!({"mode":"rule","rules":[{"type":"DOMAIN","payload":"demo.invalid","target":"DIRECT"}]});
+        let router = live.pool.router();
+        router.replace_plan(
+            rill::router::compile_routing_value(&rules, rill::router::RoutingMode::Global, true)
+                .unwrap(),
+        );
         let fake_ip = udp_dns_fakeip(&peer).await?;
+        router.set_mode(rill::router::RoutingMode::Global);
         timeout_tcp(&peer, fake_ip).await?;
+        let snapshot = live.tracker.snapshot();
+        assert_eq!(snapshot["connections"][0]["target"], "demo.invalid:443");
+        assert_eq!(snapshot["connections"][0]["upload"], 5);
         assert_eq!(
             *opened.lock().unwrap(),
             vec!["demo.invalid:443".to_string()]
         );
+        assert!(live.up.load(Relaxed) > 0 && live.down.load(Relaxed) > 0);
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
+        drop(live);
         tokio::time::timeout(Duration::from_secs(1), async {
             while Arc::strong_count(&driver) != 1 {
                 tokio::task::yield_now().await;
@@ -300,10 +378,7 @@ mod tests {
         Ok(())
     }
 
-    async fn timeout_tcp(
-        peer: &tokio::net::UnixDatagram,
-        fake_ip: [u8; 4],
-    ) -> io::Result<()> {
+    async fn timeout_tcp(peer: &tokio::net::UnixDatagram, fake_ip: [u8; 4]) -> io::Result<()> {
         tokio::time::timeout(Duration::from_secs(3), tcp_round_trip(peer, fake_ip)).await??;
         Ok(())
     }

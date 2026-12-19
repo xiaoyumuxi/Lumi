@@ -3,6 +3,8 @@
 #[cfg_attr(windows, path = "windows.rs")]
 #[cfg_attr(unix, path = "unix.rs")]
 mod platform;
+#[cfg(any(windows, test))]
+mod windows_package;
 
 use std::{
     env, fs, io,
@@ -82,6 +84,8 @@ impl Drop for Daemon {
 }
 
 fn supervise(bin: &Path, data: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    platform::check_package(bin)?;
     // Never adopt or shut down an existing listener.
     for addr in [API, IPC] {
         TcpListener::bind(addr)?;
@@ -126,10 +130,10 @@ fn supervise(bin: &Path, data: &Path) -> io::Result<()> {
     if daemon.0.try_wait()?.is_some() {
         return Err(io::Error::other("lumi-core exited before UI launch"));
     }
-    let ui_path = bin.join(platform::UI);
-    let mut ui = Command::new(&ui_path)
-        .current_dir(ui_path.parent().unwrap())
-        .spawn()?;
+    let mut runner = Command::new(bin.join(platform::UI));
+    #[cfg(windows)]
+    runner.env_remove("NSH_APP_DIR"); // Always load the packaged sibling nsh/.
+    let mut ui = runner.current_dir(bin).spawn()?;
     let result = monitor(&mut daemon.0, &mut ui);
     stop(&mut ui, cfg!(unix));
     result

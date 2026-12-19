@@ -6,7 +6,8 @@ mod profile;
 mod rulesets;
 mod tun;
 
-use axum::{Json, Router, routing::get};
+mod control;
+mod store;
 use jni::{
     JNIEnv,
     objects::{JClass, JString},
@@ -18,50 +19,16 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use tokio::sync::oneshot;
 
 struct Session {
+    live: Arc<control::Live>,
     stop: oneshot::Sender<()>,
     task: thread::JoinHandle<()>,
 }
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
-
-fn api(name: String, healthy: Arc<std::sync::atomic::AtomicBool>) -> Router {
-    let since = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
-    let state = json!({"coreState":"running","selectedNode":name,"supervisor":"lumi-android-rust","engine":"rill","version":env!("CARGO_PKG_VERSION"),"workerPid":std::process::id(),"startedAt":since,"restartCount":0,"activeProfileId":"mobile","settings":{"engine":"rill","mode":"global","activeProfileId":"mobile","tunMode":true,"systemProxy":false,"allowLan":false},"tailscaleState":"Stopped"});
-    let profiles = json!({"activeProfileId":"mobile","profiles":[{"id":"mobile","name":name,"kind":"local","nodes":1,"format":"Clash","rawConfig":"","injectTailscale":false}]});
-    let proxies = json!({"proxies":{"GLOBAL":{"name":"GLOBAL","type":"Selector","now":name,"all":[name]},(name.clone()):{"name":name,"type":"Proxy","history":[]}}});
-    Router::new()
-        .route(
-            "/api/v1/status",
-            get(move || {
-                let mut s = state.clone();
-                if !healthy.load(std::sync::atomic::Ordering::Acquire) {
-                    s["coreState"] = json!("error");
-                    s["lastError"] = json!("TUN stopped. Disconnect and reconnect.");
-                }
-                async move { Json(s) }
-            }),
-        )
-        .route(
-            "/api/v1/profiles",
-            get(move || async move { Json(profiles) }),
-        )
-        .route(
-            "/api/v1/clash/proxies",
-            get(move || async move { Json(proxies) }),
-        )
-        .route("/api/v1/rules", get(|| async { Json(json!({"rules":[]})) }))
-        .route(
-            "/api/v1/tailscale/status",
-            get(|| async { Json(json!({"enabled":false,"backendState":"Stopped","peers":[]})) }),
-        )
-}
 
 fn start(dir: PathBuf, fd: OwnedFd) -> Result<(), String> {
     let mut session = SESSION.lock().map_err(|_| "lock")?;
@@ -80,34 +47,26 @@ fn start(dir: PathBuf, fd: OwnedFd) -> Result<(), String> {
                 return;
             };
             rt.block_on(async move {
-                let Ok((name, driver)) = profile::load(&dir) else {
-                    return;
-                };
-                let Ok(listener) = tokio::net::TcpListener::bind("127.0.0.1:9091").await else {
-                    return;
-                };
-                let health = Arc::new(std::sync::atomic::AtomicBool::new(true));
-                let server = axum::serve(listener, api(name, health.clone())).into_future();
-                let forwarding = tun::run(fd, Arc::new(driver), tx);
-                tokio::pin!(server);
+                let Ok(db)=store::read(&dir) else{return};
+                let Ok(pool)=store::pool(&db,None) else{return};
+                let Ok(config)=rill::dns::DnsConfig::from_value(&db["dns"]) else{return};
+                let live=control::Live::new(pool);
                 tokio::select! {
                     _=&mut stopped=>(),
-                    _=&mut server=>(),
-                    _=forwarding=>{
-                        health.store(false,std::sync::atomic::Ordering::Release);
-                        tokio::select!{_=&mut stopped=>(),_=&mut server=>()}
-                    }
+                    _=live.monitor()=>(),
+                    _=tun::run(fd, live.clone(), config, tx)=>control::log("error","TUN 转发已停止"),
                 }
             });
             rt.shutdown_timeout(Duration::from_secs(1));
         })
         .map_err(|_| "thread")?;
-    if !matches!(rx.recv_timeout(Duration::from_secs(12)), Ok(Ok(()))) {
+    let Ok(live) = rx.recv_timeout(Duration::from_secs(12)) else {
         let _ = stop.send(());
         let _ = task.join();
         return Err("startup failed".into());
-    }
-    *session = Some(Session { stop, task });
+    };
+    control::log("info", "VPN 隧道已就绪");
+    *session = Some(Session { live, stop, task });
     Ok(())
 }
 fn stop() -> Result<(), String> {
@@ -115,6 +74,7 @@ fn stop() -> Result<(), String> {
     if let Some(s) = guard.take() {
         let _ = s.stop.send(());
         s.task.join().map_err(|_| "join")?;
+        control::log("info", "VPN 隧道已停止");
     }
     Ok(())
 }
@@ -154,7 +114,7 @@ extern "system" fn Java_io_github_xiaoyumuxi_lumi_Rill_selectSubscription(
     env: JNIEnv,
     _: JClass,
     path: JString,
-    payload: JString,
+    report: JString,
     name: JString,
 ) {
     bridge(env, |e| {
@@ -162,11 +122,13 @@ extern "system" fn Java_io_github_xiaoyumuxi_lumi_Rill_selectSubscription(
         if guard.is_some() {
             return Err("active".into());
         }
-        profile::select(
+        profile::import(
             Path::new(&input(e, path)?),
-            &input(e, payload)?,
+            &input(e, report)?,
             &input(e, name)?,
-        )
+        )?;
+        control::log("info", "已导入配置");
+        Ok(())
     })
 }
 #[unsafe(no_mangle)]

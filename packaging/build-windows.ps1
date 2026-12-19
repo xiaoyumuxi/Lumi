@@ -97,13 +97,29 @@ try {
         }
     }
 
-    $runners = @(Get-ChildItem -Path $nshOut -Recurse -File -Filter 'Lumi.exe')
+    $entries = @(Get-ChildItem -LiteralPath $nshOut -Force -Recurse)
+    if ($entries | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }) {
+        throw 'Unexpected NSH reparse point'
+    }
+    $runners = @($entries | Where-Object { -not $_.PSIsContainer -and $_.Name -eq 'Lumi.exe' })
     if ($runners.Count -ne 1 -or $runners[0].DirectoryName -eq $nshOut) {
         throw 'Unexpected Windows NSH layout'
     }
     $appDir = Join-Path $work 'Lumi'
-    New-Item -ItemType Directory -Path $appDir | Out-Null
-    Move-Item -Path $runners[0].DirectoryName -Destination (Join-Path $appDir 'ui')
+    $native = $runners[0].DirectoryName
+    $required = @('Lumi.exe', 'Lumi-ui.exe', 'lumi-core.exe', 'rill.exe', 'lumi-tailscale.exe', 'lumi-tun-helper.exe')
+    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($item in Get-ChildItem -LiteralPath $native -Force -Recurse) {
+        $rel = [IO.Path]::GetRelativePath($native, $item.FullName)
+        if (-not $seen.Add($rel) -or $item.Name -match '[. ]$' -or
+            ($rel -in ($required + 'ui') -and $rel -ne 'Lumi.exe') -or
+            $rel -match '^unins[0-9]{3}\.(exe|dat|msg)$') {
+            throw "Windows payload collision: $rel"
+        }
+    }
+    # Keep every sidecar in place; only the native runner changes name.
+    [IO.File]::Move($runners[0].FullName, (Join-Path $native 'Lumi-ui.exe'))
+    [IO.Directory]::Move($native, $appDir)
 
     Write-Host '==> Building Rust core, worker, TUN helper, and launcher (reusing target/)'
     $triple = 'x86_64-pc-windows-msvc'
@@ -128,10 +144,10 @@ try {
         Pop-Location
     }
 
-    Copy-Item -Force (Join-Path $launcherTarget "$triple/release/lumi-launcher.exe") (Join-Path $appDir 'Lumi.exe')
-    Copy-Item -Force (Join-Path $rillTarget "$triple/release/lumi-core.exe") (Join-Path $appDir 'lumi-core.exe')
-    Copy-Item -Force (Join-Path $rillTarget "$triple/release/rill.exe") (Join-Path $appDir 'rill.exe')
-    Copy-Item -Force (Join-Path $rillTarget "$triple/release/lumi-tun-helper.exe") (Join-Path $appDir 'lumi-tun-helper.exe')
+    [IO.File]::Copy((Join-Path $launcherTarget "$triple/release/lumi-launcher.exe"), (Join-Path $appDir 'Lumi.exe'))
+    foreach ($name in @('lumi-core.exe', 'rill.exe', 'lumi-tun-helper.exe')) {
+        [IO.File]::Copy((Join-Path $rillTarget "$triple/release/$name"), (Join-Path $appDir $name))
+    }
 
     Write-Host '==> Building Go Tailscale helper'
     $goOutDir = Join-Path $work 'go'
@@ -152,12 +168,12 @@ try {
         $env:GOOS = $prevGoos
         $env:GOARCH = $prevGoarch
     }
-    Copy-Item -Force $goOut (Join-Path $appDir 'lumi-tailscale.exe')
+    [IO.File]::Copy($goOut, (Join-Path $appDir 'lumi-tailscale.exe'))
 
     function Get-WindowsCodeFiles {
         param([string]$Root)
-        $files = @(Get-ChildItem -Path $Root -Recurse -File | Where-Object { $_.Extension -in @('.exe', '.dll') })
-        foreach ($req in @('Lumi.exe', 'lumi-core.exe', 'rill.exe', 'lumi-tailscale.exe', 'lumi-tun-helper.exe', 'ui\Lumi.exe')) {
+        $files = @(Get-ChildItem -LiteralPath $Root -Force -Recurse -File | Where-Object { $_.Extension -in @('.exe', '.dll') })
+        foreach ($req in $required) {
             $reqPath = Join-Path $Root $req
             if (-not (Test-Path -PathType Leaf $reqPath)) {
                 throw "Missing $req"
@@ -169,7 +185,7 @@ try {
                 throw "Not a PE: $($file.Name)"
             }
             $peOffset = [System.BitConverter]::ToInt32($bytes, 60)
-            if ($peOffset + 6 -gt $bytes.Length -or
+            if ($peOffset -lt 64 -or $peOffset + 6 -gt $bytes.Length -or
                 $bytes[$peOffset] -ne 0x50 -or $bytes[$peOffset + 1] -ne 0x45 -or
                 $bytes[$peOffset + 2] -ne 0 -or $bytes[$peOffset + 3] -ne 0 -or
                 $bytes[$peOffset + 4] -ne 0x64 -or $bytes[$peOffset + 5] -ne 0x86) {
@@ -208,7 +224,7 @@ try {
         }
     }
 
-    $resources = Join-Path $verifiedApp 'ui/nsh'
+    $resources = Join-Path $verifiedApp 'nsh'
     if (Test-Path (Join-Path $resources 'bundle.nshc')) {
         throw 'Unexpected TSX bundle in Rust app'
     }
@@ -222,13 +238,29 @@ try {
             throw "app.json mismatch for ${key}: $($appMeta.$key) != $($nshConfig.$key)"
         }
     }
-    foreach ($name in @('Lumi.exe', 'lumi-core.exe', 'rill.exe', 'lumi-tailscale.exe', 'lumi-tun-helper.exe')) {
-        $h1 = (Get-FileHash -Algorithm SHA256 (Join-Path $appDir $name)).Hash
-        $h2 = (Get-FileHash -Algorithm SHA256 (Join-Path $verifiedApp $name)).Hash
-        if ($h1 -ne $h2) {
-            throw "Archive binary mismatch: $name"
+    if ($nshConfig.PSObject.Properties['updater']) {
+        $feed = Get-Content -Raw -LiteralPath (Join-Path $resources 'assets/nsh-updater.json') | ConvertFrom-Json
+        if ($feed.id -cne $nshConfig.id -or $feed.version -cne $version -or
+            $feed.github -cne $nshConfig.updater.github -or $feed.publicKey -cne $nshConfig.updater.publicKey) {
+            throw 'Wrong packaged NSH updater configuration'
         }
     }
+    $hashes = @{}
+    foreach ($file in Get-ChildItem -LiteralPath $appDir -Force -Recurse -File) {
+        $rel = [IO.Path]::GetRelativePath($appDir, $file.FullName)
+        $hashes[$rel] = (Get-FileHash -Algorithm SHA256 -LiteralPath $file.FullName).Hash
+    }
+    function Assert-Payload([string]$Root) {
+        $files = @(Get-ChildItem -LiteralPath $Root -Force -Recurse -File)
+        if ($files.Count -ne $hashes.Count) { throw 'Archive file count mismatch' }
+        foreach ($file in $files) {
+            $rel = [IO.Path]::GetRelativePath($Root, $file.FullName)
+            if ((Get-FileHash -Algorithm SHA256 -LiteralPath $file.FullName).Hash -ne $hashes[$rel]) {
+                throw "Archive SHA256 mismatch: $rel"
+            }
+        }
+    }
+    Assert-Payload $verifiedApp
 
     Write-Host '==> Smoke-testing bundled lumi-core.exe daemon'
     $smokeDir = Join-Path $work 'smoke'
@@ -310,7 +342,7 @@ try {
     try {
         $zip = [System.IO.Compression.ZipArchive]::new($zipStream, [System.IO.Compression.ZipArchiveMode]::Create)
         try {
-            $allFiles = Get-ChildItem -Path $verifiedApp -Recurse -File | Sort-Object FullName
+            $allFiles = Get-ChildItem -LiteralPath $verifiedApp -Force -Recurse -File | Sort-Object FullName
             foreach ($file in $allFiles) {
                 $rel = [System.IO.Path]::GetRelativePath($verifiedApp, $file.FullName).Replace('\', '/')
                 $entry = $zip.CreateEntry($rel, [System.IO.Compression.CompressionLevel]::SmallestSize)
@@ -332,7 +364,10 @@ try {
     } finally {
         $zipStream.Dispose()
     }
-    Move-Item -Force $updateZipTemp (Join-Path $OutDir $updateZipName)
+    $updateCheck = Join-Path $work 'verify-update'
+    [IO.Compression.ZipFile]::ExtractToDirectory($updateZipTemp, $updateCheck)
+    Assert-Payload $updateCheck
+    Assert-Payload $verifiedApp
 
     $iscc = (Get-Command iscc -ErrorAction SilentlyContinue)?.Source
     if (-not $iscc) {
@@ -345,7 +380,19 @@ try {
     Invoke-Checked {
         & $iscc "/DSourceDir=$verifiedApp" "/DVersion=$version" "/O$work" "/F$stem" (Join-Path $scriptDir 'setup.iss')
     } 'ISCC installer build failed'
-    Move-Item -Force (Join-Path $work $installerName) (Join-Path $OutDir $installerName)
+    $installer = Join-Path $work $installerName
+    if ($Mode -eq 'release') {
+        Invoke-Checked {
+            signtool.exe sign /s My /sha1 $thumb /fd SHA256 /tr $timestampUrl /td SHA256 $installer
+        } 'Installer signing failed'
+        Invoke-Checked { signtool.exe verify /pa /all /v /tw $installer } 'Installer verification failed'
+        $sig = Get-AuthenticodeSignature -LiteralPath $installer
+        if ($sig.Status -ne 'Valid' -or -not $sig.TimeStamperCertificate -or $sig.SignerCertificate.Thumbprint -ne $thumb) {
+            throw 'Invalid installer signature'
+        }
+    }
+    Move-Item -Force $updateZipTemp (Join-Path $OutDir $updateZipName)
+    Move-Item -Force $installer (Join-Path $OutDir $installerName)
 
     $exeSize = (Get-Item (Join-Path $OutDir $installerName)).Length
     $zipSize = (Get-Item (Join-Path $OutDir $updateZipName)).Length

@@ -19,12 +19,20 @@ python -B packaging/test_installers.py
 
 启动器仅使用同包 `lumi-core daemon` 和 `rill`。数据位于 `~/Library/Application Support/Lumi-Rill` 或 `%APPDATA%\Lumi-Rill`，不读取或迁移旧 `Lumi` 数据。旧版 Windows 自更新程序要求旧内核文件名，切换首版应使用完整安装包，不投放旧客户端自动更新。
 
+## NSH 0.10.0 桌面清单（从 v0.1.0 起）
+
+- `nsh.json` 保留 `id: io.github.xiaoyumuxi.lumi`，设置 `version: 0.1.0`、`updater.github: xiaoyumuxi/Lumi-release`、`updater.publicKey`（独立 `nsh keygen` 生成的 `.pub` 单行内容）。不要同时设 `url`。源仓只在清单签名步骤传入 Actions secret `NSH_UPDATER_KEY`（对应 `.secret` 文本），不复用 `LUMI_UPDATE_KEY`。镜像仓设置 Actions variable `NSH_UPDATER_PUBLIC_KEY` 为相同公钥，同步下述三个模板文件；不向镜像提供私钥。验签需 OpenSSL 3，macOS 测试时将其 bin 目录放在系统 LibreSSL 前。
+- 唯一浮动入口 `https://github.com/xiaoyumuxi/Lumi-release/releases/latest/download/latest.json`，旁置 `latest.json.sig`。清单内容全部使用 `https://github.com/xiaoyumuxi/Lumi-release/releases/download/vX.Y.Z/`。不要改写签名后的 JSON。两个 `.update.zip` 保持原样，另从它们生成 `Lumi-X.Y.Z-macos-aarch64.tar.gz`（`Lumi.app/Contents/...`）和 `Lumi-X.Y.Z-windows-x86_64.zip`（`Lumi/...`）。禁止拿加 sidecar 前的 UI 包替代。发布前检查内置 `nsh/assets/nsh-updater.json`、完整应用结构、签名、目标版本和每个 URL、长度、摘要；草稿附件同本地逐一核对。三行安装包校验和、旧签名清单、Android BSDIFF 不变。
+- Windows `.update.zip` 从安装根开始，不带外层目录；NSH ZIP 只加一层 `Lumi/`。该目录下直接放启动器 `Lumi.exe`、NSH runner `Lumi-ui.exe`、`nsh/app.json`、`nsh/assets/nsh-updater.json` 和 `lumi-core.exe`、`rill.exe`、`lumi-tailscale.exe`、`lumi-tun-helper.exe`。拒绝旧 `ui/` 子树、重复套层、混装或缺件，不在发布阶段重命名旧包。
+- 历史安装包仍按原合约读取。v0.0.7 使用 `nexa-core` + TSX，无 NSH 基线；切换至 v0.1.0 时桌面仅发全量。此后取最高较低稳定版的已签名原生归档，验证签名、附件元数据和下载摘要后，仅对布局兼容的平台传 `--previous`。完整旧 `ui/` 布局不作为新 Windows 差分基线，其他平台独立处理。CLI 只保留不超过全量 90% 的 `.from-X.Y.Z.patch`；基线校验失败则停止。镜像验签后按原字节复制，不执行附件。
+- **真机验证前，Windows 仅验签并提示手动安装完整安装包**，不自动应用全量或差分。须在 Windows 真机确认整包替换、失败回滚及重启经 `Lumi.exe` 启动，而非直接启动 `Lumi-ui.exe`。macOS 也要验证重启经过 launcher。`release.yml` 目前使用 test 模式；清单签名不等于 Developer ID、公证或 Authenticode。未完成验证前不要触发发布。
+
 ## 启用（需两仓库维护者分别审核，本文不执行任何发布操作）
 
 1. 把源仓的打包脚本、依赖锁、工作流一起合入 `xiaoyumuxi/Lumi` 的受保护 `main`。保护 `v*` 标签；只让受信维护者发布，限制工作流改动。两仓启用 Actions，允许指定发布 job 的 `contents: write`，不要给构建或 PR 写权限。发布后追加附件要求 release 可变；若组织强制 immutable，不要绕过，保持全量，改为另行审核的 draft 阶段生成方案。桌面 Cargo 缓存仅用于源仓 main push，按系统、架构、工具链和各 crate 的 Cargo.lock 分隔，不向发布 job 传缓存。
 2. **镜像要在目标仓运行**：将本目录 `mirror.yml` 复制到 `xiaoyumuxi/Lumi-release` 的 `.github/workflows/mirror.yml`，将本目录 `mirror.py`、`release_assets.py` 复制到该仓 `packaging/`，审查后一起合入受保护的 `main`。后续更新也需审核同步，不从源 release、tag 或 main 动态加载代码。源仓必须对镜像可读（当前公开）；两边只使用各自的 `GITHUB_TOKEN`，不支持私有跨仓授权，不需要 PAT。源仓的 token 不能写镜像。部署模板会启用每小时第 17 分钟的同步，公开仓长期无活动时需检查 GitHub 是否暂停定时任务。
 3. 首次安装用目标仓 **Pull verified Lumi releases** 在 `main` 按 tag 从旧到新补齐历史，先 `v0.0.1`；客户端也会查询旧版公开附件的 digest。定时任务反复核对最高正式版（包括晚到补丁），如有补丁会先同步对应的直接基线，再同步最新版本；手动入口只操作指定 tag。其他跳过的版本、历史补丁用该入口按 tag 补跑。旧版回填不会抢占已发布的更高版本。原有 `python3 packaging/mirror.py vX.Y.Z` 入口保留，运行即会写镜像，正常使用目标仓工作流即可。不要在源仓配置跨仓写凭据。
-4. 确保未来的正式版包含三端最终安装包和仅列出它们的 `SHA256SUMS`，先上传到 draft，校验后再发布。桌面和 Android CI 仍只产出测试 artifacts，不会因推送 tag 发版。`publish-001.yml` 只针对历史固定构建，**不要重跑它来补丁或发布新版本**。普通 `release.published` 自动触发 **Stable installer deltas**；补跑在源仓该工作流选择 `main` 并填 `vX.Y.Z`。`GITHUB_TOKEN` 创建的 release 不会可靠触发另一个 release 工作流；与历史入口一样，在受信 main 的发版 workflow 里显式依赖发布成功的 job（不要用 PR、任意 run ID 或执行 tag 代码）：
+4. 确保未来的正式版包含三端最终安装包和仅列出它们的 `SHA256SUMS`，先上传到 draft，校验后再发布。`release.yml` 会在版本 tag 推送或受信 main 手动触发时发版，勿用它做试跑。普通 `release.published` 自动触发 **Stable installer deltas**；补跑在源仓该工作流选择 `main` 并填 `vX.Y.Z`。`GITHUB_TOKEN` 创建的 release 不会可靠触发另一个 release 工作流；与历史入口一样，在受信 main 的发版 workflow 里显式依赖发布成功的 job（不要用 PR、任意 run ID 或执行 tag 代码）：
 
 ```yaml
   deltas:

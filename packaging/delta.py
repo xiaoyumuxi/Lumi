@@ -106,6 +106,11 @@ def build_updates(history, tag, files, root):
         full_name = uzips[plat]
         full_path = ra.download(files[full_name], root)
         sum_entries[full_name] = files[full_name]['digest'][7:]
+        windows = plat == 'Windows-x64' and ra.version(tag) >= (0, 1, 0)
+        if windows:
+            public = ra.updater_public()
+            with zipfile.ZipFile(full_path) as zf:
+                ra.windows_layout(zf, tag, public)
         new_entries = inspect_update_zip(full_path)
         manifest = {
             'schema': 1,
@@ -130,6 +135,12 @@ def build_updates(history, tag, files, root):
             if old_tag not in baselines:
                 baselines[old_tag] = ra.source_files(history, old_tag, folder, baseline=True)
             old_path = ra.download(baselines[old_tag][old_name], folder)
+            if windows:
+                with zipfile.ZipFile(old_path) as zf:
+                    if not ra.windows_layout(zf, old_tag, public, baseline=True):
+                        print('Update full only (Windows layout changed):', full_name)
+                        old_tag = None
+        if old_tag:
             old_entries = inspect_update_zip(old_path)
             delta_name = f'Lumi-{tag[1:]}-{plat}.from-{old_tag[1:]}.update.zip'
             delta_path = root / delta_name
@@ -222,6 +233,7 @@ def publish(tag):
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder)
         files = ra.source_files(history, tag, root / 'source')
+        base_names.update(ra.nsh_names(tag, ra.nsh_previous(history, tag)))
         outputs = [] if tag == 'v0.0.1' else build(history, tag, files, root)
         expected = {n: files[n]['digest'] for n in (base_names & files.keys())}
         expected.update({p.name: 'sha256:' + ra.sha256(p) for p in outputs})

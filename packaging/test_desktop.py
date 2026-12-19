@@ -3,7 +3,10 @@ import json
 from pathlib import Path
 import struct
 import tempfile
+import zipfile
 import unittest
+
+import test_installers
 from unittest.mock import patch
 
 import desktop
@@ -39,8 +42,7 @@ class DesktopTests(unittest.TestCase):
 
     def test_windows_requires_both_rust_binaries_and_x64(self):
         pe = b'MZ'.ljust(60, b'\0') + struct.pack('<I', 64) + b'PE\0\0\x64\x86'
-        (self.work / 'ui').mkdir()
-        for name in ('Lumi.exe', 'ui/Lumi.exe', 'lumi-core.exe'):
+        for name in ('Lumi.exe', 'Lumi-ui.exe', 'lumi-core.exe'):
             (self.work / name).write_bytes(pe)
         with self.assertRaisesRegex(SystemExit, 'Missing rill.exe'):
             desktop.windows_code(self.work)
@@ -55,6 +57,94 @@ class DesktopTests(unittest.TestCase):
         (self.work / 'lumi-core.exe').write_bytes(pe[:-2] + b'\x4c\x01')
         with self.assertRaisesRegex(SystemExit, 'Not x64'):
             desktop.windows_code(self.work)
+
+    def test_windows_collisions_before_move(self):
+        out = self.work / 'out'
+        native = out / 'native'
+        (native / 'nsh').mkdir(parents=True)
+        (native / 'nsh/app.json').touch()
+        runner = native / 'Lumi.exe'
+        runner.write_bytes(b'runner')
+        for name in ('LUMI-UI.exe', 'Rill.EXE', 'lumi-core.exe', 'lumi-tun-helper.exe',
+                     'lumi-tailscale.exe', 'ui', 'unins000.exe', 'UNINS021.DAT', 'unins999.msg'):
+            with self.subTest(name=name):
+                conflict = native / name
+                conflict.write_bytes(b'keep')
+                with self.assertRaisesRegex(SystemExit, 'collision'):
+                    desktop.stage_windows(out, self.work / 'Lumi')
+                self.assertEqual(runner.read_bytes(), b'runner')
+                self.assertEqual(conflict.read_bytes(), b'keep')
+                conflict.unlink()
+
+    def test_windows_portable_and_update_roundtrip(self):
+        native = self.work / 'nsh-out/native'
+        pe = b'MZ'.ljust(60, b'\0') + struct.pack('<I', 64) + b'PE\0\0\x64\x86'
+        meta = json.dumps(dict(name='Lumi', version='1.0.0', id='test')).encode()
+        (self.work / 'source').mkdir()
+        updater = dict(github='org/repo', publicKey='key')
+        config = dict(json.loads(meta), updater=updater)
+        (self.work / 'source/nsh.json').write_text(json.dumps(config))
+        feed = json.dumps(dict(updater, id='test', version='1.0.0')).encode()
+        sidecars = {'nsh/app.json': meta, 'nsh/assets/nsh-updater.json': feed,
+                    'runtime.DLL': pe, 'tools/helper.exe': pe, 'data/.hidden': b'opaque'}
+        for name, data in sidecars.items():
+            path = native / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        (native / 'Lumi.exe').write_bytes(pe + b'UI')
+        (native.parent / 'intermediate.zip').touch()
+        signed, verified = set(), set()
+
+        def fake_run(*args, **kwargs):
+            if '--version' in args:
+                return 'nsh 0.10.0'
+            if args[0] == 'signtool.exe':
+                path = args[-1]
+                if args[1] == 'sign':
+                    signed.add(path.name)
+                    path.write_bytes(path.read_bytes() + b'signed')
+                else:
+                    self.assertTrue(path.read_bytes().endswith(b'signed'))
+                    verified.add(path.name)
+
+        def binaries(work, app, mac):
+            for name in desktop.WINDOWS_BINARIES[:-1]:
+                (app / name).write_bytes(pe + name.encode())
+
+        with patch.object(desktop, 'stage_ui'), patch.object(desktop.shutil, 'which', return_value='nsh'), \
+                patch.object(desktop, 'run', side_effect=fake_run), patch.object(desktop, 'smoke_core'), \
+                patch.object(desktop, 'build_rust', side_effect=binaries), patch.object(desktop, 'build_tailscale'):
+            portable = desktop.build(self.work, False, ('thumb', 'timestamp'))
+        self.assertEqual(signed, set(desktop.WINDOWS_BINARIES) | {'runtime.DLL', 'helper.exe'})
+        self.assertEqual(verified, signed)
+        expected = set(desktop.WINDOWS_BINARIES) | set(sidecars)
+        with zipfile.ZipFile(portable) as zf:
+            self.assertEqual(set(zf.namelist()), {'Lumi/' + name for name in expected})
+            self.assertEqual(zf.read('Lumi/Lumi.exe'), pe + b'Lumi.exesigned')
+            self.assertEqual(zf.read('Lumi/Lumi-ui.exe'), pe + b'UIsigned')
+            self.assertEqual(zf.read('Lumi/data/.hidden'), b'opaque')
+        app = self.work / 'verify/Lumi'
+        update = self.work / 'update.zip'
+        with patch.object(test_installers, 'mac', False):
+            test_installers.write_update_zip(app, update)
+        test_installers.verify_windows_zip(app, update)
+        with zipfile.ZipFile(update) as zf:
+            self.assertEqual(set(zf.namelist()), expected)
+            self.assertTrue(zf.getinfo('Lumi-ui.exe').external_attr >> 16 & 0o111)
+        (app / 'data/.hidden').write_bytes(b'tampered')
+        with self.assertRaisesRegex(SystemExit, 'SHA256'):
+            test_installers.verify_windows_zip(app, update)
+
+    def test_inno_upgrade_contract(self):
+        setup = (desktop.HERE / 'setup.iss').read_text()
+        self.assertIn('UninstallFilesDir={app}', setup)
+        self.assertIn(r'Filename: "{app}\Lumi.exe"', setup)
+        self.assertNotIn('filesandordirs', setup.lower())
+        self.assertNotIn('deltree', setup.lower())
+        self.assertIn('Digest := GetSHA256OfFile(NewPath)', setup)
+        self.assertIn('GetSHA256OfFile(OldPath) = Digest', setup)
+        self.assertIn('PlainDirectory(Legacy)', setup)
+        self.assertEqual(setup.count('DeleteFile('), 1)
 
     def test_build_rust_builds_and_copies_tun_helper(self):
         cases = [(True, 'aarch64-apple-darwin', ''), (False, 'x86_64-pc-windows-msvc', '.exe')]

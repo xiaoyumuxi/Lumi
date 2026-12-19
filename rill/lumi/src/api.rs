@@ -27,6 +27,29 @@ fn bad(msg: impl AsRef<str>) -> (StatusCode, Json<V>) {
 fn missing(msg: impl AsRef<str>) -> (StatusCode, Json<V>) {
     (StatusCode::NOT_FOUND, Json(json!({"error":msg.as_ref()})))
 }
+// Only the management request may set this preference, never downloaded YAML/JSON.
+fn set_injection(profile: &mut V, body: &V) -> Result<(), (StatusCode, Json<V>)> {
+    match (
+        body.get("injectTailscale"),
+        body.get("injectTailscaleOverride"),
+    ) {
+        (None, None) => return Ok(()),
+        (Some(V::Bool(value)), None | Some(V::Bool(true))) => {
+            profile["injectTailscale"] = json!(value);
+            profile["injectTailscaleOverride"] = json!(true);
+        }
+        (None | Some(V::Bool(false)), Some(V::Bool(false))) => {
+            profile["injectTailscale"] = json!(false);
+            profile
+                .as_object_mut()
+                .unwrap()
+                .remove("injectTailscaleOverride");
+        }
+        _ => return Err(bad("invalid Tailscale injection preference")),
+    }
+    Ok(())
+}
+
 fn summary(p: &V) -> V {
     let mut v = json!({"rawConfig":""});
     for key in [
@@ -46,7 +69,13 @@ fn summary(p: &V) -> V {
             v[key] = p[key].clone()
         }
     }
+    v["injectTailscaleOverride"] = json!(config::injection_override(p).ok().flatten().is_some());
     v["hasUrl"] = json!(p["url"].as_str().is_some_and(|u| !u.is_empty()));
+    if p["kind"] == "remote" && v["hasUrl"] == true {
+        v["autoUpdate"] = json!(p["autoUpdate"] == true);
+        v["intervalHours"] = json!(subscription_refresh::hours(p));
+    }
+    v["sourceStats"] = subscription_refresh::public_stats(&p["sourceStats"]);
     v
 }
 fn index_of(d: &Daemon, id: &str) -> Option<usize> {
@@ -129,6 +158,8 @@ async fn import(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
     let mut d = s.lock().await;
     let id = format!("local-{}", now());
     let mut p = json!({"id":id,"kind":"local","name":body["name"].as_str().unwrap_or("Local"),"updated":now(),"format":format,"injectTailscale":false,"nodes":count,"rawConfig":saved_raw});
+    set_injection(&mut p, &body)?;
+    p["sourceStats"] = subscription::stats(&raw);
     if let Some(name) = selected {
         p["selectedNode"] = json!(name);
     }
@@ -196,6 +227,8 @@ async fn select(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
         "selectedNode":name, "updated":timestamp, "format":format,
         "injectTailscale":false, "nodes":nodes.len(), "rawConfig":raw
     });
+    set_injection(&mut p, &body)?;
+    p["sourceStats"] = subscription_refresh::public_stats(&body["sourceStats"]);
     if let Some(url) = url {
         p["kind"] = json!("remote");
         p["url"] = json!(url);
@@ -213,84 +246,50 @@ async fn select(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
 }
 
 async fn update_profile(State(s): State<Shared>, RoutePath(id): RoutePath<String>) -> Reply {
-    let url = {
+    subscription_refresh::refresh(s, id, false).await
+}
+
+#[path = "subscription_refresh.rs"]
+mod subscription_refresh;
+pub(crate) use subscription_refresh::schedule as schedule_subscriptions;
+
+async fn profile_preview(State(s): State<Shared>, RoutePath(id): RoutePath<String>) -> Reply {
+    let p = {
         let d = s.lock().await;
         let idx = index_of(&d, &id).ok_or_else(|| missing("profile not found"))?;
-        let p = &d.profiles[idx];
-        if p["kind"].as_str() != Some("remote") {
-            return Err(bad("profile is not a remote subscription"));
-        }
-        let url = p["url"].as_str().ok_or_else(|| bad("missing url"))?;
-        let parsed = reqwest::Url::parse(url).map_err(|_| bad("invalid url"))?;
-        if !subscription::allowed(&parsed) {
-            return Err(bad("invalid url"));
-        }
-        parsed.to_string()
+        d.profiles[idx].clone()
     };
-    let (payload, info) = tokio::task::spawn_blocking(move || subscription::fetch_remote(&url))
-        .await
-        .map_err(|_| bad(subscription::INVALID))?
-        .map_err(bad)?;
-    let payload = subscription::decode_payload(&payload).map_err(bad)?;
-    let payload = payload.trim().trim_start_matches('\u{feff}').to_owned();
-    let nodes = subscription::nodes(&payload).map_err(bad)?;
-    if nodes.is_empty() {
-        return Err(bad(subscription::INVALID));
+    let nodes = config::list_nodes(&p).map_err(|_| bad(subscription::INVALID))?;
+    let mut list = Vec::new();
+    let mut redacted = Vec::new();
+    for n in nodes.iter().take(100) {
+        list.push(json!({"name":n.name,"protocol":n.protocol}));
+        redacted.push(json!({"type":n.protocol,"udp":n.udp,"tls":n.tls,"ws":n.ws}));
     }
-    let format = if nodes[0].1.get("outbounds").is_some() {
-        "sing-box"
+    let key = if p["format"] == "sing-box" {
+        "outbounds"
     } else {
-        "Clash"
+        "proxies"
     };
-    let names: HashSet<&str> = nodes.iter().map(|(n, _)| n.name.as_str()).collect();
-    let count = nodes.len();
-    let mut d = s.lock().await;
+    let config = serde_json::to_string_pretty(&json!({(key):redacted})).unwrap_or_default();
+    Ok(Json(json!({
+        "id":id, "nodes":list, "config":config, "count":nodes.len(),
+        "injectTailscale":p["injectTailscale"] == true,
+        "injectTailscaleOverride":config::injection_override(&p).map_err(bad)?.is_some(),
+    })))
+}
+
+async fn profile_editor(State(s): State<Shared>, RoutePath(id): RoutePath<String>) -> Reply {
+    let d = s.lock().await;
     let idx = index_of(&d, &id).ok_or_else(|| missing("profile not found"))?;
-    let active = d.settings["activeProfileId"] == id.as_str();
-    let running = d.worker.is_some();
-    let old = d.profiles[idx].clone();
-    let old_selected = old["selectedNode"].as_str().map(str::to_owned);
-    if active
-        && running
-        && old_selected
-            .as_ref()
-            .is_some_and(|s| !names.contains(s.as_str()))
-    {
-        return Err(bad(
-            "selected node no longer exists in subscription; select a node again",
-        ));
+    let p = &d.profiles[idx];
+    let mut data = summary(p);
+    if data["hasUrl"] == true {
+        data["userAgent"] = json!(subscription_refresh::agent(p).unwrap_or_default());
+    } else {
+        data["rawConfig"] = p["rawConfig"].clone();
     }
-    let selected = match old_selected {
-        Some(ref name) if names.contains(name.as_str()) => Some(name.clone()),
-        Some(_) => nodes.first().map(|(n, _)| n.name.clone()),
-        None => None,
-    };
-    let mut next = old.clone();
-    next["rawConfig"] = json!(payload);
-    next["format"] = json!(format);
-    next["nodes"] = json!(count);
-    next["updated"] = json!(now());
-    set_optional(&mut next, "used", info.used);
-    set_optional(&mut next, "total", info.total);
-    set_optional(&mut next, "expire", info.expire);
-    if let Some(name) = selected {
-        next["selectedNode"] = json!(name);
-    }
-    d.profiles[idx] = next.clone();
-    let path = d.dir.join("profiles.json");
-    if let Err(e) = save(&path, &V::Array(d.profiles.clone())) {
-        d.profiles[idx] = old;
-        return Err(bad(e));
-    }
-    if active && running {
-        let settings = d.settings.clone();
-        if let Err(e) = d.apply(settings, false).await {
-            d.profiles[idx] = old;
-            save(&path, &V::Array(d.profiles.clone())).map_err(bad)?;
-            return Err(bad(e));
-        }
-    }
-    Ok(Json(summary(&next)))
+    Ok(Json(data))
 }
 
 async fn raw_profile(State(s): State<Shared>, RoutePath(id): RoutePath<String>) -> Reply {
@@ -303,6 +302,8 @@ async fn raw_profile(State(s): State<Shared>, RoutePath(id): RoutePath<String>) 
         "format": p["format"].clone(),
         "kind": p["kind"].clone(),
         "selectedNode": p["selectedNode"].clone(),
+        "injectTailscale": p["injectTailscale"] == true,
+        "injectTailscaleOverride": config::injection_override(p).map_err(bad)?.is_some(),
         "rawConfig": p["rawConfig"].clone(),
         "hasUrl": p["url"].as_str().is_some_and(|u| !u.is_empty()),
     })))
@@ -318,7 +319,17 @@ async fn patch_profile(
         return Err(bad("no changes"));
     }
     for key in obj.keys() {
-        if !matches!(key.as_str(), "name" | "rawConfig") {
+        if !matches!(
+            key.as_str(),
+            "name"
+                | "rawConfig"
+                | "url"
+                | "userAgent"
+                | "autoUpdate"
+                | "intervalHours"
+                | "injectTailscale"
+                | "injectTailscaleOverride"
+        ) {
             return Err(bad("unsupported profile field"));
         }
     }
@@ -350,9 +361,14 @@ async fn patch_profile(
     let idx = index_of(&d, &id).ok_or_else(|| missing("profile not found"))?;
     let old = d.profiles[idx].clone();
     let mut next = old.clone();
+    subscription_refresh::preferences(&mut next, &body).map_err(bad)?;
+    set_injection(&mut next, &body)?;
+    let preference = config::injection_override(&next).map_err(bad)?;
+    let previous = config::injection_override(&old).map_err(bad)?;
     if let Some(name) = new_name {
         next["name"] = json!(name);
     }
+    let new_raw = new_raw.filter(|raw| old["rawConfig"] != raw.as_str());
     let raw_changed = new_raw.is_some();
     if let Some(raw) = new_raw {
         let format = if serde_json::from_str::<V>(&raw).is_ok_and(|v| v["outbounds"].is_array()) {
@@ -367,31 +383,46 @@ async fn patch_profile(
             return Err(bad("no valid nodes"));
         }
         next["format"] = json!(format);
+        next["sourceStats"] = subscription::stats(&raw);
         next["rawConfig"] = json!(raw);
         next["nodes"] = json!(nodes.len());
         next["updated"] = json!(now());
     }
     let active = d.settings["activeProfileId"] == id.as_str();
-    let running = d.worker.is_some();
+    let validate = active && (raw_changed || preference != previous);
+    let mut reload = false;
     d.profiles[idx] = next.clone();
+    if validate {
+        let route = d.tailscale().route_config();
+        let split_changed = route
+            .as_ref()
+            .is_some_and(|ts| ts.applies_to(previous) != ts.applies_to(preference));
+        reload = (raw_changed || split_changed) && d.is_running();
+        if let Err(e) = config::worker_plan(&d.settings, &d.profiles, &d.dir, route.as_ref()) {
+            d.profiles[idx] = old;
+            return Err(bad(e));
+        }
+    }
     let path = d.dir.join("profiles.json");
     if let Err(e) = save(&path, &V::Array(d.profiles.clone())) {
         d.profiles[idx] = old;
         return Err(bad(e));
     }
-    if active
-        && raw_changed
-        && let Err(e) = config::selected(&d.settings, &d.profiles)
-    {
-        d.profiles[idx] = old;
-        save(&path, &V::Array(d.profiles.clone())).map_err(bad)?;
-        return Err(bad(e));
-    }
-    if active && raw_changed && running {
-        let settings = d.settings.clone();
-        if let Err(e) = d.apply(settings, false).await {
+    if reload {
+        // Settings are unchanged. apply() would retry with the candidate profile
+        // on failure; restore the previous profile before any recovery launch.
+        let result = async {
+            d.stop().await?;
+            d.start().await
+        }
+        .await;
+        if let Err(e) = result {
             d.profiles[idx] = old;
-            save(&path, &V::Array(d.profiles.clone())).map_err(bad)?;
+            save(&path, &V::Array(d.profiles.clone()))
+                .map_err(|_| bad("profile rollback failed; worker stopped"))?;
+            d.start()
+                .await
+                .map_err(|_| bad("previous profile restored; worker stopped"))?;
             return Err(bad(e));
         }
     }
@@ -654,8 +685,11 @@ fn compiled_routing_for(
         return compiled_routing(dir, settings);
     };
     let mode = settings_mode(settings)?;
-    let routing = config::effective_routing_document(settings, profiles, dir, Some(route))?
-        .ok_or_else(|| "Rill: missing Tailscale routing document".to_string())?;
+    let Some(routing) = config::effective_routing_document(settings, profiles, dir, Some(route))?
+    else {
+        // A profile may opt out while the global helper is still running.
+        return compiled_routing(dir, settings);
+    };
     let plan = rill::router::compile_routing_value(&routing, mode, true)?;
     Ok((plan, routing))
 }
@@ -1708,6 +1742,8 @@ pub(crate) fn app(s: Shared, addr: SocketAddr) -> Router {
  .route("/profiles/import-file",post(import))
  .route("/profiles/{id}",method_patch(patch_profile).delete(delete_profile))
  .route("/profiles/{id}/raw",get(raw_profile))
+ .route("/profiles/{id}/editor",get(profile_editor))
+ .route("/profiles/{id}/preview",get(profile_preview))
  .route("/profiles/{id}/update",post(update_profile))
  .route("/subscription/preview",post(preview))
  .route("/subscription/select",post(select))

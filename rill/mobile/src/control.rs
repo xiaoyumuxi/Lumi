@@ -1,0 +1,338 @@
+use super::*;
+use rill::{
+    Target,
+    dns::DnsConfig,
+    pool::OutboundPool,
+    router::NetProto,
+    tracker::{Tracker, now_ms},
+};
+use serde_json::Value;
+use std::{
+    collections::VecDeque,
+    sync::atomic::{AtomicU64, Ordering::Relaxed},
+    time::Instant,
+};
+use store::text;
+
+#[cfg(test)]
+#[path = "control_tests.rs"]
+mod tests;
+
+const STOP: &str = "请先断开 VPN";
+const INVALID: &str = "无效操作";
+const CHECKS: [(&str, &str); 2] = [
+    ("Google", "https://www.gstatic.com/generate_204"),
+    ("Cloudflare", "https://www.cloudflare.com/cdn-cgi/trace"),
+];
+
+pub struct Live {
+    pub pool: Arc<OutboundPool>,
+    pub tracker: Arc<Tracker>,
+    pub up: AtomicU64,
+    pub down: AtomicU64,
+    samples: Mutex<VecDeque<(u64, u64)>>,
+    started: u64,
+}
+impl Live {
+    pub fn new(pool: Arc<OutboundPool>) -> Arc<Self> {
+        Arc::new(Self {
+            pool,
+            tracker: Tracker::new(1),
+            up: AtomicU64::new(0),
+            down: AtomicU64::new(0),
+            samples: Mutex::default(),
+            started: now_ms(),
+        })
+    }
+    fn totals(&self) -> (u64, u64) {
+        (self.up.load(Relaxed), self.down.load(Relaxed))
+    }
+    fn sample(&self, last: (u64, u64), dt: Duration) -> (u64, u64) {
+        let now = self.totals();
+        let rate = |n: u64| (n as f64 / dt.as_secs_f64()) as u64;
+        let mut history = self.samples.lock().unwrap();
+        if history.len() == 24 {
+            history.pop_front();
+        }
+        history.push_back((rate(now.0 - last.0), rate(now.1 - last.1)));
+        now
+    }
+    pub async fn monitor(&self) {
+        let mut last = (0, 0);
+        let mut start = Instant::now();
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            last = self.sample(last, start.elapsed());
+            start = Instant::now();
+        }
+    }
+}
+
+static LOG: Mutex<VecDeque<Value>> = Mutex::new(VecDeque::new());
+pub fn log(level: &'static str, message: &'static str) {
+    let mut entries = LOG.lock().unwrap();
+    if entries.len() == 200 {
+        entries.pop_front();
+    }
+    entries.push_back(json!({"ts":now_ms(),"source":"Rill","level":level,"message":message}));
+}
+
+fn public_nodes(profile: &Value) -> Value {
+    Value::Array(
+        profile["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|n| json!({"name":n["name"].as_str(),"protocol":n["protocol"].as_str()}))
+            .collect(),
+    )
+}
+
+fn snapshot(db: &Value, session: Option<&Session>, tab: u64) -> Value {
+    let active = store::active(db).unwrap_or(&Value::Null);
+    let mut status = json!({"supervisor":"lumi-android-rust","engine":"rill","version":env!("CARGO_PKG_VERSION"),"coreState":"stopped","activeProfileId":db["active"],"selectedNode":active["selected"],"settings":{"mode":db["routing"]["mode"],"dns":db["dns"]},"revision":db["revision"]});
+    let mut connections = json!({"connections":[]});
+    if let Some(s) = session {
+        let live = &s.live;
+        status["coreState"] = json!(if s.task.is_finished() {
+            "error"
+        } else {
+            "running"
+        });
+        status["startedAt"] = json!(live.started);
+        let (up, down) = live.totals();
+        status["uploadTotal"] = json!(up);
+        status["downloadTotal"] = json!(down);
+        let samples = live.samples.lock().unwrap();
+        status["samples"] = json!(*samples);
+        if let Some((u, d)) = samples.back() {
+            status["uploadSpeed"] = json!(u);
+            status["downloadSpeed"] = json!(d);
+        }
+        if tab == 5 {
+            connections = live.tracker.snapshot();
+        }
+    }
+    // Allow-list metadata. No raw subscription, server credentials or refresh URL cross the ABI.
+    let profiles:Vec<_>=db["profiles"].as_array().into_iter().flatten().map(|p|{
+        let mut item=json!({"id":p["id"].as_str(),"name":p["name"].as_str(),"format":p["format"].as_str(),"hasUrl":p["hasUrl"].as_bool()});
+        for key in ["nodes","used","total","expire","skipped"]{item[key]=json!(p[key].as_u64());}
+        if tab==2 {item["items"]=public_nodes(p);}
+        item
+    }).collect();
+    let mut out = json!({"status":status,"profiles":{"profiles":profiles,"activeProfileId":db["active"]},"connections":connections});
+    match tab {
+        0..=2 => {
+            out["nodes"] = json!({"nodes":public_nodes(active),"selectedNode":active["selected"]})
+        }
+        4 => out["rules"] = db["routing"].clone(),
+        6 => out["logs"] = json!({"entries":*LOG.lock().unwrap()}),
+        7 => {
+            out["targets"] = json!({"targets":CHECKS.map(|(name,_)|json!({"id":name,"name":name}))})
+        }
+        _ => (),
+    }
+    out
+}
+
+fn mutate(
+    dir: &Path,
+    db: &mut Value,
+    q: &Value,
+    live: Option<&Live>,
+    report: Option<Value>,
+) -> Result<(), String> {
+    let op = text(q, "op")?;
+    if live.is_some() && !matches!(op, "select" | "mode" | "rules") {
+        return Err(STOP.into());
+    }
+    match op {
+        "select" => {
+            let i = store::index(db, &db["active"])?;
+            let name = text(q, "name")?;
+            if !db["profiles"][i]["items"]
+                .as_array()
+                .ok_or(INVALID)?
+                .iter()
+                .any(|n| n["name"] == name)
+                || live.is_some_and(|s| !s.pool.node_names().iter().any(|n| n == name))
+            {
+                return Err(INVALID.into());
+            }
+            db["profiles"][i]["selected"] = json!(name);
+        }
+        "activate" | "delete" | "update" => {
+            let i = store::index(db, &q["id"])?;
+            match op {
+                "activate" => db["active"] = q["id"].clone(),
+                "delete" => {
+                    db["profiles"].as_array_mut().ok_or(INVALID)?.remove(i);
+                    if db["active"] == q["id"] {
+                        db["active"] = json!("");
+                    }
+                }
+                _ => {
+                    let selected = text(&db["profiles"][i], "selected")?.to_owned();
+                    store::insert(db, &report.ok_or(INVALID)?, &selected, Some(text(q, "id")?))?;
+                }
+            }
+        }
+        "rules" => {
+            if !q["rules"].is_array() {
+                return Err(INVALID.into());
+            }
+            db["routing"]["rules"] = q["rules"].clone();
+        }
+        "mode" => db["routing"]["mode"] = json!(text(q, "mode")?),
+        "dns" => {
+            let dns = &q["dns"];
+            let config =
+                DnsConfig::from_value(dns).map_err(|_| "DNS 参数无效，请检查地址与端口")?;
+            if config.remote_server.port() == 0 || config.direct_server.port() == 0 {
+                return Err(INVALID.into());
+            }
+            db["dns"] = dns.clone();
+        }
+        _ => return Err(INVALID.into()),
+    }
+    let plan = store::plan(db)?;
+    store::save(dir, db)?;
+    if let Some(live) = live {
+        // The session lock serializes all mutations. Membership was checked before commit.
+        if op == "select" {
+            live.pool
+                .select("GLOBAL", text(q, "name")?)
+                .map_err(|_| INVALID)?;
+        }
+        live.pool.router().replace_plan(plan);
+    }
+    log(
+        "info",
+        match op {
+            "select" => "已切换节点",
+            "rules" => "已更新路由规则",
+            "mode" => "已切换路由模式",
+            "dns" => "已保存 DNS",
+            _ => "已变更订阅配置",
+        },
+    );
+    Ok(())
+}
+
+pub fn request(dir: &Path, q: &Value) -> Result<Value, String> {
+    let op = text(q, "op")?;
+    let mut guard = SESSION.lock().map_err(|_| INVALID)?;
+    let mut db = store::read(dir)?;
+    if op == "snapshot" {
+        return Ok(snapshot(
+            &db,
+            guard.as_ref(),
+            q["tab"].as_u64().unwrap_or(0),
+        ));
+    }
+    if q["revision"] != db["revision"] {
+        return Err("配置已变化，请刷新后重试".into());
+    }
+    if op == "match" {
+        let host = text(q, "host")?.trim();
+        if host.is_empty() || host.contains(['/', ':', ' ']) {
+            return Err("请输入域名或 IPv4 地址".into());
+        }
+        let target = Target::from_address(&format!("{host}:443")).ok_or(INVALID)?;
+        let decision = store::plan(&db)?.evaluate(NetProto::Tcp, &target);
+        return Ok(json!({"action":decision.action.label(),"rule":decision.rule_label}));
+    }
+    if op == "probe" {
+        drop(guard);
+        let name = text(q, "name")?;
+        let (_, url) = CHECKS
+            .iter()
+            .find(|(id, _)| q["target"] == *id)
+            .ok_or(INVALID)?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| INVALID)?;
+        return rt.block_on(async {
+            let pool = store::pool(&db, Some(name))?;
+            let result = pool
+                .probe_delay(name, url, 6000)
+                .await
+                .map_err(|_| "无法执行探测")?;
+            let ok = result["ok"] == true;
+            log(
+                if ok { "info" } else { "warn" },
+                if ok {
+                    "节点收到 HTTP 响应"
+                } else {
+                    "节点探测失败"
+                },
+            );
+            Ok(json!({"ok":ok,"delayMs":result["delayMs"],"httpStatus":result["httpStatus"]}))
+        });
+    }
+    let mut report = None;
+    if op == "update" {
+        if guard.is_some() {
+            return Err(STOP.into());
+        }
+        let p = &db["profiles"][store::index(&db, &q["id"])?];
+        let url = text(p, "source").map_err(|_| "本地配置请重新导入")?;
+        drop(guard);
+        let new = profile::report(url).map_err(|_| "订阅更新失败，已保留原配置")?;
+        if new["warnings"].as_array().is_some_and(|a| !a.is_empty()) {
+            return Err("更新包含安全警告，请手动重新导入并确认".into());
+        }
+        report = Some(new);
+        guard = SESSION.lock().map_err(|_| INVALID)?;
+        if store::read(dir)?["revision"] != db["revision"] {
+            return Err("配置已变化，请重试".into());
+        }
+    }
+    mutate(
+        dir,
+        &mut db,
+        q,
+        guard.as_ref().map(|s| s.live.as_ref()),
+        report,
+    )?;
+    Ok(json!({}))
+}
+
+// Private in-process ABI. The caller owns the input for the call and copies the
+// response synchronously; allocations never cross Rust dynamic library heaps.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn lumi_mobile_v1(
+    data: *const u8,
+    len: usize,
+    context: *mut libc::c_void,
+    reply: extern "C" fn(*mut libc::c_void, *const u8, usize),
+) {
+    let result = std::panic::catch_unwind(|| -> Result<Value, String> {
+        if data.is_null() || len > 1 << 20 {
+            return Err(INVALID.into());
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+        let q: Value = serde_json::from_slice(bytes).map_err(|_| INVALID)?;
+        let dir = Path::new(text(&q, "dir")?);
+        if !dir.is_absolute() || !dir.is_dir() {
+            return Err(INVALID.into());
+        }
+        #[cfg(target_os = "android")]
+        if !dir.ends_with("files")
+            || dir
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+        {
+            return Err(INVALID.into());
+        }
+        request(dir, &q)
+    })
+    .unwrap_or_else(|_| Err("移动核心异常".into()));
+    let output = match result {
+        Ok(v) => v,
+        Err(e) => json!({"error":e}),
+    }
+    .to_string();
+    reply(context, output.as_ptr(), output.len());
+}
