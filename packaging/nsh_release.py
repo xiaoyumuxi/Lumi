@@ -6,6 +6,7 @@ import tarfile
 from contextlib import ExitStack
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -99,6 +100,18 @@ def verify(dist, tag, old, public):
     return files
 
 
+def changelog_notes(entry, tag):
+    changelog = entry / 'CHANGELOG.md'
+    if not changelog.is_file():
+        return None
+    text = changelog.read_text(encoding='utf-8')
+    match = re.search(rf'^##\s+{re.escape(tag)}(?:\b[^\n]*)?\n(.*?)(?=^##\s+|\Z)', text, re.M | re.S)
+    if not match:
+        return None
+    body = match.group(1).strip()
+    return body or None
+
+
 def build(entry, dist, tag, history, secret):
     updater = config(entry, tag)
     public = updater['publicKey']
@@ -109,6 +122,11 @@ def build(entry, dist, tag, history, secret):
     with tempfile.TemporaryDirectory(dir=entry / 'packaging') as folder:
         work = Path(folder)
         args = ['nsh', 'update-manifest', '--entry', entry, '--out', dist, '--base-url', ra.nsh_base(tag)]
+        notes = changelog_notes(entry, tag)
+        if notes:
+            notes_file = work / 'notes.md'
+            notes_file.write_text(notes + '\n', encoding='utf-8')
+            args.extend(['--notes', notes_file])
         if old:
             prior = ra.source_files(history, old, work, public=public)
             for platform, name in ra.nsh_archives(old).items():

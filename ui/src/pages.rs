@@ -2356,11 +2356,14 @@ fn settings(ui: Ui) -> View {
             #[cfg(windows)]
             let (startup, policy) = ("启动时检查签名清单，不下载或安装更新。", "Windows 已禁用内置安装，请从官方发布页手动下载安装包。");
             #[cfg(not(windows))]
-            let (startup, policy) = ("启动时静默检查。若已授权 NSH 自动安装，可在退出时安装。", "由 NSH 验签并更新完整应用，安装结果请重启后核对版本。");
-            let card = group("应用更新", format!("当前版本 v{} · {}", updates::current(), status.label()), Some(action))
+            let (startup, policy) = ("启动时静默检查。若已授权 NSH 自动安装，可在退出时安装。", "由 NSH 验签并优先通过增量补丁更新完整应用，安装结果请重启后核对版本。");
+            let mut card = group("应用更新", format!("当前版本 v{} · {}", updates::current(), status.label()), Some(action))
                 .child(setting("自动检查更新", startup, preference))
                 .child(setting("签名更新", policy, badge("NSH", Tone::Slate, false)))
                 .child(setting("手动获取", "GitHub · xiaoyumuxi/Lumi-release", button("查看官方发布页", false, move || updates::open(ui))));
+            if updates::is_translocated() {
+                card = card.child(dashed_note("当前运行在 macOS 只读隔离路径（AppTranslocation），无法应用内增量更新。请在终端执行 xattr -dr com.apple.quarantine /Applications/Lumi.app 后重启 Lumi。"));
+            }
             panel.child(card)
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]

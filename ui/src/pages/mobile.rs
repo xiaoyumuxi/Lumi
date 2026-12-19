@@ -499,10 +499,99 @@ fn flag(v: &Value) -> &'static str {
     }
 }
 
+fn format_mb(bytes: u64) -> String {
+    if bytes == 0 {
+        return "0 MB".into();
+    }
+    format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+}
+
 fn preferences(ui: Ui) -> View {
     let s = ui.status.get();
     let settings = &s["settings"];
     let dns = &settings["dns"];
+    let upd = ui.mobile_update.get();
+    let cur_ver = value(&s, "version", "未知");
+    let has_update = upd["hasUpdate"] == true;
+    let ready = upd["readyToInstall"] == true;
+    let latest_ver = string(&upd, "latestVersion").to_owned();
+    let upd_mode = string(&upd, "mode").to_owned();
+    let dl_size = upd["downloadSize"].as_u64().unwrap_or(0);
+    let full_size = upd["fullSize"].as_u64().unwrap_or(0);
+    let release_url = {
+        let u = string(&upd, "releaseUrl");
+        if u.is_empty() {
+            "https://github.com/xiaoyumuxi/Lumi-release/releases".to_owned()
+        } else {
+            u.to_owned()
+        }
+    };
+
+    let mut update_panel = panel().child(
+        line()
+            .child(title("应用更新"))
+            .child(badge(format!("v{cur_ver}"), Tone::Slate, false)),
+    );
+    if upd.is_null() {
+        update_panel = update_panel
+            .child(note("支持应用内检查更新，优先通过 BSDIFF 增量补丁下载，校验通过后由系统安装器安装。"))
+            .child(button("检查更新", true, move || {
+                command(ui, json!({"op":"update_check"}))
+            }));
+    } else if !has_update {
+        update_panel = update_panel
+            .child(detail_row("检查结果", format!("已是最新版本（v{cur_ver}）")))
+            .child(button("重新检查", false, move || {
+                command(ui, json!({"op":"update_check"}))
+            }));
+    } else {
+        let mode_label = match upd_mode.as_str() {
+            "delta" => format!("增量补丁 · {}（完整包 {}）", format_mb(dl_size), format_mb(full_size)),
+            "cached" => "已下载并校验完成".into(),
+            _ => format!("完整安装包 · {}", format_mb(if dl_size > 0 { dl_size } else { full_size })),
+        };
+        let upd_notes = string(&upd, "notes").to_owned();
+        update_panel = update_panel
+            .child(detail_row("发现新版本", format!("v{latest_ver}")))
+            .child(detail_row("更新方式", mode_label));
+        if !upd_notes.is_empty() {
+            update_panel = update_panel.child(dashed_note(upd_notes));
+        }
+        if ready {
+            update_panel = update_panel.child(
+                view()
+                    .flex_row()
+                    .gap_2()
+                    .child(button("立即安装", true, move || {
+                        ui.open("lumi://update/install")
+                    }))
+                    .child(button("重新检查", false, move || {
+                        command(ui, json!({"op":"update_check"}))
+                    })),
+            );
+        } else {
+            let dl_label = if upd_mode == "delta" {
+                format!("增量更新（{}）", format_mb(dl_size))
+            } else {
+                format!("下载更新（{}）", format_mb(if dl_size > 0 { dl_size } else { full_size }))
+            };
+            update_panel = update_panel.child(
+                view()
+                    .flex_row()
+                    .gap_2()
+                    .child(button(dl_label, true, move || {
+                        command(ui, json!({"op":"update_download"}))
+                    }))
+                    .child(button("重新检查", false, move || {
+                        command(ui, json!({"op":"update_check"}))
+                    })),
+            );
+        }
+    }
+    update_panel = update_panel.child(button("查看官方发布页", false, move || {
+        ui.open(&release_url)
+    }));
+
     view().gap_3()
         .child(panel().child(title("连接与 VPN"))
             .child(detail_row("当前模式",status_mode(&s)))
@@ -518,8 +607,24 @@ fn preferences(ui: Ui) -> View {
             .child(detail_row("开机自动启动", "由系统管理"))
             .child(detail_row("连接状态提醒", "由系统管理"))
             .child(line().child(note("切换主题")).child(theme_button())))
-        .child(panel().child(line().child(title("应用更新")).child(note(value(&s, "version", "版本未知"))))
-            .child(dashed_note("移动端暂无检查更新、增量或全量更新接口")))
+        .child(panel().child(title("备份与恢复"))
+            .child(note("导出当前订阅、路由规则与 DNS 配置为 JSON，或粘贴备份后恢复（恢复前需断开 VPN）。"))
+            .child(field(ui.backup, "点击「导出备份」生成，或在此粘贴备份 JSON", false))
+            .child(view().flex_row().gap_2()
+                .child(button("导出备份", false, move || command(ui, json!({"op":"backup_export"}))))
+                .child(button("复制备份", false, move || {
+                    let raw = ui.backup.get_untracked();
+                    if raw.trim().is_empty() {
+                        ui.message.set("请先导出备份".into());
+                    } else {
+                        ui.copy(raw);
+                    }
+                }))
+                .child(button("恢复备份", true, move || {
+                    let raw = ui.backup.get_untracked();
+                    command(ui, json!({"op":"backup_import","raw":raw}))
+                }))))
+        .child(update_panel)
 }
 
 fn tailscale(ui: Ui) -> View {

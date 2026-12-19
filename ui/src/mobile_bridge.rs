@@ -155,7 +155,11 @@ impl Ui {
         self.revision
             .set(self.revision.get_untracked().wrapping_add(1));
         req["revision"] = self.status.get_untracked()["revision"].clone();
-        self.message.set("处理中…".into());
+        self.message.set(match string(&req, "op") {
+            "update_check" => "正在检查更新…".into(),
+            "update_download" => "正在下载并校验更新，请稍候…".into(),
+            _ => "处理中…".into(),
+        });
         self.owner.run(|| {
             spawn(async move {
                 let result = call(req.clone()).await;
@@ -239,6 +243,45 @@ impl Ui {
                             } else {
                                 format!("Ping 失败：{}", string(&data, "error"))
                             });
+                        }
+                        "update_check" => {
+                            self.mobile_update.set(data.clone());
+                            if data["hasUpdate"] == true {
+                                let ver = string(&data, "latestVersion");
+                                let mode = if string(&data, "mode") == "delta" {
+                                    "增量补丁"
+                                } else {
+                                    "完整包"
+                                };
+                                self.message.set(format!("发现新版本 v{ver}（{mode}）"));
+                            } else {
+                                self.message.set("当前已是最新版本".into());
+                            }
+                        }
+                        "update_download" => {
+                            let mut info = self.mobile_update.get_untracked();
+                            if !info.is_object() {
+                                info = json!({});
+                            }
+                            info["hasUpdate"] = json!(true);
+                            info["latestVersion"] = data["version"].clone();
+                            info["mode"] = data["mode"].clone();
+                            info["readyToInstall"] = json!(true);
+                            if !data["releaseUrl"].is_null() {
+                                info["releaseUrl"] = data["releaseUrl"].clone();
+                            }
+                            self.mobile_update.set(info);
+                            self.message.set("更新已校验完成，正在打开系统安装器…".into());
+                            self.open("lumi://update/install");
+                        }
+                        "backup_export" => {
+                            let raw = string(&data, "backup").to_owned();
+                            self.backup.set(raw);
+                            self.message.set("已导出配置备份，可点击「复制备份」保存".into());
+                        }
+                        "backup_import" => {
+                            self.backup.set(String::new());
+                            self.message.set("已从备份恢复配置".into());
                         }
                         op => {
                             if op == "delete" {

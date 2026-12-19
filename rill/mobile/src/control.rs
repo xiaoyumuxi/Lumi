@@ -105,7 +105,7 @@ fn snapshot(dir: &Path, db: &Value, session: Option<&Session>, tab: u64) -> Valu
         } else {
             "Stopped"
         });
-    let mut status = json!({"supervisor":"lumi-android-rust","engine":"rill","version":env!("CARGO_PKG_VERSION"),"coreState":"stopped","activeProfileId":db["active"],"selectedNode":active["selected"],"tailscaleState":ts_state,"settings":{"mode":db["routing"]["mode"],"dns":db["dns"]},"revision":db["revision"]});
+    let mut status = json!({"supervisor":"lumi-android-rust","engine":"rill","version":updater::current_version(),"coreState":"stopped","activeProfileId":db["active"],"selectedNode":active["selected"],"tailscaleState":ts_state,"settings":{"mode":db["routing"]["mode"],"dns":db["dns"]},"revision":db["revision"]});
     let mut connections = json!({"connections":[]});
     if let Some(s) = session {
         let live = &s.live;
@@ -290,6 +290,43 @@ pub fn request(dir: &Path, q: &Value) -> Result<Value, String> {
         "tailscale_ping" => {
             drop(guard);
             return tailscale::ping(text(q, "ip")?);
+        }
+        "update_check" => {
+            drop(guard);
+            let res = updater::check_update(dir)?;
+            if res["hasUpdate"] == true {
+                log("info", "检测到 Android 新版本");
+            }
+            return Ok(res);
+        }
+        "update_download" => {
+            drop(guard);
+            let res = updater::download_update(dir)?;
+            log("info", "已下载并校验 Android 更新包");
+            return Ok(res);
+        }
+        "backup_export" => {
+            drop(guard);
+            let raw = serde_json::to_string_pretty(&db).map_err(|_| INVALID)?;
+            log("info", "已导出移动端配置备份");
+            return Ok(json!({"backup": raw}));
+        }
+        "backup_import" => {
+            if guard.is_some() {
+                return Err(STOP.into());
+            }
+            let raw = text(q, "raw")?.trim();
+            if raw.is_empty() {
+                return Err("请先粘贴备份 JSON".into());
+            }
+            let mut incoming: Value =
+                serde_json::from_str(raw).map_err(|_| "备份格式无效，请检查 JSON 内容")?;
+            let next_rev = db["revision"].as_u64().unwrap_or(0);
+            incoming["revision"] = json!(next_rev);
+            store::validate(&incoming).map_err(|_| "备份配置校验未通过，已保留原配置")?;
+            store::save(dir, &mut incoming)?;
+            log("info", "已从备份恢复移动端配置");
+            return Ok(json!({"restored": true}));
         }
         _ => {}
     }

@@ -24,6 +24,8 @@ pico-args = "0.5"
 tempfile = "3"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 base64 = "0.22"
+sha2 = "0.10"
+bzip2-rs = "0.1"
 
 [profile.release]
 strip = true

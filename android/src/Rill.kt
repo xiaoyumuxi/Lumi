@@ -8,6 +8,7 @@ internal object Rill {
     @JvmStatic external fun start(path: String, fd: Int)
     @JvmStatic external fun stop()
     @JvmStatic external fun setNativeLibDir(dir: String)
+    @JvmStatic external fun setAppInfo(version: String, apkPath: String)
     @JvmStatic external fun updateNetworks(snapshot: String)
 }
 

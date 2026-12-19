@@ -9,6 +9,7 @@ mod tun;
 mod control;
 mod store;
 mod tailscale;
+mod updater;
 use jni::{
     JNIEnv,
     objects::{JClass, JString},
@@ -166,6 +167,20 @@ extern "system" fn Java_io_github_xiaoyumuxi_lumi_Rill_setNativeLibDir(
         if !p.is_empty() {
             tailscale::set_native_lib_dir(PathBuf::from(p));
         }
+        Ok(())
+    })
+}
+#[unsafe(no_mangle)]
+extern "system" fn Java_io_github_xiaoyumuxi_lumi_Rill_setAppInfo(
+    env: JNIEnv,
+    _: JClass,
+    version: JString,
+    apk_path: JString,
+) {
+    bridge(env, |e| {
+        let ver = input(e, version)?;
+        let apk = input(e, apk_path)?;
+        updater::set_app_info(ver, PathBuf::from(apk));
         Ok(())
     })
 }

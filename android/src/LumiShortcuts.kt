@@ -64,7 +64,21 @@ internal object LumiShortcuts {
  */
 class LumiInitProvider : ContentProvider() {
     override fun onCreate(): Boolean {
-        context?.let { LumiShortcuts.sync(it) }
+        context?.let { ctx ->
+            LumiShortcuts.sync(ctx)
+            runCatching {
+                val app = ctx.applicationContext ?: ctx
+                @Suppress("DEPRECATION")
+                val pkg = app.packageManager.getPackageInfo(app.packageName, 0)
+                val version = pkg.versionName ?: ""
+                val apkPath = app.applicationInfo?.sourceDir ?: ""
+                val nativeDir = app.applicationInfo?.nativeLibraryDir ?: ""
+                nativeCall {
+                    if (nativeDir.isNotEmpty()) Rill.setNativeLibDir(nativeDir)
+                    Rill.setAppInfo(version, apkPath)
+                }
+            }
+        }
         return true
     }
 

@@ -34,6 +34,47 @@ pub fn private_dir(dir: &Path) -> Result<PathBuf, String> {
     Ok(root)
 }
 
+pub fn validate(db: &Value) -> Result<(), String> {
+    let profiles = db["profiles"].as_array().ok_or(INVALID)?;
+    let next = db["next"].as_u64().ok_or(INVALID)?;
+    let mut ids = std::collections::HashSet::new();
+    if next == 0
+        || !db["revision"].is_u64()
+        || !db["routing"]["rules"].is_array()
+        || !db["routing"]["mode"].is_string()
+    {
+        return Err(INVALID.into());
+    }
+    for p in profiles {
+        let id = text(p, "id")?;
+        if !ids.insert(id)
+            || !id
+                .strip_prefix('m')
+                .and_then(|s| s.parse::<u64>().ok())
+                .is_some_and(|n| n > 0 && n < next)
+        {
+            return Err(INVALID.into());
+        }
+        let items = p["items"].as_array().ok_or(INVALID)?;
+        let selected = text(p, "selected")?;
+        if !p["payload"].is_string()
+            || !items.iter().any(|n| n["name"] == selected)
+            || items
+                .iter()
+                .any(|n| !n["name"].is_string() || !n["protocol"].is_string())
+        {
+            return Err(INVALID.into());
+        }
+    }
+    let current = text(db, "active")?;
+    if !current.is_empty() && !ids.contains(current) {
+        return Err(INVALID.into());
+    }
+    DnsConfig::from_value(&db["dns"]).map_err(|_| INVALID)?;
+    plan(db)?;
+    Ok(())
+}
+
 pub fn read(dir: &Path) -> Result<Value, String> {
     let root = private_dir(dir)?;
     let path = root.join(STORE);
@@ -54,43 +95,7 @@ pub fn read(dir: &Path) -> Result<Value, String> {
         }
         let db: Value =
             serde_json::from_slice(&fs::read(path).map_err(|_| INVALID)?).map_err(|_| INVALID)?;
-        let profiles = db["profiles"].as_array().ok_or(INVALID)?;
-        let next = db["next"].as_u64().ok_or(INVALID)?;
-        let mut ids = std::collections::HashSet::new();
-        if next == 0
-            || !db["revision"].is_u64()
-            || !db["routing"]["rules"].is_array()
-            || !db["routing"]["mode"].is_string()
-        {
-            return Err(INVALID.into());
-        }
-        for p in profiles {
-            let id = text(p, "id")?;
-            if !ids.insert(id)
-                || !id
-                    .strip_prefix('m')
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .is_some_and(|n| n > 0 && n < next)
-            {
-                return Err(INVALID.into());
-            }
-            let items = p["items"].as_array().ok_or(INVALID)?;
-            let selected = text(p, "selected")?;
-            if !p["payload"].is_string()
-                || !items.iter().any(|n| n["name"] == selected)
-                || items
-                    .iter()
-                    .any(|n| !n["name"].is_string() || !n["protocol"].is_string())
-            {
-                return Err(INVALID.into());
-            }
-        }
-        let current = text(&db, "active")?;
-        if !current.is_empty() && !ids.contains(current) {
-            return Err(INVALID.into());
-        }
-        DnsConfig::from_value(&db["dns"]).map_err(|_| INVALID)?;
-        plan(&db)?;
+        validate(&db)?;
         return Ok(db);
     }
     let dns = DnsConfig::default();

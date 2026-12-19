@@ -181,6 +181,7 @@ pub(super) struct Ui {
     pub selected_profile_id: Signal<String>,
     pub settings_tab: Signal<usize>,
     pub update_auto_check: Signal<bool>,
+    pub mobile_update: Signal<Value>,
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     pub release_status: Signal<updates::Status>,
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
@@ -284,6 +285,7 @@ impl Ui {
             selected_profile_id: signal(String::new()),
             settings_tab: signal(0),
             update_auto_check: signal(!is_desktop()),
+            mobile_update: signal(Value::Null),
             #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             release_status: signal(updates::Status::Idle),
             #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]

@@ -56,6 +56,20 @@ impl Status {
     }
 }
 
+pub(super) fn is_translocated() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.to_str().map(|s| s.contains("/AppTranslocation/")))
+            .unwrap_or(false)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
 pub(super) fn current() -> String {
     let runtime = app_info()
         .and_then(|info| info.version)
