@@ -92,6 +92,8 @@ fn public_nodes(profile: &Value) -> Value {
 
 fn snapshot(dir: &Path, db: &Value, session: Option<&Session>, tab: u64) -> Value {
     let active = store::active(db).unwrap_or(&Value::Null);
+    let active_is_ts = active != &Value::Null && store::is_tailscale_profile(active);
+    let ts_route = tailscale::active_route();
     let ts_status = if tab == 3 || tab == 0 {
         Some(tailscale::status_json(dir))
     } else {
@@ -100,12 +102,18 @@ fn snapshot(dir: &Path, db: &Value, session: Option<&Session>, tab: u64) -> Valu
     let ts_state = ts_status
         .as_ref()
         .and_then(|v| v["backendState"].as_str())
-        .unwrap_or(if tailscale::active_route().is_some() {
+        .unwrap_or(if ts_route.is_some() {
             "Running"
         } else {
             "Stopped"
         });
-    let mut status = json!({"supervisor":"lumi-android-rust","engine":"rill","version":updater::current_version(),"coreState":"stopped","activeProfileId":db["active"],"selectedNode":active["selected"],"tailscaleState":ts_state,"settings":{"mode":db["routing"]["mode"],"dns":db["dns"]},"revision":db["revision"]});
+    let tailscale_only = active_is_ts || (active == &Value::Null && ts_route.is_some());
+    let tailscale_exit_node = ts_route.as_ref().is_some_and(|r| r.exit_node)
+        || ts_status
+            .as_ref()
+            .and_then(|v| v["exitNode"].as_str())
+            .is_some_and(|s| !s.is_empty());
+    let mut status = json!({"supervisor":"lumi-android-rust","engine":"rill","version":updater::current_version(),"coreState":"stopped","activeProfileId":db["active"],"selectedNode":active["selected"],"tailscaleState":ts_state,"tailscaleOnly":tailscale_only,"tailscaleExitNode":tailscale_exit_node,"settings":{"mode":db["routing"]["mode"],"dns":db["dns"]},"revision":db["revision"]});
     let mut connections = json!({"connections":[]});
     if let Some(s) = session {
         let live = &s.live;
@@ -169,6 +177,9 @@ fn mutate(
     if live.is_some() && !matches!(op, "select" | "mode" | "rules") {
         return Err(STOP.into());
     }
+    let prev_active_ts = store::active_is_tailscale(db);
+    let mut start_ts = false;
+    let mut stop_ts = false;
     match op {
         "select" => {
             let i = store::index(db, &db["active"])?;
@@ -184,14 +195,31 @@ fn mutate(
             }
             db["profiles"][i]["selected"] = json!(name);
         }
+        "add_tailscale_profile" => {
+            store::add_tailscale_profile(db)?;
+            start_ts = true;
+        }
         "activate" | "delete" | "update" => {
             let i = store::index(db, &q["id"])?;
             match op {
-                "activate" => db["active"] = q["id"].clone(),
+                "activate" => {
+                    let target_is_ts = store::is_tailscale_profile(&db["profiles"][i]);
+                    db["active"] = q["id"].clone();
+                    if target_is_ts {
+                        start_ts = true;
+                    } else if prev_active_ts {
+                        stop_ts = true;
+                    }
+                }
                 "delete" => {
+                    let deleting_active_ts =
+                        db["active"] == q["id"] && store::is_tailscale_profile(&db["profiles"][i]);
                     db["profiles"].as_array_mut().ok_or(INVALID)?.remove(i);
                     if db["active"] == q["id"] {
                         db["active"] = json!("");
+                    }
+                    if deleting_active_ts {
+                        stop_ts = true;
                     }
                 }
                 _ => {
@@ -221,9 +249,14 @@ fn mutate(
     let plan = store::plan_with_tailscale(
         db,
         tailscale::active_route().as_ref(),
-        store::active(db).is_err(),
+        store::is_tailscale_only(db),
     )?;
     store::save(dir, db)?;
+    if start_ts {
+        let _ = tailscale::ensure_running(dir);
+    } else if stop_ts {
+        tailscale::stop_and_disable(dir);
+    }
     if let Some(live) = live {
         // The session lock serializes all mutations. Membership was checked before commit.
         if op == "select" {
@@ -237,6 +270,7 @@ fn mutate(
         "info",
         match op {
             "select" => "已切换节点",
+            "add_tailscale_profile" => "已切换到 Tailscale 模式",
             "rules" => "已更新路由规则",
             "mode" => "已切换路由模式",
             "dns" => "已保存 DNS",
@@ -294,7 +328,7 @@ pub fn request(dir: &Path, q: &Value) -> Result<Value, String> {
                 && let Ok(plan) = store::plan_with_tailscale(
                     &db,
                     tailscale::active_route().as_ref(),
-                    store::active(&db).is_err(),
+                    store::is_tailscale_only(&db),
                 )
             {
                 live.pool.router().replace_plan(plan);
@@ -366,7 +400,12 @@ pub fn request(dir: &Path, q: &Value) -> Result<Value, String> {
             return Err("请输入域名或 IPv4 地址".into());
         }
         let target = Target::from_address(&format!("{host}:443")).ok_or(INVALID)?;
-        let decision = store::plan(&db)?.evaluate(NetProto::Tcp, &target);
+        let decision = store::plan_with_tailscale(
+            &db,
+            tailscale::active_route().as_ref(),
+            store::is_tailscale_only(&db),
+        )?
+        .evaluate(NetProto::Tcp, &target);
         return Ok(json!({"action":decision.action.label(),"rule":decision.rule_label}));
     }
     if op == "probe_all" {

@@ -77,6 +77,13 @@ pub fn validate_import(body: &V) -> Result<Restored, String> {
             .as_str()
             .filter(|s| valid_name(s))
             .ok_or_else(|| "备份中的配置文件缺少有效名称".to_string())?;
+        if !ids.insert(id.to_owned()) {
+            return Err("备份中存在重复的配置文件 id".into());
+        }
+        if config::is_tailscale_profile(profile) {
+            profiles.push(profile.clone());
+            continue;
+        }
         let format = profile["format"]
             .as_str()
             .filter(|s| s.eq_ignore_ascii_case("clash") || s.eq_ignore_ascii_case("sing-box"))
@@ -85,9 +92,6 @@ pub fn validate_import(body: &V) -> Result<Restored, String> {
             .as_str()
             .filter(|s| !s.is_empty() && s.len() <= MAX_RAW_CONFIG)
             .ok_or_else(|| "备份中的配置文件缺少有效配置内容".to_string())?;
-        if !ids.insert(id.to_owned()) {
-            return Err("备份中存在重复的配置文件 id".into());
-        }
         let candidate = json!({"format": format, "rawConfig": raw});
         let strict_ok = config::list_nodes(&candidate)
             .map(|nodes| !nodes.is_empty())
@@ -111,7 +115,7 @@ pub fn validate_import(body: &V) -> Result<Restored, String> {
         }
         Some(_) => return Err("配置中的 activeProfileId 无效".into()),
     };
-    if !active.is_empty() {
+    if !active.is_empty() && !config::active_is_tailscale(&settings, &profiles) {
         config::selected(&settings, &profiles).map_err(|e| format!("活动配置文件校验失败: {e}"))?;
     }
     Ok(Restored {
@@ -249,5 +253,30 @@ mod tests {
         assert_eq!(value["app"], "Lumi");
         assert!(value["exportedAt"].as_u64().is_some());
         assert_eq!(value["profiles"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn accepts_tailscale_profile_card_in_backup() {
+        let mut s = settings();
+        s["activeProfileId"] = json!("tailscale");
+        let ts_card = json!({
+            "id": "tailscale",
+            "kind": "tailscale",
+            "name": "Tailscale",
+            "format": "Tailscale",
+            "nodes": 1,
+            "rawConfig": "",
+            "selectedNode": "TAILSCALE"
+        });
+        let body = json!({
+            "schema": 1, "app": "Lumi",
+            "settings": s,
+            "profiles": [profile("p1", "Primary", RAW), ts_card]
+        });
+        let restored = validate_import(&body).unwrap();
+        assert_eq!(restored.active_profile, "tailscale");
+        assert_eq!(restored.profiles.len(), 2);
+        assert!(config::active_is_tailscale(&restored.settings, &restored.profiles));
+        assert!(config::no_active_profile(&restored.settings, &restored.profiles));
     }
 }

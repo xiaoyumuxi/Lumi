@@ -393,6 +393,27 @@ pub fn ensure_running_if_enabled(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+pub fn ensure_running(dir: &Path) -> Result<(), String> {
+    let mut cfg = load_config(dir);
+    if !cfg.enabled {
+        cfg.enabled = true;
+        save_config(dir, &cfg)?;
+    }
+    ensure_running_if_enabled(dir)
+}
+
+pub fn stop_and_disable(dir: &Path) {
+    let mut cfg = load_config(dir);
+    if cfg.enabled {
+        cfg.enabled = false;
+        let _ = save_config(dir, &cfg);
+    }
+    if let Ok(mut st) = state().lock() {
+        stop_helper_locked(&mut st);
+        st.last_error.clear();
+    }
+}
+
 pub fn active_route() -> Option<TailscaleRoute> {
     let mut st = state().lock().ok()?;
     prune_locked(&mut st);

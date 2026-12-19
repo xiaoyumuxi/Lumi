@@ -94,6 +94,28 @@ fn home(ui: Ui) -> View {
         "●  未连接核心".to_owned()
     };
     let selected = string(&s, "selectedNode");
+    let tailscale_only = s["tailscaleOnly"] == true;
+    let ts_exit = s["tailscaleExitNode"] == true;
+    let tail = ui.tail.get();
+    let ts_exit_label = {
+        let cur = string(&tail, "exitNode");
+        tail["peers"]
+            .as_array()
+            .and_then(|peers| {
+                peers.iter().find(|p| {
+                    p["exitNode"] == true
+                        || (!cur.is_empty()
+                            && (string(p, "id") == cur
+                                || p["ips"]
+                                    .as_array()
+                                    .is_some_and(|ips| ips.iter().any(|ip| ip == cur))))
+                })
+            })
+            .and_then(|p| p["name"].as_str())
+            .filter(|name| !name.is_empty())
+            .unwrap_or(cur)
+            .to_owned()
+    };
     let nodes = node_data(ui);
     let current = nodes.iter().find(|n| string(n, "name") == selected);
     let protocol = current
@@ -105,6 +127,28 @@ fn home(ui: Ui) -> View {
         .and_then(|d| d["delayMs"].as_u64())
         .map(|ms| format!("{ms} ms"))
         .unwrap_or_else(|| "—".into());
+    let hero_title = if tailscale_only {
+        if ts_exit {
+            "仅 Tailscale · 出口节点".to_owned()
+        } else {
+            "仅 Tailscale · 直连".to_owned()
+        }
+    } else {
+        value(&s, "selectedNode", "系统 VPN").to_owned()
+    };
+    let hero_sub = if tailscale_only {
+        if ts_exit {
+            if ts_exit_label.is_empty() {
+                "Tailscale Exit Node · 按上方模式分流".to_owned()
+            } else {
+                format!("Exit Node · {ts_exit_label}")
+            }
+        } else {
+            "未选择出口节点 · 仅 Tailnet 走小核".to_owned()
+        }
+    } else {
+        format!("{protocol} · 延迟 {delay}")
+    };
     let mode = status_mode(&s);
     let power = view().size(px(44.)).flex_shrink_0().rounded(px(14.))
         .items_center().justify_center().active(|a| a.opacity(0.65))
@@ -127,8 +171,8 @@ fn home(ui: Ui) -> View {
                                 theme().muted_foreground
                             }
                         }))
-                        .child(title(value(&s, "selectedNode", "系统 VPN")).text_size(px(18.)))
-                        .child(note(format!("{protocol} · 延迟 {delay}"))),
+                        .child(title(hero_title).text_size(px(18.)))
+                        .child(note(hero_sub)),
                 )
                 .child(power),
         )
@@ -150,7 +194,11 @@ fn home(ui: Ui) -> View {
                         .on_press(move || command(ui, json!({"op":"mode","mode":"direct"}))),
                 ),
         )
-        .child(note("切换模式影响新连接 · 直连将绕过代理"))
+        .child(note(if tailscale_only && !ts_exit {
+            "未选择出口节点时仅 Tailnet 走小核，其余直连；选择出口节点后按上方模式分流"
+        } else {
+            "切换模式影响新连接 · 直连将绕过代理"
+        }))
         .child(note(
             "仅接管 IPv4。支持 TCP、DNS 和直连 UDP；其他代理 UDP 暂不转发。",
         ));
@@ -165,23 +213,72 @@ fn home(ui: Ui) -> View {
             .child(title("未选择订阅"))
             .child(note("前往订阅导入或查看配置 →")),
     };
+    let quick = if tailscale_only {
+        let exit_options: Vec<_> = tail["peers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|p| p["exitNodeOption"] == true)
+            .cloned()
+            .collect();
+        let current_exit = string(&tail, "exitNode").to_owned();
+        let mut p = panel().gap_1p5().child(
+            line().child(title("出口节点（Exit Node）")).child(
+                view()
+                    .on_press(move || ui.navigate(3))
+                    .child(note("Tailscale →").text_color(ink)),
+            ),
+        );
+        if exit_options.is_empty() && current_exit.is_empty() {
+            p = p.child(note("暂无可选出口节点，请先在 Tailscale 页登录并刷新设备"));
+        } else {
+            p = p.child(button("不使用出口节点", current_exit.is_empty(), move || {
+                command(ui, json!({"op": "tailscale_config", "exitNode": ""}));
+            }));
+            for peer in exit_options.into_iter().take(4) {
+                let name = string(&peer, "name").to_owned();
+                let target_ip = peer["ips"]
+                    .as_array()
+                    .and_then(|a| a.first())
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                let target = if target_ip.is_empty() {
+                    string(&peer, "id").to_owned()
+                } else {
+                    target_ip.clone()
+                };
+                let selected_exit = !current_exit.is_empty()
+                    && (current_exit == target || peer["exitNode"] == true);
+                let label = if target_ip.is_empty() {
+                    name
+                } else {
+                    format!("{name} · {target_ip}")
+                };
+                p = p.child(button(label, selected_exit, move || {
+                    command(ui, json!({"op": "tailscale_config", "exitNode": target}));
+                }));
+            }
+        }
+        p
+    } else {
+        panel()
+            .gap_1p5()
+            .child(
+                line().child(title("快捷切换")).child(
+                    view()
+                        .on_press(move || ui.navigate(1))
+                        .child(note("全部 →").text_color(ink)),
+                ),
+            )
+            .child(node_rows(ui, nodes, "", true))
+    };
     view()
         .gap_3()
         .child(hero)
         .child(traffic(ui, &s))
         .child(sub.on_press(move || ui.navigate(2)))
-        .child(
-            panel()
-                .gap_1p5()
-                .child(
-                    line().child(title("快捷切换")).child(
-                        view()
-                            .on_press(move || ui.navigate(1))
-                            .child(note("全部 →").text_color(ink)),
-                    ),
-                )
-                .child(node_rows(ui, nodes, "", true)),
-        )
+        .child(quick)
 }
 
 fn traffic(_ui: Ui, s: &Value) -> View {
@@ -363,6 +460,24 @@ fn node_page(ui: Ui) -> View {
 }
 
 fn profile_summary(p: &Value, active: bool, compact: bool) -> View {
+    if p["format"] == "Tailscale" {
+        let mut header = line().child(view().flex_1().min_w(px(0.)).child(title(value(
+            p,
+            "name",
+            "Tailscale",
+        ))));
+        header = if compact {
+            header.child(badge("内置小核", Tone::Blue, false))
+        } else if active {
+            header.child(badge("使用中", Tone::Green, false))
+        } else {
+            header.child(badge("Tailscale", Tone::Blue, false))
+        };
+        return panel()
+            .gap_2()
+            .child(header)
+            .child(note("仅使用内置 Tailscale 规则分流与 Exit Node · 切回其他订阅时自动停用小核"));
+    }
     let expiry = expire_status(p["expire"].as_u64().unwrap_or(0))
         .map(|(label, _)| label)
         .unwrap_or_else(|| "未提供到期时间".into());
@@ -415,6 +530,7 @@ fn subscriptions(ui: Ui) -> View {
             }));
         };
         let current = id == active;
+        let is_ts = p["format"] == "Tailscale";
         let mut included = panel().child(title("包含节点"));
         if current {
             included = included.child(node_rows(ui, node_data(ui), "", false));
@@ -425,17 +541,26 @@ fn subscriptions(ui: Ui) -> View {
         }
         let mut actions = profile_summary(p, current, false)
             .child(detail_row("格式", string(p, "format")))
-            .child(note(format!(
-                "上次导入跳过 {} 项 · 管理配置前请断开 VPN",
-                p["skipped"]
-            )));
+            .child(note(if is_ts {
+                "激活后将按需拉起内置 Tailscale 小核；切换配置前请先断开 VPN".to_owned()
+            } else {
+                format!(
+                    "上次导入跳过 {} 项 · 管理配置前请断开 VPN",
+                    p["skipped"]
+                )
+            }));
         if !current {
             let key = id.clone();
             actions = actions.child(button("激活", true, move || {
                 command(ui, json!({"op":"activate","id":key}))
             }));
         }
-        if p["hasUrl"] == true {
+        if is_ts {
+            actions = actions.child(button("前往配置 Exit Node →", false, move || {
+                ui.edit_profile_id.set(None);
+                ui.navigate(3);
+            }));
+        } else if p["hasUrl"] == true {
             let key = id.clone();
             actions = actions.child(button("从原 HTTPS 地址更新", false, move || {
                 command(ui, json!({"op":"update","id":key}))
@@ -460,20 +585,31 @@ fn subscriptions(ui: Ui) -> View {
                 }
             },
         ));
-        return view()
+        let mut detail = view()
             .gap_3()
             .child(button("返回列表", false, move || {
                 ui.confirm_delete_ruleset.set(None);
                 ui.edit_profile_id.set(None);
             }))
-            .child(actions)
-            .child(included);
+            .child(actions);
+        if !is_ts {
+            detail = detail.child(included);
+        }
+        return detail;
     }
+    let has_ts_profile = profiles["profiles"]
+        .as_array()
+        .is_some_and(|a| a.iter().any(|p| p["format"] == "Tailscale"));
     let mut list = view().gap_3().child(
         line()
             .child(setup(ui, "导入文件").flex_1())
             .child(button("拉取订阅", true, move || ui.open("lumi://vpn/setup")).flex_1()),
     );
+    if !has_ts_profile {
+        list = list.child(button("添加 Tailscale 模式", false, move || {
+            command(ui, json!({"op": "add_tailscale_profile"}))
+        }));
+    }
     let Some(items) = profiles["profiles"].as_array().filter(|a| !a.is_empty()) else {
         return list.child(panel().child(dashed_note("暂无订阅，请导入配置")));
     };
@@ -715,6 +851,20 @@ fn tailscale(ui: Ui) -> View {
             ));
         }
         card = card.child(actions);
+
+        let tailscale_only = s["tailscaleOnly"] == true;
+        if !tailscale_only {
+            card = card.child(button("切到仅 Tailscale 模式", false, move || {
+                command(ui, json!({"op": "add_tailscale_profile"}));
+            }));
+        } else {
+            let exit_ready = s["tailscaleExitNode"] == true || !current_exit.is_empty();
+            card = card.child(note(if exit_ready {
+                "当前为「仅 Tailscale」模式：普通流量按「规则 / 全局 / 直连」经出口节点或直连；到「订阅」页激活其他订阅即可切回代理并自动停用小核。"
+            } else {
+                "当前为「仅 Tailscale」模式：未选择出口节点时仅 Tailnet 走内置小核，其余直连。在下方选择出口节点后即可按规则分流。"
+            }));
+        }
 
         if !auth_url.is_empty() && !logged_in {
             let link = auth_url.clone();

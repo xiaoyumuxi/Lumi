@@ -282,6 +282,35 @@ impl TailscaleManager {
         })
     }
 
+    pub(crate) async fn ensure_enabled_and_running(&self) -> Result<(), String> {
+        if self.route_config().is_some() {
+            return Ok(());
+        }
+        self.apply_config(ConfigUpdate {
+            enabled: Some(true),
+            ..Default::default()
+        })
+        .await
+        .map(|_| ())
+    }
+
+    pub(crate) async fn disable_and_stop(&self) {
+        let should_stop = {
+            let mut st = self.lock();
+            Self::prune_locked(&mut st);
+            st.config.enabled || st.running
+        };
+        if !should_stop {
+            return;
+        }
+        let _ = self
+            .apply_config(ConfigUpdate {
+                enabled: Some(false),
+                ..Default::default()
+            })
+            .await;
+    }
+
     /// Best-effort synchronous shutdown used from `Daemon::Drop`.
     pub(crate) fn shutdown_blocking(&self) {
         let (child, control, token) = {

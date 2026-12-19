@@ -692,14 +692,31 @@ pub fn pool_document_with_tailscale(
     Ok(pool)
 }
 
-/// True when no stored subscription profile is selected at all (empty id or an
-/// id that does not match any profile). Broken or duplicated selections are
-/// not treated as missing, so their own errors still surface.
+pub const TAILSCALE_PROFILE_FORMAT: &str = "Tailscale";
+
+pub fn is_tailscale_profile(p: &Value) -> bool {
+    p["format"] == TAILSCALE_PROFILE_FORMAT
+}
+
+pub fn active_is_tailscale(settings: &Value, profiles: &[Value]) -> bool {
+    let Some(id) = settings["activeProfileId"].as_str().filter(|s| text(s)) else {
+        return false;
+    };
+    profiles.iter().any(|p| p["id"] == id && is_tailscale_profile(p))
+}
+
+/// True when no stored proxy subscription profile is selected at all (empty id,
+/// an id that does not match any profile, or the built-in Tailscale profile
+/// card). Broken or duplicated selections are not treated as missing, so their
+/// own errors still surface.
 pub fn no_active_profile(settings: &Value, profiles: &[Value]) -> bool {
     let Some(id) = settings["activeProfileId"].as_str().filter(|s| text(s)) else {
         return true;
     };
-    !profiles.iter().any(|p| p["id"] == id)
+    match profiles.iter().find(|p| p["id"] == id) {
+        None => true,
+        Some(p) => is_tailscale_profile(p),
+    }
 }
 
 /// Routing document used by Tailscale-only mode. With an exit node configured

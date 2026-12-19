@@ -303,7 +303,11 @@ impl Ui {
                             if op == "rules" {
                                 self.new_rule_payload.set(String::new());
                             }
-                            self.message.set("已保存".into());
+                            self.message.set(if op == "add_tailscale_profile" {
+                                "已切到仅 Tailscale 模式".into()
+                            } else {
+                                "已保存".into()
+                            });
                         }
                     },
                 }

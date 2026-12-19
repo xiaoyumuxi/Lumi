@@ -12,6 +12,54 @@ const STORE: &str = "rill-mobile-v2.json";
 const LIMIT: usize = 16 << 20;
 const INVALID: &str = "移动配置无效";
 const SAVE: &str = "无法保存移动配置";
+pub const TAILSCALE_FORMAT: &str = "Tailscale";
+
+pub fn is_tailscale_profile(p: &Value) -> bool {
+    p["format"] == TAILSCALE_FORMAT
+}
+
+pub fn active_is_tailscale(db: &Value) -> bool {
+    active(db).is_ok_and(is_tailscale_profile)
+}
+
+pub fn is_tailscale_only(db: &Value) -> bool {
+    active(db).map_or(true, is_tailscale_profile)
+}
+
+pub fn add_tailscale_profile(db: &mut Value) -> Result<String, String> {
+    if let Some(existing) = db["profiles"]
+        .as_array()
+        .ok_or(INVALID)?
+        .iter()
+        .find(|p| is_tailscale_profile(p))
+        .and_then(|p| p["id"].as_str())
+    {
+        let id = existing.to_owned();
+        db["active"] = json!(id);
+        return Ok(id);
+    }
+    let next = db["next"].as_u64().ok_or(INVALID)?;
+    db["next"] = json!(next.checked_add(1).ok_or(INVALID)?);
+    let id = format!("m{next}");
+    let item = json!({
+        "id": id,
+        "name": "Tailscale",
+        "format": TAILSCALE_FORMAT,
+        "payload": "",
+        "source": null,
+        "hasUrl": false,
+        "nodes": 1,
+        "items": [{"name": "TAILSCALE", "protocol": "Tailscale"}],
+        "selected": "TAILSCALE",
+        "expire": null,
+        "total": null,
+        "used": null,
+        "skipped": 0
+    });
+    db["profiles"].as_array_mut().ok_or(INVALID)?.push(item);
+    db["active"] = json!(id);
+    Ok(id)
+}
 
 pub fn text<'a>(v: &'a Value, key: &str) -> Result<&'a str, String> {
     v[key].as_str().ok_or_else(|| INVALID.into())
@@ -222,20 +270,24 @@ pub fn plan_with_tailscale(
                 rules.push(json!({"type": kind, "payload": cidr, "target": "TAILSCALE"}));
             }
         }
-        if let Some(existing) = db["routing"]["rules"].as_array() {
-            rules.extend(existing.iter().cloned());
-        }
-        // In Tailscale-only mode without an Exit Node, keep non-tailnet
-        // traffic DIRECT so general internet access stays reachable.
-        let mode = if tailscale_only && !ts.exit_node {
-            json!("direct")
+        if tailscale_only && !ts.exit_node {
+            // In Tailscale-only mode without an Exit Node, route tailnet
+            // destinations through TAILSCALE and keep all other traffic DIRECT
+            // via rule mode + trailing MATCH so tailnet rules are not bypassed.
+            rules.push(json!({"type": "MATCH", "target": "DIRECT"}));
+            json!({
+                "mode": "rule",
+                "rules": rules,
+            })
         } else {
-            db["routing"]["mode"].clone()
-        };
-        json!({
-            "mode": mode,
-            "rules": rules,
-        })
+            if let Some(existing) = db["routing"]["rules"].as_array() {
+                rules.extend(existing.iter().cloned());
+            }
+            json!({
+                "mode": db["routing"]["mode"].clone(),
+                "rules": rules,
+            })
+        }
     } else {
         db["routing"].clone()
     };
@@ -252,14 +304,14 @@ pub fn plan_with_tailscale(
 }
 
 pub fn pool(db: &Value, only: Option<&str>) -> Result<Arc<OutboundPool>, String> {
-    let ts_route = if only.is_none() {
+    let ts_route = if only.is_none() || only == Some("TAILSCALE") {
         crate::tailscale::active_route()
     } else {
         None
     };
-    let active_profile = active(db).ok();
+    let active_proxy = active(db).ok().filter(|p| !is_tailscale_profile(p));
     let mut pool: Option<Arc<OutboundPool>> = None;
-    if let Some(p) = active_profile {
+    if let Some(p) = active_proxy {
         for (node, _) in profile::subscription::nodes(text(p, "payload")?)? {
             if only.is_some_and(|name| name != node.name) {
                 continue;
@@ -300,13 +352,13 @@ pub fn pool(db: &Value, only: Option<&str>) -> Result<Arc<OutboundPool>, String>
     }
 
     let pool = pool.ok_or(INVALID)?;
-    if let Some(p) = active_profile {
+    if let Some(p) = active_proxy {
         pool.select("GLOBAL", only.unwrap_or(text(p, "selected")?))
             .map_err(|_| INVALID)?;
     } else {
         pool.select("GLOBAL", "TAILSCALE").map_err(|_| INVALID)?;
     }
     pool.router()
-        .replace_plan(plan_with_tailscale(db, ts_route.as_ref(), active_profile.is_none())?);
+        .replace_plan(plan_with_tailscale(db, ts_route.as_ref(), active_proxy.is_none())?);
     Ok(pool)
 }

@@ -145,8 +145,9 @@ impl Daemon {
         } else {
             "Stopped"
         };
-        let tailscale_only =
-            self.worker.is_some() && config::no_active_profile(&self.settings, &self.profiles);
+        let tailscale_only = config::active_is_tailscale(&self.settings, &self.profiles)
+            || (self.worker.is_some()
+                && config::no_active_profile(&self.settings, &self.profiles));
         json!({"selectedNode":selected,"coreState":state,"supervisor":"lumi-rust","engine":"rill","tailscaleOnly":tailscale_only,"version":env!("CARGO_PKG_VERSION"),"mode":mode,"ruleCount":rule_count,"workerPid":self.worker.as_ref().map_or(0,Worker::pid),"startedAt":self.started,"restartCount":self.restarts,"lastError":self.error,"settings":self.public(),"activeProfileId":self.settings["activeProfileId"],"tailscaleState":tailscale_state,"tailscaleEmbedded":true,"tailscaleSocksAddr":tailscale_socks,"tailscaleExitNode":tailscale_exit_node,"goroutines":0,"memoryBytes":0,"uploadTotal":0u64,"downloadTotal":0u64,"uploadSpeed":0u64,"downloadSpeed":0u64,"activeConnections":0usize,"shards":0usize,"poolSize":0usize,"tunService":tun_service,"systemProxyActive":system_proxy_active,"tunActive":tun_active,"allowLan":allow_lan,"fakeIp":fake_ip,"dnsListen":dns_listen,"warnings":[]})
     }
     pub(crate) async fn stop(&mut self) -> Result<(), String> {
@@ -191,6 +192,11 @@ impl Daemon {
     }
     async fn launch(&mut self) -> Result<(), String> {
         self.validate_routes(&self.settings)?;
+        if config::active_is_tailscale(&self.settings, &self.profiles)
+            && self.tailscale().route_config().is_none()
+        {
+            self.tailscale().ensure_enabled_and_running().await?;
+        }
         let tailscale_route = self.tailscale().route_config();
         let (node, pool) = config::worker_plan(
             &self.settings,
@@ -312,29 +318,42 @@ impl Daemon {
         }
     }
     pub(crate) async fn apply(&mut self, mut next: V, activate: bool) -> Result<(), String> {
-        if next["activeProfileId"] != self.settings["activeProfileId"] {
+        let switching_profile = next["activeProfileId"] != self.settings["activeProfileId"];
+        let prev_is_ts = config::active_is_tailscale(&self.settings, &self.profiles);
+        let next_is_ts = config::active_is_tailscale(&next, &self.profiles);
+        if switching_profile {
             next["autoSwitch"] = json!(false);
             next["directFallback"] = json!(false);
             next["backupNode"] = json!("");
         }
         let named = self.validate_routes(&next)?;
         // Never rebind a trusted destination to a different subscription by name.
-        if named && next["activeProfileId"] != self.settings["activeProfileId"] {
+        if named && switching_profile {
             return Err("Remove node routes before switching profile".into());
         }
         self.check();
         let running = self.worker.is_some();
+        if switching_profile && next_is_ts {
+            self.tailscale().ensure_enabled_and_running().await?;
+        }
         if named
             || running
             || activate
             || next["autoSwitch"] == true
             || next["directFallback"] == true
         {
-            let tailscale_route = self.tailscale().route_config();
+            let tailscale_route = if switching_profile && prev_is_ts && !next_is_ts {
+                None
+            } else {
+                self.tailscale().route_config()
+            };
             config::worker_plan(&next, &self.profiles, &self.dir, tailscale_route.as_ref())?;
         }
         if running || activate {
             self.stop().await?;
+        }
+        if switching_profile && prev_is_ts && !next_is_ts {
+            self.tailscale().disable_and_stop().await;
         }
         // A revoked permission must not come back if the replacement worker cannot start.
         let revoked = (!self.settings["exitRoute"].is_null()

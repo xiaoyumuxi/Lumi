@@ -463,12 +463,80 @@ async fn delete_profile(State(s): State<Shared>, RoutePath(id): RoutePath<String
             let _ = d.start().await;
             return Err(bad(e));
         }
+        if config::is_tailscale_profile(&old_profile) {
+            d.tailscale().disable_and_stop().await;
+        }
     }
     let status = d.status();
     Ok(Json(json!({
         "deleted": id,
         "activeProfileId": d.settings["activeProfileId"].clone(),
         "status": status,
+    })))
+}
+
+async fn add_tailscale_profile(
+    State(s): State<Shared>,
+    body: Option<Json<V>>,
+) -> Reply {
+    let activate = body
+        .as_ref()
+        .and_then(|Json(v)| v["activate"].as_bool())
+        .unwrap_or(true);
+    let mut d = s.lock().await;
+    let mut created_idx = None;
+    let id = if let Some(existing) = d
+        .profiles
+        .iter()
+        .find(|p| config::is_tailscale_profile(p))
+        .and_then(|p| p["id"].as_str())
+    {
+        existing.to_owned()
+    } else {
+        let id = if d.profiles.iter().any(|p| p["id"] == "tailscale") {
+            format!("tailscale-{}", now())
+        } else {
+            "tailscale".to_owned()
+        };
+        let profile = json!({
+            "id": id,
+            "kind": "tailscale",
+            "name": "Tailscale",
+            "format": config::TAILSCALE_PROFILE_FORMAT,
+            "nodes": 1,
+            "rawConfig": "",
+            "selectedNode": "TAILSCALE",
+            "updated": now(),
+        });
+        d.profiles.push(profile);
+        let ppath = d.dir.join("profiles.json");
+        if let Err(e) = save(&ppath, &V::Array(d.profiles.clone())) {
+            d.profiles.pop();
+            return Err(bad(e));
+        }
+        created_idx = Some(d.profiles.len() - 1);
+        id
+    };
+    if activate {
+        let mut next = d.settings.clone();
+        next["activeProfileId"] = json!(id);
+        if let Err(e) = d.apply(next, true).await {
+            if let Some(idx) = created_idx {
+                d.profiles.remove(idx);
+                let _ = save(&d.dir.join("profiles.json"), &V::Array(d.profiles.clone()));
+            }
+            return Err(bad(e));
+        }
+    }
+    let profile_summary = d
+        .profiles
+        .iter()
+        .find(|p| p["id"] == id)
+        .map(summary)
+        .unwrap_or(V::Null);
+    Ok(Json(json!({
+        "profile": profile_summary,
+        "status": d.status(),
     })))
 }
 
@@ -1739,6 +1807,7 @@ pub(crate) fn app(s: Shared, addr: SocketAddr) -> Router {
  .route("/settings",get(|State(s):State<Shared>|async move{Json(s.lock().await.public())}).patch(patch))
  .route("/core/{action}",post(manage))
  .route("/profiles",get(|State(s):State<Shared>|async move{let d=s.lock().await;Json(json!({"profiles":d.profiles.iter().map(summary).collect::<Vec<_>>(),"activeProfileId":d.settings["activeProfileId"]}))}))
+ .route("/profiles/tailscale",post(add_tailscale_profile))
  .route("/profiles/import-file",post(import))
  .route("/profiles/{id}",method_patch(patch_profile).delete(delete_profile))
  .route("/profiles/{id}/raw",get(raw_profile))

@@ -467,25 +467,34 @@ fn sub_card(ui: Ui, status: &Value, profiles: &Value, span: u16) -> View {
         .unwrap_or("—")
         .to_owned();
     let tailscale_only = status["tailscaleOnly"] == true;
-    let name = profile
-        .and_then(|p| p["name"].as_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or(if tailscale_only {
-            if status["tailscaleExitNode"] == true {
-                "仅 Tailscale · 出口节点"
-            } else {
-                "仅 Tailscale · 直连"
-            }
-        } else if active_id.is_empty() {
-            "未选择订阅"
+    let is_ts_profile = profile.is_some_and(|p| p["format"] == "Tailscale");
+    let name = if tailscale_only || is_ts_profile {
+        if status["tailscaleExitNode"] == true {
+            "仅 Tailscale · 出口节点".to_owned()
         } else {
-            "配置摘要不可用"
-        })
-        .to_owned();
+            "仅 Tailscale · 直连".to_owned()
+        }
+    } else {
+        profile
+            .and_then(|p| p["name"].as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(if active_id.is_empty() {
+                "未选择订阅"
+            } else {
+                "配置摘要不可用"
+            })
+            .to_owned()
+    };
     let mut c = card().col_span(span).p(px(19.)).min_h(px(168.))
         .child(dashboard_header("当前订阅", "", dashboard_link("管理", move || ui.navigate(2))))
         .child(headline(name).text_size(px(15.)).truncate());
-    if let Some(p) = profile {
+    if is_ts_profile {
+        c = c
+            .child(note("使用内置 Tailscale 规则分流与 Exit Node；切回其他订阅时自动停用小核。"))
+            .child(row().justify_between()
+                .child(badge("内置小核", Tone::Blue, false))
+                .child(button("配置 Exit Node →", false, move || ui.navigate(3))));
+    } else if let Some(p) = profile {
         c = c.child(profile_usage(p));
         let mut footer = row().justify_between();
         if let Some((label, tone)) = expire_status(p["expire"].as_u64().unwrap_or_default()) {
@@ -499,11 +508,11 @@ fn sub_card(ui: Ui, status: &Value, profiles: &Value, span: u16) -> View {
     } else if !tailscale_only {
         c = c.child(note("导入并启用订阅后可查看用量。"));
     }
-    if !tailscale_only && profile.is_some() && status["tailscaleState"] == "Running" {
+    if !tailscale_only && !is_ts_profile {
         c = c.child(button("仅 Tailscale 模式", false, move || {
-            ui.patch(
-                "/api/v1/settings",
-                json!({"activeProfileId": ""}),
+            ui.request(
+                "/api/v1/profiles/tailscale",
+                json!({"activate": true}),
                 move |_| {
                     ui.message.set("已切到仅 Tailscale 模式".into());
                 },
@@ -1438,14 +1447,28 @@ fn profiles_card(ui: Ui, mode: Signal<u8>) -> View {
     let Some(items) = profiles["profiles"].as_array() else {
         return card().child(missing_list(&status, "订阅列表"));
     };
+    let has_ts_profile = items.iter().any(|p| p["format"] == "Tailscale");
+    let mut header_actions = row().gap_1p5();
+    if !has_ts_profile {
+        header_actions = header_actions.child(button("+ Tailscale", false, move || {
+            ui.request(
+                "/api/v1/profiles/tailscale",
+                json!({"activate": true}),
+                move |_| {
+                    ui.message.set("已添加并切到 Tailscale 模式".into());
+                },
+            );
+        }));
+    }
+    header_actions = header_actions.child(button("+ 新增", false, move || {
+        mode.set(0);
+        ui.message.set("请在上方导入订阅或配置".into());
+    }));
     let mut left = card().gap_2().child(row().justify_between()
         .child(headline(format!("全部订阅  {}", items.len())).text_size(px(14.)))
-        .child(button("+ 新增", false, move || {
-            mode.set(0);
-            ui.message.set("请在上方导入订阅或配置".into());
-        })));
+        .child(header_actions));
     if items.is_empty() {
-        return left.child(dashed_note("还没有配置。导入并预览后，选择节点连接。"));
+        return left.child(dashed_note("还没有配置。导入并预览后选择节点连接，或点击「+ Tailscale」直接使用内置 Tailscale 规则分流。"));
     }
     let target = ui.selected_profile_id.get();
     let detail = items
@@ -1507,9 +1530,13 @@ fn profiles_card(ui: Ui, mode: Signal<u8>) -> View {
                     )),
             )
             .child(subscription_meter(p))
-            .child(row().justify_between()
-                .child(note(subscription_usage(p)).text_size(px(11.)))
-                .child(note(subscription_node_count(p)).text_size(px(11.))));
+            .child(if p["format"] == "Tailscale" {
+                row().child(note("内置小核 · 规则分流 / Exit Node").text_size(px(11.)))
+            } else {
+                row().justify_between()
+                    .child(note(subscription_usage(p)).text_size(px(11.)))
+                    .child(note(subscription_node_count(p)).text_size(px(11.)))
+            });
         left = left.child(entry);
     }
     let right = profile_item(ui, detail, active);
@@ -1551,7 +1578,7 @@ fn subscription_meter(p: &Value) -> View {
 
 fn profile_item(ui: Ui, p: &Value, active_id: &str) -> View {
     let id = string(p, "id").to_owned();
-
+    let is_ts = p["format"] == "Tailscale";
     let has_url = p["hasUrl"] == true;
     let is_active = valid_profile_id(&id) && id == active_id;
     let display_name = match string(p, "name") {
@@ -1570,6 +1597,25 @@ fn profile_item(ui: Ui, p: &Value, active_id: &str) -> View {
         actions = actions.child(button("设为当前", false, move || {
             ui.activate_profile(target.clone())
         }));
+    }
+    if is_ts {
+        actions = actions.child(button("前往配置 Exit Node →", false, move || ui.navigate(3)));
+        if valid_profile_id(&id) {
+            let delete_id = id.clone();
+            let name = string(p, "name").to_owned();
+            actions = actions.child(button("删除", false, move || {
+                ui.show_profile_layer(ProfileLayer::Delete {
+                    id: delete_id.clone(),
+                    name: name.clone(),
+                    active: is_active,
+                })
+            }));
+        }
+        return item
+            .child(row().justify_between().child(title).child(actions))
+            .child(note(
+                "仅使用内置 Tailscale 小核进行规则分流与 Exit Node 出站；切换到此卡片时按需拉起小核，切回其他订阅或删除此卡片时自动停用小核。",
+            ));
     }
     if has_url && valid_profile_id(&id) {
         let target = id.clone();
@@ -3617,14 +3663,11 @@ fn tailnet(ui: Ui) -> View {
             }
             let live_status = ui.status.get();
             let tailscale_only = live_status["tailscaleOnly"] == true;
-            let has_profile = live_status["activeProfileId"]
-                .as_str()
-                .is_some_and(|id| !id.is_empty());
-            if enabled && running && !tailscale_only && has_profile {
+            if !tailscale_only {
                 actions = actions.child(button("仅 Tailscale 模式", false, move || {
-                    ui.patch(
-                        "/api/v1/settings",
-                        json!({"activeProfileId": ""}),
+                    ui.request(
+                        "/api/v1/profiles/tailscale",
+                        json!({"activate": true}),
                         move |_| {
                             ui.message.set("已切到仅 Tailscale 模式".into());
                         },
@@ -3694,9 +3737,9 @@ fn tailnet(ui: Ui) -> View {
             if tailscale_only {
                 let exit_ready = ui.status.get()["tailscaleExitNode"] == true;
                 c = c.child(note(if exit_ready {
-                    "当前为「仅 Tailscale」模式：内置小核已选择出口节点，普通流量按运行模式与路由规则经出口节点或直连，订阅节点不参与。到「订阅」页把配置设为当前即可恢复代理模式。"
+                    "当前为「仅 Tailscale」模式：内置小核已选择出口节点，普通流量按运行模式与路由规则经出口节点或直连，订阅节点不参与。到「订阅」页把其他配置设为当前即可切回代理模式并自动停用小核。"
                 } else {
-                    "当前为「仅 Tailscale」模式：未选择出口节点时，只有 Tailscale 网段与 *.ts.net 走内置小核，其余流量直连。在下方设备列表把带「出口」能力的设备设为出口节点后，普通流量即可按运行模式与路由规则经出口节点；订阅节点不参与。到「订阅」页把配置设为当前即可恢复代理模式。"
+                    "当前为「仅 Tailscale」模式：未选择出口节点时，只有 Tailscale 网段与 *.ts.net 走内置小核，其余流量直连。在下方设备列表把带「出口」能力的设备设为出口节点后，普通流量即可按运行模式与路由规则经出口节点；到「订阅」页把其他配置设为当前即可切回代理模式并自动停用小核。"
                 }));
             }
             if can_logout && confirm_logout {

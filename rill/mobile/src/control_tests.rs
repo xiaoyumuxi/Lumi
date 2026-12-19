@@ -226,3 +226,111 @@ async fn hot_changes_commit_before_switching() {
     live.sample((0, 0), Duration::from_secs(2));
     assert_eq!(live.samples.lock().unwrap()[0], (16, 32));
 }
+
+#[test]
+fn tailscale_profile_card_switches_and_disables_helper() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    import(dir);
+
+    let db = store::read(dir).unwrap();
+    assert!(!store::active_is_tailscale(&db));
+    let rev = db["revision"].as_u64().unwrap();
+
+    // Add Tailscale profile card and activate it.
+    request(dir, &json!({"op": "add_tailscale_profile", "revision": rev})).unwrap();
+    let db = store::read(dir).unwrap();
+    assert!(store::active_is_tailscale(&db));
+    assert_eq!(db["profiles"].as_array().unwrap().len(), 2);
+    let ts_id = db["active"].as_str().unwrap().to_owned();
+    assert_eq!(store::active(&db).unwrap()["format"], store::TAILSCALE_FORMAT);
+    assert!(tailscale::load_config(dir).enabled);
+
+    // Calling add_tailscale_profile again reuses the existing card.
+    let rev = db["revision"].as_u64().unwrap();
+    request(dir, &json!({"op": "add_tailscale_profile", "revision": rev})).unwrap();
+    let db = store::read(dir).unwrap();
+    assert_eq!(db["profiles"].as_array().unwrap().len(), 2);
+    assert_eq!(db["active"], ts_id);
+
+    // Snapshot reports tailscaleOnly = true.
+    let snap = request(dir, &json!({"op": "snapshot", "tab": 0})).unwrap();
+    assert_eq!(snap["status"]["tailscaleOnly"], true);
+    assert_eq!(snap["status"]["activeProfileId"], ts_id);
+
+    // Verify rule routing with/without Exit Node in Tailscale-only mode.
+    let rev = db["revision"].as_u64().unwrap();
+    request(dir, &json!({"op": "mode", "mode": "rule", "revision": rev})).unwrap();
+    let rev = store::read(dir).unwrap()["revision"].as_u64().unwrap();
+    request(
+        dir,
+        &json!({
+            "op": "rules",
+            "rules": [{"type": "DOMAIN-SUFFIX", "payload": "cn.example", "target": "DIRECT"}],
+            "revision": rev
+        }),
+    )
+    .unwrap();
+    let db = store::read(dir).unwrap();
+    let ts_no_exit = tailscale::TailscaleRoute {
+        socks_addr: "127.0.0.1:1055".into(),
+        accept_routes: true,
+        exit_node: false,
+        advertised_subnets: vec![],
+    };
+    let plan_no_exit = store::plan_with_tailscale(&db, Some(&ts_no_exit), true).unwrap();
+    assert_eq!(
+        plan_no_exit
+            .evaluate(NetProto::Tcp, &Target::from_address("global.example:443").unwrap())
+            .action
+            .label(),
+        "DIRECT"
+    );
+    assert_eq!(
+        plan_no_exit
+            .evaluate(NetProto::Tcp, &Target::from_address("box.tail.ts.net:443").unwrap())
+            .action
+            .label(),
+        "TAILSCALE"
+    );
+
+    let ts_with_exit = tailscale::TailscaleRoute {
+        exit_node: true,
+        ..ts_no_exit
+    };
+    let plan_with_exit = store::plan_with_tailscale(&db, Some(&ts_with_exit), true).unwrap();
+    assert_eq!(
+        plan_with_exit
+            .evaluate(NetProto::Tcp, &Target::from_address("sub.cn.example:443").unwrap())
+            .action
+            .label(),
+        "DIRECT"
+    );
+    assert_eq!(
+        plan_with_exit
+            .evaluate(NetProto::Tcp, &Target::from_address("global.example:443").unwrap())
+            .action
+            .label(),
+        "GLOBAL"
+    );
+
+    // Switching back to normal subscription disables Tailscale helper automatically.
+    let rev = db["revision"].as_u64().unwrap();
+    request(dir, &json!({"op": "activate", "id": "m1", "revision": rev})).unwrap();
+    let db = store::read(dir).unwrap();
+    assert!(!store::active_is_tailscale(&db));
+    assert!(!tailscale::load_config(dir).enabled);
+    let snap = request(dir, &json!({"op": "snapshot", "tab": 0})).unwrap();
+    assert_eq!(snap["status"]["tailscaleOnly"], false);
+
+    // Re-activating then deleting the Tailscale card cleans up and disables helper.
+    let rev = db["revision"].as_u64().unwrap();
+    request(dir, &json!({"op": "activate", "id": ts_id, "revision": rev})).unwrap();
+    assert!(tailscale::load_config(dir).enabled);
+    let rev = store::read(dir).unwrap()["revision"].as_u64().unwrap();
+    request(dir, &json!({"op": "delete", "id": ts_id, "revision": rev})).unwrap();
+    let db = store::read(dir).unwrap();
+    assert_eq!(db["profiles"].as_array().unwrap().len(), 1);
+    assert_eq!(db["active"], "");
+    assert!(!tailscale::load_config(dir).enabled);
+}

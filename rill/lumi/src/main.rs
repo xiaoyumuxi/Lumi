@@ -86,7 +86,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tun_service: tun_service::TunServiceClient::new(),
         dns_listen: None,
     };
-    tailscale::manager_for(&d.dir).resume_if_enabled().await;
+    if config::active_is_tailscale(&d.settings, &d.profiles) {
+        let _ = tailscale::manager_for(&d.dir)
+            .ensure_enabled_and_running()
+            .await;
+    } else {
+        tailscale::manager_for(&d.dir).resume_if_enabled().await;
+    }
     let tailscale_ready = tailscale::manager_for(&d.dir).route_config().is_some();
     if !d.profiles.is_empty()
         || (config::no_active_profile(&d.settings, &d.profiles) && tailscale_ready)

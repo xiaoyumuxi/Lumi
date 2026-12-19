@@ -49,8 +49,12 @@ fn start(dir: PathBuf, fd: OwnedFd) -> Result<(), String> {
                 return;
             };
             rt.block_on(async move {
-                let _ = tailscale::ensure_running_if_enabled(&dir);
                 let Ok(db)=store::read(&dir) else{return};
+                if store::active_is_tailscale(&db) {
+                    let _ = tailscale::ensure_running(&dir);
+                } else {
+                    let _ = tailscale::ensure_running_if_enabled(&dir);
+                }
                 let Ok(pool)=store::pool(&db,None) else{return};
                 let Ok(config)=rill::dns::DnsConfig::from_value(&db["dns"]) else{return};
                 let live=control::Live::new(pool);
