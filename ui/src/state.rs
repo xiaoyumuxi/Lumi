@@ -112,7 +112,11 @@ pub(super) struct Ui {
     pub rulesets: Signal<Value>,
     pub new_ruleset_name: Signal<String>,
     pub new_ruleset_source: Signal<String>,
+    pub new_ruleset_url: Signal<String>,
     pub confirm_delete_ruleset: Signal<Option<String>>,
+    pub selected_rule_profile: Signal<String>,
+    pub new_rp_id: Signal<String>,
+    pub new_rp_name: Signal<String>,
     pub edit_profile_id: Signal<Option<String>>,
     pub edit_profile_name: Signal<String>,
     pub edit_profile_raw: Signal<String>,
@@ -217,7 +221,11 @@ impl Ui {
             rulesets: signal(Value::Null),
             new_ruleset_name: signal(String::new()),
             new_ruleset_source: signal(String::new()),
+            new_ruleset_url: signal(String::new()),
             confirm_delete_ruleset: signal(None),
+            selected_rule_profile: signal(String::new()),
+            new_rp_id: signal(String::new()),
+            new_rp_name: signal(String::new()),
             edit_profile_id: signal(None),
             edit_profile_name: signal(String::new()),
             edit_profile_raw: signal(String::new()),
@@ -332,7 +340,7 @@ impl Ui {
         let tab = self.tab.get_untracked();
         let tail = is_desktop() && matches!(tab, 0 | 3);
         let want_nodes = matches!(tab, 0 | 1 | 4 | 8);
-        let want_rules = tab == 4;
+        let want_rules = matches!(tab, 2 | 4);
         let want_logs = tab == 6 && !self.logs_paused.get_untracked();
         let want_connectivity = tab == 7 && self.conn_targets.get_untracked().is_null();
         let want_connections = tab == 5;

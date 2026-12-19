@@ -10,7 +10,7 @@ use axum::{
     http::{Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{delete, get, patch as method_patch, post},
+    routing::{delete, get, patch as method_patch, post, put},
 };
 use base64::Engine;
 use serde_json::{Value as V, json};
@@ -64,6 +64,7 @@ fn summary(p: &V) -> V {
         "total",
         "expire",
         "selectedNode",
+        "ruleProfileId",
     ] {
         if !p[key].is_null() {
             v[key] = p[key].clone()
@@ -329,6 +330,7 @@ async fn patch_profile(
                 | "intervalHours"
                 | "injectTailscale"
                 | "injectTailscaleOverride"
+                | "ruleProfileId"
         ) {
             return Err(bad("unsupported profile field"));
         }
@@ -357,12 +359,33 @@ async fn patch_profile(
         }
         None => None,
     };
+    let new_rule_profile = match obj.get("ruleProfileId") {
+        None => None,
+        Some(V::Null) => Some(String::new()),
+        Some(V::String(text)) => Some(text.trim().to_owned()),
+        Some(_) => return Err(bad("invalid ruleProfileId")),
+    };
     let mut d = s.lock().await;
     let idx = index_of(&d, &id).ok_or_else(|| missing("profile not found"))?;
     let old = d.profiles[idx].clone();
     let mut next = old.clone();
     subscription_refresh::preferences(&mut next, &body).map_err(bad)?;
     set_injection(&mut next, &body)?;
+    let mut rule_profile_changed = false;
+    if let Some(rp_id) = new_rule_profile {
+        if !config::rule_profile_exists(&d.settings, &rp_id) {
+            return Err(bad(format!("unknown rule profile: {rp_id}")));
+        }
+        let prev_rp = old["ruleProfileId"].as_str().unwrap_or("");
+        rule_profile_changed = prev_rp != rp_id;
+        if rp_id.is_empty() {
+            if let Some(map) = next.as_object_mut() {
+                map.remove("ruleProfileId");
+            }
+        } else {
+            next["ruleProfileId"] = json!(rp_id);
+        }
+    }
     let preference = config::injection_override(&next).map_err(bad)?;
     let previous = config::injection_override(&old).map_err(bad)?;
     if let Some(name) = new_name {
@@ -389,7 +412,7 @@ async fn patch_profile(
         next["updated"] = json!(now());
     }
     let active = d.settings["activeProfileId"] == id.as_str();
-    let validate = active && (raw_changed || preference != previous);
+    let validate = active && (raw_changed || preference != previous || rule_profile_changed);
     let mut reload = false;
     d.profiles[idx] = next.clone();
     if validate {
@@ -398,7 +421,9 @@ async fn patch_profile(
             .as_ref()
             .is_some_and(|ts| ts.applies_to(previous) != ts.applies_to(preference));
         reload = (raw_changed || split_changed) && d.is_running();
-        if let Err(e) = config::worker_plan(&d.settings, &d.profiles, &d.dir, route.as_ref()) {
+        if !config::no_active_profile(&d.settings, &d.profiles)
+            && let Err(e) = config::worker_plan(&d.settings, &d.profiles, &d.dir, route.as_ref())
+        {
             d.profiles[idx] = old;
             return Err(bad(e));
         }
@@ -423,6 +448,18 @@ async fn patch_profile(
             d.start()
                 .await
                 .map_err(|_| bad("previous profile restored; worker stopped"))?;
+            return Err(bad(e));
+        }
+    } else if active && rule_profile_changed && d.worker.is_some() {
+        let ts_route = d.tailscale().route_config();
+        let (_, routing) =
+            compiled_routing_for(&d.dir, &d.settings, &d.profiles, ts_route.as_ref())
+                .map_err(bad)?;
+        if let Some(worker) = &d.worker
+            && let Err(e) = worker.update_rules(routing).await
+        {
+            d.profiles[idx] = old;
+            let _ = save(&path, &V::Array(d.profiles.clone()));
             return Err(bad(e));
         }
     }
@@ -475,10 +512,7 @@ async fn delete_profile(State(s): State<Shared>, RoutePath(id): RoutePath<String
     })))
 }
 
-async fn add_tailscale_profile(
-    State(s): State<Shared>,
-    body: Option<Json<V>>,
-) -> Reply {
+async fn add_tailscale_profile(State(s): State<Shared>, body: Option<Json<V>>) -> Reply {
     let activate = body
         .as_ref()
         .and_then(|Json(v)| v["activate"].as_bool())
@@ -749,17 +783,80 @@ fn compiled_routing_for(
     profiles: &[V],
     tailscale_route: Option<&config::TailscaleRouteConfig>,
 ) -> Result<(rill::router::RulePlan, V), String> {
+    let resolved = config::settings_with_resolved_rules(settings, profiles);
     let Some(route) = tailscale_route else {
-        return compiled_routing(dir, settings);
+        return compiled_routing(dir, &resolved);
     };
-    let mode = settings_mode(settings)?;
+    let mode = settings_mode(&resolved)?;
     let Some(routing) = config::effective_routing_document(settings, profiles, dir, Some(route))?
     else {
         // A profile may opt out while the global helper is still running.
-        return compiled_routing(dir, settings);
+        return compiled_routing(dir, &resolved);
     };
     let plan = rill::router::compile_routing_value(&routing, mode, true)?;
     Ok((plan, routing))
+}
+
+fn rule_profiles_summary(settings: &V, profiles: &[V]) -> Vec<V> {
+    let default_id = settings
+        .get("defaultRuleProfile")
+        .and_then(V::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("global");
+    let used_by = |rp_id: &str| -> Vec<V> {
+        profiles
+            .iter()
+            .filter(|p| {
+                let bound = p["ruleProfileId"].as_str().unwrap_or("");
+                if bound.is_empty() {
+                    rp_id == default_id
+                } else {
+                    bound == rp_id
+                }
+            })
+            .map(|p| {
+                json!({
+                    "id": p["id"],
+                    "name": p["name"],
+                })
+            })
+            .collect()
+    };
+    let mut out = Vec::new();
+    for mut builtin in rill::router::builtin_rule_profiles() {
+        let id = builtin["id"].as_str().unwrap_or("").to_owned();
+        builtin["isDefault"] = json!(default_id == id);
+        builtin["usedBy"] = json!(used_by(&id));
+        out.push(builtin);
+    }
+    let global_rules = match settings.get("rules") {
+        Some(v) if v.is_array() => v.clone(),
+        _ => json!([]),
+    };
+    out.push(json!({
+        "id": "global",
+        "name": "全局自定义规则",
+        "builtin": false,
+        "editable": true,
+        "deletable": false,
+        "description": "默认全局分流规则列表",
+        "rules": global_rules,
+        "isDefault": default_id == "global",
+        "usedBy": used_by("global"),
+    }));
+    if let Some(custom) = settings.get("ruleProfiles").and_then(V::as_array) {
+        for item in custom {
+            let id = item["id"].as_str().unwrap_or("");
+            let mut entry = item.clone();
+            entry["builtin"] = json!(false);
+            entry["editable"] = json!(true);
+            entry["deletable"] = json!(true);
+            entry["isDefault"] = json!(default_id == id);
+            entry["usedBy"] = json!(used_by(id));
+            out.push(entry);
+        }
+    }
+    out
 }
 
 fn exit_route_rows(d: &Daemon) -> Result<Vec<V>, String> {
@@ -800,10 +897,19 @@ async fn rules_list(State(s): State<Shared>) -> Reply {
     let (plan, _) =
         compiled_routing_for(&d.dir, &d.settings, &d.profiles, ts_route.as_ref()).map_err(bad)?;
     let mode = settings_mode(&d.settings).map_err(bad)?;
+    let default_rp = d
+        .settings
+        .get("defaultRuleProfile")
+        .and_then(V::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("global");
     Ok(Json(json!({
         "mode": mode.as_str(),
         "rules": plan.describe_rules(),
         "ruleSets": rulesets::list(&d.dir),
+        "ruleProfiles": rule_profiles_summary(&d.settings, &d.profiles),
+        "activeRuleProfileId": config::active_rule_profile_id(&d.settings, &d.profiles),
+        "defaultRuleProfile": default_rp,
         "tailscaleRoutes": exit_route_rows(&d).map_err(bad)?,
     })))
 }
@@ -1038,17 +1144,24 @@ async fn set_mode(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
     Ok(Json(d.status()))
 }
 
+fn rules_array_references_set(rules: &V, name: &str) -> bool {
+    rules.as_array().into_iter().flatten().any(|rule| {
+        rule["type"]
+            .as_str()
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("RULE-SET"))
+            && rule["payload"].as_str() == Some(name)
+    })
+}
+
 fn rules_reference_set(settings: &V, name: &str) -> bool {
-    settings["rules"]
+    if rules_array_references_set(&settings["rules"], name) {
+        return true;
+    }
+    settings["ruleProfiles"]
         .as_array()
         .into_iter()
         .flatten()
-        .any(|rule| {
-            rule["type"]
-                .as_str()
-                .is_some_and(|kind| kind.eq_ignore_ascii_case("RULE-SET"))
-                && rule["payload"].as_str() == Some(name)
-        })
+        .any(|rp| rules_array_references_set(&rp["rules"], name))
 }
 
 async fn rulesets_list(State(s): State<Shared>) -> Json<V> {
@@ -1059,34 +1172,56 @@ async fn rulesets_list(State(s): State<Shared>) -> Json<V> {
 async fn rulesets_create(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
     let obj = body.as_object().ok_or_else(|| bad("object required"))?;
     for key in obj.keys() {
-        if !matches!(key.as_str(), "name" | "source" | "rrsBase64") {
+        if !matches!(key.as_str(), "name" | "source" | "rrsBase64" | "url") {
             return Err(bad("unsupported rule set field"));
         }
     }
     let name = obj
         .get("name")
         .and_then(V::as_str)
-        .ok_or_else(|| bad("name required"))?;
-    if !rulesets::valid_name(name) {
+        .ok_or_else(|| bad("name required"))?
+        .to_owned();
+    if !rulesets::valid_name(&name) {
         return Err(bad("invalid rule set name"));
     }
     let source = match obj.get("source") {
         None | Some(V::Null) => None,
-        Some(V::String(text)) => Some(text.as_str()),
+        Some(V::String(text)) => Some(text.clone()),
         Some(_) => return Err(bad("source must be a string")),
     };
     let encoded = match obj.get("rrsBase64") {
         None | Some(V::Null) => None,
-        Some(V::String(text)) => Some(text.as_str()),
+        Some(V::String(text)) => Some(text.clone()),
         Some(_) => return Err(bad("rrsBase64 must be a string")),
     };
-    let d = s.lock().await;
-    let summary = match (source, encoded) {
-        (Some(source), None) => rulesets::save_from_source(&d.dir, name, source).map_err(bad)?,
-        (None, Some(encoded)) => rulesets::save_from_base64(&d.dir, name, encoded).map_err(bad)?,
-        _ => return Err(bad("provide exactly one of source or rrsBase64")),
+    let url = match obj.get("url") {
+        None | Some(V::Null) => None,
+        Some(V::String(text)) => Some(text.clone()),
+        Some(_) => return Err(bad("url must be a string")),
     };
-    if rules_reference_set(&d.settings, name) && d.worker.is_some() {
+    let summary = match (source, encoded, url) {
+        (Some(source), None, None) => {
+            let d = s.lock().await;
+            rulesets::save_from_source(&d.dir, &name, &source).map_err(bad)?
+        }
+        (None, Some(encoded), None) => {
+            let d = s.lock().await;
+            rulesets::save_from_base64(&d.dir, &name, &encoded).map_err(bad)?
+        }
+        (None, None, Some(url)) => {
+            let dir = { s.lock().await.dir.clone() };
+            let name_clone = name.clone();
+            tokio::task::spawn_blocking(move || {
+                rulesets::fetch_and_save_from_url(&dir, &name_clone, &url)
+            })
+            .await
+            .map_err(|_| bad("规则集下载任务中断"))?
+            .map_err(bad)?
+        }
+        _ => return Err(bad("provide exactly one of source, rrsBase64, or url")),
+    };
+    let d = s.lock().await;
+    if rules_reference_set(&d.settings, &name) && d.worker.is_some() {
         let ts_route = d.tailscale().route_config();
         let (_, routing) =
             compiled_routing_for(&d.dir, &d.settings, &d.profiles, ts_route.as_ref())
@@ -1101,6 +1236,233 @@ async fn rulesets_create(State(s): State<Shared>, Json(body): Json<V>) -> Reply 
             .push("info", "daemon", &format!("热更新规则集: {name}"));
     }
     Ok(Json(summary))
+}
+
+async fn rulesets_update(State(s): State<Shared>, RoutePath(name): RoutePath<String>) -> Reply {
+    if !rulesets::valid_name(&name) {
+        return Err(bad("invalid rule set name"));
+    }
+    let (dir, url) = {
+        let d = s.lock().await;
+        let url = rulesets::source_url(&d.dir, &name)
+            .map_err(bad)?
+            .ok_or_else(|| bad("该规则集未记录远程链接，无法自动更新"))?;
+        (d.dir.clone(), url)
+    };
+    let name_clone = name.clone();
+    let summary = tokio::task::spawn_blocking(move || {
+        rulesets::fetch_and_save_from_url(&dir, &name_clone, &url)
+    })
+    .await
+    .map_err(|_| bad("规则集更新任务中断"))?
+    .map_err(bad)?;
+    let d = s.lock().await;
+    if rules_reference_set(&d.settings, &name) && d.worker.is_some() {
+        let ts_route = d.tailscale().route_config();
+        let (_, routing) =
+            compiled_routing_for(&d.dir, &d.settings, &d.profiles, ts_route.as_ref())
+                .map_err(bad)?;
+        if let Some(worker) = &d.worker {
+            let result = worker.update_rules(routing).await;
+            if let Err(e) = result {
+                return Err(bad(e));
+            }
+        }
+        d.logs.push(
+            "info",
+            "daemon",
+            &format!("已远程更新并热重载规则集: {name}"),
+        );
+    }
+    Ok(Json(summary))
+}
+
+async fn rule_profiles_save(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
+    let obj = body.as_object().ok_or_else(|| bad("object required"))?;
+    for key in obj.keys() {
+        if !matches!(key.as_str(), "id" | "name" | "description" | "rules") {
+            return Err(bad("unsupported rule profile field"));
+        }
+    }
+    let id = obj
+        .get("id")
+        .and_then(V::as_str)
+        .ok_or_else(|| bad("id required"))?
+        .trim()
+        .to_owned();
+    if !config::valid_rule_profile_id(&id) {
+        return Err(bad(
+            "规则方案 ID 仅支持英文、数字、- 和 _，且不可与内置冲突",
+        ));
+    }
+    let name = obj
+        .get("name")
+        .and_then(V::as_str)
+        .ok_or_else(|| bad("name required"))?
+        .trim()
+        .to_owned();
+    let description = obj
+        .get("description")
+        .and_then(V::as_str)
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default();
+    let rules = obj
+        .get("rules")
+        .ok_or_else(|| bad("rules required"))?
+        .clone();
+    let specs = rill::router::parse_rules_value(&rules).map_err(bad)?;
+    let mut d = s.lock().await;
+    // Validate referenced .rrs sets exist before saving.
+    let (sets, _) = rulesets::load_referenced(&d.dir, &specs).map_err(bad)?;
+    rill::router::RulePlan::compile(rill::router::RoutingMode::Rule, &specs, &sets).map_err(bad)?;
+
+    let mut next = d.settings.clone();
+    let mut list = next
+        .get("ruleProfiles")
+        .and_then(V::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let entry = json!({
+        "id": id,
+        "name": name,
+        "description": description,
+        "rules": rules,
+    });
+    if let Some(existing) = list
+        .iter_mut()
+        .find(|item| item["id"].as_str() == Some(&id))
+    {
+        *existing = entry;
+    } else {
+        list.push(entry);
+    }
+    next["ruleProfiles"] = V::Array(list);
+    config::validate(&next).map_err(bad)?;
+
+    let prev = d.settings.clone();
+    let active_rp = config::active_rule_profile_id(&next, &d.profiles);
+    let ts_route = d.tailscale().route_config();
+    let hot_routing = if active_rp == id && d.worker.is_some() {
+        let (_, routing) =
+            compiled_routing_for(&d.dir, &next, &d.profiles, ts_route.as_ref()).map_err(bad)?;
+        Some(routing)
+    } else {
+        None
+    };
+    d.settings = next;
+    if let Err(e) = save(&d.dir.join("settings.json"), &d.settings) {
+        d.settings = prev;
+        return Err(bad(e));
+    }
+    if let (Some(worker), Some(routing)) = (&d.worker, hot_routing)
+        && let Err(e) = worker.update_rules(routing).await
+    {
+        return Err(bad(e));
+    }
+    d.logs.push(
+        "info",
+        "daemon",
+        &format!("保存分流规则方案: {name} ({id})"),
+    );
+    Ok(Json(json!({
+        "ruleProfiles": rule_profiles_summary(&d.settings, &d.profiles),
+        "activeRuleProfileId": config::active_rule_profile_id(&d.settings, &d.profiles),
+    })))
+}
+
+async fn rule_profiles_set_default(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
+    let id = body
+        .get("id")
+        .and_then(V::as_str)
+        .ok_or_else(|| bad("id required"))?
+        .trim()
+        .to_owned();
+    let mut d = s.lock().await;
+    if !config::rule_profile_exists(&d.settings, &id) {
+        return Err(bad(format!("unknown rule profile: {id}")));
+    }
+    let mut next = d.settings.clone();
+    if id.is_empty() || id == "global" {
+        if let Some(map) = next.as_object_mut() {
+            map.remove("defaultRuleProfile");
+        }
+    } else {
+        next["defaultRuleProfile"] = json!(id);
+    }
+    config::validate(&next).map_err(bad)?;
+    let ts_route = d.tailscale().route_config();
+    let hot_routing = if d.worker.is_some() {
+        let (_, routing) =
+            compiled_routing_for(&d.dir, &next, &d.profiles, ts_route.as_ref()).map_err(bad)?;
+        Some(routing)
+    } else {
+        None
+    };
+    let prev = d.settings.clone();
+    d.settings = next;
+    if let Err(e) = save(&d.dir.join("settings.json"), &d.settings) {
+        d.settings = prev;
+        return Err(bad(e));
+    }
+    if let (Some(worker), Some(routing)) = (&d.worker, hot_routing)
+        && let Err(e) = worker.update_rules(routing).await
+    {
+        return Err(bad(e));
+    }
+    Ok(Json(json!({
+        "defaultRuleProfile": d.settings.get("defaultRuleProfile").and_then(V::as_str).unwrap_or("global"),
+        "ruleProfiles": rule_profiles_summary(&d.settings, &d.profiles),
+        "activeRuleProfileId": config::active_rule_profile_id(&d.settings, &d.profiles),
+    })))
+}
+
+async fn rule_profiles_delete(State(s): State<Shared>, RoutePath(id): RoutePath<String>) -> Reply {
+    if !config::valid_rule_profile_id(&id) {
+        return Err(bad("内置或全局规则方案不可删除"));
+    }
+    let mut d = s.lock().await;
+    if d.profiles
+        .iter()
+        .any(|p| p["ruleProfileId"].as_str() == Some(&id))
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({"error": "有订阅正在使用该规则方案，请先切换订阅的规则方案"})),
+        ));
+    }
+    let mut next = d.settings.clone();
+    let mut list = next
+        .get("ruleProfiles")
+        .and_then(V::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let before = list.len();
+    list.retain(|item| item["id"].as_str() != Some(&id));
+    if list.len() == before {
+        return Err(missing("rule profile not found"));
+    }
+    next["ruleProfiles"] = V::Array(list);
+    if next.get("defaultRuleProfile").and_then(V::as_str) == Some(&id)
+        && let Some(map) = next.as_object_mut()
+    {
+        map.remove("defaultRuleProfile");
+    }
+    config::validate(&next).map_err(bad)?;
+    let prev = d.settings.clone();
+    d.settings = next;
+    if let Err(e) = save(&d.dir.join("settings.json"), &d.settings) {
+        d.settings = prev;
+        return Err(bad(e));
+    }
+    if d.worker.is_some() {
+        let ts_route = d.tailscale().route_config();
+        if let Ok((_, routing)) =
+            compiled_routing_for(&d.dir, &d.settings, &d.profiles, ts_route.as_ref())
+        {
+            let _ = d.worker.as_ref().unwrap().update_rules(routing).await;
+        }
+    }
+    Ok(Json(json!({"deleted": id})))
 }
 
 async fn rulesets_delete(State(s): State<Shared>, RoutePath(name): RoutePath<String>) -> Reply {
@@ -1823,8 +2185,12 @@ pub(crate) fn app(s: Shared, addr: SocketAddr) -> Router {
  .route("/mode",post(set_mode))
  .route("/rules",get(rules_list).put(save_rules).post(save_rules))
  .route("/rules/match",post(rules_match))
+ .route("/rule-profiles",post(rule_profiles_save))
+ .route("/rule-profiles/default",put(rule_profiles_set_default).post(rule_profiles_set_default))
+ .route("/rule-profiles/{id}",delete(rule_profiles_delete))
  .route("/rulesets",get(rulesets_list).post(rulesets_create))
  .route("/rulesets/{name}",delete(rulesets_delete))
+ .route("/rulesets/{name}/update",post(rulesets_update))
  .route("/tun/service",get(tun_service_status).post(tun_service_status))
  .route("/tun/service/plan",post(tun_service_plan))
  .route("/tun/service/install",post(tun_service_install))

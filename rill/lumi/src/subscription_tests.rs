@@ -770,7 +770,10 @@ async fn rules_list_separates_compiled_rules_and_legacy_tailscale_routes() {
     assert_eq!(list[0]["action"], "REJECT");
     assert_eq!(list[0]["label"], "DOMAIN-SUFFIX,blocked.invalid");
     assert_eq!(list[2]["target"], "A");
-    assert_eq!(rules["ruleSets"], json!([]));
+    let rule_sets = rules["ruleSets"].as_array().unwrap();
+    assert_eq!(rule_sets.len(), 1);
+    assert_eq!(rule_sets[0]["name"], rill::router::BUILTIN_CN_DIRECT_SET);
+    assert_eq!(rule_sets[0]["builtin"], true);
     let routes = rules["tailscaleRoutes"].as_array().unwrap();
     assert_eq!(routes.len(), 6);
     assert_eq!(
@@ -1340,7 +1343,10 @@ async fn rulesets_and_rules_api_cover_validation_modes_and_delete_guard() {
     let dir = tempfile::tempdir().unwrap();
     let s = fixture(dir.path());
     let Json(empty) = rulesets_list(State(s.clone())).await;
-    assert_eq!(empty, json!({"ruleSets": []}));
+    let initial_sets = empty["ruleSets"].as_array().unwrap();
+    assert_eq!(initial_sets.len(), 1);
+    assert_eq!(initial_sets[0]["name"], rill::router::BUILTIN_CN_DIRECT_SET);
+    assert_eq!(initial_sets[0]["builtin"], true);
 
     let source = "\
 # test rule set
@@ -1378,9 +1384,10 @@ IP-CIDR,192.0.2.0/24,no-resolve
 
     let Json(listed) = rulesets_list(State(s.clone())).await;
     let sets = listed["ruleSets"].as_array().unwrap();
-    assert_eq!(sets.len(), 2);
-    assert_eq!(sets[0]["name"], "blocked");
-    assert_eq!(sets[1]["name"], "extra");
+    assert_eq!(sets.len(), 3);
+    assert_eq!(sets[0]["name"], rill::router::BUILTIN_CN_DIRECT_SET);
+    assert_eq!(sets[1]["name"], "blocked");
+    assert_eq!(sets[2]["name"], "extra");
 
     for bad_body in [
         json!({}),
@@ -1512,7 +1519,119 @@ IP-CIDR,192.0.2.0/24,no-resolve
     assert_eq!(deleted["deleted"], "blocked");
     assert!(!dir.path().join("rulesets/blocked.rrs").exists());
     let Json(listed) = rulesets_list(State(s.clone())).await;
-    assert_eq!(listed["ruleSets"], json!([]));
+    let remaining = listed["ruleSets"].as_array().unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0]["name"], rill::router::BUILTIN_CN_DIRECT_SET);
+}
+
+#[tokio::test]
+async fn per_subscription_rule_profiles_and_builtin_cn_direct_routing() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = fixture(dir.path());
+    {
+        let mut d = s.lock().await;
+        d.settings["mode"] = json!("rule");
+        d.settings["activeProfileId"] = json!("p1");
+        d.profiles = vec![
+            json!({"id": "p1", "name": "First", "format": "Clash", "selectedNode": "A", "rawConfig": CLASH}),
+            json!({"id": "p2", "name": "Second", "format": "Clash", "selectedNode": "A", "rawConfig": CLASH}),
+        ];
+    }
+
+    // Create a custom rule profile.
+    let Json(saved) = rule_profiles_save(
+        State(s.clone()),
+        Json(json!({
+            "id": "work",
+            "name": "办公分流",
+            "description": "公司域名直连",
+            "rules": [
+                {"type": "DOMAIN-SUFFIX", "payload": "corp.invalid", "target": "DIRECT"},
+                {"type": "MATCH", "payload": "", "target": "GLOBAL"}
+            ]
+        })),
+    )
+    .await
+    .unwrap();
+    assert!(
+        saved["ruleProfiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == "work" && p["name"] == "办公分流")
+    );
+
+    // Bind p1 to built-in CN direct, p2 to custom "work".
+    let p1_id = {
+        s.lock().await.profiles[0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let Json(p1_sum) = patch_profile(
+        State(s.clone()),
+        RoutePath(p1_id.clone()),
+        Json(json!({"ruleProfileId": rill::router::BUILTIN_CN_DIRECT_PROFILE})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        p1_sum["ruleProfileId"],
+        rill::router::BUILTIN_CN_DIRECT_PROFILE
+    );
+    let Json(p2_sum) = patch_profile(
+        State(s.clone()),
+        RoutePath("p2".into()),
+        Json(json!({"ruleProfileId": "work"})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(p2_sum["ruleProfileId"], "work");
+
+    // With p1 active (builtin-cn-direct): baidu.com -> DIRECT, google.com -> proxy ("A").
+    let Json(cn_match) = rules_match(State(s.clone()), Json(json!({"query": "www.baidu.com"})))
+        .await
+        .unwrap();
+    assert_eq!(cn_match["target"], "DIRECT");
+    let Json(ext_match) = rules_match(State(s.clone()), Json(json!({"query": "www.google.com"})))
+        .await
+        .unwrap();
+    assert_eq!(ext_match["target"], "A");
+
+    // Switch active profile to p2 ("work"): corp.invalid -> DIRECT, baidu.com -> proxy ("A").
+    {
+        let mut d = s.lock().await;
+        d.settings["activeProfileId"] = json!("p2");
+    }
+    let Json(work_match) =
+        rules_match(State(s.clone()), Json(json!({"query": "git.corp.invalid"})))
+            .await
+            .unwrap();
+    assert_eq!(work_match["target"], "DIRECT");
+    let Json(baidu_on_work) =
+        rules_match(State(s.clone()), Json(json!({"query": "www.baidu.com"})))
+            .await
+            .unwrap();
+    assert_eq!(baidu_on_work["target"], "A");
+
+    // Deleting a rule profile in use by p2 is rejected with 409 Conflict.
+    let (code, _) = rule_profiles_delete(State(s.clone()), RoutePath("work".into()))
+        .await
+        .unwrap_err();
+    assert_eq!(code, StatusCode::CONFLICT);
+
+    // Unbind p2 -> now deletion succeeds.
+    let _ = patch_profile(
+        State(s.clone()),
+        RoutePath("p2".into()),
+        Json(json!({"ruleProfileId": ""})),
+    )
+    .await
+    .unwrap();
+    let Json(deleted) = rule_profiles_delete(State(s.clone()), RoutePath("work".into()))
+        .await
+        .unwrap();
+    assert_eq!(deleted["deleted"], "work");
 }
 
 #[test]

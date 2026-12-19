@@ -1576,8 +1576,68 @@ fn subscription_meter(p: &Value) -> View {
             .bg(move || if ratio >= 0.9 { tone_bg(Tone::Amber) } else { theme().primary }))
 }
 
+fn profile_rule_profile_selector(ui: Ui, id: String, bound: String) -> View {
+    if !is_desktop() || !valid_profile_id(&id) {
+        return view();
+    }
+    let rules_data = ui.rules.get();
+    let profiles = rules_data["ruleProfiles"]
+        .as_array()
+        .cloned()
+        .unwrap_or_else(|| {
+            vec![
+                json!({"id": "builtin-cn-direct", "name": "中国直连 · 外部代理", "builtin": true}),
+                json!({"id": "global", "name": "全局自定义规则"}),
+            ]
+        });
+    let mut chips = view().flex_row().flex_wrap().gap_1p5();
+    {
+        let pid = id.clone();
+        let active = bound.is_empty();
+        chips = chips.child(button("跟随默认", active, move || {
+            if !ui.busy.get_untracked() {
+                ui.patch(
+                    format!("/api/v1/profiles/{pid}"),
+                    json!({"ruleProfileId": ""}),
+                    move |_| {
+                        ui.message.set("已切换为跟随默认规则方案".into());
+                    },
+                );
+            }
+        }));
+    }
+    for rp in profiles {
+        let rp_id = string(&rp, "id").to_owned();
+        let rp_name = string(&rp, "name").to_owned();
+        if rp_id.is_empty() || rp_name.is_empty() {
+            continue;
+        }
+        let active = bound == rp_id;
+        let pid = id.clone();
+        let send_id = rp_id.clone();
+        let label = rp_name.clone();
+        chips = chips.child(button(rp_name, active, move || {
+            if !ui.busy.get_untracked() {
+                let msg_label = label.clone();
+                ui.patch(
+                    format!("/api/v1/profiles/{pid}"),
+                    json!({"ruleProfileId": send_id}),
+                    move |_| {
+                        ui.message.set(format!("已为当前订阅绑定规则方案「{msg_label}」"));
+                    },
+                );
+            }
+        }));
+    }
+    view()
+        .gap_1p5()
+        .child(note("分流规则方案（不同订阅可使用相同或不同的规则方案）").text_size(px(11.)))
+        .child(chips)
+}
+
 fn profile_item(ui: Ui, p: &Value, active_id: &str) -> View {
     let id = string(p, "id").to_owned();
+    let bound_rp = string(p, "ruleProfileId").to_owned();
     let is_ts = p["format"] == "Tailscale";
     let has_url = p["hasUrl"] == true;
     let is_active = valid_profile_id(&id) && id == active_id;
@@ -1615,7 +1675,8 @@ fn profile_item(ui: Ui, p: &Value, active_id: &str) -> View {
             .child(row().justify_between().child(title).child(actions))
             .child(note(
                 "仅使用内置 Tailscale 小核进行规则分流与 Exit Node 出站；切换到此卡片时按需拉起小核，切回其他订阅或删除此卡片时自动停用小核。",
-            ));
+            ))
+            .child(profile_rule_profile_selector(ui, id.clone(), bound_rp));
     }
     if has_url && valid_profile_id(&id) {
         let target = id.clone();
@@ -1698,6 +1759,7 @@ fn profile_item(ui: Ui, p: &Value, active_id: &str) -> View {
         };
         item = item.child(detail_row("上次更新", ago));
     }
+    item = item.child(profile_rule_profile_selector(ui, id.clone(), bound_rp));
     item = item.child(detail_row("Tailscale 路由注入", injection_label(p)));
     let selected = string(p, "selectedNode");
     if !selected.is_empty() {
@@ -3040,29 +3102,233 @@ fn rule_match_result(ui: Ui) -> View {
         .child(note(policy))
 }
 
-fn rules_engine_header(ui: Ui, adding: Signal<bool>) -> View {
+fn current_selected_rp<'a>(ui: Ui, data: &'a Value) -> (String, Option<&'a Value>) {
+    let chosen = ui.selected_rule_profile.get();
+    let fallback = data["activeRuleProfileId"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("builtin-cn-direct");
+    let target_id = if chosen.is_empty() {
+        fallback.to_owned()
+    } else {
+        chosen
+    };
+    let found = data["ruleProfiles"]
+        .as_array()
+        .and_then(|list| list.iter().find(|item| string(item, "id") == target_id))
+        .or_else(|| {
+            data["ruleProfiles"]
+                .as_array()
+                .and_then(|list| list.first())
+        });
+    let resolved_id = found
+        .map(|item| string(item, "id").to_owned())
+        .unwrap_or(target_id);
+    (resolved_id, found)
+}
+
+fn save_current_rp_rules(ui: Ui, rules: Vec<Value>, done_msg: &'static str) {
+    let data = ui.rules.get_untracked();
+    let (rp_id, rp_opt) = current_selected_rp(ui, &data);
+    if rp_id == "builtin-cn-direct" {
+        ui.message.set("内置规则方案为只读，可复制为自定义方案后编辑".into());
+        return;
+    }
+    if rp_id == "global" || rp_opt.is_none() {
+        ui.request("/api/v1/rules", json!({ "rules": rules }), move |_res| {
+            ui.rule_match.set(Value::Null);
+            ui.message.set(done_msg.into());
+        });
+        return;
+    }
+    let rp = rp_opt.unwrap();
+    let name = string(rp, "name").to_owned();
+    let desc = string(rp, "description").to_owned();
+    ui.request(
+        "/api/v1/rule-profiles",
+        json!({
+            "id": rp_id,
+            "name": name,
+            "description": desc,
+            "rules": rules,
+        }),
+        move |_res| {
+            ui.rule_match.set(Value::Null);
+            ui.message.set(done_msg.into());
+        },
+    );
+}
+
+fn rules_engine_header(ui: Ui, adding: Signal<bool>, creating_rp: Signal<bool>) -> View {
     let status = ui.status.get();
     let rules = ui.rules.get();
     let mode = status_mode(&status).to_owned();
-    let count = rules["rules"].as_array().map(Vec::len)
-        .or_else(|| status["ruleCount"].as_u64().map(|n| n as usize))
+    let (rp_id, rp_opt) = current_selected_rp(ui, &rules);
+    let is_builtin = rp_opt.is_some_and(|rp| rp["builtin"] == true);
+    let count = rp_opt
+        .and_then(|rp| rp["rules"].as_array().map(Vec::len))
+        .or_else(|| rules["rules"].as_array().map(Vec::len))
         .unwrap_or(0);
     let mut right = row();
     if mode != "rule" && status["readError"].is_null() && !status.is_null() {
         right = right.child(button("切换到规则模式", false, move || ui.set_mode("rule")));
     }
-    right = right.child(button(if adding.get() { "收起" } else { "+ 添加规则" }, true,
-        move || adding.update(|v| *v = !*v)));
-    plain_header("自定义分流规则",
-        format!("{} 条 · 从上到下首条命中 · {}", count, mode_label(&mode)),
-        Some(right),
-    )
+    right = right.child(button(
+        if creating_rp.get() { "取消新建" } else { "+ 新建方案" },
+        false,
+        move || creating_rp.update(|v| *v = !*v),
+    ));
+    if !is_builtin {
+        right = right.child(button(if adding.get() { "收起" } else { "+ 添加规则" }, true,
+            move || adding.update(|v| *v = !*v)));
+    }
+    let title = rp_opt
+        .map(|rp| string(rp, "name"))
+        .filter(|s| !s.is_empty())
+        .unwrap_or("分流规则方案");
+    let subtitle = format!(
+        "{count} 条 · 从上到下首条命中 · {}{}",
+        mode_label(&mode),
+        if rp_id == string(&rules, "activeRuleProfileId") { " · 当前生效" } else { "" }
+    );
+    plain_header(title, subtitle, Some(right))
+}
+
+fn rule_profile_switcher(ui: Ui, creating_rp: Signal<bool>) -> View {
+    let data = ui.rules.get();
+    let Some(list) = data["ruleProfiles"].as_array() else {
+        return view();
+    };
+    let (selected_id, selected_rp) = current_selected_rp(ui, &data);
+    let mut chips = view().flex_row().flex_wrap().gap_1p5();
+    for item in list {
+        let id = string(item, "id").to_owned();
+        let name = string(item, "name").to_owned();
+        let is_default = item["isDefault"] == true;
+        let is_builtin = item["builtin"] == true;
+        let active = id == selected_id;
+        let label = match (is_builtin, is_default) {
+            (true, true) => format!("{name} · 内置/默认"),
+            (true, false) => format!("{name} · 内置"),
+            (false, true) => format!("{name} · 默认"),
+            (false, false) => name,
+        };
+        let pick = id.clone();
+        chips = chips.child(button(label, active, move || {
+            ui.selected_rule_profile.set(pick.clone());
+        }));
+    }
+
+    let mut meta = view().gap_2();
+    meta = meta.child(chips);
+
+    if let Some(rp) = selected_rp {
+        let desc = string(rp, "description").to_owned();
+        let is_default = rp["isDefault"] == true;
+        let is_builtin = rp["builtin"] == true;
+        let deletable = rp["deletable"] == true;
+        let used_names: Vec<String> = rp["usedBy"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| p["name"].as_str().filter(|s| !s.is_empty()).map(str::to_owned))
+            .collect();
+        let mut bar = row().flex_wrap().gap_1p5();
+        if !desc.is_empty() {
+            bar = bar.child(note(desc).text_size(px(11.)));
+        }
+        if !used_names.is_empty() {
+            bar = bar.child(badge(
+                format!("绑定订阅：{}", used_names.join("、")),
+                Tone::Blue,
+                false,
+            ));
+        }
+        if !is_default {
+            let set_id = selected_id.clone();
+            bar = bar.child(button("设为默认方案", false, move || {
+                ui.request(
+                    "/api/v1/rule-profiles/default",
+                    json!({"id": set_id}),
+                    move |_| {
+                        ui.message.set("已更新默认分流规则方案".into());
+                    },
+                );
+            }));
+        }
+        if is_builtin {
+            bar = bar.child(button("复制为自定义方案", false, move || {
+                ui.new_rp_id.set("cn-custom".into());
+                ui.new_rp_name.set("中国直连（自定义）".into());
+                creating_rp.set(true);
+            }));
+        }
+        if deletable {
+            let del_id = selected_id.clone();
+            bar = bar.child(button("删除方案", false, move || {
+                ui.delete(format!("/api/v1/rule-profiles/{del_id}"), move |_| {
+                    ui.selected_rule_profile.set(String::new());
+                    ui.message.set("已删除自定义规则方案".into());
+                });
+            }));
+        }
+        meta = meta.child(bar);
+    }
+
+    if creating_rp.get() {
+        meta = meta.child(
+            view()
+                .gap_2()
+                .rounded(px(10.))
+                .border(px(1.))
+                .border_color(|| theme().border.opacity(0.7))
+                .bg(|| token_color("surface").opacity(0.7))
+                .p_3()
+                .child(note("新建自定义分流规则方案（默认内置「中国直连 · 外部代理」起始规则，可在下方自由增删）").text_size(px(11.)))
+                .child(field(ui.new_rp_id, "方案 ID（英文/数字/-/_，如 work、cn-custom）", false))
+                .child(field(ui.new_rp_name, "方案名称（如 办公分流、游戏直连）", false))
+                .child(row().child(button("创建方案", true, move || {
+                    let id = ui.new_rp_id.get_untracked().trim().to_owned();
+                    let name = ui.new_rp_name.get_untracked().trim().to_owned();
+                    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) {
+                        ui.message.set("方案 ID 仅支持英文、数字、- 和 _".into());
+                        return;
+                    }
+                    if name.is_empty() {
+                        ui.message.set("请填写方案名称".into());
+                        return;
+                    }
+                    let select_after = id.clone();
+                    ui.request(
+                        "/api/v1/rule-profiles",
+                        json!({
+                            "id": id,
+                            "name": name,
+                            "description": "自定义分流规则方案",
+                            "rules": [
+                                {"type": "RULE-SET", "payload": "cn-direct", "target": "DIRECT"},
+                                {"type": "MATCH", "payload": "", "target": "GLOBAL"},
+                            ],
+                        }),
+                        move |_| {
+                            ui.new_rp_id.set(String::new());
+                            ui.new_rp_name.set(String::new());
+                            creating_rp.set(false);
+                            ui.selected_rule_profile.set(select_after.clone());
+                            ui.message.set("已创建自定义规则方案，可在「订阅」页绑定给任意订阅".into());
+                        },
+                    );
+                }))),
+        );
+    }
+
+    meta
 }
 
 fn rule_target_chips(ui: Ui) -> View {
     let current = ui.new_rule_target.get();
     let mut chips = view().flex_row().flex_wrap().gap_1p5();
-    for target in ["DIRECT", "REJECT", "GLOBAL"] {
+    for target in ["DIRECT", "REJECT", "GLOBAL", "TAILSCALE"] {
         let active = current.eq_ignore_ascii_case(target);
         chips = chips.child(button(target, active, move || {
             ui.new_rule_target.set(target.into())
@@ -3102,29 +3368,32 @@ fn add_rule(ui: Ui) {
         return;
     }
     let data = ui.rules.get_untracked();
-    let Some(existing) = data["rules"].as_array() else {
+    let (_, rp_opt) = current_selected_rp(ui, &data);
+    let existing = rp_opt
+        .and_then(|rp| rp["rules"].as_array())
+        .or_else(|| data["rules"].as_array());
+    let Some(existing) = existing else {
         ui.message.set("规则列表尚未加载，请稍后重试".into());
         return;
     };
     let mut next = rule_specs(existing);
     next.push(json!({"type": kind, "payload": payload, "target": target}));
-    ui.request("/api/v1/rules", json!({ "rules": next }), move |_res| {
-        ui.rule_match.set(Value::Null);
-        ui.new_rule_payload.set(String::new());
-        ui.message.set("已添加规则并热生效".into());
-    });
+    ui.new_rule_payload.set(String::new());
+    save_current_rp_rules(ui, next, "已添加规则并热生效");
 }
 
 fn save_rules(ui: Ui, rules: Vec<Value>, done_msg: &'static str) {
-    ui.request("/api/v1/rules", json!({ "rules": rules }), move |_res| {
-        ui.rule_match.set(Value::Null);
-        ui.message.set(done_msg.into());
-    });
+    save_current_rp_rules(ui, rules, done_msg);
 }
 
 fn rules_editor_list(ui: Ui) -> View {
     let data = ui.rules.get();
-    let Some(list) = data["rules"].as_array() else {
+    let (_, rp_opt) = current_selected_rp(ui, &data);
+    let readonly = rp_opt.is_some_and(|rp| rp["builtin"] == true);
+    let list = rp_opt
+        .and_then(|rp| rp["rules"].as_array())
+        .or_else(|| data["rules"].as_array());
+    let Some(list) = list else {
         return unavailable(ui, "暂时无法获取生效规则");
     };
     if list.is_empty() {
@@ -3138,29 +3407,31 @@ fn rules_editor_list(ui: Ui) -> View {
         let payload = string(item, "payload").to_owned();
         let target = string(item, "target").to_owned();
         let mut actions = row();
-        if i > 0 {
-            let snapshot = items.clone();
-            actions = actions.child(button("↑", false, move || {
-                let mut next = snapshot.as_ref().clone();
-                next.swap(i, i - 1);
-                save_rules(ui, next, "已上移规则并热生效");
-            }));
-        }
-        if i + 1 < len {
-            let snapshot = items.clone();
-            actions = actions.child(button("↓", false, move || {
-                let mut next = snapshot.as_ref().clone();
-                next.swap(i, i + 1);
-                save_rules(ui, next, "已下移规则并热生效");
-            }));
-        }
-        {
-            let snapshot = items.clone();
-            actions = actions.child(button("删除", false, move || {
-                let mut next = snapshot.as_ref().clone();
-                next.remove(i);
-                save_rules(ui, next, "已删除规则并热生效");
-            }));
+        if !readonly {
+            if i > 0 {
+                let snapshot = items.clone();
+                actions = actions.child(button("↑", false, move || {
+                    let mut next = snapshot.as_ref().clone();
+                    next.swap(i, i - 1);
+                    save_rules(ui, next, "已上移规则并热生效");
+                }));
+            }
+            if i + 1 < len {
+                let snapshot = items.clone();
+                actions = actions.child(button("↓", false, move || {
+                    let mut next = snapshot.as_ref().clone();
+                    next.swap(i, i + 1);
+                    save_rules(ui, next, "已下移规则并热生效");
+                }));
+            }
+            {
+                let snapshot = items.clone();
+                actions = actions.child(button("删除", false, move || {
+                    let mut next = snapshot.as_ref().clone();
+                    next.remove(i);
+                    save_rules(ui, next, "已删除规则并热生效");
+                }));
+            }
         }
         rows = rows.child(
             table_line().flex_wrap()
@@ -3222,8 +3493,10 @@ fn rules_editor_list(ui: Ui) -> View {
 }
 
 fn rules_engine_card(ui: Ui, adding: Signal<bool>) -> View {
+    let creating_rp = signal(false);
     card()
-        .child(dynamic(move || rules_engine_header(ui, adding)))
+        .child(dynamic(move || rules_engine_header(ui, adding, creating_rp)))
+        .child(dynamic(move || rule_profile_switcher(ui, creating_rp)))
         .child(dynamic(move || if adding.get() { new_rule_form(ui) } else { view() }))
         .child(dynamic(move || rules_editor_list(ui)))
 }
@@ -3315,6 +3588,81 @@ fn compile_ruleset(ui: Ui) {
     );
 }
 
+fn import_ruleset_url(ui: Ui, name: String, url: String) {
+    if !is_desktop() || ui.busy.get_untracked() {
+        return;
+    }
+    let name = name.trim().to_owned();
+    let url = url.trim().to_owned();
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        ui.message
+            .set("规则集名称仅支持英文、数字、- 和 _".into());
+        return;
+    }
+    if !url.starts_with("https://") {
+        ui.message.set("请输入有效的 HTTPS 规则集链接".into());
+        return;
+    }
+    let label = name.clone();
+    ui.request(
+        "/api/v1/rulesets",
+        json!({"name": name, "url": url}),
+        move |res| {
+            let bytes = res["bytes"].as_u64().unwrap_or(0);
+            let accepted = res["accepted"].as_u64().unwrap_or(0);
+            let skipped = res["skipped"].as_u64().unwrap_or(0);
+            ui.new_ruleset_name.set(String::new());
+            ui.new_ruleset_url.set(String::new());
+            ui.message.set(format!(
+                "已自动转换并保存 {label}.rrs · {} · 收录 {accepted} 条{}",
+                fmt_bytes(bytes),
+                if skipped > 0 {
+                    format!("，跳过 {skipped} 条")
+                } else {
+                    String::new()
+                }
+            ));
+        },
+    );
+}
+
+const MAINSTREAM_RULESET_PRESETS: &[(&str, &str, &str)] = &[
+    (
+        "loyalsoldier-direct",
+        "Loyalsoldier 中国直连域名 (YAML)",
+        "https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/direct.txt",
+    ),
+    (
+        "loyalsoldier-cncidr",
+        "Loyalsoldier 中国 IP 段 (YAML)",
+        "https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/cncidr.txt",
+    ),
+    (
+        "loyalsoldier-reject",
+        "Loyalsoldier 广告拦截 (YAML)",
+        "https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/reject.txt",
+    ),
+    (
+        "loyalsoldier-proxy",
+        "Loyalsoldier 代理域名 (YAML)",
+        "https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/proxy.txt",
+    ),
+    (
+        "openai",
+        "BlackMatrix7 OpenAI / AI (YAML)",
+        "https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/OpenAI/OpenAI.yaml",
+    ),
+    (
+        "telegram",
+        "BlackMatrix7 Telegram (YAML)",
+        "https://cdn.jsdelivr.net/gh/blackmatrix7/ios_rule_script@master/rule/Clash/Telegram/Telegram.yaml",
+    ),
+];
+
 fn rulesets_list(ui: Ui, adding: Signal<bool>) -> View {
     let data = ui.rulesets.get();
     let digest = data.get("ruleSets").unwrap_or(&data);
@@ -3330,6 +3678,8 @@ fn rulesets_list(ui: Ui, adding: Signal<bool>) -> View {
     let mut rows = view().gap_2();
     for item in items.iter() {
         let name = string(item, "name").to_owned();
+        let is_builtin = item["builtin"] == true;
+        let has_url = item["sourceUrl"].as_str().is_some_and(|u| !u.is_empty());
         let bytes = item["bytes"].as_u64().unwrap_or(0);
         let exact = item["exactDomains"].as_u64().unwrap_or(0);
         let suffix = item["domainSuffixes"].as_u64().unwrap_or(0);
@@ -3358,30 +3708,68 @@ fn rulesets_list(ui: Ui, adding: Signal<bool>) -> View {
                 ));
             }));
         }
-        if confirm.as_deref() == Some(name.as_str()) {
-            let del_name = name.clone();
-            let del_label = name.clone();
-            actions = actions.child(button("确认删除", true, move || {
-                ui.confirm_delete_ruleset.set(None);
-                let path = format!("/api/v1/rulesets/{}", del_name);
-                let label = del_label.clone();
-                ui.delete(path, move |res| {
-                    let deleted = res["deleted"]
-                        .as_str()
-                        .map(str::to_owned)
-                        .unwrap_or(label);
-                    ui.message.set(format!("已删除规则集 {deleted}"));
+        if has_url {
+            let upd_name = name.clone();
+            let upd_label = name.clone();
+            actions = actions.child(button("更新", false, move || {
+                let path = format!("/api/v1/rulesets/{}/update", upd_name);
+                let label = upd_label.clone();
+                ui.request(path, json!({}), move |res| {
+                    let bytes = res["bytes"].as_u64().unwrap_or(0);
+                    let accepted = res["accepted"].as_u64().unwrap_or(0);
+                    ui.message.set(format!(
+                        "已更新规则集 {label} · {} · 收录 {accepted} 条",
+                        fmt_bytes(bytes)
+                    ));
                 });
             }));
-            actions = actions.child(button("取消", false, move || {
-                ui.confirm_delete_ruleset.set(None);
-            }));
-        } else {
-            let ask = name.clone();
-            actions = actions.child(button("删除", false, move || {
-                ui.confirm_delete_ruleset.set(Some(ask.clone()));
-            }));
         }
+        if !is_builtin {
+            if confirm.as_deref() == Some(name.as_str()) {
+                let del_name = name.clone();
+                let del_label = name.clone();
+                actions = actions.child(button("确认删除", true, move || {
+                    ui.confirm_delete_ruleset.set(None);
+                    let path = format!("/api/v1/rulesets/{}", del_name);
+                    let label = del_label.clone();
+                    ui.delete(path, move |res| {
+                        let deleted = res["deleted"]
+                            .as_str()
+                            .map(str::to_owned)
+                            .unwrap_or(label);
+                        ui.message.set(format!("已删除规则集 {deleted}"));
+                    });
+                }));
+                actions = actions.child(button("取消", false, move || {
+                    ui.confirm_delete_ruleset.set(None);
+                }));
+            } else {
+                let ask = name.clone();
+                actions = actions.child(button("删除", false, move || {
+                    ui.confirm_delete_ruleset.set(Some(ask.clone()));
+                }));
+            }
+        }
+        let mut header_row = view()
+            .flex_row()
+            .items_center()
+            .flex_wrap()
+            .gap_2()
+            .child(
+                text(name.clone())
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(|| theme().foreground)
+                    .truncate(),
+            );
+        if is_builtin {
+            header_row = header_row.child(badge("内置", Tone::Blue, false));
+        }
+        header_row = header_row.child(badge(
+            format!("{} 项 · {}", exact + suffix + keyword + v4 + v6 + ports, fmt_bytes(bytes)),
+            Tone::Violet,
+            false,
+        ));
         rows = rows.child(
             view()
                 .gap_2()
@@ -3395,21 +3783,7 @@ fn rulesets_list(ui: Ui, adding: Signal<bool>) -> View {
                     view()
                         .min_w(px(0.))
                         .gap_1()
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .flex_wrap()
-                                .gap_2()
-                                .child(
-                                    text(name.clone())
-                                        .text_size(px(13.))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(|| theme().foreground)
-                                        .truncate(),
-                                )
-                                .child(badge(format!("{} 项 · {}", exact + suffix + keyword + v4 + v6 + ports, fmt_bytes(bytes)),  Tone::Violet, false)),
-                        )
+                        .child(header_row)
                         .child(
                             text(stats)
                                 .text_size(px(11.))
@@ -3424,53 +3798,96 @@ fn rulesets_list(ui: Ui, adding: Signal<bool>) -> View {
 
 fn rulesets_card(ui: Ui, adding: Signal<bool>) -> View {
     let compiling = signal(false);
+    let source_tab = signal(0u8);
     card()
-        .child(plain_header("规则集", "", Some(button("刷新列表", false, move || ui.refresh()))))
+        .child(plain_header(
+            "二进制规则集 (.rrs)",
+            "自动将 Clash YAML / sing-box / Surge / QX / v2fly / AdGuard 转为压缩 .rrs",
+            Some(button("刷新列表", false, move || ui.refresh())),
+        ))
         .child(dynamic(move || rulesets_list(ui, adding)))
-        .child(dynamic(move || disclosure(compiling, "+ 添加规则集")))
-        .child(dynamic(move || if compiling.get() { ruleset_form(ui) } else { view() }))
+        .child(dynamic(move || disclosure(compiling, "+ 添加 / 自动转换规则集")))
+        .child(dynamic(move || {
+            if compiling.get() {
+                ruleset_form(ui, source_tab)
+            } else {
+                view()
+            }
+        }))
 }
 
-fn ruleset_form(ui: Ui) -> View {
-    view().gap_2()
-        .child(note(
-            "将 Clash 文本/YAML 或 sing-box JSON 规则集编译为精简 .rrs；在「路由规则」中选 RULE-SET 类型即可引用。",
-        ))
-        .child(field(
-            ui.new_ruleset_name,
-            "规则集名称（如 cn、ads，仅英文/数字/-/_）",
-            false,
-        ))
-        .child(field(
-            ui.new_ruleset_source,
-            "粘贴 Clash 文本/YAML 或 sing-box JSON 规则集，自动编译为精简 .rrs",
-            true,
-        ))
-        .child(row().child(button("编译并保存 .rrs", true, move || {
-            compile_ruleset(ui)
-        })))
+fn ruleset_form(ui: Ui, source_tab: Signal<u8>) -> View {
+    let tab = source_tab.get();
+    let mut tabs = segment_bar();
+    for (id, label) in [(0u8, "远程链接转换"), (1, "主流预设"), (2, "粘贴内容")] {
+        tabs = tabs.child(segment(label, tab == id, move || source_tab.set(id)));
+    }
+    let body = match tab {
+        0 => view()
+            .gap_2()
+            .child(note(
+                "输入 Clash YAML / Loyalsoldier / BlackMatrix7 / Surge / QX / sing-box JSON / v2fly / AdGuard / hosts 的 HTTPS 链接，自动下载并编译为精简 .rrs。",
+            ))
+            .child(field(
+                ui.new_ruleset_name,
+                "规则集名称（如 cn-full、ads，仅英文/数字/-/_）",
+                false,
+            ))
+            .child(field(
+                ui.new_ruleset_url,
+                "https://...（支持 YAML / TXT / LIST / JSON / .rrs）",
+                false,
+            ))
+            .child(row().child(button("下载并自动转换为 .rrs", true, move || {
+                import_ruleset_url(
+                    ui,
+                    ui.new_ruleset_name.get_untracked(),
+                    ui.new_ruleset_url.get_untracked(),
+                )
+            }))),
+        1 => {
+            let mut list = view().gap_1p5().child(note(
+                "点击即可自动拉取对应主流规则集并压缩编译为本地 .rrs，之后可在任意规则方案中引用。",
+            ));
+            for &(name, label, url) in MAINSTREAM_RULESET_PRESETS {
+                list = list.child(
+                    row()
+                        .justify_between()
+                        .child(note(label).text_size(px(12.)))
+                        .child(button("一键转换", false, move || {
+                            import_ruleset_url(ui, name.to_owned(), url.to_owned())
+                        })),
+                );
+            }
+            list
+        }
+        _ => view()
+            .gap_2()
+            .child(note(
+                "粘贴 Clash 文本/YAML、Surge、Quantumult X、sing-box JSON、v2fly geosite、AdGuard 或 hosts 内容，自动编译为精简 .rrs。",
+            ))
+            .child(field(
+                ui.new_ruleset_name,
+                "规则集名称（如 cn、ads，仅英文/数字/-/_）",
+                false,
+            ))
+            .child(field(
+                ui.new_ruleset_source,
+                "粘贴规则集源内容，自动编译为精简 .rrs",
+                true,
+            ))
+            .child(row().child(button("编译并保存 .rrs", true, move || {
+                compile_ruleset(ui)
+            }))),
+    };
+    view().gap_2().child(tabs).child(body)
 }
 
 fn routes(ui: Ui) -> View {
     let adding = signal(false);
-    let exits = signal(false);
-    let new_exit = signal(false);
     view().gap_4()
         .child(rule_match_card(ui))
         .child(split_cards(rules_engine_card(ui, adding), rulesets_card(ui, adding)))
-        .child(row().child(dynamic(move || disclosure(exits, "Tailscale 专属出口分流"))))
-        .child(dynamic(move || {
-            if !exits.get() { return view(); }
-            if ui.busy.get() { return dashed_note("处理中…"); }
-            view().gap_3()
-                .child(note("仅用于 Tailscale Exit Node 或指定出口，与上方普通分流规则互不影响。"))
-                .child(dynamic(move || route_rows(ui)))
-                .child(dynamic(move || {
-                    if ui.editing.get().is_some() { return route_editor(ui); }
-                    let panel = view().gap_2().child(row().child(disclosure(new_exit, "新增出口分流")));
-                    if new_exit.get() { panel.child(route_editor(ui)) } else { panel }
-                }))
-        }))
 }
 
 fn tailnet(ui: Ui) -> View {

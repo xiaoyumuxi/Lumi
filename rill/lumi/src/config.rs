@@ -82,6 +82,89 @@ fn tailscale_rule_values(ts: &TailscaleRouteConfig) -> Vec<Value> {
     rules
 }
 
+/// Resolve the rule-profile ID currently in effect for the active subscription
+/// (falling back to `settings["defaultRuleProfile"]`, then `"global"`).
+pub fn active_rule_profile_id(settings: &Value, profiles: &[Value]) -> String {
+    if let Some(id) = settings["activeProfileId"].as_str().filter(|s| text(s))
+        && let Some(profile) = profiles.iter().find(|p| p["id"] == id)
+        && let Some(rp) = profile
+            .get("ruleProfileId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        return rp.to_owned();
+    }
+    if let Some(rp) = settings
+        .get("defaultRuleProfile")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return rp.to_owned();
+    }
+    "global".to_owned()
+}
+
+/// Validate a custom rule profile ID (ASCII alphanumeric, `-`, `_`; cannot shadow built-ins).
+pub fn valid_rule_profile_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && !matches!(id, "global" | "default")
+        && id != rill::router::BUILTIN_CN_DIRECT_PROFILE
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+/// Resolve rules JSON array for a given rule profile ID.
+pub fn rules_for_profile_id(settings: &Value, id: &str) -> Value {
+    if id == rill::router::BUILTIN_CN_DIRECT_PROFILE {
+        return rill::router::builtin_rule_profiles()
+            .into_iter()
+            .find(|p| p["id"] == id)
+            .and_then(|mut p| p.get_mut("rules").map(Value::take))
+            .unwrap_or_else(|| json!([]));
+    }
+    if !id.is_empty()
+        && id != "global"
+        && let Some(found) = settings
+            .get("ruleProfiles")
+            .and_then(Value::as_array)
+            .and_then(|list| list.iter().find(|p| p["id"].as_str() == Some(id)))
+        && let Some(rules) = found.get("rules").filter(|v| v.is_array())
+    {
+        return rules.clone();
+    }
+    match settings.get("rules") {
+        Some(value) if !value.is_null() => value.clone(),
+        _ => json!([]),
+    }
+}
+
+/// Return a shallow copy of `settings` whose `rules` field is resolved from
+/// the active subscription's bound rule profile (or default rule profile).
+pub fn settings_with_resolved_rules(settings: &Value, profiles: &[Value]) -> Value {
+    let rp_id = active_rule_profile_id(settings, profiles);
+    if rp_id == "global" {
+        return settings.clone();
+    }
+    let mut resolved = settings.clone();
+    resolved["rules"] = rules_for_profile_id(settings, &rp_id);
+    resolved
+}
+
+/// Check if a rule profile ID refers to a known built-in, `"global"`, or user-defined profile.
+pub fn rule_profile_exists(settings: &Value, id: &str) -> bool {
+    if id.is_empty() || id == "global" || id == rill::router::BUILTIN_CN_DIRECT_PROFILE {
+        return true;
+    }
+    settings
+        .get("ruleProfiles")
+        .and_then(Value::as_array)
+        .is_some_and(|list| list.iter().any(|p| p["id"].as_str() == Some(id)))
+}
+
 /// Compile the worker routing document for the current settings and optional
 /// embedded Tailscale route. When embedded Tailscale is active its rules are
 /// prepended ahead of user rules / default `MATCH`; `global` and `direct`
@@ -245,6 +328,8 @@ pub fn validate(settings: &Value) -> Result<(), String> {
             "backupNode",
             "exitRoute",
             "rules",
+            "ruleProfiles",
+            "defaultRuleProfile",
         ],
     ) {
         return Err("Rill requires loopback mode without system proxy, TUN or FakeIP".into());
@@ -259,6 +344,21 @@ pub fn validate(settings: &Value) -> Result<(), String> {
         && !rules.is_null()
     {
         rill::router::parse_rules_value(rules)?;
+    }
+    if let Some(rule_profiles) = settings.get("ruleProfiles")
+        && !rule_profiles.is_null()
+    {
+        validate_rule_profiles(rule_profiles)?;
+    }
+    if let Some(default_rp) = settings.get("defaultRuleProfile")
+        && !default_rp.is_null()
+    {
+        let id = default_rp
+            .as_str()
+            .ok_or_else(|| "invalid defaultRuleProfile".to_string())?;
+        if !rule_profile_exists(settings, id) {
+            return Err(format!("unknown default rule profile: {id}"));
+        }
     }
     let system_proxy = network_flag(settings, "systemProxy")?;
     let tun_mode = network_flag(settings, "tunMode")?;
@@ -289,6 +389,51 @@ pub fn validate(settings: &Value) -> Result<(), String> {
         (Some(a), Some(b)) if a != b => Ok(()),
         _ => Err("Rill requires distinct valid mixed and API ports".into()),
     }
+}
+
+fn validate_rule_profiles(value: &Value) -> Result<(), String> {
+    let list = value
+        .as_array()
+        .ok_or_else(|| "ruleProfiles must be an array".to_string())?;
+    if list.len() > 64 {
+        return Err("too many rule profiles".into());
+    }
+    let mut seen = HashSet::new();
+    for item in list {
+        if !only(item, &["id", "name", "description", "rules"]) {
+            return Err("invalid rule profile fields".into());
+        }
+        let id = item["id"]
+            .as_str()
+            .ok_or_else(|| "rule profile id required".to_string())?;
+        if !valid_rule_profile_id(id) {
+            return Err(format!("invalid rule profile id: {id}"));
+        }
+        if !seen.insert(id.to_owned()) {
+            return Err(format!("duplicate rule profile id: {id}"));
+        }
+        let name = item["name"]
+            .as_str()
+            .ok_or_else(|| "rule profile name required".to_string())?;
+        if name.trim().is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
+            return Err("invalid rule profile name".into());
+        }
+        if let Some(desc) = item.get("description")
+            && !desc.is_null()
+        {
+            let text = desc
+                .as_str()
+                .ok_or_else(|| "invalid rule profile description".to_string())?;
+            if text.len() > 256 || text.chars().any(char::is_control) {
+                return Err("invalid rule profile description".into());
+            }
+        }
+        let rules = item
+            .get("rules")
+            .ok_or_else(|| "rule profile rules required".to_string())?;
+        rill::router::parse_rules_value(rules)?;
+    }
+    Ok(())
 }
 
 fn network_flag(settings: &Value, key: &str) -> Result<bool, String> {
@@ -679,7 +824,8 @@ pub fn pool_document_with_tailscale(
         }));
         pool["nodes"] = Value::Array(nodes);
     }
-    if let Some(routing) = routing_document(settings, data_dir, tailscale_route)? {
+    let resolved_settings = settings_with_resolved_rules(settings, profiles);
+    if let Some(routing) = routing_document(&resolved_settings, data_dir, tailscale_route)? {
         pool["routing"] = routing;
     }
     if let Some(dns) = pool_dns(settings) {
@@ -702,7 +848,9 @@ pub fn active_is_tailscale(settings: &Value, profiles: &[Value]) -> bool {
     let Some(id) = settings["activeProfileId"].as_str().filter(|s| text(s)) else {
         return false;
     };
-    profiles.iter().any(|p| p["id"] == id && is_tailscale_profile(p))
+    profiles
+        .iter()
+        .any(|p| p["id"] == id && is_tailscale_profile(p))
 }
 
 /// True when no stored proxy subscription profile is selected at all (empty id,
@@ -804,11 +952,12 @@ pub fn effective_routing_document(
     data_dir: &Path,
     tailscale_route: Option<&TailscaleRouteConfig>,
 ) -> Result<Option<Value>, String> {
+    let resolved = settings_with_resolved_rules(settings, profiles);
     match profile_route(settings, profiles, tailscale_route)? {
         Some(route) if no_active_profile(settings, profiles) => {
-            tailscale_only_routing(settings, data_dir, route).map(Some)
+            tailscale_only_routing(&resolved, data_dir, route).map(Some)
         }
-        other => routing_document(settings, data_dir, other),
+        other => routing_document(&resolved, data_dir, other),
     }
 }
 
@@ -823,7 +972,8 @@ pub fn worker_plan(
 ) -> Result<(Node, Value), String> {
     if no_active_profile(settings, profiles) {
         let route = tailscale_route.ok_or(PROFILE)?;
-        return tailscale_only_plan(settings, data_dir, route);
+        let resolved = settings_with_resolved_rules(settings, profiles);
+        return tailscale_only_plan(&resolved, data_dir, route);
     }
     let node = selected(settings, profiles)?;
     let pool = match tailscale_route {
