@@ -37,6 +37,7 @@ pub struct SavedSnapshot {
 
 /// Parse `networksetup -listallnetworkservices` output: skip the leading
 /// explanation, disabled (`*`) entries and virtual VPN/utun services.
+#[cfg(any(target_os = "macos", test))]
 pub fn parse_network_services(output: &str) -> Vec<String> {
     output
         .lines()
@@ -68,6 +69,7 @@ pub fn parse_network_services(output: &str) -> Vec<String> {
 }
 
 /// Parse `networksetup -getwebproxy`-style output into a proxy state.
+#[cfg(any(target_os = "macos", test))]
 pub fn parse_proxy_state(output: &str) -> ProxyState {
     let mut state = ProxyState::default();
     for line in output.lines() {

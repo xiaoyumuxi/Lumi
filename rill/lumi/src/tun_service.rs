@@ -10,25 +10,31 @@ use std::sync::Mutex;
 
 const DEFAULT_FAKEIP_RANGE: &str = "198.18.0.0/15";
 const MAC_SOCKET: &str = "/var/run/lumi-tun.sock";
+#[cfg(target_os = "macos")]
 const MAC_PLIST: &str = "/Library/LaunchDaemons/com.lumi.tun.plist";
+#[cfg(target_os = "macos")]
 const MAC_HELPER_BIN: &str = "/usr/local/libexec/lumi-tun-helper";
 const MAC_HELPER_NAME: &str = "lumi-tun-helper";
 const WINDOWS_SERVICE: &str = "LumiTunService";
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[cfg(target_os = "windows")]
 const WINDOWS_CONTROL_PORT: u16 = 47891;
 const UNINSTALLED_MESSAGE: &str = "独立提权 TUN 服务未安装或未运行，请先在设置页按指引安装服务";
-#[allow(dead_code)]
+#[cfg(any(not(target_os = "macos"), test))]
 const NON_MACOS_INSTALL_MESSAGE: &str = "当前平台暂不支持弹窗一键安装，请参考安装命令手动安装";
+#[cfg(target_os = "macos")]
 const MISSING_HELPER_MESSAGE: &str = "未找到内置 lumi-tun-helper 程序，请使用完整桌面安装包";
+#[cfg(target_os = "macos")]
 const INSTALL_TIMEOUT_MESSAGE: &str =
     "提权服务已安装但尚未启动，请查看 /var/log/lumi-tun-helper.log";
 
 /// POSIX single-quote escaping for safe interpolation inside a shell script.
+#[cfg(any(target_os = "macos", test))]
 pub fn shell_single_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 /// AppleScript string-literal escaping for `do shell script "..."`.
+#[cfg(any(target_os = "macos", test))]
 pub fn applescript_quote(value: &str) -> String {
     format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
 }
@@ -648,7 +654,6 @@ mod tests {
         if !cfg!(any(target_os = "macos", target_os = "windows")) {
             let client = TunServiceClient::with_dry_run(false);
             assert!(client.start(7890, 5353, DEFAULT_FAKEIP_RANGE).is_err());
-            return;
         }
         #[cfg(target_os = "macos")]
         {

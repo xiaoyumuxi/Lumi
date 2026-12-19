@@ -145,8 +145,14 @@ impl dispatch::Driver for NoDirect {
     }
 }
 
-fn build_shared_direct() -> (Arc<rill::outbound::Outbound>, bool) {
-    match rill::pool::build_node(&["direct".to_string()], &[]) {
+fn build_shared_direct(module_dir: Option<String>) -> (Arc<rill::outbound::Outbound>, bool) {
+    // Explicit DIRECT rules are independent of the failover policy. In a
+    // module-only worker, load Direct through the same registry as the primary.
+    let args = match module_dir {
+        Some(dir) => vec!["native-direct".into(), "--module-dir".into(), dir],
+        None => vec!["direct".into()],
+    };
+    match rill::pool::build_node(&args, &[]) {
         Ok(driver) => (Arc::new(driver), true),
         Err(_) => (Arc::new(rill::builtin::Outbound::new(NoDirect)), false),
     }
@@ -227,6 +233,13 @@ fn assemble(
     graph.register("outbound", &[], move |_| {
         let plan_nodes = plan.as_ref().map(|p| p.pool_nodes()).unwrap_or_default();
         let tracker = Tracker::new(shards);
+        let module_dir = if pool_raw.is_some() && !cfg!(feature = "static-direct") {
+            args.clone()
+                .opt_value_from_str("--module-dir")
+                .map_err(|_| "invalid module directory")?
+        } else {
+            None
+        };
         let (listen, deadline, protocol, pool) = if let Some(raw) = pool_raw {
             let pool = OutboundPool::from_json(&raw)?;
             let (listen, deadline, protocol) = match cli::parse_lan(args.clone(), allow_lan) {
@@ -265,7 +278,7 @@ fn assemble(
             (listen, deadline, protocol, pool)
         };
         let fallbacks = plan.map(|p| p.build(deadline)).transpose()?;
-        let (direct, direct_available) = build_shared_direct();
+        let (direct, direct_available) = build_shared_direct(module_dir);
         let dns = DnsResolver::new(
             dns_config.clone(),
             pool.router(),
