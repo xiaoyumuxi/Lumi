@@ -91,7 +91,10 @@ impl Driver for Direct {
         let mut last_error = None;
         for ip in ips {
             match TcpStream::connect(SocketAddr::new(ip, target.port)).await {
-                Ok(stream) => return Ok(stream),
+                Ok(stream) => {
+                    let _ = stream.set_nodelay(true);
+                    return Ok(stream);
+                }
                 Err(e) => last_error = Some(e),
             }
         }

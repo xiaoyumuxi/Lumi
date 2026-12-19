@@ -1,3 +1,4 @@
+use super::grpc::GrpcEndpoint;
 use crate::{
     builtin::{Outbound, Parameters, Stream},
     dispatch::Driver,
@@ -21,13 +22,13 @@ use uuid::Uuid;
 
 #[cfg(feature = "static-vless")]
 pub(crate) fn factory(p: &mut Parameters) -> Result<Outbound, &'static str> {
-    let (node, ws) = parse(p)?;
-    super::build_node(node, ws)
+    let (node, ws, grpc) = parse(p)?;
+    super::build_node(node, ws, grpc)
 }
 
 #[cfg(all(test, not(feature = "static-vless")))]
 pub(crate) fn test_factory(p: &mut Parameters) -> Result<Outbound, &'static str> {
-    let (node, ws) = parse(p)?;
+    let (node, ws, grpc) = parse(p)?;
     let Route::Remote {
         server,
         tls,
@@ -40,9 +41,16 @@ pub(crate) fn test_factory(p: &mut Parameters) -> Result<Outbound, &'static str>
     else {
         return Err("invalid VLESS node");
     };
-    build_with(server, tls, uuid.into_inner(), ws, reality, flow, || {
-        Ok(Codec::Static)
-    })
+    build_with(
+        server,
+        tls,
+        uuid.into_inner(),
+        ws,
+        grpc,
+        reality,
+        flow,
+        || Ok(Codec::Static),
+    )
 }
 
 pub(super) fn native_factory(p: &mut Parameters) -> Result<Outbound, &'static str> {
@@ -51,13 +59,22 @@ pub(super) fn native_factory(p: &mut Parameters) -> Result<Outbound, &'static st
     for pair in args.windows(2) {
         if matches!(
             pair[0].to_str(),
-            Some("--module-dir" | "--server" | "--sni" | "--ca" | "--ws-host" | "--ws-path")
+            Some(
+                "--module-dir"
+                    | "--server"
+                    | "--sni"
+                    | "--ca"
+                    | "--ws-host"
+                    | "--ws-path"
+                    | "--grpc-service"
+                    | "--grpc-authority"
+            )
         ) && pair[1].as_encoded_bytes().starts_with(b"--")
         {
             return Err("invalid arguments");
         }
     }
-    let (node, ws) = parse(p)?;
+    let (node, ws, grpc) = parse(p)?;
     let rest = std::mem::replace(&mut p.args, pico_args::Arguments::from_vec(Vec::new())).finish();
     let [flag, dir] = rest.as_slice() else {
         return Err("invalid arguments");
@@ -81,14 +98,25 @@ pub(super) fn native_factory(p: &mut Parameters) -> Result<Outbound, &'static st
     if flow.is_some() {
         return Err("VLESS flow requires static VLESS");
     }
-    build_with(server, tls, uuid.into_inner(), ws, reality, flow, || {
-        let module = rill_loader::load_vless(std::path::Path::new(dir))
-            .map_err(|_| "cannot load vless module")?;
-        Ok(Codec::Native(Arc::new(module)))
-    })
+    build_with(
+        server,
+        tls,
+        uuid.into_inner(),
+        ws,
+        grpc,
+        reality,
+        flow,
+        || {
+            let module = rill_loader::load_vless(std::path::Path::new(dir))
+                .map_err(|_| "cannot load vless module")?;
+            Ok(Codec::Native(Arc::new(module)))
+        },
+    )
 }
 
-fn parse(p: &mut Parameters) -> Result<(Node, Option<WsEndpoint>), &'static str> {
+fn parse(
+    p: &mut Parameters,
+) -> Result<(Node, Option<WsEndpoint>, Option<GrpcEndpoint>), &'static str> {
     let raw_args = p.args.clone().finish();
     for pair in raw_args.windows(2) {
         if matches!(
@@ -99,6 +127,8 @@ fn parse(p: &mut Parameters) -> Result<(Node, Option<WsEndpoint>), &'static str>
                     | "--ca"
                     | "--ws-host"
                     | "--ws-path"
+                    | "--grpc-service"
+                    | "--grpc-authority"
                     | "--reality-pbk"
                     | "--reality-sid"
                     | "--flow"
@@ -166,11 +196,15 @@ fn parse(p: &mut Parameters) -> Result<(Node, Option<WsEndpoint>), &'static str>
         .and_then(|v| Uuid::parse_str(&v).ok())
         .ok_or("missing or invalid RILL_VLESS_UUID")?;
     let ws = WsEndpoint::parse(&mut p.args)?;
+    let grpc = GrpcEndpoint::parse(&mut p.args)?;
+    if ws.is_some() && grpc.is_some() {
+        return Err("WS conflicts with gRPC");
+    }
     if reality.is_some() && ws.is_some() {
         return Err("REALITY does not support WebSocket");
     }
-    if flow.is_some() && ws.is_some() {
-        return Err("VLESS flow does not support WebSocket");
+    if flow.is_some() && (ws.is_some() || grpc.is_some()) {
+        return Err("VLESS flow does not support WebSocket or gRPC");
     }
     let proxy = Proxy::Vless {
         uuid: Secret::new(uuid),
@@ -179,7 +213,7 @@ fn parse(p: &mut Parameters) -> Result<(Node, Option<WsEndpoint>), &'static str>
     };
     let node = p.remote_node(server, tls, proxy);
     node.validate()?;
-    Ok((node, ws))
+    Ok((node, ws, grpc))
 }
 
 mod reality;
@@ -199,24 +233,29 @@ pub(super) fn build(
     tls: Option<Tls>,
     id: Uuid,
     ws: Option<WsEndpoint>,
+    grpc: Option<GrpcEndpoint>,
     reality: Option<Reality>,
     flow: Option<String>,
 ) -> Result<Outbound, &'static str> {
     #[cfg(feature = "static-vless")]
-    return build_with(server, tls, id, ws, reality, flow, || Ok(Codec::Static));
+    return build_with(server, tls, id, ws, grpc, reality, flow, || {
+        Ok(Codec::Static)
+    });
     #[cfg(not(feature = "static-vless"))]
     {
-        let _ = (server, tls, id, ws, reality, flow);
+        let _ = (server, tls, id, ws, grpc, reality, flow);
         Err("static VLESS not compiled")
     }
 }
 
 // Loading executes module code, so defer it until transport validation succeeds.
+#[allow(clippy::too_many_arguments)]
 fn build_with(
     server: Server,
     tls: Option<Tls>,
     id: Uuid,
     ws: Option<WsEndpoint>,
+    grpc: Option<GrpcEndpoint>,
     reality: Option<Reality>,
     flow: Option<String>,
     load: impl FnOnce() -> Result<Codec, &'static str>,
@@ -227,11 +266,14 @@ fn build_with(
     } else {
         format!("{host}:{port}")
     };
+    if ws.is_some() && grpc.is_some() {
+        return Err("WS conflicts with gRPC");
+    }
     if reality.is_some() && ws.is_some() {
         return Err("REALITY does not support WebSocket");
     }
-    if flow.is_some() && ws.is_some() {
-        return Err("VLESS flow does not support WebSocket");
+    if flow.is_some() && (ws.is_some() || grpc.is_some()) {
+        return Err("VLESS flow does not support WebSocket or gRPC");
     }
 
     let Some(tls) = tls else {
@@ -243,6 +285,22 @@ fn build_with(
         }
         if flow.is_some() {
             return Err("VLESS flow requires TLS");
+        }
+        if let Some(grpc) = grpc {
+            let codec = load()?;
+            let authority = host;
+            return Ok(Outbound::new(Vless {
+                server,
+                id,
+                codec,
+                flow,
+                udp: false,
+                connect: move |tcp| {
+                    let grpc = grpc.clone();
+                    let authority = authority.clone();
+                    async move { grpc.upgrade(tcp, &authority, false).await }
+                },
+            }));
         }
         return Ok(Outbound::new(Vless {
             codec: load()?,
@@ -260,6 +318,24 @@ fn build_with(
         }
         let name = tls.sni.ok_or("REALITY requires --sni")?;
         let codec = load()?;
+        if let Some(grpc) = grpc {
+            return Ok(Outbound::new(Vless {
+                server,
+                id,
+                codec,
+                flow,
+                udp: false,
+                connect: move |tcp| {
+                    let name = name.clone();
+                    let grpc = grpc.clone();
+                    let reality = reality::RealityConfig::new(reality.public_key, reality.short_id);
+                    async move {
+                        let stream = reality::connect(tcp, &name, &reality).await?;
+                        grpc.upgrade(stream, &name, true).await
+                    }
+                },
+            }));
+        }
         return Ok(Outbound::new(Vless {
             server,
             id,
@@ -274,7 +350,9 @@ fn build_with(
         }));
     }
 
-    let (connector, peer) = super::tls_client(&tls, &host)?;
+    let authority = tls.sni.clone().unwrap_or_else(|| host.clone());
+    let alpn: &[&[u8]] = if grpc.is_some() { &[b"h2"] } else { &[] };
+    let (connector, peer) = super::tls_client_alpn(&tls, &host, alpn)?;
     let codec = load()?;
     if let Some(ws) = ws {
         return Ok(Outbound::new(Vless {
@@ -287,6 +365,21 @@ fn build_with(
                 let tls = connector.connect(peer.clone(), tcp);
                 let ws = ws.clone();
                 async move { ws.upgrade(tls.await?).await }
+            },
+        }));
+    }
+    if let Some(grpc) = grpc {
+        return Ok(Outbound::new(Vless {
+            server,
+            id,
+            codec,
+            flow,
+            udp: false,
+            connect: move |tcp| {
+                let tls = connector.connect(peer.clone(), tcp);
+                let grpc = grpc.clone();
+                let authority = authority.clone();
+                async move { grpc.upgrade(tls.await?, &authority, true).await }
             },
         }));
     }
@@ -327,7 +420,7 @@ where
         self.dial(
             self.codec
                 .header(self.id, target, 1, self.flow.as_deref())?,
-            false,
+            true,
         )
         .await
     }
@@ -553,7 +646,7 @@ mod tests {
         );
         let ws = WsEndpoint::parse(&mut args).unwrap();
         assert!(matches!(
-            build_with(server(), None, id, ws, None, None, load),
+            build_with(server(), None, id, ws, None, None, None, load),
             Err("WSS requires TLS")
         ));
         let dir = tempfile::tempdir().unwrap();
@@ -563,7 +656,7 @@ mod tests {
             insecure: false,
         };
         assert!(matches!(
-            build_with(server(), Some(tls), id, None, None, None, load),
+            build_with(server(), Some(tls), id, None, None, None, None, load),
             Err("invalid CA file")
         ));
     }

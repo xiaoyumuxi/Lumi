@@ -4,8 +4,10 @@
 
 ## v0.1.3 · 2026-12-19
 
+- 测速与性能：对齐 Mihomo Unified Delay 统一延迟口径（同连接 keep-alive 二次请求计时并带子超时回退），全量测速并发提升至 16；桌面端测速释放全局锁不再阻塞界面，移动端复用 4 线程测速池并全协议补齐 `TCP_NODELAY`。
+- 协议与传输：Rill 原生新增 gRPC（Xray Gun over HTTP/2）传输支持，覆盖 Trojan gRPC、VMess gRPC 与 VLESS gRPC（含 REALITY + gRPC），桌面端与移动端同步支持 Clash YAML 与 sing-box JSON 导入。
 - Android：修复内置 Tailscale 无法获取登录链接的问题：启动辅助进程前注入当前网络快照，并在网络变化时唤醒 netmon 触发链路重算。
-- Android：导入订阅预览会列出未导入的节点及原因；修复 VLESS 空 `flow`、Shadowsocks `chacha20-ietf-poly1305` 别名和 Hysteria2 `mport` 字段导致可支持节点被跳过的问题。Trojan gRPC 等当前 Rill 未实现的传输仍会跳过并标明原因。
+- Android：导入订阅预览会列出未导入的节点及原因；修复 VLESS 空 `flow`、Shadowsocks `chacha20-ietf-poly1305` 别名和 Hysteria2 `mport` 字段导致可支持节点被跳过的问题。
 - Android：修正导入页支持的协议说明。
 
 ## v0.1.2 · 2026-12-19

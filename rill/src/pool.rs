@@ -29,7 +29,7 @@ use tokio_rustls::{
 pub const DEFAULT_DELAY_URL: &str = "https://www.gstatic.com/generate_204";
 pub const DEFAULT_DELAY_TIMEOUT_MS: u64 = 5000;
 const MAX_HISTORY: usize = 5;
-const PROBE_CONCURRENCY: usize = 8;
+const PROBE_CONCURRENCY: usize = 16;
 const MAX_POOL_JSON: usize = 2 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,27 +142,18 @@ pub fn valid_node_name(name: &str) -> bool {
 
 /// Derive display protocol metadata from a node's CLI-style arguments.
 pub fn protocol_info(args: &[String]) -> (&'static str, bool) {
+    let has_framed_transport = args.iter().any(|a| {
+        a == "--ws-host"
+            || a.starts_with("--ws-host=")
+            || a == "--grpc-service"
+            || a.starts_with("--grpc-service=")
+    });
     match args.first().map(String::as_str) {
-        Some("vless" | "native-vless") => (
-            "VLESS",
-            !args
-                .iter()
-                .any(|a| a == "--ws-host" || a.starts_with("--ws-host=")),
-        ),
+        Some("vless" | "native-vless") => ("VLESS", !has_framed_transport),
         Some("hysteria2" | "hy2" | "native-hy2") => ("Hysteria2", true),
         Some("ss" | "shadowsocks" | "native-ss") => ("Shadowsocks", true),
-        Some("trojan") => (
-            "Trojan",
-            !args
-                .iter()
-                .any(|a| a == "--ws-host" || a.starts_with("--ws-host=")),
-        ),
-        Some("vmess") => (
-            "VMess",
-            !args
-                .iter()
-                .any(|a| a == "--ws-host" || a.starts_with("--ws-host=")),
-        ),
+        Some("trojan") => ("Trojan", !has_framed_transport),
+        Some("vmess") => ("VMess", !has_framed_transport),
         Some("socks5" | "tailscale") => ("Tailscale", false),
         _ => ("Other", false),
     }
@@ -793,7 +784,7 @@ impl OutboundPool {
         }
         let result = timeout(
             Duration::from_millis(timeout_ms),
-            probe_once(driver, parsed, ca),
+            probe_once(driver, parsed, ca, timeout_ms),
         )
         .await;
         let (ok, delay_ms, status, error) = match result {
@@ -1187,12 +1178,109 @@ fn tls_config(ca: Option<&Path>) -> Result<Arc<ClientConfig>, &'static str> {
     ))
 }
 
+fn parse_http_status_line(buf: &[u8]) -> Result<u16, String> {
+    let line_end = buf
+        .windows(2)
+        .position(|window| window == b"\r\n")
+        .ok_or_else(|| "invalid http response".to_string())?;
+    let line =
+        std::str::from_utf8(&buf[..line_end]).map_err(|_| "invalid http response".to_string())?;
+    let mut parts = line.split_whitespace();
+    let version = parts.next().unwrap_or("");
+    if !version.starts_with("HTTP/") {
+        return Err("invalid http response".to_string());
+    }
+    parts
+        .next()
+        .and_then(|raw| raw.parse::<u16>().ok())
+        .filter(|code| (100..=999).contains(code))
+        .ok_or_else(|| "invalid http response".to_string())
+}
+
+fn header_requests_close(header_bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(header_bytes) else {
+        return true;
+    };
+    for line in text.split("\r\n").skip(1) {
+        if let Some((name, value)) = line.split_once(':')
+            && name.trim().eq_ignore_ascii_case("connection")
+            && value
+                .split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case("close"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+async fn send_head_probe<S>(
+    stream: &mut S,
+    parsed: &ProbeUrl,
+    keep_alive: bool,
+    wait_full_headers: bool,
+) -> Result<(u64, u16, bool), String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let connection = if keep_alive { "keep-alive" } else { "close" };
+    let request = format!(
+        "HEAD {} HTTP/1.1\r\nHost: {}\r\nConnection: {}\r\n\r\n",
+        parsed.path, parsed.host_header, connection
+    );
+    let started = Instant::now();
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .map_err(|error| format!("write failed: {error}"))?;
+    stream
+        .flush()
+        .await
+        .map_err(|error| format!("flush failed: {error}"))?;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 1024];
+    let mut eof = false;
+    let mut first_line_ms: Option<u64> = None;
+    loop {
+        let n = stream
+            .read(&mut chunk)
+            .await
+            .map_err(|error| format!("read failed: {error}"))?;
+        if n == 0 {
+            eof = true;
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if first_line_ms.is_none() && buf.windows(2).any(|window| window == b"\r\n") {
+            first_line_ms = Some(started.elapsed().as_millis() as u64);
+            if !wait_full_headers {
+                break;
+            }
+        }
+        if wait_full_headers && buf.windows(4).any(|window| window == b"\r\n\r\n") {
+            break;
+        }
+        if buf.len() >= 8192 {
+            break;
+        }
+    }
+    let status = parse_http_status_line(&buf)?;
+    let delay_ms = first_line_ms.unwrap_or_else(|| started.elapsed().as_millis() as u64);
+    let can_reuse = keep_alive
+        && !eof
+        && buf
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .is_some_and(|end| !header_requests_close(&buf[..end]));
+    Ok((delay_ms, status, can_reuse))
+}
+
 async fn probe_once(
     driver: Arc<Outbound>,
     parsed: ProbeUrl,
     ca: Option<&Path>,
+    timeout_ms: u64,
 ) -> Result<(u64, u16), String> {
-    let start = Instant::now();
     let remote = driver
         .open(&parsed.target)
         .await
@@ -1208,54 +1296,27 @@ async fn probe_once(
     let mut relay = AbortOnDrop(tokio::spawn(async move {
         relay_driver.relay_duplex(proxy_side, remote).await
     }));
+    let second_timeout = Duration::from_millis((timeout_ms / 2).clamp(500, 2000));
     let probe = async move {
         let mut tls = connector
             .connect(server_name, client_side)
             .await
             .map_err(|error| format!("tls failed: {error}"))?;
-        let request = format!(
-            "HEAD {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
-            parsed.path, parsed.host_header
-        );
-        tls.write_all(request.as_bytes())
+        // Mihomo-style unified delay: warm up the proxy tunnel and TLS session
+        // with a first keep-alive HEAD request, then measure a second HEAD on
+        // the established stream so protocol/TLS handshakes do not inflate RTT.
+        let (first_delay, first_status, can_reuse) =
+            send_head_probe(&mut tls, &parsed, true, true).await?;
+        if can_reuse
+            && let Ok(Ok((second_delay, second_status, _))) = timeout(
+                second_timeout,
+                send_head_probe(&mut tls, &parsed, false, false),
+            )
             .await
-            .map_err(|error| format!("write failed: {error}"))?;
-        tls.flush()
-            .await
-            .map_err(|error| format!("flush failed: {error}"))?;
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 1024];
-        loop {
-            let n = tls
-                .read(&mut chunk)
-                .await
-                .map_err(|error| format!("read failed: {error}"))?;
-            if n == 0 {
-                break;
-            }
-            buf.extend_from_slice(&chunk[..n]);
-            if buf.windows(2).any(|window| window == b"\r\n") || buf.len() >= 8192 {
-                break;
-            }
+        {
+            return Ok::<(u64, u16), String>((second_delay, second_status));
         }
-        let line_end = buf
-            .windows(2)
-            .position(|window| window == b"\r\n")
-            .ok_or_else(|| "invalid http response".to_string())?;
-        let line = std::str::from_utf8(&buf[..line_end])
-            .map_err(|_| "invalid http response".to_string())?;
-        let mut parts = line.split_whitespace();
-        let version = parts.next().unwrap_or("");
-        if !version.starts_with("HTTP/") {
-            return Err("invalid http response".to_string());
-        }
-        let status = parts
-            .next()
-            .and_then(|raw| raw.parse::<u16>().ok())
-            .filter(|code| (100..=999).contains(code))
-            .ok_or_else(|| "invalid http response".to_string())?;
-        let delay_ms = start.elapsed().as_millis() as u64;
-        Ok::<(u64, u16), String>((delay_ms, status))
+        Ok::<(u64, u16), String>((first_delay, first_status))
     };
     tokio::pin!(probe);
     let outcome = tokio::select! {
@@ -1737,6 +1798,76 @@ mod tests {
         assert_eq!(value["httpStatus"], 204);
         assert!(validated.load(AtomicOrdering::SeqCst));
         forwarder.abort();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn unified_delay_measures_second_request_on_keep_alive() {
+        let key = rcgen::generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()])
+            .unwrap();
+        let mut ca = tempfile::NamedTempFile::new().unwrap();
+        ca.write_all(key.cert.pem().as_bytes()).unwrap();
+        ca.flush().unwrap();
+        let cert = key.cert.der().clone();
+        let private = PrivatePkcs8KeyDer::from(key.signing_key.serialize_der()).into();
+        #[allow(deprecated)]
+        let config =
+            ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert], private)
+                .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = requests.clone();
+        let server = tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut tls) = acceptor.accept(stream).await else {
+                return;
+            };
+            let mut buf = vec![0u8; 2048];
+            let n1 = tls.read(&mut buf).await.unwrap_or(0);
+            assert!(String::from_utf8_lossy(&buf[..n1]).starts_with("HEAD /probe HTTP/1.1\r\n"));
+            counter.fetch_add(1, AtomicOrdering::SeqCst);
+            // Simulate slow initial tunnel/remote setup on the warmup request.
+            tokio::time::sleep(Duration::from_millis(160)).await;
+            let _ = tls
+                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\n\r\n")
+                .await;
+            let _ = tls.flush().await;
+
+            let n2 = tls.read(&mut buf).await.unwrap_or(0);
+            if n2 > 0 {
+                assert!(
+                    String::from_utf8_lossy(&buf[..n2]).starts_with("HEAD /probe HTTP/1.1\r\n")
+                );
+                counter.fetch_add(1, AtomicOrdering::SeqCst);
+                let _ = tls
+                    .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                    .await;
+                let _ = tls.shutdown().await;
+            }
+        });
+
+        let pool = direct_pool();
+        let url = format!("https://{addr}/probe");
+        let value = pool
+            .probe_delay_with_policy("A", &url, 3000, true, Some(ca.path()))
+            .await
+            .unwrap();
+        assert_eq!(value["ok"], true, "{value}");
+        assert_eq!(value["httpStatus"], 204);
+        assert_eq!(requests.load(AtomicOrdering::SeqCst), 2);
+        let delay = value["delayMs"].as_u64().unwrap();
+        assert!(
+            delay < 100,
+            "unified delay should reflect the second RTT, got {delay}ms"
+        );
         server.abort();
     }
 }

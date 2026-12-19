@@ -1,6 +1,7 @@
 //! Startup-time protocol selection and typed model compatibility.
 mod direct;
 mod erased;
+pub(crate) mod grpc;
 #[cfg(feature = "static-hy2")]
 mod hy2;
 pub mod model;
@@ -26,10 +27,14 @@ use tokio_rustls::{
 
 /// Validate and construct a built-in driver without using the CLI.
 pub fn build_outbound(node: Node) -> Result<Outbound, &'static str> {
-    build_node(node, None)
+    build_node(node, None, None)
 }
 
-fn build_node(node: Node, ws: Option<vless::WsEndpoint>) -> Result<Outbound, &'static str> {
+fn build_node(
+    node: Node,
+    ws: Option<vless::WsEndpoint>,
+    grpc: Option<grpc::GrpcEndpoint>,
+) -> Result<Outbound, &'static str> {
     node.validate()?;
     let Route::Remote { server, tls, proxy } = node.route else {
         #[cfg(feature = "static-direct")]
@@ -42,7 +47,7 @@ fn build_node(node: Node, ws: Option<vless::WsEndpoint>) -> Result<Outbound, &'s
             uuid,
             reality,
             flow,
-        } => vless::build(server, tls, uuid.into_inner(), ws, reality, flow),
+        } => vless::build(server, tls, uuid.into_inner(), ws, grpc, reality, flow),
         #[cfg(not(feature = "static-hy2"))]
         Proxy::Hy2 { .. } => Err("static HY2 not compiled"),
         #[cfg(feature = "static-hy2")]
@@ -63,8 +68,11 @@ fn build_node(node: Node, ws: Option<vless::WsEndpoint>) -> Result<Outbound, &'s
             tls.ok_or("Trojan requires TLS")?,
             password.into_inner(),
             None,
+            grpc,
         ),
-        Proxy::Vmess { uuid, cipher } => vmess::build(server, tls, uuid.into_inner(), cipher, None),
+        Proxy::Vmess { uuid, cipher } => {
+            vmess::build(server, tls, uuid.into_inner(), cipher, None, grpc)
+        }
         Proxy::Socks5 => socks5::build(server),
     }
 }
@@ -89,9 +97,18 @@ pub(crate) fn trust(ca: Option<PathBuf>) -> Result<(RootCertStore, String), &'st
 /// Shared TLS client setup for protocols with a `Tls` section. The default
 /// path keeps full WebPKI/CA verification; `--insecure` only skips certificate
 /// verification when explicitly requested.
+#[allow(dead_code)]
 pub(crate) fn tls_client(
     tls: &Tls,
     host: &str,
+) -> Result<(TlsConnector, ServerName<'static>), &'static str> {
+    tls_client_alpn(tls, host, &[])
+}
+
+pub(crate) fn tls_client_alpn(
+    tls: &Tls,
+    host: &str,
+    alpn: &[&[u8]],
 ) -> Result<(TlsConnector, ServerName<'static>), &'static str> {
     if tls.insecure && tls.ca.is_some() {
         return Err("insecure conflicts with --ca");
@@ -104,7 +121,7 @@ pub(crate) fn tls_client(
     let builder = ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .expect("ring supports TLS 1.3");
-    let config = if tls.insecure {
+    let mut config = if tls.insecure {
         let verifier = Arc::new(NoCertificateVerification {
             algorithms: provider.signature_verification_algorithms,
         });
@@ -116,6 +133,9 @@ pub(crate) fn tls_client(
         let (roots, _) = trust(tls.ca.clone())?;
         builder.with_root_certificates(roots).with_no_client_auth()
     };
+    if !alpn.is_empty() {
+        config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
+    }
     Ok((TlsConnector::from(Arc::new(config)), peer))
 }
 

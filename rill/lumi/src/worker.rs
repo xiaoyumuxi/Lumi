@@ -272,45 +272,31 @@ impl Worker {
         .await
     }
 
+    pub fn ipc_if_alive(&self) -> Result<SocketAddr, String> {
+        self.alive()?;
+        Ok(self.ipc)
+    }
+
     /// Dial one node directly and measure delay without changing GLOBAL.
+    #[allow(dead_code)]
     pub async fn probe_delay(
         &self,
         name: &str,
         url: &str,
         timeout_ms: u64,
     ) -> Result<Value, String> {
-        self.alive()?;
-        let body = serde_json::json!({"name": name, "url": url, "timeoutMs": timeout_ms});
-        request_with(
-            self.ipc,
-            "POST",
-            "/internal/delay",
-            Some(&body),
-            Duration::from_millis(timeout_ms.saturating_add(3000)),
-        )
-        .await
+        probe_delay_ipc(self.ipc_if_alive()?, name, url, timeout_ms).await
     }
 
     /// Dial many nodes (or every pooled node) concurrently.
+    #[allow(dead_code)]
     pub async fn probe_delays(
         &self,
         names: Option<Vec<String>>,
         url: &str,
         timeout_ms: u64,
     ) -> Result<Value, String> {
-        self.alive()?;
-        let mut body = serde_json::json!({"url": url, "timeoutMs": timeout_ms});
-        if let Some(names) = names {
-            body["names"] = serde_json::json!(names);
-        }
-        request_with(
-            self.ipc,
-            "POST",
-            "/internal/delays",
-            Some(&body),
-            Duration::from_millis(timeout_ms.saturating_mul(2).max(15_000)),
-        )
-        .await
+        probe_delays_ipc(self.ipc_if_alive()?, names, url, timeout_ms).await
     }
 
     pub async fn stop(&mut self) -> Result<(), String> {
@@ -351,6 +337,43 @@ async fn terminate(child: &mut Child) -> Result<(), String> {
         Err(_) if matches!(child.try_wait(), Ok(Some(_))) => Ok(()),
         Err(e) => Err(format!("kill/reap Rill: {e}")),
     }
+}
+
+pub async fn probe_delay_ipc(
+    ipc: SocketAddr,
+    name: &str,
+    url: &str,
+    timeout_ms: u64,
+) -> Result<Value, String> {
+    let body = serde_json::json!({"name": name, "url": url, "timeoutMs": timeout_ms});
+    request_with(
+        ipc,
+        "POST",
+        "/internal/delay",
+        Some(&body),
+        Duration::from_millis(timeout_ms.saturating_add(3000)),
+    )
+    .await
+}
+
+pub async fn probe_delays_ipc(
+    ipc: SocketAddr,
+    names: Option<Vec<String>>,
+    url: &str,
+    timeout_ms: u64,
+) -> Result<Value, String> {
+    let mut body = serde_json::json!({"url": url, "timeoutMs": timeout_ms});
+    if let Some(names) = names {
+        body["names"] = serde_json::json!(names);
+    }
+    request_with(
+        ipc,
+        "POST",
+        "/internal/delays",
+        Some(&body),
+        Duration::from_millis(timeout_ms.saturating_mul(2).max(15_000)),
+    )
+    .await
 }
 
 fn endpoints(

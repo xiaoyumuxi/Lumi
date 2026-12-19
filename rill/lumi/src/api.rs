@@ -1554,23 +1554,20 @@ fn normalize_delay(requested: &str, value: &V, checked_at: u64) -> V {
 async fn node_delay(State(s): State<Shared>, body: Bytes) -> Reply {
     let body = optional_object(&body)?;
     let checked_at = now();
-    let mut d = s.lock().await;
-    let (requested, url, timeout_ms) = resolve_probe_target(&d, &body)?;
-    if !d.is_running() {
-        return Err(core_stopped());
-    }
-    let node = match requested {
-        Some(name) => name,
-        None => match d.worker.as_ref() {
-            Some(worker) => worker.selected_node.clone(),
-            None => return Err(core_stopped()),
-        },
+    let (ipc, node, url, timeout_ms) = {
+        let mut d = s.lock().await;
+        let (requested, url, timeout_ms) = resolve_probe_target(&d, &body)?;
+        if !d.is_running() {
+            return Err(core_stopped());
+        }
+        let worker = d.worker.as_ref().ok_or_else(core_stopped)?;
+        let node = requested.unwrap_or_else(|| worker.selected_node.clone());
+        let ipc = worker.ipc_if_alive().map_err(bad)?;
+        (ipc, node, url, timeout_ms)
     };
-    let result = match d.worker.as_ref() {
-        Some(worker) => worker.probe_delay(&node, &url, timeout_ms).await,
-        None => return Err(core_stopped()),
-    };
-    let result = result.map_err(bad)?;
+    let result = crate::worker::probe_delay_ipc(ipc, &node, &url, timeout_ms)
+        .await
+        .map_err(bad)?;
     Ok(Json(normalize_delay(&node, &result, checked_at)))
 }
 
@@ -1594,16 +1591,19 @@ async fn nodes_delays(State(s): State<Shared>, body: Bytes) -> Reply {
         }
         _ => return Err(bad("invalid names")),
     };
-    let mut d = s.lock().await;
-    let (_, url, timeout_ms) = resolve_probe_target(&d, &body)?;
-    if !d.is_running() {
-        return Err(core_stopped());
-    }
-    let result = match d.worker.as_ref() {
-        Some(worker) => worker.probe_delays(names, &url, timeout_ms).await,
-        None => return Err(core_stopped()),
+    let (ipc, url, timeout_ms) = {
+        let mut d = s.lock().await;
+        let (_, url, timeout_ms) = resolve_probe_target(&d, &body)?;
+        if !d.is_running() {
+            return Err(core_stopped());
+        }
+        let worker = d.worker.as_ref().ok_or_else(core_stopped)?;
+        let ipc = worker.ipc_if_alive().map_err(bad)?;
+        (ipc, url, timeout_ms)
     };
-    let result = result.map_err(bad)?;
+    let result = crate::worker::probe_delays_ipc(ipc, names, &url, timeout_ms)
+        .await
+        .map_err(bad)?;
     let checked_at = now();
     let results = result["results"]
         .as_array()

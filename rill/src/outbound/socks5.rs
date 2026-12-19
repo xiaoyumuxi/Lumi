@@ -61,6 +61,7 @@ impl Driver for Socks5 {
 
     async fn open(&self, target: &Target) -> io::Result<TcpStream> {
         let mut stream = TcpStream::connect(self.address).await?;
+        let _ = stream.set_nodelay(true);
         // RFC 1928 greeting: version 5, one method, no authentication.
         stream.write_all(&[5, 1, 0]).await?;
         let mut greeting = [0; 2];

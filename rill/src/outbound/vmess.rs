@@ -1,5 +1,9 @@
 //! VMess AEAD client driver (AEAD header, AES-128-GCM / ChaCha20-Poly1305 / none).
-use super::{Outbound, Parameters, ws::WsEndpoint};
+use super::{
+    Outbound, Parameters,
+    grpc::{GrpcEndpoint, GrpcStream},
+    ws::WsEndpoint,
+};
 use crate::{
     dispatch::Driver,
     model::{Proxy, Secret, Server, Tls, VmessCipher},
@@ -53,6 +57,8 @@ pub(crate) fn factory(p: &mut Parameters) -> Result<Outbound, &'static str> {
                     | "--cipher"
                     | "--ws-host"
                     | "--ws-path"
+                    | "--grpc-service"
+                    | "--grpc-authority"
             )
         ) && pair[1].as_encoded_bytes().starts_with(b"--")
         {
@@ -84,6 +90,10 @@ pub(crate) fn factory(p: &mut Parameters) -> Result<Outbound, &'static str> {
         None => VmessCipher::Auto,
     };
     let ws = WsEndpoint::parse(&mut p.args)?;
+    let grpc = GrpcEndpoint::parse(&mut p.args)?;
+    if ws.is_some() && grpc.is_some() {
+        return Err("WS conflicts with gRPC");
+    }
     let node = p.remote_node(
         server.clone(),
         tls.clone(),
@@ -93,7 +103,7 @@ pub(crate) fn factory(p: &mut Parameters) -> Result<Outbound, &'static str> {
         },
     );
     node.validate()?;
-    build(server, tls, uuid, cipher, ws)
+    build(server, tls, uuid, cipher, ws, grpc)
 }
 
 pub(crate) fn build(
@@ -102,9 +112,13 @@ pub(crate) fn build(
     uuid: Uuid,
     cipher: VmessCipher,
     ws: Option<WsEndpoint>,
+    grpc: Option<GrpcEndpoint>,
 ) -> Result<Outbound, &'static str> {
     if uuid.is_nil() {
         return Err("invalid VMess UUID");
+    }
+    if ws.is_some() && grpc.is_some() {
+        return Err("WS conflicts with gRPC");
     }
     let Server { host, port } = server;
     let address = if host.contains(':') {
@@ -112,8 +126,13 @@ pub(crate) fn build(
     } else {
         format!("{host}:{port}")
     };
+    let authority = tls
+        .as_ref()
+        .and_then(|t| t.sni.clone())
+        .unwrap_or_else(|| host.clone());
+    let alpn: &[&[u8]] = if grpc.is_some() { &[b"h2"] } else { &[] };
     let tls = match tls {
-        Some(tls) => Some(super::tls_client(&tls, &host)?),
+        Some(tls) => Some(super::tls_client_alpn(&tls, &host, alpn)?),
         None => None,
     };
     let mut material = [0u8; 16 + 36];
@@ -126,20 +145,24 @@ pub(crate) fn build(
     };
     Ok(Outbound::new(Vmess {
         address,
+        authority,
         cmd_key,
         cipher,
         tls,
         ws,
+        grpc,
     }))
 }
 
 #[derive(Clone)]
 struct Vmess {
     address: String,
+    authority: String,
     cmd_key: [u8; 16],
     cipher: VmessCipher,
     tls: Option<(TlsConnector, ServerName<'static>)>,
     ws: Option<WsEndpoint>,
+    grpc: Option<GrpcEndpoint>,
 }
 
 struct Established {
@@ -163,16 +186,30 @@ impl Vmess {
 
     async fn dial(&self) -> io::Result<VmessConn> {
         let tcp = TcpStream::connect(&self.address).await?;
-        match (&self.tls, &self.ws) {
-            (Some((connector, peer)), Some(ws)) => {
+        let _ = tcp.set_nodelay(true);
+        match (&self.tls, &self.ws, &self.grpc) {
+            (Some((connector, peer)), Some(ws), None) => {
                 let tls = connector.connect(peer.clone(), tcp).await?;
                 Ok(VmessConn::Wss(ws.clone().upgrade(tls, true).await?))
             }
-            (Some((connector, peer)), None) => {
+            (Some((connector, peer)), None, Some(grpc)) => {
+                let tls = connector.connect(peer.clone(), tcp).await?;
+                Ok(VmessConn::Grpc(
+                    grpc.clone().upgrade(tls, &self.authority, true).await?,
+                ))
+            }
+            (Some((connector, peer)), None, None) => {
                 Ok(VmessConn::Tls(connector.connect(peer.clone(), tcp).await?))
             }
-            (None, Some(ws)) => Ok(VmessConn::Ws(ws.clone().upgrade(tcp, false).await?)),
-            (None, None) => Ok(VmessConn::Tcp(tcp)),
+            (None, Some(ws), None) => Ok(VmessConn::Ws(ws.clone().upgrade(tcp, false).await?)),
+            (None, None, Some(grpc)) => Ok(VmessConn::Grpc(
+                grpc.clone().upgrade(tcp, &self.authority, false).await?,
+            )),
+            (None, None, None) => Ok(VmessConn::Tcp(tcp)),
+            (_, Some(_), Some(_)) => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "WS conflicts with gRPC",
+            )),
         }
     }
 
@@ -432,11 +469,13 @@ async fn frame_udp(
 }
 
 #[allow(clippy::large_enum_variant)]
+#[allow(clippy::large_enum_variant)]
 enum VmessConn {
     Tcp(TcpStream),
     Tls(TlsStream<TcpStream>),
     Ws(super::ws::Binary<TcpStream>),
     Wss(super::ws::Binary<TlsStream<TcpStream>>),
+    Grpc(GrpcStream),
 }
 
 impl AsyncRead for VmessConn {
@@ -450,6 +489,7 @@ impl AsyncRead for VmessConn {
             VmessConn::Tls(inner) => Pin::new(inner).poll_read(cx, buf),
             VmessConn::Ws(inner) => Pin::new(inner).poll_read(cx, buf),
             VmessConn::Wss(inner) => Pin::new(inner).poll_read(cx, buf),
+            VmessConn::Grpc(inner) => Pin::new(inner).poll_read(cx, buf),
         }
     }
 }
@@ -465,6 +505,7 @@ impl AsyncWrite for VmessConn {
             VmessConn::Tls(inner) => Pin::new(inner).poll_write(cx, buf),
             VmessConn::Ws(inner) => Pin::new(inner).poll_write(cx, buf),
             VmessConn::Wss(inner) => Pin::new(inner).poll_write(cx, buf),
+            VmessConn::Grpc(inner) => Pin::new(inner).poll_write(cx, buf),
         }
     }
 
@@ -474,6 +515,7 @@ impl AsyncWrite for VmessConn {
             VmessConn::Tls(inner) => Pin::new(inner).poll_flush(cx),
             VmessConn::Ws(inner) => Pin::new(inner).poll_flush(cx),
             VmessConn::Wss(inner) => Pin::new(inner).poll_flush(cx),
+            VmessConn::Grpc(inner) => Pin::new(inner).poll_flush(cx),
         }
     }
 
@@ -483,6 +525,7 @@ impl AsyncWrite for VmessConn {
             VmessConn::Tls(inner) => Pin::new(inner).poll_shutdown(cx),
             VmessConn::Ws(inner) => Pin::new(inner).poll_shutdown(cx),
             VmessConn::Wss(inner) => Pin::new(inner).poll_shutdown(cx),
+            VmessConn::Grpc(inner) => Pin::new(inner).poll_shutdown(cx),
         }
     }
 }
