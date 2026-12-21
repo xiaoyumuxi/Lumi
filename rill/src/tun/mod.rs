@@ -257,7 +257,11 @@ impl TunEngine {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let (target, _was_fake) = self.resolve_target(dst);
-        let decision = self.router.snapshot().evaluate(NetProto::Tcp, &target);
+        let decision = self.router.snapshot().evaluate_for(
+            self.pool.primary_protocol(),
+            NetProto::Tcp,
+            &target,
+        );
         let (driver, outbound_name) = match &decision.action {
             RuleAction::Reject => {
                 return Err(io::Error::new(
@@ -317,7 +321,11 @@ impl TunEngine {
             return Ok(Some((dst, answer)));
         }
         let (target, _was_fake) = self.resolve_target(dst);
-        let decision = self.router.snapshot().evaluate(NetProto::Udp, &target);
+        let decision = self.router.snapshot().evaluate_for(
+            self.pool.primary_protocol(),
+            NetProto::Udp,
+            &target,
+        );
         match decision.action {
             RuleAction::Reject => Ok(None),
             RuleAction::Direct => {

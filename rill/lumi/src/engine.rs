@@ -19,12 +19,7 @@ pub(crate) fn now() -> u64 {
         .as_millis() as u64
 }
 pub(crate) fn save(path: &Path, data: &V) -> Result<(), String> {
-    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().ok_or("invalid directory")?)
-        .map_err(|_| "cannot create temporary file")?;
-    serde_json::to_writer(&mut tmp, data).map_err(|_| "write failed")?;
-    tmp.as_file().sync_all().map_err(|_| "sync failed")?;
-    tmp.persist(path).map_err(|_| "atomic replacement failed")?;
-    Ok(())
+    lumi_shared::runtime::save_json(path, data, usize::MAX)
 }
 
 fn dns_listen_addr(

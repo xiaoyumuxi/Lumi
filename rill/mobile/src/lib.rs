@@ -1,12 +1,9 @@
 //! Android owns the VPN grant; this library owns the packet path and node selection.
-#[path = "../../lumi/src/config.rs"]
-#[allow(dead_code)]
-mod config;
 mod profile;
-mod rulesets;
 mod tun;
 
 mod control;
+mod routing;
 mod store;
 mod tailscale;
 mod updater;
@@ -55,7 +52,7 @@ fn start(dir: PathBuf, fd: OwnedFd) -> Result<(), String> {
                 } else {
                     let _ = tailscale::ensure_running_if_enabled(&dir);
                 }
-                let Ok(pool)=store::pool(&db,None) else{return};
+                let Ok(pool)=store::pool(&dir,&db,None) else{return};
                 let Ok(config)=rill::dns::DnsConfig::from_value(&db["dns"]) else{return};
                 let live=control::Live::new(pool);
                 tokio::select! {

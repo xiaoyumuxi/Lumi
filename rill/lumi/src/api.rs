@@ -748,31 +748,11 @@ fn settings_mode(settings: &V) -> Result<rill::router::RoutingMode, String> {
     rill::router::RoutingMode::parse(raw).map_err(str::to_string)
 }
 
-fn settings_rule_specs(settings: &V) -> Result<Vec<rill::router::RuleSpec>, String> {
-    match settings.get("rules") {
-        None | Some(V::Null) => Ok(Vec::new()),
-        Some(value) => rill::router::parse_rules_value(value),
-    }
-}
-
-/// Compile `settings["mode"]` + `settings["rules"]` with the referenced `.rrs`
-/// sets on disk, returning the in-memory plan and the compact worker routing
-/// document (`{"mode","rules","ruleSets"}`).
 fn compiled_routing(dir: &Path, settings: &V) -> Result<(rill::router::RulePlan, V), String> {
-    let mode = settings_mode(settings)?;
-    let specs = settings_rule_specs(settings)?;
-    let (sets, encoded) = rulesets::load_referenced(dir, &specs)?;
-    let plan = rill::router::RulePlan::compile(mode, &specs, &sets)?;
-    let rules = match settings.get("rules") {
-        Some(value) if !value.is_null() => value.clone(),
-        _ => json!([]),
-    };
-    let routing = json!({
-        "mode": plan.mode.as_str(),
-        "rules": rules,
-        "ruleSets": encoded,
-    });
-    Ok((plan, routing))
+    settings_mode(settings)?;
+    let routing = config::routing_document(settings, dir, None)?
+        .unwrap_or_else(|| json!({"mode":"global","rules":[],"ruleSets":{}}));
+    Ok((lumi_shared::runtime::compile(&routing)?, routing))
 }
 
 /// Compile routing including the embedded Tailscale coexistence outbound and
@@ -906,6 +886,7 @@ async fn rules_list(State(s): State<Shared>) -> Reply {
     Ok(Json(json!({
         "mode": mode.as_str(),
         "rules": plan.describe_rules(),
+        "protocolRouting":rill::router::protocol_routing(&d.settings).map_err(bad)?,
         "ruleSets": rulesets::list(&d.dir),
         "ruleProfiles": rule_profiles_summary(&d.settings, &d.profiles),
         "activeRuleProfileId": config::active_rule_profile_id(&d.settings, &d.profiles),
@@ -987,7 +968,10 @@ async fn rules_match(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
     let (plan, _) =
         compiled_routing_for(&d.dir, &d.settings, &d.profiles, ts_route.as_ref()).map_err(bad)?;
     let mode = settings_mode(&d.settings).map_err(bad)?;
-    let decision = plan.evaluate(network, &target);
+    let protocol = config::selected(&d.settings, &d.profiles)
+        .map(|n| rill::pool::protocol_info(&n.args).0)
+        .unwrap_or("");
+    let decision = plan.evaluate_for(protocol, network, &target);
     let matched = decision.rule_index.is_some();
     let (target_name, target_kind, policy) = match &decision.action {
         rill::router::RuleAction::Direct => ("DIRECT".to_owned(), "direct", "直接连接".to_owned()),
@@ -1034,21 +1018,17 @@ async fn rules_match(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
 async fn save_rules(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
     let obj = body.as_object().ok_or_else(|| bad("object required"))?;
     for key in obj.keys() {
-        if !matches!(key.as_str(), "rules" | "mode") {
+        if !matches!(key.as_str(), "rules" | "mode" | "protocolRouting") {
             return Err(bad("unsupported rule field"));
         }
     }
-    let rules = body.get("rules").ok_or_else(|| bad("rules required"))?;
-    rill::router::parse_rules_value(rules).map_err(bad)?;
+    if !obj.contains_key("rules") && !obj.contains_key("protocolRouting") {
+        return Err(bad("rules required"));
+    }
     let mut d = s.lock().await;
-    let mode = match obj.get("mode") {
-        None | Some(V::Null) => settings_mode(&d.settings).map_err(bad)?,
-        Some(V::String(raw)) => rill::router::RoutingMode::parse(raw).map_err(bad)?,
-        Some(_) => return Err(bad("invalid mode")),
-    };
     let mut next = d.settings.clone();
-    next["mode"] = json!(mode.as_str());
-    next["rules"] = rules.clone();
+    lumi_shared::runtime::patch_routing(&mut next, &body).map_err(bad)?;
+    let mode = settings_mode(&next).map_err(bad)?;
     config::validate(&next).map_err(bad)?;
     let ts_route = d.tailscale().route_config();
     let (plan, routing) =

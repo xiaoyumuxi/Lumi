@@ -187,6 +187,7 @@ pub fn routing_document(
     let user_specs = rill::router::parse_rules_value(&user_rules)?;
     if mode == rill::router::RoutingMode::Global
         && user_specs.is_empty()
+        && settings.get("protocolRouting").is_none()
         && tailscale_route.is_none()
     {
         return Ok(None);
@@ -217,11 +218,13 @@ pub fn routing_document(
     let specs = rill::router::parse_rules_value(&rules)?;
     let (sets, encoded) = crate::rulesets::load_referenced(data_dir, &specs)?;
     rill::router::RulePlan::compile(effective_mode, &specs, &sets)?;
-    Ok(Some(json!({
-        "mode": effective_mode.as_str(),
-        "rules": rules,
-        "ruleSets": encoded,
-    })))
+    let mut doc = json!({"mode":effective_mode.as_str(),"rules":rules,"ruleSets":encoded});
+    if settings.get("protocolRouting").is_some()
+        && (tailscale_route.is_none() || mode == rill::router::RoutingMode::Rule)
+    {
+        doc["protocolRouting"] = json!(rill::router::protocol_routing(settings)?);
+    }
+    Ok(Some(doc))
 }
 
 const PROFILE: &str = "Rill: invalid or unsupported active profile";
@@ -255,9 +258,14 @@ fn strict_json(raw: &str) -> Option<Value> {
 }
 
 fn read(path: &Path) -> Result<Option<Value>, String> {
+    read_json(path, usize::MAX)
+}
+
+/// Reject non-regular files, oversized documents and ambiguous JSON on both platforms.
+pub fn read_json(path: &Path, limit: usize) -> Result<Option<Value>, String> {
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Ok(m) if m.is_file() => {}
+        Ok(m) if m.is_file() && m.len() <= limit as u64 => {}
         _ => return Err("Rill: expected a readable configuration file".into()),
     }
     let raw = fs::read_to_string(path).map_err(|_| "Rill: cannot read configuration")?;
@@ -295,6 +303,7 @@ fn port(v: &Value) -> Option<u16> {
 }
 
 pub fn validate(settings: &Value) -> Result<(), String> {
+    rill::router::protocol_routing(settings)?;
     // Keep dormant desktop preferences from the Go store, never forward them.
     if !only(
         settings,
@@ -328,6 +337,7 @@ pub fn validate(settings: &Value) -> Result<(), String> {
             "backupNode",
             "exitRoute",
             "rules",
+            "protocolRouting",
             "ruleProfiles",
             "defaultRuleProfile",
         ],
@@ -391,7 +401,7 @@ pub fn validate(settings: &Value) -> Result<(), String> {
     }
 }
 
-fn validate_rule_profiles(value: &Value) -> Result<(), String> {
+pub fn validate_rule_profiles(value: &Value) -> Result<(), String> {
     let list = value
         .as_array()
         .ok_or_else(|| "ruleProfiles must be an array".to_string())?;
@@ -864,6 +874,21 @@ pub fn no_active_profile(settings: &Value, profiles: &[Value]) -> bool {
     match profiles.iter().find(|p| p["id"] == id) {
         None => true,
         Some(p) => is_tailscale_profile(p),
+    }
+}
+
+/// Build a plan using the calling platform’s private rule-set directory.
+pub fn routing_with_tailscale(
+    root: &Path,
+    settings: &Value,
+    route: &TailscaleRouteConfig,
+    tailscale_only: bool,
+) -> Result<Value, String> {
+    if tailscale_only {
+        tailscale_only_routing(settings, root, route)
+    } else {
+        routing_document(settings, root, Some(route))?
+            .ok_or_else(|| "Rill: invalid Tailscale route configuration".to_string())
     }
 }
 
@@ -1415,6 +1440,10 @@ fn protocol_label(s: &str) -> String {
 /// skip unsupported/unsafe entries instead of rejecting the whole document.
 /// Never echoes credentials, passwords or private paths in skip reasons.
 pub fn inspect_import(raw: &str) -> Result<ImportReport, String> {
+    inspect_for_selector(raw, false)
+}
+
+pub(crate) fn inspect_for_selector(raw: &str, live_pool: bool) -> Result<ImportReport, String> {
     let trimmed = raw.trim().trim_start_matches('\u{feff}');
     if trimmed.is_empty() {
         return Err(PROFILE.into());
@@ -1506,7 +1535,10 @@ pub fn inspect_import(raw: &str) -> Result<ImportReport, String> {
         }
         let insecure = item.get("skip-cert-verify") == Some(&Value::Bool(true))
             || item.get("tls").and_then(|t| t.get("insecure")) == Some(&Value::Bool(true));
-        if raw_name.is_empty() || !valid_name(raw_name) {
+        if raw_name.is_empty()
+            || !valid_name(raw_name)
+            || (live_pool && !rill::pool::valid_node_name(raw_name))
+        {
             skipped.push(SkippedNode {
                 name,
                 protocol,

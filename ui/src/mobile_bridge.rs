@@ -300,6 +300,20 @@ impl Ui {
                             if op == "delete" {
                                 self.edit_profile_id.set(None);
                             }
+                            if op == "setImport" {
+                                self.new_ruleset_name.set(String::new());
+                                self.new_ruleset_source.set(String::new());
+                            }
+                            if op == "planCreate" {
+                                self.new_rp_id.set(String::new());
+                                self.new_rp_name.set(String::new());
+                            }
+                            if op.starts_with("plan")
+                                || op.starts_with("set")
+                                || matches!(op, "rules" | "protocolRouting" | "mode")
+                            {
+                                self.rule_match.set(Value::Null);
+                            }
                             if op == "rules" {
                                 self.new_rule_payload.set(String::new());
                             }
