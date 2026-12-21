@@ -99,7 +99,11 @@ impl Daemon {
             self.started = 0;
             self.speed.reset();
             self.error = "Rill exited unexpectedly".into();
-            let _ = self.sysproxy.clear();
+            if let Err(e) = self.sysproxy.clear() {
+                let message = format!("恢复系统代理失败: {e}");
+                self.logs.push("error", "daemon", &message);
+                self.error.push_str(&format!("; {message}"));
+            }
             let _ = self.tun_service.stop();
             self.dns_listen = None;
             self.logs

@@ -9,14 +9,18 @@ PrivilegesRequired=lowest
 ; NSH 0.10 preserves root uninsNNN.exe/.dat/.msg when absent from the payload.
 ; Keep the existing uninstall log on upgrades; both builders reserve these names.
 UninstallFilesDir={app}
+SetupIconFile={#SourceDir}\nsh\icon.ico
 UninstallDisplayIcon={app}\Lumi.exe
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
 [Files]
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs ignoreversion
+[Tasks]
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 [Icons]
 Name: "{userprograms}\Lumi"; Filename: "{app}\Lumi.exe"
+Name: "{userdesktop}\Lumi"; Filename: "{app}\Lumi.exe"; Tasks: desktopicon
 
 [Code]
 function FileAttributes(Path: String): Cardinal;

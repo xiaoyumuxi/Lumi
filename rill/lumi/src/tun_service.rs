@@ -1,7 +1,7 @@
 //! Unprivileged client for the independent privileged TUN helper service.
 //!
 //! On macOS the helper listens on `/var/run/lumi-tun.sock`; on Windows it is
-//! the `LumiTunService` service exposing a token-protected loopback control
+//! the `LumiTunService` service exposing a SID-restricted local named pipe control
 //! channel. `LUMI_TUN_DRY_RUN=1` simulates an installed, startable service and
 //! records the accepted parameters without touching host networking.
 
@@ -16,8 +16,7 @@ const MAC_PLIST: &str = "/Library/LaunchDaemons/com.lumi.tun.plist";
 const MAC_HELPER_BIN: &str = "/usr/local/libexec/lumi-tun-helper";
 const MAC_HELPER_NAME: &str = "lumi-tun-helper";
 const WINDOWS_SERVICE: &str = "LumiTunService";
-#[cfg(target_os = "windows")]
-const WINDOWS_CONTROL_PORT: u16 = 47891;
+
 const UNINSTALLED_MESSAGE: &str = "独立提权 TUN 服务未安装或未运行，请先在设置页按指引安装服务";
 #[cfg(any(not(target_os = "macos"), test))]
 const NON_MACOS_INSTALL_MESSAGE: &str = "当前平台暂不支持弹窗一键安装，请参考安装命令手动安装";
@@ -44,6 +43,22 @@ pub struct TunParams {
     pub mixed_port: u16,
     pub dns_port: u16,
     pub fake_ip_range: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum StartState {
+    Active,
+    #[cfg(any(windows, test))]
+    Pending,
+}
+
+#[cfg(any(windows, test))]
+fn prepared(reply: &Value) -> Result<StartState, String> {
+    if reply["ok"] == true && reply["pending"] == true && reply["active"] == false {
+        Ok(StartState::Pending)
+    } else {
+        Err("Windows TUN 服务未接受准备请求".into())
+    }
 }
 
 #[derive(Default)]
@@ -114,19 +129,12 @@ pub fn install_plan() -> Value {
                 "sudo rm -f /var/run/lumi-tun.sock",
             ],
         })
-    } else if cfg!(target_os = "windows") {
-        json!({
-            "title": "安装 Lumi TUN Windows 服务",
-            "commands": [
-                format!("sc.exe create {WINDOWS_SERVICE} binPath= \"C:\\\\Program Files\\\\Lumi\\\\lumi-tun-helper.exe --service\" start= auto"),
-                format!("sc.exe start {WINDOWS_SERVICE}"),
-            ],
-            "uninstallCommands": [
-                format!("sc.exe stop {WINDOWS_SERVICE}"),
-                format!("sc.exe delete {WINDOWS_SERVICE}"),
-            ],
-        })
     } else {
+        #[cfg(windows)]
+        {
+            lumi_tun_helper::windows_install_plan()
+        }
+        #[cfg(not(windows))]
         json!({
             "title": "当前平台不支持独立提权 TUN 服务",
             "commands": [],
@@ -139,6 +147,9 @@ pub fn install_plan() -> Value {
 /// `LUMI_TUN_HELPER_BIN` overrides, otherwise the directory of the current
 /// executable is checked (covers `Lumi.app/Contents/MacOS` and cargo targets).
 pub fn find_bundled_helper() -> Option<std::path::PathBuf> {
+    if cfg!(windows) {
+        return None;
+    }
     if let Some(raw) = std::env::var_os("LUMI_TUN_HELPER_BIN")
         && !raw.is_empty()
     {
@@ -230,6 +241,10 @@ impl TunServiceClient {
     }
 
     pub fn is_active(&self) -> bool {
+        #[cfg(windows)]
+        if !self.dry_run {
+            return windows_health().is_ok_and(|reply| reply["active"] == true);
+        }
         self.state.lock().map(|s| s.active).unwrap_or(false)
     }
 
@@ -357,21 +372,6 @@ impl TunServiceClient {
         (installed, running, privileged)
     }
 
-    #[cfg(target_os = "windows")]
-    fn probe(&self) -> (bool, bool, bool) {
-        let output = std::process::Command::new("sc.exe")
-            .args(["query", WINDOWS_SERVICE])
-            .output();
-        match output {
-            Ok(out) if out.status.success() => {
-                let text = String::from_utf8_lossy(&out.stdout);
-                let running = text.contains("RUNNING");
-                (true, running, running)
-            }
-            _ => (false, false, false),
-        }
-    }
-
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     fn probe(&self) -> (bool, bool, bool) {
         (false, false, false)
@@ -379,6 +379,34 @@ impl TunServiceClient {
 
     pub fn status(&self) -> Value {
         let supported = self.is_supported();
+        #[cfg(windows)]
+        if !self.dry_run {
+            let installed = service_pid().is_some();
+            let health = windows_health();
+            let (active, pending) = health
+                .as_ref()
+                .map(|v| (v["active"] == true, v["pending"] == true))
+                .unwrap_or_default();
+            let running = health.is_ok();
+            let error = match &health {
+                Ok(v) => v["error"].as_str(),
+                Err(e) if installed => Some(e.as_str()),
+                Err(_) => Some(UNINSTALLED_MESSAGE),
+            };
+            let message = error.unwrap_or(if pending {
+                "等待 Rill 与 Wintun 转发探测"
+            } else if active {
+                "Windows TUN 已激活（IPv4 FakeIP）"
+            } else {
+                "Windows TUN 服务运行中，隧道未启用"
+            });
+            return json!({"supported":supported,"platform":platform_name(),"installed":installed,"running":running,
+                "privileged":running,"active":active,"pending":pending,"canOneClickInstall":false,"helperBinary":null,
+                "socketPath":WINDOWS_SERVICE,"message":message,"installHint":if running {""} else {"请检查服务、用户 SID 与 Wintun 版本"},"installPlan":install_plan()});
+        }
+        #[cfg(windows)]
+        let (installed, running, privileged) = (true, true, true);
+        #[cfg(not(windows))]
         let (installed, running, privileged) = if self.dry_run && supported {
             (true, true, true)
         } else {
@@ -425,7 +453,12 @@ impl TunServiceClient {
         })
     }
 
-    pub fn start(&self, mixed_port: u16, dns_port: u16, fake_ip_range: &str) -> Result<(), String> {
+    pub fn start(
+        &self,
+        mixed_port: u16,
+        dns_port: u16,
+        fake_ip_range: &str,
+    ) -> Result<StartState, String> {
         if mixed_port == 0 || dns_port == 0 || mixed_port == dns_port {
             return Err("无效的 TUN 端口参数".into());
         }
@@ -445,10 +478,10 @@ impl TunServiceClient {
                 .map_err(|_| "无法锁定 TUN 服务状态".to_string())?;
             state.active = true;
             state.params = Some(params);
-            return Ok(());
+            return Ok(StartState::Active);
         }
-        let (_, running, _) = self.probe();
-        if !running {
+        #[cfg(not(windows))]
+        if !self.probe().1 {
             return Err(UNINSTALLED_MESSAGE.into());
         }
         let body = json!({
@@ -456,17 +489,25 @@ impl TunServiceClient {
             "dnsPort": params.dns_port,
             "fakeIpRange": params.fake_ip_range,
         });
-        let reply = platform_request("POST", "/start", Some(&body))?;
-        if reply["ok"] != true {
-            return Err("独立提权 TUN 服务拒绝启动".into());
-        }
+        // Engine launches Rill only after this call. Preparing must not be
+        // mistaken for a working tunnel; /health owns the active transition.
+        #[cfg(windows)]
+        let result = prepared(&platform_request("POST", "/prepare", Some(&body))?)?;
+        #[cfg(not(windows))]
+        let result = {
+            let reply = platform_request("POST", "/start", Some(&body))?;
+            if reply["ok"] != true || reply["active"] != true {
+                return Err("独立提权 TUN 服务拒绝启动".into());
+            }
+            StartState::Active
+        };
         let mut state = self
             .state
             .lock()
             .map_err(|_| "无法锁定 TUN 服务状态".to_string())?;
-        state.active = true;
+        state.active = result == StartState::Active;
         state.params = Some(params);
-        Ok(())
+        Ok(result)
     }
 
     pub fn stop(&self) -> Result<(), String> {
@@ -482,12 +523,18 @@ impl TunServiceClient {
             state.params = None;
             return Ok(());
         }
+        #[cfg(windows)]
+        let active = self.active_params().is_some(); // pending jobs need cancellation too
+        #[cfg(not(windows))]
         let active = self.is_active();
         if !active {
             return Ok(());
         }
         let reply = platform_request("POST", "/stop", None)?;
-        if reply["ok"] != true {
+        if reply["ok"] != true
+            || reply["active"] != false
+            || (cfg!(windows) && reply["pending"] != false)
+        {
             return Err("独立提权 TUN 服务拒绝停止".into());
         }
         let mut state = self
@@ -534,35 +581,124 @@ fn platform_request(method: &str, route: &str, body: Option<&Value>) -> Result<V
     parse_reply(&bytes)
 }
 
-#[cfg(target_os = "windows")]
-fn platform_request(method: &str, route: &str, body: Option<&Value>) -> Result<Value, String> {
-    use std::io::{Read, Write};
-    use std::net::TcpStream;
-    let token = std::env::var("LUMI_TUN_TOKEN").or_else(|_| {
-        std::fs::read_to_string(r"C:\ProgramData\Lumi\tun.token").map(|s| s.trim().to_string())
-    });
-    let token = token.map_err(|_| UNINSTALLED_MESSAGE.to_string())?;
-    let mut stream = TcpStream::connect(("127.0.0.1", WINDOWS_CONTROL_PORT))
-        .map_err(|_| UNINSTALLED_MESSAGE.to_string())?;
-    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(3)));
-    let payload = match body {
-        Some(value) => serde_json::to_vec(value).map_err(|e| e.to_string())?,
-        None => Vec::new(),
+#[cfg(windows)]
+fn service_pid() -> Option<u32> {
+    use windows_sys::{Win32::System::Services::*, core::w};
+    // Query SCM directly; neither PATH nor localized sc.exe output is trusted.
+    unsafe {
+        let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
+        if scm.is_null() {
+            return None;
+        }
+        let service = OpenServiceW(scm, w!("LumiTunService"), SERVICE_QUERY_STATUS);
+        CloseServiceHandle(scm);
+        if service.is_null() {
+            return None;
+        }
+        let mut row = SERVICE_STATUS_PROCESS::default();
+        let mut required = 0;
+        let ok = QueryServiceStatusEx(
+            service,
+            SC_STATUS_PROCESS_INFO,
+            (&raw mut row).cast(),
+            size_of::<SERVICE_STATUS_PROCESS>() as u32,
+            &mut required,
+        );
+        CloseServiceHandle(service);
+        if ok != 0
+            && row.dwCurrentState == SERVICE_RUNNING
+            && row.dwServiceType == SERVICE_WIN32_OWN_PROCESS
+        {
+            Some(row.dwProcessId)
+        } else {
+            Some(0)
+        }
+    }
+}
+
+#[cfg(windows)]
+fn windows_health() -> Result<Value, String> {
+    let reply = platform_request("GET", "/health", None)?;
+    if reply["service"] != WINDOWS_SERVICE
+        || reply["version"] != lumi_tun_helper::HELPER_VERSION
+        || !reply["active"].is_boolean()
+        || !reply["pending"].is_boolean()
+        || (reply["active"] == true && reply["pending"] == true)
+    {
+        return Err("Windows TUN 服务响应不兼容".into());
+    }
+    Ok(reply)
+}
+
+#[cfg(windows)]
+fn platform_request(_method: &str, route: &str, body: Option<&Value>) -> Result<Value, String> {
+    use std::{
+        fs::OpenOptions,
+        os::windows::{
+            fs::OpenOptionsExt,
+            io::{AsRawHandle, IntoRawHandle},
+        },
+        time::Duration,
     };
-    let head = format!(
-        "{method} {route} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Lumi-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        payload.len()
-    );
-    stream
-        .write_all(head.as_bytes())
-        .map_err(|e| e.to_string())?;
-    stream.write_all(&payload).map_err(|e| e.to_string())?;
-    let mut bytes = Vec::new();
-    stream
-        .take(256 * 1024)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    parse_reply(&bytes)
+    use tokio::{io::AsyncWriteExt, net::windows::named_pipe::NamedPipeClient};
+    use windows_sys::Win32::{Storage::FileSystem::*, System::Pipes::GetNamedPipeServerProcessId};
+    let expected = service_pid()
+        .filter(|pid| *pid != 0)
+        .ok_or(UNINSTALLED_MESSAGE)?;
+    let request = json!({"op":route,"params":body});
+    // This synchronous API is also called from a current-thread Tokio runtime.
+    // Use an isolated bounded async exchange, never block_on inside that runtime.
+    std::thread::Builder::new()
+        .spawn(move || -> Result<Value, String> {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())?;
+            runtime.block_on(async {
+                let file = OpenOptions::new()
+                    .access_mode(FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE)
+                    .custom_flags(FILE_FLAG_OVERLAPPED)
+                    .security_qos_flags(SECURITY_IDENTIFICATION)
+                    .open(lumi_tun_helper::WINDOWS_PIPE)
+                    .map_err(|e| format!("无法连接 TUN 管道: {e}"))?;
+                let mut pid = 0;
+                if unsafe { GetNamedPipeServerProcessId(file.as_raw_handle(), &mut pid) } == 0
+                    || pid != expected
+                    || service_pid() != Some(pid)
+                {
+                    return Err("TUN 管道身份不匹配".into());
+                }
+                // SAFETY: file owns an overlapped local pipe handle, transferred once.
+                let mut pipe = unsafe { NamedPipeClient::from_raw_handle(file.into_raw_handle()) }
+                    .map_err(|e| e.to_string())?;
+                let reply = tokio::time::timeout(Duration::from_secs(4), async {
+                    lumi_tun_helper::write_control_frame(&mut pipe, &request).await?;
+                    let reply = lumi_tun_helper::read_control_frame(&mut pipe).await?;
+                    pipe.write_u8(1).await?;
+                    pipe.flush().await?;
+                    // Wait for the server to consume the acknowledgement before
+                    // dropping the overlapped handle (flush alone is not a fence).
+                    let mut eof = [0u8; 1];
+                    match tokio::io::AsyncReadExt::read(&mut pipe, &mut eof).await {
+                        Ok(0) => (),
+                        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => (),
+                        Err(e) => return Err(e),
+                        Ok(_) => return Err(std::io::ErrorKind::InvalidData.into()),
+                    }
+                    Ok::<_, std::io::Error>(reply)
+                })
+                .await
+                .map_err(|_| "TUN 管道超时")?
+                .map_err(|e| e.to_string())?;
+                if reply["ok"] != true {
+                    return Err(reply["error"].as_str().unwrap_or("无效的 TUN 响应").into());
+                }
+                Ok(reply)
+            })
+        })
+        .map_err(|e| e.to_string())?
+        .join()
+        .map_err(|_| "TUN 请求线程异常".to_string())?
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -594,6 +730,21 @@ const _DEFAULT_RANGE: &str = DEFAULT_FAKEIP_RANGE;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preparation_is_never_active() {
+        assert_eq!(
+            prepared(&json!({"ok":true,"active":false,"pending":true})).unwrap(),
+            StartState::Pending
+        );
+        for reply in [
+            json!({"ok":true}),
+            json!({"ok":true,"active":true,"pending":true}),
+            json!({"ok":false,"active":false,"pending":true}),
+        ] {
+            assert!(prepared(&reply).is_err());
+        }
+    }
 
     #[test]
     fn dry_run_status_and_plan() {

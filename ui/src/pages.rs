@@ -695,7 +695,7 @@ fn tailscale_card(ui: Ui, t: &Value, span: u16) -> View {
     ));
     if t.is_null() {
         c = c.child(note("正在读取内置 Tailscale 小核状态…"));
-    } else if let Some(e) = t["readError"].as_str() {
+    } else if let Some(e) = t["readError"].as_str().or_else(|| t["error"].as_str()) {
         c = c.child(warning_box(e.to_owned()));
     } else if !enabled {
         c = c.child(dashed_note(
@@ -3890,6 +3890,63 @@ fn routes(ui: Ui) -> View {
         .child(split_cards(rules_engine_card(ui, adding), rulesets_card(ui, adding)))
 }
 
+fn valid_tail_link(url: &str) -> bool {
+    let Some(rest) = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    !host.is_empty()
+        && !host.contains('@')
+        && !rest.contains('\\')
+        && nsh_core::open_url::check_url(url).is_ok()
+}
+
+fn request_tail_login(ui: Ui, was_running: bool) {
+    ui.request_notice(
+        "/api/v1/tailscale/login",
+        json!({}),
+        "正在获取 Tailscale 登录链接…",
+        move |v| {
+            let error = string(&v, "error");
+            if !error.is_empty() {
+                ui.message.set(format!("登录失败 · {error}"));
+                return;
+            }
+            let auth = string(&v, "authUrl").to_owned();
+            let logged_in = v["loggedIn"] == true || v["backendState"] == "Running";
+            if v.is_object() {
+                ui.tail.set(v);
+            }
+            if !auth.is_empty() && !logged_in {
+                // Only this explicit user request may launch a browser, never a status refresh.
+                if cfg!(windows) && valid_tail_link(&auth) {
+                    ui.open_link(auth);
+                } else if cfg!(windows) {
+                    ui.message.set("登录链接无效，请重试".into());
+                } else {
+                    ui.message
+                        .set("已获取 Tailscale 登录链接，请打开浏览器完成授权".into());
+                }
+            } else if logged_in {
+                ui.message.set(
+                    if was_running {
+                        "Tailscale 已在线"
+                    } else {
+                        "Tailscale 已登录"
+                    }
+                    .into(),
+                );
+            } else {
+                ui.message
+                    .set("暂未获取登录链接，请检查网络后刷新或重试".into());
+            }
+        },
+    );
+}
+
 fn tailnet(ui: Ui) -> View {
     let search = signal(false);
     let measurements = signal(json!({}));
@@ -3912,7 +3969,9 @@ fn tailnet(ui: Ui) -> View {
             let available = t["available"] == true;
             let backend_state = string(&t, "backendState").to_owned();
             let running = backend_state == "Running";
-            let auth_url = string(&t, "authUrl").to_owned();
+            let auth_url = string(&t, "authUrl");
+            let invalid_link = cfg!(windows) && !auth_url.is_empty() && !valid_tail_link(auth_url);
+            let auth_url = if invalid_link { "" } else { auth_url }.to_owned();
             let hostname = string(&t, "hostname").to_owned();
             let dns_name = string(&t, "dnsName").to_owned();
             let magic_suffix = string(&t, "magicDnsSuffix").to_owned();
@@ -4043,40 +4102,12 @@ fn tailnet(ui: Ui) -> View {
                     .child(button("复制登录链接", false, move || {
                         ui.copy_text("登录链接", copy_link.clone())
                     }));
-            } else if enabled && available && !running {
-                actions = actions.child(button("登录 Tailscale", true, move || {
-                    ui.request("/api/v1/tailscale/login", json!({}), move |v| {
-                        let auth = string(&v, "authUrl").to_owned();
-                        let error = string(&v, "error").to_owned();
-                        if v.is_object() {
-                            ui.tail.set(v.clone());
-                        }
-                        if !auth.is_empty() {
-                            ui.message.set("已获取 Tailscale 登录链接，请打开浏览器完成授权".into());
-                        } else if !error.is_empty() {
-                            ui.message.set(format!("登录失败 · {error}"));
-                        } else if v["loggedIn"] == true {
-                            ui.message.set("Tailscale 已登录".into());
-                        } else {
-                            ui.message.set("已发起 Tailscale 登录".into());
-                        }
-                    });
-                }));
-            }
-            if enabled && available && running {
-                actions = actions.child(button("重新登录", false, move || {
-                    ui.request("/api/v1/tailscale/login", json!({}), move |v| {
-                        if v.is_object() {
-                            ui.tail.set(v.clone());
-                        }
-                        let auth = string(&v, "authUrl").to_owned();
-                        if !auth.is_empty() {
-                            ui.message.set("已获取 Tailscale 登录链接，请打开浏览器完成授权".into());
-                        } else {
-                            ui.message.set("Tailscale 已在线".into());
-                        }
-                    });
-                }));
+            } else if enabled && available {
+                actions = actions.child(button(
+                    if running { "重新登录" } else { "登录 Tailscale" },
+                    !running,
+                    move || request_tail_login(ui, running),
+                ));
             }
             let live_status = ui.status.get();
             let tailscale_only = live_status["tailscaleOnly"] == true;
@@ -4121,7 +4152,11 @@ fn tailnet(ui: Ui) -> View {
                 }
                 c = c.child(facts);
             }
-            if enabled && !available {
+            if !enabled && let Some(error) = t["error"].as_str() {
+                c = c.child(warning_box(error.to_owned()));
+            } else if enabled && !running && invalid_link {
+                c = c.child(warning_box("登录链接无效，请重新登录。"));
+            } else if enabled && !available {
                 let msg = t["error"]
                     .as_str()
                     .or_else(|| t["message"].as_str())
@@ -4854,6 +4889,23 @@ fn custom_probe(ui: Ui) -> View {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tail_login_only_accepts_web_links_without_credentials() {
+        assert!(valid_tail_link("https://login.tailscale.com/a/abc?x=1&y=2"));
+        assert!(valid_tail_link("http://127.0.0.1:8080/login"));
+        for bad in [
+            "",
+            "file:///test",
+            "javascript:alert(1)",
+            "https:///a",
+            "https://me@example.com/",
+            "https://example.com/\n",
+            "https://example.com:bad/",
+        ] {
+            assert!(!valid_tail_link(bad));
+        }
+    }
 
     #[test]
     fn routes_preserve_legacy_target_and_array_order() {

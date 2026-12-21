@@ -1066,6 +1066,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
+ "lumi-tun-helper",
  "pico-args",
  "reqwest",
  "rill",
@@ -1074,6 +1075,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1084,9 +1086,11 @@ dependencies = [
  "libc",
  "netstack-smoltcp",
  "rill",
+ "ring 0.17.14",
  "serde",
  "serde_json",
  "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

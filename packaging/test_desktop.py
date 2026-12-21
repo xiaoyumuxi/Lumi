@@ -138,7 +138,11 @@ class DesktopTests(unittest.TestCase):
     def test_inno_upgrade_contract(self):
         setup = (desktop.HERE / 'setup.iss').read_text()
         self.assertIn('UninstallFilesDir={app}', setup)
-        self.assertIn(r'Filename: "{app}\Lumi.exe"', setup)
+        self.assertIn(r'SetupIconFile={#SourceDir}\nsh\icon.ico', setup)
+        self.assertIn(r'UninstallDisplayIcon={app}\Lumi.exe', setup)
+        self.assertIn(r'Name: "{userprograms}\Lumi"; Filename: "{app}\Lumi.exe"', setup)
+        self.assertRegex(setup, r'Name: "desktopicon"; .*Flags: unchecked')
+        self.assertIn(r'Name: "{userdesktop}\Lumi"; Filename: "{app}\Lumi.exe"; Tasks: desktopicon', setup)
         self.assertNotIn('filesandordirs', setup.lower())
         self.assertNotIn('deltree', setup.lower())
         self.assertIn('Digest := GetSHA256OfFile(NewPath)', setup)
@@ -157,6 +161,8 @@ class DesktopTests(unittest.TestCase):
             def fake_run(*args, **kwargs):
                 calls.append(args)
                 if '--bin' in args and 'lumi-launcher' in args:
+                    if not mac:
+                        self.assertEqual(kwargs['env']['LUMI_WINDOWS_ICON'], str(bin_dir / 'nsh/icon.ico'))
                     names = ['lumi-launcher']
                 elif '-p' in args:
                     names = ['lumi-core', 'rill', 'lumi-tun-helper']

@@ -15,3 +15,7 @@ pico-args = "0.5"
 tempfile = "3"
 base64 = "0.22"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+
+[target.'cfg(windows)'.dependencies]
+lumi-tun-helper = { path = "../tun-helper" }
+windows-sys = { version = "0.61", features = ["Win32_System_Pipes", "Win32_System_Services", "Win32_Storage_FileSystem"] }

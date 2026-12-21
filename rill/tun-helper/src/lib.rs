@@ -25,7 +25,7 @@ pub const PLIST_PATH: &str = "/Library/LaunchDaemons/com.lumi.tun.plist";
 pub const DEFAULT_SOCKET: &str = "/var/run/lumi-tun.sock";
 pub const DEFAULT_FAKEIP_RANGE: &str = "198.18.0.0/15";
 pub const WINDOWS_SERVICE: &str = "LumiTunService";
-pub const WINDOWS_CONTROL_PORT: u16 = 47891;
+pub const WINDOWS_PIPE: &str = r"\\.\pipe\LumiTunService-v1";
 pub const HELPER_VERSION: &str = concat!("lumi-tun-helper/", env!("CARGO_PKG_VERSION"));
 
 /// Tailscale's CGNAT range. Routing it into the utun sends tailnet device
@@ -113,17 +113,19 @@ impl StartParams {
         if mixed_port == dns_port {
             return Err("mixedPort 与 dnsPort 不能相同".into());
         }
-        let range = value
-            .get("fakeIpRange")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_else(|| DEFAULT_FAKEIP_RANGE.to_string());
+        let range = match value.get("fakeIpRange") {
+            None => DEFAULT_FAKEIP_RANGE,
+            Some(v) => v.as_str().ok_or("无效的 FakeIP 网段")?,
+        }
+        .to_string();
         validate_fakeip_range(&range)?;
-        let mtu = value
-            .get("mtu")
-            .and_then(Value::as_u64)
-            .and_then(|v| u16::try_from(v).ok())
-            .unwrap_or(1500);
+        let mtu = match value.get("mtu") {
+            None => 1500,
+            Some(v) => v
+                .as_u64()
+                .and_then(|n| u16::try_from(n).ok())
+                .ok_or("无效的 MTU")?,
+        };
         if !(1280..=9000).contains(&mtu) {
             return Err("无效的 MTU".into());
         }
@@ -174,7 +176,13 @@ pub fn parse_http_request(raw: &[u8]) -> Result<(String, String, String), String
     if length > MAX {
         return Err("控制请求过大".into());
     }
-    Ok((method, path, body[..length].to_string()))
+    Ok((
+        method,
+        path,
+        body.get(..length)
+            .ok_or("无效的 UTF-8 请求体长度")?
+            .to_string(),
+    ))
 }
 
 pub fn json_response(status: &str, body: &Value) -> Vec<u8> {
@@ -349,14 +357,18 @@ pub async fn serve_dns_tcp(listener: TcpListener, upstream: SocketAddr) -> io::R
                 let Ok(permit) = permits.clone().try_acquire_owned() else { continue };
                 tasks.spawn(async move {
                     let _permit = permit;
-                    let _ = serve_dns_tcp_conn(stream, upstream).await;
+                    let _ = serve_dns_tcp_conn(stream, upstream, |_, answer|answer).await;
                 });
             }
         }
     }
 }
 
-async fn serve_dns_tcp_conn(mut stream: TcpStream, upstream: SocketAddr) -> io::Result<()> {
+pub async fn serve_dns_tcp_conn(
+    mut stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    upstream: SocketAddr,
+    filter: impl Fn(&[u8], Vec<u8>) -> Vec<u8>,
+) -> io::Result<()> {
     loop {
         let mut len = [0u8; 2];
         match timeout(DNS_TCP_IDLE, stream.read_exact(&mut len)).await {
@@ -368,8 +380,11 @@ async fn serve_dns_tcp_conn(mut stream: TcpStream, upstream: SocketAddr) -> io::
             return Ok(());
         }
         let mut query = vec![0u8; len];
-        stream.read_exact(&mut query).await?;
-        let answer = forward_dns_packet(upstream, &query, DNS_FORWARD_TIMEOUT).await?;
+        timeout(DNS_TCP_IDLE, stream.read_exact(&mut query)).await??;
+        let answer = filter(
+            &query,
+            forward_dns_packet(upstream, &query, DNS_FORWARD_TIMEOUT).await?,
+        );
         let size = u16::try_from(answer.len()).map_err(|_| io::ErrorKind::InvalidData)?;
         stream.write_all(&size.to_be_bytes()).await?;
         stream.write_all(&answer).await?;
@@ -568,16 +583,70 @@ pub fn macos_install_plan() -> Value {
     })
 }
 
+/// Only account SIDs, never SDDL aliases or interpolated access rules.
+pub fn windows_user_sid(sid: &str) -> bool {
+    let Some(rest) = sid.strip_prefix("S-1-5-21-") else {
+        return false;
+    };
+    let mut parts = rest.split('-');
+    (0..4).all(|_| {
+        parts
+            .next()
+            .is_some_and(|p| p.parse::<u32>().is_ok_and(|n| n.to_string() == p))
+    }) && parts.next().is_none()
+}
+
+const FRAME_LIMIT: usize = 8192;
+pub async fn read_control_frame(
+    stream: &mut (impl tokio::io::AsyncRead + Unpin),
+) -> io::Result<Value> {
+    let len = stream.read_u32().await? as usize;
+    if !(1..=FRAME_LIMIT).contains(&len) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut bytes = vec![0; len];
+    stream.read_exact(&mut bytes).await?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+pub async fn write_control_frame(
+    stream: &mut (impl tokio::io::AsyncWrite + Unpin),
+    value: &Value,
+) -> io::Result<()> {
+    let bytes = serde_json::to_vec(value)?;
+    if bytes.len() > FRAME_LIMIT {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    stream.write_u32(bytes.len() as u32).await?;
+    stream.write_all(&bytes).await?;
+    stream.flush().await
+}
+
+pub const WINTUN_AMD64_SHA256: &str =
+    "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce";
+
 pub fn windows_install_plan() -> Value {
     json!({
-        "title": "安装 Lumi TUN Windows 服务",
+        "title": "Windows 10 19041+ x64，管理员 Windows PowerShell 手动安装（仅 IPv4 FakeIP）",
         "commands": [
-            format!("sc.exe create {WINDOWS_SERVICE} binPath= \"C:\\\\Program Files\\\\Lumi\\\\lumi-tun-helper.exe --service\" start= auto"),
-            format!("sc.exe start {WINDOWS_SERVICE}"),
+            r"# 请先用桌面用户运行 whoami /user，记录本人 SID。管理员新建 C:\Program Files\LumiTun；仅 SYSTEM 和管理员可写，拒绝链接、重解析点、已有不可信目录。",
+            r"# 放入经独立可信发布摘要或签名验证的 lumi-tun-helper.exe，不能验证时停止。不要提权运行下载目录、应用目录或开发目录中的程序。",
+            "# 仅使用 https://www.wintun.net/builds/wintun-0.14.1.zip，先核对 SHA256 07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51，再将 bin/amd64/wintun.dll 放在同一受保护目录。",
+            "& {",
+            r"$ErrorActionPreference = 'Stop'; $dir = 'C:\Program Files\LumiTun'; $exe = Join-Path $dir 'lumi-tun-helper.exe'; $dll = Join-Path $dir 'wintun.dll'",
+            r"foreach ($p in @('C:\Program Files',$dir,$exe,$dll)) { if ((Get-Item -LiteralPath $p).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Reparse point' } }",
+            r"foreach ($p in @('C:\Program Files',$dir,$exe,$dll)) { $acl = Get-Acl -LiteralPath $p; $trusted = @('S-1-5-18','S-1-5-32-544','S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'); if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $trusted) { throw 'Untrusted owner' }; foreach ($ace in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])) { if ($ace.AccessControlType -eq 'Allow' -and -not ($ace.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -and ($ace.FileSystemRights -band 0x500D0156) -and $ace.IdentityReference.Value -notin $trusted) { throw 'Untrusted writer' } } }",
+            format!("if ((Get-FileHash -Algorithm SHA256 -LiteralPath $dll).Hash -ne '{WINTUN_AMD64_SHA256}' -or (Get-AuthenticodeSignature -LiteralPath $dll).Status -ne 'Valid') {{ throw 'Invalid Wintun' }}"),
+            r"$hash = Read-Host 'Trusted helper SHA256'; if ($hash -notmatch '^[a-fA-F0-9]{64}$' -or (Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash -ne $hash) { throw 'Invalid helper' }",
+            r"$sid = Read-Host 'Lumi desktop user SID'; if ($sid -notmatch '^S-1-5-21-([0-9]+-){3}[0-9]+$') { throw 'Invalid SID' }",
+            r#"New-Service -Name LumiTunService -BinaryPathName ('"' + $exe + '" --service ' + $sid) -StartupType Manual -ErrorAction Stop"#,
+            "Start-Service -Name LumiTunService",
+            "}",
+            "# 以后重启需管理员 Start-Service。仅当 Rill 子进程及隧道探测通过后 active 才为 true；不替换默认路由或物理网卡 DNS。",
         ],
         "uninstallCommands": [
-            format!("sc.exe stop {WINDOWS_SERVICE}"),
-            format!("sc.exe delete {WINDOWS_SERVICE}"),
+            "Stop-Service -Name LumiTunService -ErrorAction Stop",
+            r"if ((Get-Service LumiTunService).Status -eq 'Stopped') { & ([Environment]::SystemDirectory + '\sc.exe') delete LumiTunService }",
+            "# 确认已停止并删除服务后，仅移除本次安装的两个文件，不删除共享系统驱动。",
         ],
     })
 }
@@ -608,13 +677,22 @@ pub fn print_install_plan(binary: &str, listen: Option<&str>) -> String {
     {
         let _ = (binary, listen);
         let plan = windows_install_plan();
-        out.push_str(&format!(
-            "Windows Service ({WINDOWS_SERVICE}):\n  {}\n  {}\n\n卸载:\n  {}\n  {}\n",
-            plan["commands"][0].as_str().unwrap_or(""),
-            plan["commands"][1].as_str().unwrap_or(""),
-            plan["uninstallCommands"][0].as_str().unwrap_or(""),
-            plan["uninstallCommands"][1].as_str().unwrap_or(""),
-        ));
+        for key in ["commands", "uninstallCommands"] {
+            out.push_str(if key == "commands" {
+                "Windows 10 19041+ x64 管理员 Windows PowerShell 安装（仅 IPv4 FakeIP）:\n"
+            } else {
+                "\n卸载:\n"
+            });
+            for command in plan[key]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                out.push_str(command);
+                out.push('\n');
+            }
+        }
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
@@ -688,6 +766,8 @@ mod tests {
             r#"{"mixedPort":7890,"dnsPort":7890}"#,
             r#"{"mixedPort":7890,"dnsPort":5353,"fakeIpRange":"nope"}"#,
             r#"{"mixedPort":7890,"dnsPort":5353,"mtu":10}"#,
+            r#"{"mixedPort":7890,"dnsPort":5353,"mtu":65536}"#,
+            r#"{"mixedPort":7890,"dnsPort":5353,"fakeIpRange":true}"#,
             r#"not-json"#,
         ] {
             assert!(StartParams::from_json(bad).is_err(), "{bad}");
@@ -1012,13 +1092,51 @@ mod tests {
         assert!(uninstall.iter().any(|c| c.contains("rm -f")));
 
         let win = windows_install_plan();
-        let wcmd = win["commands"][0].as_str().unwrap();
-        assert!(wcmd.contains("sc.exe create LumiTunService"));
+        let cmds = win["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(cmds.contains(r#"'"' + $exe + '" --service ' + $sid"#));
+        assert!(cmds.contains(WINTUN_AMD64_SHA256));
+        assert!(cmds.contains("New-Service -Name LumiTunService"));
+        assert!(!cmds.contains("LUMI_TUN_HELPER_BIN"));
         assert!(
             win["uninstallCommands"][1]
                 .as_str()
                 .unwrap()
-                .contains("sc.exe delete LumiTunService")
+                .contains("delete LumiTunService")
+        );
+    }
+    #[test]
+    fn only_numeric_account_sids_are_accepted() {
+        assert!(windows_user_sid("S-1-5-21-1-2-3-1001"));
+        for sid in [
+            "WD",
+            "S-1-5-18",
+            "S-1-5-21-1-2-3-4)(A;;GA;;;WD",
+            "S-1-5-21-1-2-3-4294967296",
+        ] {
+            assert!(!windows_user_sid(sid));
+        }
+    }
+    #[tokio::test]
+    async fn framed_control_handles_fragmentation_and_bounds() {
+        let (mut tx, mut rx) = tokio::io::duplex(2);
+        let value = json!({"op":"/prepare","params":{"dnsPort":5353}});
+        let (write, read) = tokio::join!(
+            write_control_frame(&mut tx, &value),
+            read_control_frame(&mut rx)
+        );
+        write.unwrap();
+        assert_eq!(read.unwrap(), value);
+        assert!(read_control_frame(&mut &[0xff; 4][..]).await.is_err());
+        assert!(
+            read_control_frame(&mut &[0, 0, 0, 3, b'{'][..])
+                .await
+                .is_err()
         );
     }
 

@@ -1,13 +1,16 @@
 #[cfg(target_os = "macos")]
 use lumi_tun_helper::launchd_plist;
-use lumi_tun_helper::{
-    DEFAULT_SOCKET, HELPER_VERSION, StartParams, json_response, parse_http_request,
-    print_install_plan,
-};
+use lumi_tun_helper::{DEFAULT_SOCKET, print_install_plan};
+#[cfg(unix)]
+use lumi_tun_helper::{HELPER_VERSION, StartParams, json_response, parse_http_request};
+#[cfg(unix)]
 use serde_json::json;
+#[cfg(unix)]
 use std::sync::Arc;
+#[cfg(unix)]
 use tokio::sync::Mutex;
 
+#[cfg(unix)]
 #[derive(Default)]
 struct Runtime {
     tunnel: Option<platform::ActiveTunnel>,
@@ -16,34 +19,28 @@ struct Runtime {
 #[cfg(target_os = "macos")]
 mod platform {
     use super::*;
-    use futures_util::{SinkExt, StreamExt};
+    use crate::plane::{DNS_PORT, DataPlaneConfig, PacketIo, Plane};
     use lumi_tun_helper::{
-        dns_apply_command, dns_restore_command, forward_dns_packet, parse_default_route,
-        route_cleanup_plan, route_plan, serve_dns_tcp, serve_dns_udp, socks5_connect,
-        socks5_udp_associate, utun_frame, utun_strip_header, validate_fakeip_range,
+        dns_apply_command, dns_restore_command, parse_default_route, route_cleanup_plan,
+        route_plan, serve_dns_tcp, serve_dns_udp, utun_frame, utun_strip_header,
+        validate_fakeip_range,
     };
-    use netstack_smoltcp::{
-        StackBuilder, TcpListener as StackTcpListener, TcpStream as StackTcpStream,
-        udp::{ReadHalf as UdpRead, UdpMsg},
-    };
-    use rill::socks::Target;
     use std::{
-        collections::HashMap,
         ffi::CStr,
         fs::File,
         io::{self, Read, Write},
         net::{IpAddr, Ipv4Addr, SocketAddr},
         os::fd::{AsRawFd, FromRawFd, OwnedFd},
         process::Command,
-        sync::Mutex,
-        time::Duration,
     };
+    #[cfg(test)]
+    use std::{sync::Mutex, time::Duration};
+    #[cfg(test)]
+    use tokio::time::timeout;
     use tokio::{
-        io::{AsyncReadExt, Interest, copy_bidirectional},
-        net::{TcpListener, TcpStream, UdpSocket},
-        sync::{Semaphore, mpsc},
-        task::{JoinHandle, JoinSet},
-        time::{sleep, timeout},
+        io::Interest,
+        net::{TcpListener, UdpSocket},
+        task::JoinHandle,
     };
 
     const AF_SYSTEM: libc::c_int = 32;
@@ -66,21 +63,6 @@ mod platform {
         sc_id: u32,
         sc_unit: u32,
         sc_reserved: [u32; 5],
-    }
-
-    const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-    const MAX_TCP_FLOWS: usize = 512;
-    const MAX_UDP_FLOWS: usize = 128;
-    const MAX_DNS_QUERIES: usize = 64;
-    const UDP_QUEUE: usize = 16;
-    const UDP_IDLE: Duration = Duration::from_secs(60);
-    const DNS_PORT: u16 = 53;
-    const DNS_FORWARD_TIMEOUT: Duration = Duration::from_secs(5);
-
-    struct DataPlaneConfig {
-        mixed_port: u16,
-        dns_port: u16,
-        mtu: u16,
     }
 
     pub struct ActiveTunnel {
@@ -159,208 +141,35 @@ mod platform {
         // entire lifetime of the AsyncFd.
         let tun = unsafe { tokio::io::unix::AsyncFd::register(file) }
             .map_err(|e| format!("注册 utun 异步描述符失败: {e}"))?;
-        Ok(tokio::spawn(run_data_plane(tun, config)))
+        let plane = Plane::new(config).map_err(|e| e.to_string())?;
+        Ok(tokio::spawn(plane.run(tun)))
     }
 
-    async fn run_data_plane(
-        tun: tokio::io::unix::AsyncFd<std::fs::File>,
-        config: DataPlaneConfig,
-    ) -> io::Result<()> {
-        let (stack, Some(runner), Some(udp), Some(tcp)) = StackBuilder::default()
-            .enable_tcp(true)
-            .enable_udp(true)
-            .tcp_recv_buffer_size(65536)
-            .tcp_send_buffer_size(65536)
-            .mtu(config.mtu as usize)
-            .build()?
-        else {
-            return Err(io::Error::other("用户态协议栈初始化不完整"));
-        };
-        let (mut sink, mut packets) = stack.split();
-        let (udp_read, mut udp_write) = udp.split();
-        let (replies, mut reply_queue) = mpsc::channel::<UdpMsg>(256);
-        let mixed_port = config.mixed_port;
-        let dns_port = config.dns_port;
-        tokio::select! {
-            result = runner => result,
-            result = serve_tcp(tcp, mixed_port) => result,
-            result = serve_udp(udp_read, mixed_port, dns_port, replies) => result,
-            result = async {
-                while let Some(msg) = reply_queue.recv().await {
-                    if udp_write.send(msg).await.is_err() {
-                        break;
-                    }
+    impl PacketIo for tokio::io::unix::AsyncFd<File> {
+        async fn receive(&self, buf: &mut [u8]) -> io::Result<Option<Vec<u8>>> {
+            loop {
+                let n = self
+                    .async_io(Interest::READABLE, |mut f| f.read(buf))
+                    .await?;
+                if n == 0 {
+                    return Ok(None);
                 }
-                Ok::<(), io::Error>(())
-            } => result,
-            result = async {
-                let mut buf = vec![0u8; 65536];
-                loop {
-                    let n = tun.async_io(Interest::READABLE, |mut f| f.read(&mut buf)).await?;
-                    if n == 0 {
-                        return Ok(());
-                    }
-                    let Some(ip) = utun_strip_header(&buf[..n]) else { continue };
-                    if let Err(e) = sink.send(ip.to_vec()).await
-                        && e.kind() != io::ErrorKind::InvalidInput
-                    {
-                        return Err(e);
-                    }
-                }
-            } => result,
-            result = async {
-                while let Some(packet) = packets.next().await {
-                    let packet = packet?;
-                    let Some(frame) = utun_frame(&packet) else { continue };
-                    let n = tun.async_io(Interest::WRITABLE, |mut f| f.write(&frame)).await?;
-                    if n != frame.len() {
-                        return Err(io::ErrorKind::WriteZero.into());
-                    }
-                }
-                Ok::<(), io::Error>(())
-            } => result,
-        }
-    }
-
-    async fn serve_tcp(mut listener: StackTcpListener, mixed_port: u16) -> io::Result<()> {
-        let mut tasks: JoinSet<()> = JoinSet::new();
-        loop {
-            tokio::select! {
-                Some(_) = tasks.join_next(), if !tasks.is_empty() => (),
-                flow = listener.next() => {
-                    let Some((stream, _src, dst)) = flow else { return Ok(()) };
-                    if tasks.len() >= MAX_TCP_FLOWS { continue; }
-                    tasks.spawn(async move {
-                        let _ = forward_tcp(stream, dst, mixed_port).await;
-                    });
+                if let Some(ip) = utun_strip_header(&buf[..n]) {
+                    return Ok(Some(ip.to_vec()));
                 }
             }
         }
-    }
-
-    async fn forward_tcp(
-        mut stream: StackTcpStream,
-        dst: SocketAddr,
-        mixed_port: u16,
-    ) -> io::Result<()> {
-        let mut remote = timeout(CONNECT_TIMEOUT, async {
-            let mut remote = TcpStream::connect((Ipv4Addr::LOCALHOST, mixed_port)).await?;
-            socks5_connect(&mut remote, dst).await?;
-            Ok::<_, io::Error>(remote)
-        })
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 CONNECT 超时"))??;
-        copy_bidirectional(&mut stream, &mut remote).await?;
-        Ok(())
-    }
-
-    async fn serve_udp(
-        mut rx: UdpRead,
-        mixed_port: u16,
-        dns_port: u16,
-        replies: mpsc::Sender<UdpMsg>,
-    ) -> io::Result<()> {
-        let mut tasks: JoinSet<()> = JoinSet::new();
-        #[allow(clippy::type_complexity)]
-        let flows: Arc<Mutex<HashMap<(SocketAddr, SocketAddr), mpsc::Sender<Vec<u8>>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
-        let flow_permits = Arc::new(Semaphore::new(MAX_UDP_FLOWS));
-        let dns_permits = Arc::new(Semaphore::new(MAX_DNS_QUERIES));
-        let upstream_dns = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), dns_port);
-        loop {
-            tokio::select! {
-                Some(_) = tasks.join_next(), if !tasks.is_empty() => (),
-                packet = rx.next() => {
-                    let Some((data, src, dst)) = packet else { return Ok(()) };
-                    if dst.port() == DNS_PORT {
-                        let Ok(permit) = dns_permits.clone().try_acquire_owned() else { continue };
-                        let replies = replies.clone();
-                        let query = data;
-                        tasks.spawn(async move {
-                            let _permit = permit;
-                            if let Ok(answer) =
-                                forward_dns_packet(upstream_dns, &query, DNS_FORWARD_TIMEOUT).await
-                            {
-                                let _ = replies.send((answer, dst, src)).await;
-                            }
-                        });
-                        continue;
-                    }
-                    let key = (src, dst);
-                    let queued = {
-                        let map = flows.lock().unwrap_or_else(|e| e.into_inner());
-                        match map.get(&key) {
-                            Some(tx) => !matches!(
-                                tx.try_send(data.clone()),
-                                Err(mpsc::error::TrySendError::Closed(_))
-                            ),
-                            None => false,
-                        }
-                    };
-                    if queued {
-                        continue;
-                    }
-                    let Ok(permit) = flow_permits.clone().try_acquire_owned() else { continue };
-                    let (tx, mut queue) = mpsc::channel::<Vec<u8>>(UDP_QUEUE);
-                    let _ = tx.try_send(data);
-                    {
-                        let mut map = flows.lock().unwrap_or_else(|e| e.into_inner());
-                        map.insert(key, tx);
-                    }
-                    let replies = replies.clone();
-                    let flows = flows.clone();
-                    tasks.spawn(async move {
-                        let _permit = permit;
-                        let _ = udp_flow(src, dst, mixed_port, &mut queue, replies).await;
-                        let mut map = flows.lock().unwrap_or_else(|e| e.into_inner());
-                        map.remove(&key);
-                    });
-                }
+        async fn send(&self, packet: &[u8]) -> io::Result<()> {
+            let Some(frame) = utun_frame(packet) else {
+                return Ok(());
+            };
+            let n = self
+                .async_io(Interest::WRITABLE, |mut f| f.write(&frame))
+                .await?;
+            if n != frame.len() {
+                return Err(io::ErrorKind::WriteZero.into());
             }
-        }
-    }
-
-    async fn udp_flow(
-        src: SocketAddr,
-        dst: SocketAddr,
-        mixed_port: u16,
-        queue: &mut mpsc::Receiver<Vec<u8>>,
-        replies: mpsc::Sender<UdpMsg>,
-    ) -> io::Result<()> {
-        let mut control = timeout(
-            CONNECT_TIMEOUT,
-            TcpStream::connect((Ipv4Addr::LOCALHOST, mixed_port)),
-        )
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 UDP ASSOCIATE 连接超时"))??;
-        let relay = timeout(CONNECT_TIMEOUT, socks5_udp_associate(&mut control))
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 UDP ASSOCIATE 超时"))??;
-        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-        let target = Target::from(dst);
-        let mut buf = vec![0u8; 65535];
-        let mut control_buf = [0u8; 64];
-        loop {
-            tokio::select! {
-                _ = sleep(UDP_IDLE) => return Ok(()),
-                data = queue.recv() => {
-                    let Some(data) = data else { return Ok(()) };
-                    let packet = target.packet([0, 0, 0], &data);
-                    socket.send_to(&packet, relay).await?;
-                }
-                received = socket.recv_from(&mut buf) => {
-                    let (n, from) = received?;
-                    if from != relay { continue; }
-                    let Some((_target, payload)) = rill::socks::datagram(&buf[..n]) else { continue };
-                    let _ = replies.try_send((payload.to_vec(), dst, src));
-                }
-                closed = control.read(&mut control_buf) => {
-                    match closed {
-                        Ok(0) | Err(_) => return Ok(()),
-                        Ok(_) => {}
-                    }
-                }
-            }
+            Ok(())
         }
     }
 
@@ -814,14 +623,14 @@ mod platform {
             let (file, peer) = fake_tun_pair()?;
             let tun =
                 unsafe { tokio::io::unix::AsyncFd::register(file) }.map_err(io::Error::from)?;
-            let task = tokio::spawn(run_data_plane(
-                tun,
-                DataPlaneConfig {
+            let task = tokio::spawn(
+                Plane::new(DataPlaneConfig {
                     mixed_port,
                     dns_port: 9,
                     mtu: 1500,
-                },
-            ));
+                })?
+                .run(tun),
+            );
 
             let fake_ip = [198u8, 18, 0, 5];
             let mut packet = vec![
@@ -877,14 +686,14 @@ mod platform {
             let (file, peer) = fake_tun_pair()?;
             let tun =
                 unsafe { tokio::io::unix::AsyncFd::register(file) }.map_err(io::Error::from)?;
-            let task = tokio::spawn(run_data_plane(
-                tun,
-                DataPlaneConfig {
+            let task = tokio::spawn(
+                Plane::new(DataPlaneConfig {
                     mixed_port,
                     dns_port: 9,
                     mtu: 1500,
-                },
-            ));
+                })?
+                .run(tun),
+            );
 
             let fake_ip = [198u8, 18, 0, 9];
             let payload = b"ping";
@@ -964,14 +773,14 @@ mod platform {
             let (file, peer) = fake_tun_pair()?;
             let tun =
                 unsafe { tokio::io::unix::AsyncFd::register(file) }.map_err(io::Error::from)?;
-            let task = tokio::spawn(run_data_plane(
-                tun,
-                DataPlaneConfig {
+            let task = tokio::spawn(
+                Plane::new(DataPlaneConfig {
                     mixed_port: 9,
                     dns_port,
                     mtu: 1500,
-                },
-            ));
+                })?
+                .run(tun),
+            );
 
             let mut query = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
             for label in ["a", "test"] {
@@ -1035,134 +844,12 @@ mod platform {
     }
 }
 
-#[cfg(target_os = "windows")]
-mod platform {
-    use super::*;
-    use lumi_tun_helper::{WINDOWS_CONTROL_PORT, validate_fakeip_range};
-    use std::process::Command;
-
-    pub struct ActiveTunnel {
-        commands: Vec<Vec<String>>,
-    }
-
-    impl ActiveTunnel {
-        fn start(params: &StartParams) -> Result<Self, String> {
-            validate_fakeip_range(&params.fake_ip_range)?;
-            let commands = vec![
-                vec![
-                    "netsh".into(),
-                    "interface".into(),
-                    "ip".into(),
-                    "set".into(),
-                    "address".into(),
-                    "name=Lumi".into(),
-                    "static".into(),
-                    "198.18.0.1".into(),
-                    "255.255.254.0".into(),
-                ],
-                vec![
-                    "netsh".into(),
-                    "interface".into(),
-                    "ipv4".into(),
-                    "add".into(),
-                    "route".into(),
-                    lumi_tun_helper::fakeip_network(&params.fake_ip_range)?,
-                    "interface=Lumi".into(),
-                    "metric=1".into(),
-                ],
-                vec![
-                    "route".into(),
-                    "add".into(),
-                    "0.0.0.0".into(),
-                    "mask".into(),
-                    "128.0.0.0".into(),
-                    "198.18.0.2".into(),
-                    "metric".into(),
-                    "1".into(),
-                ],
-                vec![
-                    "route".into(),
-                    "add".into(),
-                    "128.0.0.0".into(),
-                    "mask".into(),
-                    "128.0.0.0".into(),
-                    "198.18.0.2".into(),
-                    "metric".into(),
-                    "1".into(),
-                ],
-                vec![
-                    "netsh".into(),
-                    "interface".into(),
-                    "ip".into(),
-                    "set".into(),
-                    "dns".into(),
-                    "name=Lumi".into(),
-                    "static".into(),
-                    "127.0.0.1".into(),
-                ],
-            ];
-            let mut applied: Vec<Vec<String>> = Vec::new();
-            for cmd in commands {
-                let status = Command::new(&cmd[0])
-                    .args(&cmd[1..])
-                    .status()
-                    .map_err(|e| format!("执行 {} 失败: {e}", cmd[0]))?;
-                if !status.success() {
-                    for old in applied.iter().rev() {
-                        let _ = Command::new(&old[0]).args(&old[1..]).status();
-                    }
-                    return Err(format!("命令失败: {}", cmd.join(" ")));
-                }
-                applied.push(cmd);
-            }
-            Ok(Self { commands: applied })
-        }
-
-        fn stop(self) -> Result<(), String> {
-            let _ = Command::new("route")
-                .args(["delete", "128.0.0.0", "mask", "128.0.0.0"])
-                .status();
-            let _ = Command::new("route")
-                .args(["delete", "0.0.0.0", "mask", "128.0.0.0"])
-                .status();
-            let _ = Command::new("netsh")
-                .args(["interface", "ip", "set", "dns", "name=Lumi", "dhcp"])
-                .status();
-            let _ = self.commands;
-            Ok(())
-        }
-    }
-
-    pub async fn start_tunnel(
-        state: &mut Runtime,
-        params: &StartParams,
-        _binary: &str,
-    ) -> Result<serde_json::Value, String> {
-        if let Some(old) = state.tunnel.take() {
-            let _ = old.stop();
-        }
-        let active = ActiveTunnel::start(params)?;
-        state.tunnel = Some(active);
-        Ok(json!({
-            "ok": true,
-            "active": true,
-            "platform": "windows",
-            "adapter": "Lumi",
-            "fakeIpRange": params.fake_ip_range,
-        }))
-    }
-
-    pub async fn stop_tunnel(state: &mut Runtime) -> Result<serde_json::Value, String> {
-        if let Some(active) = state.tunnel.take() {
-            active.stop()?;
-        }
-        Ok(json!({"ok": true, "active": false}))
-    }
-
-    pub fn control_port() -> u16 {
-        WINDOWS_CONTROL_PORT
-    }
-}
+#[cfg(any(windows, target_os = "macos"))]
+mod plane;
+#[cfg(any(windows, test))]
+mod transaction;
+#[cfg(windows)]
+mod windows;
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 mod platform {
@@ -1246,6 +933,7 @@ async fn serve_unix(listen: &str, binary: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(unix)]
 async fn handle_control(
     raw: &[u8],
     runtime: &Mutex<Runtime>,
@@ -1304,59 +992,6 @@ async fn handle_control(
     }
 }
 
-#[cfg(target_os = "windows")]
-async fn serve_windows(binary: &str) -> Result<(), String> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-
-    let token = std::env::var("LUMI_TUN_TOKEN").unwrap_or_else(|_| {
-        std::fs::read_to_string(r"C:\ProgramData\Lumi\tun.token")
-            .map(|s| s.trim().to_string())
-            .unwrap_or_default()
-    });
-    if token.len() < 16 {
-        return Err("TUN 控制 token 未配置".into());
-    }
-    let listener = TcpListener::bind(("127.0.0.1", platform::control_port()))
-        .await
-        .map_err(|e| format!("监听控制端口失败: {e}"))?;
-    let runtime = Arc::new(Mutex::new(Runtime::default()));
-    loop {
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => break,
-            accepted = listener.accept() => {
-                let Ok((mut stream, _)) = accepted else { continue };
-                let runtime = runtime.clone();
-                let binary = binary.to_string();
-                let token = token.clone();
-                tokio::spawn(async move {
-                    let mut buf = vec![0u8; 64 * 1024];
-                    let Ok(Ok(n)) = tokio::time::timeout(
-                        std::time::Duration::from_secs(3),
-                        stream.read(&mut buf),
-                    ).await else { return };
-                    let text = String::from_utf8_lossy(&buf[..n]);
-                    let authorized = text.lines().any(|line| {
-                        line.to_ascii_lowercase()
-                            .strip_prefix("x-lumi-token:")
-                            .is_some_and(|v| v.trim() == token)
-                    });
-                    if !authorized {
-                        let _ = stream.write_all(&json_response("403 Forbidden", &json!({"ok": false}))).await;
-                        return;
-                    }
-                    let (status, payload) = handle_control(&buf[..n], &runtime, &binary).await;
-                    let _ = stream.write_all(&json_response(status, &payload)).await;
-                    let _ = stream.shutdown().await;
-                });
-            }
-        }
-    }
-    let mut guard = runtime.lock().await;
-    let _ = platform::stop_tunnel(&mut guard).await;
-    Ok(())
-}
-
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let mut args = pico_free_args(std::env::args().skip(1).collect());
@@ -1381,7 +1016,7 @@ async fn main() {
             }
             "--help" | "-h" => {
                 println!(
-                    "lumi-tun-helper\n  --listen PATH            控制套接字路径 (默认 {DEFAULT_SOCKET})\n  --print-install-plan     输出 LaunchDaemon plist 与安装/卸载命令\n  --write-plist            写入系统服务定义文件"
+                    "lumi-tun-helper\n  --listen PATH            控制套接字路径 (默认 {DEFAULT_SOCKET})\n  --print-install-plan     输出当前平台安装/卸载指引\n  --service SID            Windows SCM 服务入口\n  --write-plist            写入系统服务定义文件"
                 );
                 return;
             }
@@ -1427,7 +1062,11 @@ async fn main() {
     }
     #[cfg(target_os = "windows")]
     {
-        if let Err(e) = serve_windows(&binary).await {
+        if args.len() != 2 || args[0] != "--service" {
+            eprintln!("请通过 Windows SCM 启动 --service <SID>，参见 --print-install-plan");
+            std::process::exit(1);
+        }
+        if let Err(e) = windows::dispatch(&args[1]) {
             eprintln!("{e}");
             std::process::exit(1);
         }
