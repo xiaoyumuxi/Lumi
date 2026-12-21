@@ -1134,7 +1134,80 @@ fn append_proxy_domains_to_dns(pool: &mut Value) {
     }
 }
 
+// Convert a single wg-quick peer into the same validated private node as Clash.
+// Reject unsupported directives instead of executing hooks or dropping policy.
+fn wg_quick(raw: &str) -> Option<Value> {
+    let mut node = json!({"name":"WireGuard", "type":"wireguard"});
+    let mut section = 0;
+    let mut seen = HashSet::new();
+    for line in raw.lines() {
+        let line = line.split('#').next()?.trim();
+        if line.is_empty() {
+            continue;
+        }
+        match (section, line) {
+            (0, "[Interface]") => {
+                section = 1;
+                continue;
+            }
+            (1, "[Peer]") => {
+                section = 2;
+                continue;
+            }
+            _ => {}
+        }
+        let (key, value) = line.split_once('=')?;
+        let (key, value) = (key.trim(), value.trim());
+        if value.is_empty() || !seen.insert(key) {
+            return None;
+        }
+        match (section, key) {
+            (1, "DNS") => {
+                node["dns"] = json!(value.split(',').map(str::trim).collect::<Vec<_>>());
+                node["remote-dns-resolve"] = json!(true);
+            }
+            (1, "PrivateKey") => node["private-key"] = json!(value),
+            (1, "MTU") => node["mtu"] = json!(value.parse::<u16>().ok()?),
+            (1, "Address") => {
+                for addr in value.split(',').map(str::trim) {
+                    let field = if addr.contains(':') { "ipv6" } else { "ip" };
+                    if node.get(field).is_some() {
+                        return None;
+                    }
+                    node[field] = json!(addr);
+                }
+            }
+            (2, "PresharedKey") => node["pre-shared-key"] = json!(value),
+            (2, "PublicKey") => node["public-key"] = json!(value),
+            (2, "AllowedIPs") => {
+                node["allowed-ips"] = json!(value.split(',').map(str::trim).collect::<Vec<_>>())
+            }
+            (2, "PersistentKeepalive") => {
+                node["persistent-keepalive"] = json!(value.parse::<u16>().ok()?)
+            }
+            (2, "Endpoint") => {
+                let server = value.parse::<rill::model::Server>().ok()?;
+                node["server"] = json!(server.host);
+                node["port"] = json!(server.port);
+            }
+            _ => return None,
+        }
+    }
+    if section != 2 || !seen.contains("AllowedIPs") {
+        return None;
+    }
+    Some(json!({"proxies":[node]}))
+}
+
 fn clash(raw: &str) -> Option<Value> {
+    if raw
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with('#'))
+        .is_some_and(|l| l.starts_with("[Interface]"))
+    {
+        return wg_quick(raw);
+    }
     // serde_yaml_ng resolves aliases before returning Value. Reject YAML node
     // properties up front; never expand merges or interpret explicit tags.
     // Also exclude noncanonical port and boolean spellings before the
@@ -1396,7 +1469,7 @@ pub fn inspect_import(raw: &str) -> Result<ImportReport, String> {
         let ty = item["type"].as_str().unwrap_or("");
         if !matches!(
             ty,
-            "vless" | "hy2" | "hysteria2" | "ss" | "shadowsocks" | "trojan" | "vmess"
+            "vless" | "hy2" | "hysteria2" | "ss" | "shadowsocks" | "trojan" | "vmess" | "wireguard"
         ) {
             skipped.push(SkippedNode {
                 name,
@@ -2358,6 +2431,49 @@ fn parse_node_info(
         format!("{server}:{port}")
     };
     let ty = m["type"].as_str()?;
+    if ty == "wireguard" {
+        let keys = [
+            "ip",
+            "ipv6",
+            "private-key",
+            "public-key",
+            "allowed-ips",
+            "mtu",
+            "persistent-keepalive",
+            "pre-shared-key",
+            "dns",
+            "remote-dns-resolve",
+        ];
+        let mut opts = serde_json::Map::new();
+        for (k, v) in m.as_object()? {
+            if keys.contains(&k.as_str()) {
+                opts.insert(k.clone(), v.clone());
+            } else if !matches!(k.as_str(), "name" | "type" | "server" | "port" | "udp") {
+                return None;
+            }
+        }
+        let raw = Value::Object(opts).to_string();
+        if sing
+            || opt_bool(m, "udp")? == Some(false)
+            || !rill::builtin::wireguard::valid_options(&raw)
+        {
+            return None;
+        }
+        return Some((
+            Node {
+                name: name.into(),
+                args: vec!["wireguard".into(), "--server".into(), endpoint],
+                env: vec![("RILL_WG_CONFIG".into(), raw)],
+            },
+            NodeSummary {
+                name: name.into(),
+                protocol: "WireGuard",
+                udp: true,
+                tls: false,
+                ws: false,
+            },
+        ));
+    }
     if matches!(ty, "ss" | "shadowsocks") {
         let cipher = ss_cipher(m, sing)?;
         let password = m["password"].as_str().filter(|s| text(s))?;
@@ -2557,6 +2673,64 @@ fn parse_node_info(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn wireguard_import_and_build() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let private = STANDARD.encode([7u8; 32]);
+        let public = STANDARD.encode([8u8; 32]);
+        let conf = format!(
+            "[Interface]\nAddress = 10.0.0.2/32, fd12::2/128\nPrivateKey = {private}\n[Peer]\nEndpoint = wg.example:51820\nAllowedIPs = 0.0.0.0/0, ::/0\nPublicKey = {public}\nPersistentKeepalive = 25"
+        );
+        let clash = format!(
+            "proxies:\n  - name: wg\n    type: wireguard\n    server: wg.example\n    port: 51820\n    ip: 10.0.0.2\n    private-key: {private}\n    public-key: {public}\n    udp: true"
+        );
+        let psk = STANDARD.encode([9u8; 32]);
+        let enhanced = format!(
+            "{clash}\n    pre-shared-key: {psk}\n    dns: [10.0.0.1]\n    remote-dns-resolve: true\n    mtu: 1420\n    allowed-ips: [0.0.0.0/0]"
+        );
+        let quick = format!(
+            "{}\nPresharedKey = {psk}",
+            conf.replace("[Peer]", "DNS = 10.0.0.1, fd12::1\n[Peer]")
+        );
+        for raw in [&conf, &clash, &enhanced, &quick] {
+            let report = super::inspect_import(raw).unwrap();
+            assert_eq!(report.accepted.len(), 1);
+            assert_eq!(report.accepted[0].protocol, "WireGuard");
+            let nodes = super::subscription(raw).unwrap();
+            let node = &nodes[0].0;
+            assert!(!node.args.join(" ").contains(&private));
+            assert!(!node.args.join(" ").contains(&psk));
+            if raw.contains(&psk) {
+                assert!(
+                    node.env
+                        .iter()
+                        .any(|(_, v)| v.contains(&psk) && v.contains("10.0.0.1"))
+                );
+            }
+            assert!(rill::pool::build_node(&node.args, &node.env).is_ok());
+        }
+        assert!(super::inspect_import(&format!("{conf}\n[Peer]")).is_err());
+        assert!(
+            super::inspect_import(&format!("{conf}\nPresharedKey = invalid"))
+                .unwrap()
+                .accepted
+                .is_empty()
+        );
+        for bad in [
+            enhanced.replace(&psk, "invalid"),
+            enhanced.replace("[10.0.0.1]", "[]"),
+            enhanced.replace("10.0.0.1]", "invalid]"),
+            enhanced.replace("0.0.0.0/0", "192.0.2.0/24"),
+        ] {
+            assert!(super::inspect_import(&bad).unwrap().accepted.is_empty());
+        }
+        assert!(
+            super::inspect_import(&clash.replace(&private, "bad"))
+                .unwrap()
+                .accepted
+                .is_empty()
+        );
+    }
     use super::*;
 
     #[test]

@@ -12,6 +12,7 @@ pub(crate) mod ss;
 pub(crate) mod trojan;
 pub(crate) mod vless;
 pub(crate) mod vmess;
+pub mod wireguard;
 use self::model::{BuiltinProtocol, Node, Proxy, Route, Server, Tls};
 pub use erased::{Outbound, Stream};
 use std::{collections::HashMap, fs, path::PathBuf, sync::Arc, time::Duration};
@@ -252,6 +253,9 @@ pub struct Registry {
 impl Registry {
     pub fn builtins() -> Self {
         let mut registry = Self::default();
+        registry
+            .register("wireguard", &[], wireguard::factory)
+            .expect("WireGuard");
         registry
             .register("native-direct", &[], native::factory)
             .expect("native Direct name");

@@ -7,6 +7,14 @@
 !/rill/
 !/rill/ROADMAP.md
 !/rill/Cargo.toml
+!/rill/vendor/
+!/rill/vendor/tokio-wireguard/
+!/rill/vendor/tokio-wireguard/Cargo.toml
+!/rill/vendor/tokio-wireguard/README.md
+!/rill/vendor/tokio-wireguard/src/
+!/rill/vendor/tokio-wireguard/src/*.rs
+!/rill/vendor/tokio-wireguard/src/interface/
+!/rill/vendor/tokio-wireguard/src/interface/*.rs
 !/rill/mobile/
 !/rill/mobile/Cargo.toml
 !/rill/mobile/Cargo.lock

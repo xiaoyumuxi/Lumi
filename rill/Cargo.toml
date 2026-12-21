@@ -1,6 +1,6 @@
 [workspace]
 members = ["core", "loader", "sdk", "relay", "lumi", "tun-helper"]
-exclude = ["modules/direct", "modules/vless", "modules/hy2", "modules/ss"]
+exclude = ["vendor/tokio-wireguard", "modules/direct", "modules/vless", "modules/hy2", "modules/ss"]
 default-members = [".", "core"]
 resolver = "3"
 
@@ -18,6 +18,8 @@ static-direct = []
 static-ss = ["dep:rill-ss"]
 
 [dependencies]
+tokio-wireguard = { path = "vendor/tokio-wireguard" }
+base64 = "0.22"
 rill-relay = { path = "relay" }
 rill-loader = { path = "loader" }
 rill-core = { path = "core" }

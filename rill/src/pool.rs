@@ -152,6 +152,7 @@ pub fn protocol_info(args: &[String]) -> (&'static str, bool) {
         Some("vless" | "native-vless") => ("VLESS", !has_framed_transport),
         Some("hysteria2" | "hy2" | "native-hy2") => ("Hysteria2", true),
         Some("ss" | "shadowsocks" | "native-ss") => ("Shadowsocks", true),
+        Some("wireguard") => ("WireGuard", true),
         Some("trojan") => ("Trojan", !has_framed_transport),
         Some("vmess") => ("VMess", !has_framed_transport),
         Some("socks5" | "tailscale") => ("Tailscale", false),
