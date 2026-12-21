@@ -3,17 +3,15 @@ use crate::dispatch::Driver;
 use crate::{
     dns,
     socks::{Host, Target},
-    udp::{self, BUFFER, IDLE, respond},
+    udp::{self, BUFFER, IDLE},
 };
 use std::{
     io,
     net::{IpAddr, SocketAddr},
-    sync::Arc,
     time::Duration,
 };
 use tokio::{
     net::{TcpStream, UdpSocket, lookup_host},
-    sync::mpsc,
     time::{sleep, timeout},
 };
 
@@ -102,6 +100,10 @@ impl Driver for Direct {
             io::Error::new(io::ErrorKind::AddrNotAvailable, "no direct address")
         }))
     }
+    async fn udp_flow(&self, flow: udp::Flow, deadline: Duration) -> io::Result<()> {
+        run(flow, deadline, connect_direct).await
+    }
+
     async fn associate(
         &self,
         control: TcpStream,
@@ -116,29 +118,34 @@ pub(super) async fn associate<F>(
     control: TcpStream,
     hint: Target,
     deadline: Duration,
-    connect: impl Fn(SocketAddr) -> F + Clone + Send + 'static,
+    connect: impl Fn(SocketAddr) -> F + Clone + Send + Sync + 'static,
 ) -> io::Result<()>
 where
     F: Future<Output = io::Result<UdpSocket>> + Send + 'static,
 {
     udp::serve_fixed(control, hint, deadline, move |flow| {
-        let connect = connect.clone();
-        async move {
-            let socket = timeout(deadline, async move {
-                let mut last_error = None;
-                for ip in resolve_ips(&flow.dst).await? {
-                    match connect(SocketAddr::new(ip, flow.dst.port)).await {
-                        Ok(socket) => return Ok(socket),
-                        Err(e) => last_error = Some(e),
-                    }
-                }
-                Err(last_error.unwrap_or_else(|| io::Error::from(io::ErrorKind::AddrNotAvailable)))
-            })
-            .await??;
-            direct(socket, flow.relay, flow.client, flow.queue).await
-        }
+        run(flow, deadline, connect.clone())
     })
     .await
+}
+
+pub(super) async fn run<F: Future<Output = io::Result<UdpSocket>> + Send>(
+    flow: udp::Flow,
+    deadline: Duration,
+    connect: impl Fn(SocketAddr) -> F + Send,
+) -> io::Result<()> {
+    let socket = timeout(deadline, async {
+        let mut last_error = None;
+        for ip in resolve_ips(&flow.dst).await? {
+            match connect(SocketAddr::new(ip, flow.dst.port)).await {
+                Ok(socket) => return Ok(socket),
+                Err(e) => last_error = Some(e),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| io::Error::from(io::ErrorKind::AddrNotAvailable)))
+    })
+    .await??;
+    direct(socket, flow).await
 }
 
 #[cfg(any(feature = "static-direct", test))]
@@ -153,22 +160,17 @@ async fn connect_direct(peer: SocketAddr) -> io::Result<UdpSocket> {
     Ok(socket)
 }
 
-async fn direct(
-    socket: UdpSocket,
-    relay: Arc<UdpSocket>,
-    client: SocketAddr,
-    mut queue: mpsc::Receiver<Vec<u8>>,
-) -> io::Result<()> {
+async fn direct(socket: UdpSocket, mut flow: udp::Flow) -> io::Result<()> {
     let src = Target::from(socket.peer_addr()?);
     let mut buf = vec![0; BUFFER];
     loop {
         tokio::select! {
             _ = sleep(IDLE) => return Ok(()),
-            data = queue.recv() => {
+            data = flow.recv() => {
                 let Some(data) = data else { return Ok(()) };
                 timeout(IDLE, socket.send(&data)).await??;
             }
-            n = socket.recv(&mut buf) => respond(&relay, client, &src, &buf[..n?]).await,
+            n = socket.recv(&mut buf) => flow.respond(&src, &buf[..n?]).await,
         }
     }
 }
@@ -186,7 +188,7 @@ mod tests {
     use std::{
         collections::HashMap,
         sync::{
-            Mutex,
+            Arc, Mutex,
             atomic::{AtomicUsize, Ordering},
         },
     };

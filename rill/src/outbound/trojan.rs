@@ -8,19 +8,18 @@ use crate::{
     dispatch::Driver,
     model::{Proxy, Secret, Server, Tls},
     socks::{Host, Target},
-    udp::{self, IDLE, respond},
+    udp::{self, IDLE},
 };
 use std::{
     io,
     net::IpAddr,
     pin::Pin,
-    sync::Arc,
     task::{Context, Poll},
     time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, split},
-    net::{TcpStream, UdpSocket},
+    net::TcpStream,
     sync::mpsc,
     time::{sleep, timeout},
 };
@@ -167,27 +166,24 @@ impl Driver for Trojan {
         }
         udp::serve_fixed(control, hint, deadline, |flow| {
             let driver = self.clone();
-            async move {
-                let stream = timeout(deadline, async {
-                    let mut stream = driver.dial().await?;
-                    let header = driver.header(0x03, &flow.dst)?;
-                    stream.write_all(&header).await?;
-                    stream.flush().await?;
-                    Ok::<_, io::Error>(stream)
-                })
-                .await??;
-                framed(
-                    stream,
-                    flow.relay,
-                    flow.client,
-                    flow.dst,
-                    flow.queue,
-                    deadline,
-                )
-                .await
-            }
+            async move { driver.udp_flow(flow, deadline).await }
         })
         .await
+    }
+
+    async fn udp_flow(&self, flow: udp::Flow, deadline: Duration) -> io::Result<()> {
+        if self.ws.is_some() {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        let stream = timeout(deadline, async {
+            let mut stream = self.dial().await?;
+            let header = self.header(0x03, &flow.dst)?;
+            stream.write_all(&header).await?;
+            stream.flush().await?;
+            Ok::<_, io::Error>(stream)
+        })
+        .await??;
+        framed(stream, flow, deadline).await
     }
 }
 
@@ -242,41 +238,30 @@ impl AsyncWrite for Conn {
     }
 }
 
-async fn framed(
-    stream: Conn,
-    relay: Arc<UdpSocket>,
-    client: std::net::SocketAddr,
-    dst: Target,
-    mut queue: mpsc::Receiver<Vec<u8>>,
-    deadline: Duration,
-) -> io::Result<()> {
+async fn framed(stream: Conn, mut flow: udp::Flow, deadline: Duration) -> io::Result<()> {
     let (mut rx, mut tx) = split(stream);
     let (packet_tx, mut packet_rx) = mpsc::channel::<Vec<u8>>(64);
-    let reader = tokio::spawn(async move {
+    let mut readers = tokio::task::JoinSet::new();
+    readers.spawn(async move {
         while let Ok(packet) = read_packet(&mut rx).await {
             if packet_tx.send(packet).await.is_err() {
                 break;
             }
         }
     });
-    let result = async {
-        loop {
-            tokio::select! {
-                _ = sleep(IDLE) => return Ok(()),
-                packet = packet_rx.recv() => {
-                    let Some(packet) = packet else { return Ok(()) };
-                    respond(&relay, client, &dst, &packet).await;
-                }
-                data = queue.recv() => {
-                    let Some(data) = data else { return Ok(()) };
-                    timeout(deadline, write_packet(&mut tx, &dst, &data)).await??;
-                }
+    loop {
+        tokio::select! {
+            _ = sleep(IDLE) => return Ok(()),
+            packet = packet_rx.recv() => {
+                let Some(packet) = packet else { return Ok(()) };
+                flow.respond(&flow.dst, &packet).await;
+            }
+            data = flow.recv() => {
+                let Some(data) = data else { return Ok(()) };
+                timeout(deadline, write_packet(&mut tx, &flow.dst, &data)).await??;
             }
         }
     }
-    .await;
-    reader.abort();
-    result
 }
 
 async fn read_packet(rx: &mut (impl AsyncRead + Unpin)) -> io::Result<Vec<u8>> {

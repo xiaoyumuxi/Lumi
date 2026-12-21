@@ -8,7 +8,7 @@ use crate::{
     dispatch::Driver,
     model::{Proxy, Secret, Server, Tls, VmessCipher},
     socks::{Host, Target},
-    udp::{self, IDLE, respond},
+    udp::{self, IDLE},
 };
 use ring::{
     aead::{AES_128_GCM, Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey},
@@ -19,13 +19,12 @@ use std::{
     io,
     net::IpAddr,
     pin::Pin,
-    sync::Arc,
     task::{Context, Poll, ready},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, split},
-    net::{TcpStream, UdpSocket},
+    net::TcpStream,
     sync::mpsc,
     time::{sleep, timeout},
 };
@@ -326,50 +325,52 @@ impl Driver for Vmess {
         }
         udp::serve_fixed(control, hint, deadline, |flow| {
             let driver = self.clone();
-            async move {
-                let est = timeout(deadline, driver.establish(&flow.dst, CMD_UDP)).await??;
-                let masked = est.option & OPT_CHUNK_MASKING != 0;
-                let padded = est.option & OPT_GLOBAL_PADDING != 0;
-                let w_cipher = BodyCipher::new(driver.cipher, &est.body_key)?;
-                let r_cipher = BodyCipher::new(driver.cipher, &est.resp_key)?;
-                let mut w_shake = if masked || padded {
-                    Some(Shake128::new(&est.body_iv))
-                } else {
-                    None
-                };
-                let mut r_shake = if masked || padded {
-                    Some(Shake128::new(&est.resp_iv))
-                } else {
-                    None
-                };
-                let mut w_nonce = 0u16;
-                let r_nonce = 0u16;
-                frame_udp(
-                    est.conn,
-                    UdpState {
-                        resp_auth: est.resp_auth,
-                        resp_key: est.resp_key,
-                        resp_iv: est.resp_iv,
-                        r_cipher,
-                        r_iv: est.resp_iv,
-                        w_cipher,
-                        w_iv: est.body_iv,
-                        masking: masked,
-                        padding: padded,
-                    },
-                    &mut w_nonce,
-                    r_nonce,
-                    &mut w_shake,
-                    &mut r_shake,
-                    flow.relay,
-                    flow.client,
-                    flow.dst,
-                    flow.queue,
-                    deadline,
-                )
-                .await
-            }
+            async move { driver.udp_flow(flow, deadline).await }
         })
+        .await
+    }
+
+    async fn udp_flow(&self, flow: udp::Flow, deadline: Duration) -> io::Result<()> {
+        if self.ws.is_some() {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        let est = timeout(deadline, self.establish(&flow.dst, CMD_UDP)).await??;
+        let masked = est.option & OPT_CHUNK_MASKING != 0;
+        let padded = est.option & OPT_GLOBAL_PADDING != 0;
+        let w_cipher = BodyCipher::new(self.cipher, &est.body_key)?;
+        let r_cipher = BodyCipher::new(self.cipher, &est.resp_key)?;
+        let mut w_shake = if masked || padded {
+            Some(Shake128::new(&est.body_iv))
+        } else {
+            None
+        };
+        let mut r_shake = if masked || padded {
+            Some(Shake128::new(&est.resp_iv))
+        } else {
+            None
+        };
+        let mut w_nonce = 0u16;
+        let r_nonce = 0u16;
+        frame_udp(
+            est.conn,
+            UdpState {
+                resp_auth: est.resp_auth,
+                resp_key: est.resp_key,
+                resp_iv: est.resp_iv,
+                r_cipher,
+                r_iv: est.resp_iv,
+                w_cipher,
+                w_iv: est.body_iv,
+                masking: masked,
+                padding: padded,
+            },
+            &mut w_nonce,
+            r_nonce,
+            &mut w_shake,
+            &mut r_shake,
+            flow,
+            deadline,
+        )
         .await
     }
 }
@@ -394,17 +395,15 @@ async fn frame_udp(
     r_nonce: u16,
     w_shake: &mut Option<Shake128>,
     r_shake: &mut Option<Shake128>,
-    relay: Arc<UdpSocket>,
-    client: std::net::SocketAddr,
-    dst: Target,
-    mut queue: mpsc::Receiver<Vec<u8>>,
+    mut flow: udp::Flow,
     deadline: Duration,
 ) -> io::Result<()> {
     let (mut rx, mut tx) = split(conn);
     let (packet_tx, mut packet_rx) = mpsc::channel::<Vec<u8>>(64);
     let mut r_shake = r_shake.take();
     let mut r_nonce = r_nonce;
-    let reader = tokio::spawn(async move {
+    let mut readers = tokio::task::JoinSet::new();
+    readers.spawn(async move {
         if read_response_header(&mut rx, &state.resp_key, &state.resp_iv, state.resp_auth)
             .await
             .is_err()
@@ -433,39 +432,34 @@ async fn frame_udp(
             }
         }
     });
-    let result = async {
-        loop {
-            tokio::select! {
-                _ = sleep(IDLE) => return Ok(()),
-                packet = packet_rx.recv() => {
-                    let Some(data) = packet else { return Ok(()) };
-                    respond(&relay, client, &dst, &data).await;
-                }
-                data = queue.recv() => {
-                    let Some(data) = data else { return Ok(()) };
-                    let mut frame = Vec::with_capacity(data.len() + CIPHER_OVERHEAD + 80);
-                    encode_chunk(
-                        &mut frame,
-                        &data,
-                        &state.w_cipher,
-                        *w_nonce,
-                        &state.w_iv,
-                        state.padding,
-                        state.masking,
-                        w_shake,
-                    )?;
-                    *w_nonce = w_nonce.wrapping_add(1);
-                    timeout(deadline, async {
-                        tx.write_all(&frame).await?;
-                        tx.flush().await
-                    }).await??;
-                }
+    loop {
+        tokio::select! {
+            _ = sleep(IDLE) => return Ok(()),
+            packet = packet_rx.recv() => {
+                let Some(data) = packet else { return Ok(()) };
+                flow.respond(&flow.dst, &data).await;
+            }
+            data = flow.recv() => {
+                let Some(data) = data else { return Ok(()) };
+                let mut frame = Vec::with_capacity(data.len() + CIPHER_OVERHEAD + 80);
+                encode_chunk(
+                    &mut frame,
+                    &data,
+                    &state.w_cipher,
+                    *w_nonce,
+                    &state.w_iv,
+                    state.padding,
+                    state.masking,
+                    w_shake,
+                )?;
+                *w_nonce = w_nonce.wrapping_add(1);
+                timeout(deadline, async {
+                    tx.write_all(&frame).await?;
+                    tx.flush().await
+                }).await??;
             }
         }
     }
-    .await;
-    reader.abort();
-    result
 }
 
 #[allow(clippy::large_enum_variant)]

@@ -16,11 +16,12 @@ Rill 与 Lumi 同仓维护，可独立构建和测试。桌面开发启动器默
 | --- | --- |
 | [src/cli](src/cli/) · [presets](presets/) | 参数、预设和启动装配 |
 | [src/inbound](src/inbound/) | SOCKS5、HTTP CONNECT 与 Mixed |
-| [src/forward](src/forward/) | 转发接口和 UDP 会话管理 |
+| [src/forward](src/forward/) | 协议驱动转发接口与 UDP 数据报收发 |
+| [src/flow.rs](src/flow.rs) | `FlowManager`：TCP/UDP 选路、连接追踪与计量，UDP 会话复用、取消和回收 |
 | [src/outbound](src/outbound/) | 通用模型、协议驱动（Direct / VLESS / HY2 / SS / Trojan / VMess / SOCKS5）、工厂和动态模块适配 |
 | [lumi](lumi/) | 桌面后台服务（`lumi-core`）：配置、订阅、规则集、Worker、API、系统代理、TUN 服务与 Tailscale 管理 |
-| [tun-helper](tun-helper/) | 特权 TUN 助手（`lumi-tun-helper`，含 macOS `utun` 数据面与 53 端口 DNS 转发） |
-| [mobile](mobile/) | Android arm64 静态 Rust VPN 核心 |
+| [tun-helper](tun-helper/) | 桌面特权 TUN 助手（`lumi-tun-helper`）：macOS `utun` 与 Windows Wintun（仅 IPv4 FakeIP） |
+| [mobile](mobile/) | Android arm64 Rust VPN 适配层：将 `VpnService` 的 TUN 文件描述符接入 Rill Flow 层 |
 | [loader](loader/) · [sdk](sdk/) · [modules](modules/) · [tools](tools/) | ABI v3 验签加载、模块 SDK、独立动态库（`direct` / `vless` / `hy2` / `ss`）和构建验证工具 |
 | [relay](relay/) | 自适应窗口转发器 |
 | [tests](tests/) | 回环、协议互通与扩展测试 |

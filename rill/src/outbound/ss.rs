@@ -5,11 +5,11 @@ use super::{Outbound, Parameters};
 use crate::{
     dispatch::Driver,
     socks::{Host, Target},
-    udp::{self, BUFFER, IDLE, accept, respond},
+    udp::{self, Association, BUFFER, IDLE},
 };
 use std::{
     io,
-    net::{IpAddr, SocketAddr},
+    net::IpAddr,
     path::Path,
     pin::Pin,
     sync::Arc,
@@ -175,12 +175,7 @@ struct Ss {
 }
 
 impl Ss {
-    async fn open_udp(
-        &self,
-        relay: UdpSocket,
-        mut client: SocketAddr,
-        deadline: Duration,
-    ) -> io::Result<()> {
+    async fn open_udp(&self, mut relay: Association, deadline: Duration) -> io::Result<()> {
         let server = timeout(deadline, async {
             lookup_host(&self.server)
                 .await?
@@ -200,9 +195,9 @@ impl Ss {
         loop {
             tokio::select! {
                 _ = sleep(IDLE) => return Ok(()),
-                packet = relay.recv_from(&mut local_buf) => {
-                    let (n, from) = packet?;
-                    let Some((dst, data)) = accept(&mut client, from, &local_buf[..n]) else { continue };
+                packet = relay.recv(&mut local_buf) => {
+                    let (dst, n) = packet?;
+                    let data = &local_buf[..n];
                     let Ok((kind, address)) = target_parts(&dst) else { continue };
                     let Ok(sealed) = self.config.seal_udp(kind, &address, dst.port, data) else { continue };
                     let _ = upstream.send(&sealed).await;
@@ -212,7 +207,7 @@ impl Ss {
                     let Ok(decoded) = self.config.open_udp(&remote_buf[..n]) else { continue };
                     let Ok(host) = host_from_parts(decoded.kind, &decoded.address) else { continue };
                     let src = Target { host, port: decoded.port };
-                    respond(&relay, client, &src, &decoded.payload).await;
+                    relay.respond(&src, &decoded.payload).await;
                 }
             }
         }
@@ -242,6 +237,10 @@ impl Driver for Ss {
         rill_relay::relay(local, remote)
     }
 
+    async fn udp_flow(&self, flow: udp::Flow, deadline: Duration) -> io::Result<()> {
+        self.open_udp(Association::Routed(flow), deadline).await
+    }
+
     async fn associate(
         &self,
         control: TcpStream,
@@ -251,7 +250,7 @@ impl Driver for Ss {
         udp::serve(
             control,
             hint,
-            |relay, client| self.open_udp(relay, client, deadline),
+            |relay, client| self.open_udp(Association::Socks(relay, client), deadline),
             deadline,
         )
         .await

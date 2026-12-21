@@ -1,4 +1,7 @@
-use crate::{dispatch::Driver, socks::Target};
+use crate::{
+    dispatch::{Driver, UdpFlow},
+    socks::Target,
+};
 use std::{any::Any, io, pin::Pin, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncWrite, DuplexStream},
@@ -22,6 +25,7 @@ trait Erased: Send + Sync {
     ) -> Operation<'_, ()>;
     fn relay_duplex(&self, local: DuplexStream, remote: Box<dyn Stream>) -> Operation<'_, ()>;
     fn relay_boxed(&self, local: Box<dyn Stream>, remote: Box<dyn Stream>) -> Operation<'_, ()>;
+    fn udp_flow(&self, flow: UdpFlow, deadline: Duration) -> Operation<'_, ()>;
     fn associate(&self, control: TcpStream, hint: Target, deadline: Duration) -> Operation<'_, ()>;
 }
 
@@ -71,6 +75,9 @@ where
                 .map_err(|_| io::ErrorKind::InvalidInput)?;
             Driver::relay_stream(self, local, *remote).await
         })
+    }
+    fn udp_flow(&self, flow: UdpFlow, deadline: Duration) -> Operation<'_, ()> {
+        Box::pin(Driver::udp_flow(self, flow, deadline))
     }
     fn associate(&self, control: TcpStream, hint: Target, deadline: Duration) -> Operation<'_, ()> {
         Box::pin(Driver::associate(self, control, hint, deadline))
@@ -125,6 +132,9 @@ impl Driver for Outbound {
     }
     async fn relay(&self, local: TcpStream, remote: Self::Connection) -> io::Result<()> {
         self.0.relay(local, remote).await
+    }
+    async fn udp_flow(&self, flow: UdpFlow, deadline: Duration) -> io::Result<()> {
+        self.0.udp_flow(flow, deadline).await
     }
     async fn associate(
         &self,

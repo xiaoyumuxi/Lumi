@@ -19,33 +19,26 @@ pub use rrs::{
 
 use crate::{
     dispatch::Driver,
+    flow::{FlowManager, Session},
     forward::udp,
     outbound::Outbound,
     pool::OutboundPool,
     socks::{Host, Target},
-    tracker::{ConnCounters, ConnGuard, Tracker, wait_cancel},
+    tracker::Tracker,
 };
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     io,
-    net::{IpAddr, SocketAddr},
-    sync::{Arc, OnceLock, RwLock},
+    net::IpAddr,
+    sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::{
-    net::{TcpStream, UdpSocket, lookup_host},
-    sync::{Semaphore, mpsc},
-    task::JoinSet,
-    time::timeout,
-};
+use tokio::net::TcpStream;
 
 pub const MAX_RULES_PER_PLAN: usize = 4096;
 const MAX_RULE_SETS: usize = 512;
-const ROUTED_UDP_TARGETS: usize = 64;
-const ROUTED_UDP_QUEUE: usize = 8;
-static ROUTED_UDP_FLOWS: Semaphore = Semaphore::const_new(512);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RoutingMode {
@@ -503,7 +496,7 @@ impl RulePlan {
 
 #[derive(Clone)]
 pub struct Router {
-    inner: Arc<RwLock<Arc<RulePlan>>>,
+    inner: tokio::sync::watch::Sender<Arc<RulePlan>>,
 }
 
 impl Default for Router {
@@ -515,37 +508,31 @@ impl Default for Router {
 impl Router {
     pub fn new(plan: RulePlan) -> Self {
         Self {
-            inner: Arc::new(RwLock::new(Arc::new(plan))),
+            inner: tokio::sync::watch::Sender::new(Arc::new(plan)),
         }
     }
 
     pub fn snapshot(&self) -> Arc<RulePlan> {
-        self.inner
-            .read()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone()
+        self.inner.borrow().clone()
+    }
+
+    pub(crate) fn subscribe(&self) -> tokio::sync::watch::Receiver<Arc<RulePlan>> {
+        self.inner.subscribe()
     }
 
     /// Atomically switch mode while preserving existing rules and rule sets.
     pub fn set_mode(&self, mode: RoutingMode) {
-        let mut guard = self
-            .inner
-            .write()
-            .unwrap_or_else(|error| error.into_inner());
-        if guard.mode == mode {
-            return;
-        }
-        let mut next = (**guard).clone();
-        next.mode = mode;
-        *guard = Arc::new(next);
+        self.inner.send_if_modified(|plan| {
+            if plan.mode == mode {
+                return false;
+            }
+            Arc::make_mut(plan).mode = mode;
+            true
+        });
     }
 
     pub fn replace_plan(&self, plan: RulePlan) {
-        let mut guard = self
-            .inner
-            .write()
-            .unwrap_or_else(|error| error.into_inner());
-        *guard = Arc::new(plan);
+        self.inner.send_replace(Arc::new(plan));
     }
 
     pub fn mode(&self) -> RoutingMode {
@@ -553,23 +540,13 @@ impl Router {
     }
 }
 
-struct OpenState {
-    driver: Arc<Outbound>,
-    guard: ConnGuard,
-}
-
-/// Per-connection routed driver. Preserves the existing Global path at caller
-/// sites; Rule/Direct modes evaluate the compiled plan once per TCP connection
-/// and per UDP destination datagram.
+/// Adapter for the two-phase SOCKS/HTTP open and relay contract. The
+/// connection owns its original driver even if rules change mid-stream.
 pub struct RoutedDriver {
-    router: Router,
-    pool: Arc<OutboundPool>,
-    direct: Arc<Outbound>,
-    direct_available: bool,
-    tracker: Arc<Tracker>,
+    flows: FlowManager,
     shard: usize,
     source: String,
-    opened: OnceLock<OpenState>,
+    opened: Mutex<Option<Session>>,
 }
 
 impl RoutedDriver {
@@ -596,14 +573,10 @@ impl RoutedDriver {
         source: String,
     ) -> Self {
         Self {
-            router,
-            pool,
-            direct,
-            direct_available,
-            tracker,
+            flows: FlowManager::new(router, pool, direct_available.then_some(direct), tracker),
             shard,
             source,
-            opened: OnceLock::new(),
+            opened: Mutex::new(None),
         }
     }
 }
@@ -612,57 +585,26 @@ impl Driver for RoutedDriver {
     type Connection = <Outbound as Driver>::Connection;
 
     async fn open(&self, target: &Target) -> io::Result<Self::Connection> {
-        let plan = self.router.snapshot();
-        let decision = plan.evaluate(NetProto::Tcp, target);
-        let (driver, outbound_name) = match &decision.action {
-            RuleAction::Reject => {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "rejected by routing rule",
-                ));
-            }
-            RuleAction::Direct if !self.direct_available => {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "direct outbound unavailable",
-                ));
-            }
-            RuleAction::Direct => (self.direct.clone(), "DIRECT".to_string()),
-            RuleAction::Outbound(name) => match self.pool.resolve(name) {
-                Some((resolved, driver)) => (driver, resolved),
-                None => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::HostUnreachable,
-                        "routing target not found",
-                    ));
-                }
-            },
-        };
-        let guard = self.tracker.register(
-            self.shard,
-            "tcp",
-            self.source.clone(),
-            target.address(),
-            outbound_name,
-            decision.rule_label,
-        );
-        let remote = driver.open(target).await?;
-        if self.opened.set(OpenState { driver, guard }).is_err() {
+        let (session, remote) = self
+            .flows
+            .open_tcp(self.shard, self.source.clone(), target)
+            .await?;
+        let mut opened = self.opened.lock().unwrap_or_else(|e| e.into_inner());
+        if opened.is_some() {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
+        *opened = Some(session);
         Ok(remote)
     }
 
     async fn relay(&self, local: TcpStream, remote: Self::Connection) -> io::Result<()> {
-        let state = self.opened.get().ok_or(io::ErrorKind::NotConnected)?;
-        let counted = crate::tracker::CountedStream::new(local, state.guard.counters.clone());
-        let cancelled = wait_cancel(&state.guard.cancel);
-        tokio::pin!(cancelled);
-        tokio::select! {
-            biased;
-            _ = &mut cancelled => Ok(()),
-            result = state.driver.relay_counted(counted, remote) => result,
-        }
+        let session = self
+            .opened
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .ok_or(io::ErrorKind::NotConnected)?;
+        session.relay(local, remote).await
     }
 
     async fn associate(
@@ -671,185 +613,13 @@ impl Driver for RoutedDriver {
         hint: Target,
         deadline: Duration,
     ) -> io::Result<()> {
-        let plan = self.router.snapshot();
-        if plan.mode == RoutingMode::Global {
-            let (name, driver) = self.pool.active();
-            let guard = self.tracker.register(
-                self.shard,
-                "udp",
-                self.source.clone(),
-                hint.address(),
-                name,
-                "GLOBAL".to_string(),
-            );
-            let cancelled = wait_cancel(&guard.cancel);
-            tokio::pin!(cancelled);
-            let future = crate::tracker::scope_udp_counters(
-                guard.counters.clone(),
-                driver.associate(control, hint, deadline),
-            );
-            tokio::pin!(future);
-            return tokio::select! {
-                biased;
-                _ = &mut cancelled => Ok(()),
-                result = &mut future => result,
-            };
-        }
-        let router = self.router.clone();
-        let pool = self.pool.clone();
-        let tracker = self.tracker.clone();
-        let shard = self.shard;
-        let source = self.source.clone();
-        let direct_available = self.direct_available;
         udp::serve(
             control,
             hint,
-            move |relay, client| {
-                routed_udp_flows(
-                    router,
-                    pool,
-                    direct_available,
-                    tracker,
-                    shard,
-                    source,
-                    relay,
-                    client,
-                    deadline,
-                )
-            },
+            |relay, client| self.flows.serve_socks(self.shard, relay, client, deadline),
             deadline,
         )
         .await
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn routed_udp_flows(
-    router: Router,
-    pool: Arc<OutboundPool>,
-    direct_available: bool,
-    tracker: Arc<Tracker>,
-    shard: usize,
-    source: String,
-    relay: UdpSocket,
-    mut client: SocketAddr,
-    deadline: Duration,
-) -> io::Result<()> {
-    let relay = Arc::new(relay);
-    let mut buf = vec![0; udp::BUFFER];
-    let mut flows: HashMap<Target, (mpsc::Sender<Vec<u8>>, Arc<ConnCounters>)> = HashMap::new();
-    let mut workers = JoinSet::new();
-    loop {
-        let (n, from) = tokio::select! {
-            biased;
-            _ = workers.join_next(), if !workers.is_empty() => {
-                flows.retain(|_, (tx, _)| !tx.is_closed());
-                continue;
-            }
-            packet = relay.recv_from(&mut buf) => packet?,
-        };
-        let Some((dst, data)) = udp::accept(&mut client, from, &buf[..n]) else {
-            continue;
-        };
-        if let Some((tx, counters)) = flows.get(&dst) {
-            if let Ok(slot) = tx.try_reserve() {
-                counters.add_upload(data.len() as u64);
-                slot.send(data.to_vec());
-            }
-            continue;
-        }
-        if workers.len() >= ROUTED_UDP_TARGETS {
-            continue;
-        }
-        let plan = router.snapshot();
-        let decision = plan.evaluate(NetProto::Udp, &dst);
-        match decision.action {
-            RuleAction::Reject => continue,
-            RuleAction::Direct => {
-                if !direct_available {
-                    continue;
-                }
-            }
-            RuleAction::Outbound(name) => {
-                // Per-target UDP splitting through opaque outbound drivers is
-                // not supported yet. Drop safely instead of leaking direct.
-                let _ = pool.resolve(&name);
-                continue;
-            }
-        }
-        let Ok(permit) = ROUTED_UDP_FLOWS.try_acquire() else {
-            continue;
-        };
-        let guard = tracker.register(
-            shard,
-            "udp",
-            source.clone(),
-            dst.address(),
-            "DIRECT".to_string(),
-            decision.rule_label,
-        );
-        guard.counters.add_upload(data.len() as u64);
-        let counters = guard.counters.clone();
-        let (tx, rx) = mpsc::channel(ROUTED_UDP_QUEUE);
-        let _ = tx.try_send(data.to_vec());
-        flows.insert(dst.clone(), (tx, counters.clone()));
-        let relay = relay.clone();
-        let flow_dst = dst.clone();
-        workers.spawn(async move {
-            let _permit = permit;
-            let work = crate::tracker::scope_udp_counters(
-                counters,
-                direct_udp_flow(relay, client, flow_dst, rx, deadline),
-            );
-            tokio::pin!(work);
-            let cancelled = wait_cancel(&guard.cancel);
-            tokio::pin!(cancelled);
-            let _ = tokio::select! {
-                biased;
-                _ = &mut cancelled => Ok(()),
-                result = &mut work => result,
-            };
-            let _ = guard;
-        });
-    }
-}
-
-async fn direct_udp_flow(
-    relay: Arc<UdpSocket>,
-    client: SocketAddr,
-    dst: Target,
-    mut queue: mpsc::Receiver<Vec<u8>>,
-    deadline: Duration,
-) -> io::Result<()> {
-    let socket = timeout(deadline, async move {
-        let peer = lookup_host(dst.address())
-            .await?
-            .next()
-            .ok_or(io::ErrorKind::AddrNotAvailable)?;
-        let bind = if peer.is_ipv4() {
-            "0.0.0.0:0"
-        } else {
-            "[::]:0"
-        };
-        let socket = UdpSocket::bind(bind).await?;
-        socket.connect(peer).await?;
-        Ok::<_, io::Error>(socket)
-    })
-    .await??;
-    let src = Target::from(socket.peer_addr()?);
-    let mut buf = vec![0; udp::BUFFER];
-    loop {
-        tokio::select! {
-            _ = tokio::time::sleep(udp::IDLE) => return Ok(()),
-            data = queue.recv() => {
-                let Some(data) = data else { return Ok(()) };
-                timeout(udp::IDLE, socket.send(&data)).await??;
-            }
-            result = socket.recv(&mut buf) => {
-                let n = result?;
-                udp::respond(&relay, client, &src, &buf[..n]).await;
-            }
-        }
     }
 }
 

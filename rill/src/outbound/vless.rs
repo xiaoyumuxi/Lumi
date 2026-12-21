@@ -4,18 +4,12 @@ use crate::{
     dispatch::Driver,
     model::{Node, Proxy, Reality, Route, Secret, Server, Tls, VISION_FLOW},
     socks::{Host, Target},
-    udp::{self, IDLE, respond},
+    udp::{self, IDLE},
 };
-use std::{
-    io,
-    net::{IpAddr, SocketAddr},
-    sync::Arc,
-    time::Duration,
-};
+use std::{io, net::IpAddr, sync::Arc, time::Duration};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, split};
 use tokio::{
-    net::{TcpStream, UdpSocket},
-    sync::mpsc,
+    net::TcpStream,
     time::{sleep, timeout},
 };
 use uuid::Uuid;
@@ -445,39 +439,31 @@ where
         }
         udp::serve_fixed(control, hint, deadline, |flow| {
             let driver = self.clone();
-            async move {
-                let stream = timeout(
-                    deadline,
-                    driver.dial(
-                        driver
-                            .codec
-                            .header(driver.id, &flow.dst, 2, driver.flow.as_deref())?,
-                        true,
-                    ),
-                )
-                .await??;
-                framed(
-                    &driver.codec,
-                    stream,
-                    flow.relay,
-                    flow.client,
-                    flow.dst,
-                    flow.queue,
-                    deadline,
-                )
-                .await
-            }
+            async move { driver.udp_flow(flow, deadline).await }
         })
         .await
+    }
+
+    async fn udp_flow(&self, flow: udp::Flow, deadline: Duration) -> io::Result<()> {
+        if !self.udp {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        let stream = timeout(
+            deadline,
+            self.dial(
+                self.codec
+                    .header(self.id, &flow.dst, 2, self.flow.as_deref())?,
+                true,
+            ),
+        )
+        .await??;
+        framed(&self.codec, stream, flow, deadline).await
     }
 }
 async fn framed(
     codec: &Codec,
     stream: impl Stream,
-    relay: Arc<UdpSocket>,
-    client: SocketAddr,
-    dst: Target,
-    mut queue: mpsc::Receiver<Vec<u8>>,
+    mut flow: udp::Flow,
     deadline: Duration,
 ) -> io::Result<()> {
     let (mut rx, mut tx) = split(stream);
@@ -497,13 +483,13 @@ async fn framed(
             tokio::select! {
                 _ = sleep(IDLE) => return Ok(()),
                 result = &mut read => break result?,
-                data = queue.recv() => {
+                data = flow.recv() => {
                     let Some(data) = data else { return Ok(()) };
                     timeout(deadline, write_packet(&mut tx, &data)).await??;
                 }
             }
         };
-        respond(&relay, client, &dst, &packet).await;
+        flow.respond(&flow.dst, &packet).await;
     }
 }
 
@@ -663,6 +649,7 @@ mod tests {
 
     #[tokio::test]
     async fn uploads_during_partial_vless_response() {
+        use tokio::{net::UdpSocket, sync::mpsc};
         let limit = Duration::from_secs(3);
         let relay = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -672,10 +659,11 @@ mod tests {
         let worker = framed(
             &Codec::Static,
             stream,
-            relay,
-            client.local_addr().unwrap(),
-            dst.clone(),
-            rx,
+            udp::Flow {
+                output: udp::Output::Socks(relay, client.local_addr().unwrap()),
+                dst: dst.clone(),
+                queue: rx,
+            },
             limit,
         );
         let exercise = async {

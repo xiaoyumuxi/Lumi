@@ -3,11 +3,11 @@ use crate::{
     dispatch::Driver,
     model::{Proxy, Secret},
     socks::Target,
-    udp::{self, BUFFER, IDLE, accept, respond},
+    udp::{self, Association, BUFFER, IDLE},
 };
 use std::{
     io,
-    net::{Ipv4Addr, SocketAddr},
+    net::Ipv4Addr,
     path::Path,
     pin::Pin,
     sync::Arc,
@@ -16,7 +16,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
-    net::{TcpListener, TcpStream, UdpSocket},
+    net::{TcpListener, TcpStream},
     time::{Instant, sleep, timeout},
 };
 
@@ -127,18 +127,11 @@ impl Client {
         Ok(host)
     }
 
-    async fn udp(
-        &self,
-        relay: UdpSocket,
-        mut client: SocketAddr,
-        deadline: Duration,
-    ) -> io::Result<()> {
+    async fn udp(&self, mut relay: Association, deadline: Duration) -> io::Result<()> {
         let mut buf = vec![0; BUFFER];
         'association: loop {
-            let (n, from) = relay.recv_from(&mut buf).await?;
-            let Some((dst, data)) = accept(&mut client, from, &buf[..n]) else {
-                continue;
-            };
+            let (dst, n) = relay.recv(&mut buf).await?;
+            let data = &buf[..n];
             let Ok(Ok(mut stream)) = timeout(deadline, self.connect("", 2)).await else {
                 continue;
             };
@@ -156,9 +149,9 @@ impl Client {
                 loop {
                     tokio::select! {
                         _ = &mut idle => continue 'association,
-                        packet = relay.recv_from(&mut buf) => {
-                            let (n, from) = packet?;
-                            let Some((dst, data)) = accept(&mut client, from, &buf[..n]) else { continue };
+                        packet = relay.recv(&mut buf) => {
+                            let (dst, n) = packet?;
+                            let data = &buf[..n];
                             if send(&mut writer, dst, data, deadline).await.is_err() {
                                 continue 'association;
                             }
@@ -167,7 +160,7 @@ impl Client {
                         packet = &mut frame => {
                             let Ok((src, data)) = packet else { continue 'association };
                             if let Some(src) = src {
-                                respond(&relay, client, &src, &data).await;
+                                relay.respond(&src, &data).await;
                                 idle.as_mut().reset(Instant::now() + IDLE);
                             }
                             break;
@@ -220,6 +213,10 @@ impl Driver for Native {
         })
     }
 
+    async fn udp_flow(&self, flow: udp::Flow, deadline: Duration) -> io::Result<()> {
+        self.0.udp(Association::Routed(flow), deadline).await
+    }
+
     async fn associate(
         &self,
         control: TcpStream,
@@ -229,7 +226,7 @@ impl Driver for Native {
         udp::serve(
             control,
             hint,
-            |relay, client| self.0.udp(relay, client, deadline),
+            |relay, client| self.0.udp(Association::Socks(relay, client), deadline),
             deadline,
         )
         .await

@@ -566,54 +566,6 @@ mod platform {
             }
         }
 
-        /// Minimal no-auth SOCKS5 UDP ASSOCIATE server: echoes each datagram
-        /// back through the SOCKS5 UDP header.
-        async fn mock_socks_udp(listener: TcpListener, seen: Arc<Mutex<Vec<SocketAddr>>>) {
-            while let Ok((mut control, _)) = listener.accept().await {
-                let seen = seen.clone();
-                tokio::spawn(async move {
-                    let mut hello = [0u8; 3];
-                    if control.read_exact(&mut hello).await.is_err() {
-                        return;
-                    }
-                    let _ = control.write_all(&[5, 0]).await;
-                    let mut req = [0u8; 10];
-                    if control.read_exact(&mut req).await.is_err()
-                        || req != [5, 3, 0, 1, 0, 0, 0, 0, 0, 0]
-                    {
-                        return;
-                    }
-                    let Ok(relay) = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await else {
-                        return;
-                    };
-                    let port = relay.local_addr().unwrap().port();
-                    let mut reply = vec![5, 0, 0, 1, 127, 0, 0, 1];
-                    reply.extend_from_slice(&port.to_be_bytes());
-                    if control.write_all(&reply).await.is_err() {
-                        return;
-                    }
-                    let mut buf = vec![0u8; 65535];
-                    let mut control_buf = [0u8; 1];
-                    loop {
-                        tokio::select! {
-                            closed = control.read(&mut control_buf) => {
-                                if !matches!(closed, Ok(n) if n > 0) { return; }
-                            }
-                            received = relay.recv_from(&mut buf) => {
-                                let Ok((n, from)) = received else { return };
-                                let Some((target, payload)) = rill::socks::datagram(&buf[..n]) else { continue };
-                                if let rill::socks::Host::Ip(ip) = target.host {
-                                    seen.lock().unwrap().push(SocketAddr::new(ip, target.port));
-                                }
-                                let response = target.packet([0, 0, 0], payload);
-                                let _ = relay.send_to(&response, from).await;
-                            }
-                        }
-                    }
-                });
-            }
-        }
-
         #[tokio::test]
         async fn data_plane_forwards_tcp_through_socks5_with_utun_header() -> io::Result<()> {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
@@ -679,78 +631,64 @@ mod platform {
 
         #[tokio::test]
         async fn data_plane_forwards_udp_through_socks5_associate() -> io::Result<()> {
-            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-            let mixed_port = listener.local_addr()?.port();
-            let seen = Arc::new(Mutex::new(Vec::new()));
-            let server = tokio::spawn(mock_socks_udp(listener, seen.clone()));
+            let route = crate::udp_test::Route::new().await?;
+            let dst = (route.fake_ip(), 443);
+            check_utun_udp(route, dst, "lumi.invalid:443", "DOMAIN,lumi.invalid").await
+        }
+
+        #[tokio::test]
+        async fn data_plane_routes_udp_by_port_through_shadowsocks() -> io::Result<()> {
+            let route = crate::udp_test::Route::new().await?;
+            let addr = route.address()?;
+            check_utun_udp(
+                route,
+                (Ipv4Addr::LOCALHOST, addr.port()),
+                &addr.to_string(),
+                &format!("DST-PORT,{}", addr.port()),
+            )
+            .await
+        }
+
+        async fn check_utun_udp(
+            route: crate::udp_test::Route,
+            dst: (Ipv4Addr, u16),
+            target: &str,
+            rule: &str,
+        ) -> io::Result<()> {
+            use crate::udp_test::{assert_packet, packet};
+
+            let src = (Ipv4Addr::new(10, 0, 0, 2), 5000);
             let (file, peer) = fake_tun_pair()?;
-            let tun =
-                unsafe { tokio::io::unix::AsyncFd::register(file) }.map_err(io::Error::from)?;
-            let task = tokio::spawn(
-                Plane::new(DataPlaneConfig {
-                    mixed_port,
+            let task = start_data_plane(
+                file,
+                DataPlaneConfig {
+                    mixed_port: route.mixed_port,
                     dns_port: 9,
                     mtu: 1500,
-                })?
-                .run(tun),
-            );
+                },
+            )
+            .await
+            .map_err(io::Error::other)?;
 
-            let fake_ip = [198u8, 18, 0, 9];
-            let payload = b"ping";
-            let mut packet = vec![
-                0x45,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                64,
-                17,
-                0,
-                0,
-                10,
-                0,
-                0,
-                2,
-                fake_ip[0],
-                fake_ip[1],
-                fake_ip[2],
-                fake_ip[3],
-                0x13,
-                0x88,
-                0x01,
-                0xBB,
-                0,
-                8 + payload.len() as u8,
-                0,
-                0,
-            ];
-            packet.extend_from_slice(payload);
-            let total = packet.len() as u16;
-            packet[2..4].copy_from_slice(&total.to_be_bytes());
-            Ipv4Packet::new_unchecked(&mut packet[..]).fill_checksum();
-            send_ip_frame(&peer, &packet).await?;
-
-            let ip = recv_ip_frame(&peer).await?;
-            let ipv4 = Ipv4Packet::new_checked(&ip[..]).unwrap();
-            assert_eq!(
-                ipv4.src_addr(),
-                Ipv4Address::new(fake_ip[0], fake_ip[1], fake_ip[2], fake_ip[3])
-            );
-            assert_eq!(ipv4.dst_addr(), Ipv4Address::new(10, 0, 0, 2));
-            let udp = UdpPacket::new_checked(ipv4.payload()).unwrap();
-            assert_eq!((udp.src_port(), udp.dst_port()), (443, 5000));
-            assert_eq!(udp.payload(), payload);
-            assert_eq!(
-                *seen.lock().unwrap(),
-                vec![SocketAddr::from((fake_ip, 443))]
-            );
-
+            route
+                .run(async |endpoint| {
+                    send_ip_frame(&peer, &packet(src, dst, b"ping")).await?;
+                    let client = endpoint.receive(b"ping").await?;
+                    // Both replies must arrive without a second request.
+                    for reply in [b"pong".as_slice(), b"another\0\xff"] {
+                        endpoint.reply(client, reply).await?;
+                        assert_packet(&recv_ip_frame(&peer).await?, dst, src, reply);
+                    }
+                    send_ip_frame(&peer, &packet(src, dst, b"next\0\xff")).await?;
+                    assert_eq!(endpoint.receive(b"next\0\xff").await?, client);
+                    endpoint.reply(client, b"last").await?;
+                    assert_packet(&recv_ip_frame(&peer).await?, dst, src, b"last");
+                    endpoint.assert_route(target, rule);
+                    Ok(())
+                })
+                .await?;
             task.abort();
             assert!(task.await.unwrap_err().is_cancelled());
-            server.abort();
             Ok(())
         }
 
@@ -848,6 +786,8 @@ mod platform {
 mod plane;
 #[cfg(any(windows, test))]
 mod transaction;
+#[cfg(all(test, any(windows, target_os = "macos")))]
+mod udp_test;
 #[cfg(windows)]
 mod windows;
 

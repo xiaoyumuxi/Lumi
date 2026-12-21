@@ -110,6 +110,10 @@ pub fn parse_with_lan(
             name: "Tailscale",
             udp: false,
         },
+        "direct" | "native-direct" => super::lumi::Protocol {
+            name: "Other",
+            udp: true,
+        },
         _ => super::lumi::Protocol {
             name: "Other",
             udp: false,

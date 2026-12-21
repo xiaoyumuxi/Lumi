@@ -3,12 +3,12 @@ use crate::{
     dispatch::Driver,
     model::{Proxy, Secret, Server, Tls},
     socks::Target,
-    udp::{self, BUFFER, IDLE, accept, respond},
+    udp::{self, Association, BUFFER, IDLE},
 };
 use rsteria2::DuplexStream;
-use std::{io, net::SocketAddr, time::Duration};
+use std::{io, time::Duration};
 use tokio::{
-    net::{TcpStream, UdpSocket},
+    net::TcpStream,
     time::{sleep, timeout},
 };
 
@@ -119,6 +119,10 @@ impl Driver for Hy2 {
             .await
             .map_err(io::Error::other)
     }
+    async fn udp_flow(&self, flow: udp::Flow, deadline: Duration) -> io::Result<()> {
+        hy2(Association::Routed(flow), &self.0, deadline).await
+    }
+
     async fn associate(
         &self,
         control: TcpStream,
@@ -128,24 +132,21 @@ impl Driver for Hy2 {
         udp::serve(
             control,
             hint,
-            |relay, client| hy2(relay, client, &self.0, deadline),
+            |relay, client| hy2(Association::Socks(relay, client), &self.0, deadline),
             deadline,
         )
         .await
     }
 }
 async fn hy2(
-    relay: UdpSocket,
-    mut client: SocketAddr,
+    mut relay: Association,
     proxy: &rsteria2::ReconnectableClient,
     deadline: Duration,
 ) -> io::Result<()> {
     let mut buf = vec![0; BUFFER];
     loop {
-        let (n, from) = relay.recv_from(&mut buf).await?;
-        let Some((dst, data)) = accept(&mut client, from, &buf[..n]) else {
-            continue;
-        };
+        let (dst, n) = relay.recv(&mut buf).await?;
+        let data = &buf[..n];
         // One native multi-destination session per association. Recreate it
         // lazily after idle expiry or a connection failure.
         let Ok(Ok(mut session)) = timeout(deadline, proxy.udp()).await else {
@@ -159,15 +160,15 @@ async fn hy2(
         loop {
             tokio::select! {
                 _ = &mut idle => break,
-                packet = relay.recv_from(&mut buf) => {
-                    let (n, from) = packet?;
-                    let Some((dst, data)) = accept(&mut client, from, &buf[..n]) else { continue };
+                packet = relay.recv(&mut buf) => {
+                    let (dst, n) = packet?;
+                    let data = &buf[..n];
                     if session.send(data, &dst.address()).is_err() { break }
                 }
                 packet = session.recv() => {
                     let Ok((data, addr)) = packet else { break };
                     let Some(src) = Target::from_address(&addr) else { continue };
-                    respond(&relay, client, &src, &data).await;
+                    relay.respond(&src, &data).await;
                 }
             }
             idle.as_mut().reset(tokio::time::Instant::now() + IDLE);
