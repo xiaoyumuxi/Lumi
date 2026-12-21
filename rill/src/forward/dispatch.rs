@@ -1,10 +1,10 @@
 //! Shared SOCKS entry point. The caller selects a driver once, not per packet.
-pub use crate::is_allowed_client;
 use crate::{
     dns::DnsResolver,
     forward::udp::scope_allow_lan,
     socks::{self, Request, Target},
 };
+pub use crate::{forward::udp::Flow as UdpFlow, is_allowed_client};
 use std::{io, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -34,6 +34,16 @@ pub trait Driver: Sync {
         remote: Self::Connection,
     ) -> impl Future<Output = io::Result<()>> + Send {
         rill_relay::relay(local, remote)
+    }
+
+    /// Drive one already-routed destination without a second SOCKS handshake.
+    /// Drivers must opt in; TCP-only protocols never fall back to DIRECT.
+    fn udp_flow(
+        &self,
+        _flow: UdpFlow,
+        _deadline: Duration,
+    ) -> impl Future<Output = io::Result<()>> + Send {
+        std::future::ready(Err(io::ErrorKind::Unsupported.into()))
     }
 
     fn associate(
@@ -94,8 +104,12 @@ impl<D: Driver> Driver for RestoreDriver<D> {
         deadline: Duration,
     ) -> impl Future<Output = io::Result<()>> + Send {
         async move {
-            let hint = self.dns.restore_target(&hint);
-            self.inner.associate(control, hint, deadline).await
+            // ASSOCIATE's hint is the sender, not a destination.
+            crate::udp::scope_dns(
+                self.dns.clone(),
+                self.inner.associate(control, hint, deadline),
+            )
+            .await
         }
     }
 }

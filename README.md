@@ -19,6 +19,8 @@
 - **可观测与日常管理**：实时连接列表与速率监控、批量测速与节点热切换、连通性检测、日志与指标查看、配置备份与恢复。
 - **跨平台原生体验**：桌面端基于 `nsh` 构建原生界面（支持托盘、Dock/快捷键唤起与 Web 预览），Android arm64 使用 [Rill 移动核心](rill/mobile/)（无需 Go/gomobile）。
 
+**Flow 管理**：Android TUN 与桌面 SOCKS5 规则模式共用 Rill 的选路、连接跟踪与 UDP 会话管理。每个入口按来源和原始目标复用 UDP 会话，支持连续回包；规则或节点切换后重新选路，已建立的 TCP 连接保留原出口。代理不支持 UDP 或连接失败时不会回退直连。桌面全局模式仍由协议驱动管理 UDP 关联。
+
 ## 协议与导入格式
 
 下表列出 Rill 出站能力。桌面端的 HTTP CONNECT、SOCKS5 和 Mixed 是**本地入站**，不代表能导入同名远程代理。
@@ -69,10 +71,11 @@
 | --- | --- |
 | [ui/](ui/) | 基于 `longbridge/nsh` 的原生 Rust UI 与桌面壳（支持 `--target web`） |
 | [rill/](rill/) | Rill Rust 代理内核、协议实现、规则引擎、DNS/FakeIP 与连接追踪 |
+| [rill/src/flow.rs](rill/src/flow.rs) | 统一 Flow 管理层：TCP/UDP 选路、连接追踪、流量统计与 UDP 会话复用和回收 |
 | [rill/lumi/](rill/lumi/) | 桌面后台服务（`lumi-core`），管理配置、订阅、Worker、API 与系统集成 |
-| [rill/tun-helper/](rill/tun-helper/) | 桌面特权 TUN 助手（`lumi-tun-helper`，含 macOS `utun` 数据面） |
+| [rill/tun-helper/](rill/tun-helper/) | 桌面特权 TUN 助手（`lumi-tun-helper`）：macOS `utun` 与 Windows Wintun（仅 IPv4 FakeIP） |
 | [rill/modules/](rill/modules/) | 可独立构建与验签加载的动态协议模块（`direct` / `vless` / `hy2` / `ss`） |
-| [rill/mobile/](rill/mobile/) | Android arm64 静态 Rust VPN 核心 |
+| [rill/mobile/](rill/mobile/) | Android arm64 Rust VPN 适配层：将 `VpnService` 的 TUN 文件描述符接入 Rill Flow 层 |
 | [tailscale-helper/](tailscale-helper/) | 内嵌用户态 Tailscale 助手（`lumi-tailscale`，基于 Go `tsnet`） |
 | [android/](android/) | Android 应用壳与打包脚本 |
 | [packaging/](packaging/) | 桌面端原生打包脚本、启动器、增量更新与镜像工具 |

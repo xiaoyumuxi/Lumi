@@ -5,6 +5,8 @@ mod config;
 mod profile;
 mod rulesets;
 mod tun;
+#[cfg(test)]
+mod udp_e2e;
 
 mod control;
 mod store;

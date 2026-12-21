@@ -29,3 +29,7 @@ windows-sys = { version = "0.61", features = [
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 netstack-smoltcp = "=0.2.5"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+
+[target.'cfg(any(windows, target_os = "macos"))'.dev-dependencies]
+rill = { path = "..", default-features = false, features = ["static-direct", "static-ss"] }
+shadowsocks-service = { version = "1.25", default-features = false, features = ["server", "aead-cipher"] }

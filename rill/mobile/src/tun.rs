@@ -168,23 +168,31 @@ async fn serve_udp(
     engine: Arc<TunEngine>,
     replies: mpsc::Sender<UdpMsg>,
 ) -> io::Result<()> {
-    let mut tasks = JoinSet::new();
+    let mut flows = engine.udp_flows(replies.clone());
+    let mut dns_tasks = JoinSet::new();
     loop {
         tokio::select! {
-            Some(_) = tasks.join_next(), if !tasks.is_empty() => (),
+            Some(_) = dns_tasks.join_next(), if !dns_tasks.is_empty() => (),
             packet = rx.next() => {
                 let Some((data, src, dst)) = packet else { return Ok(()) };
-                if tasks.len() >= 64 { continue; }
+                if dst.port() != 53 {
+                    // Preserve packet order. A full queue or rejected route is
+                    // a datagram loss, never a reason to dial directly.
+                    let _ = flows.send(src, dst, &data);
+                    continue;
+                }
+                if dns_tasks.len() >= 64 { continue; }
                 let engine = engine.clone();
                 let replies = replies.clone();
-                tasks.spawn(async move {
-                    if dst.port()==53 && let Some(answer)=direct_fake_answer(&engine,&data){
-                        let _=replies.try_send((answer,dst,src));
-                    } else if let Ok(Some((from, answer))) =
-                        engine.handle_udp_packet(src, dst, &data).await
-                    {
-                        let _ = replies.try_send((answer, from, src));
-                    }
+                dns_tasks.spawn(async move {
+                    let answer = match direct_fake_answer(&engine, &data) {
+                        Some(answer) => answer,
+                        None => match engine.dns().resolve_packet_async(&data).await {
+                            Ok(answer) => answer,
+                            Err(_) => return,
+                        },
+                    };
+                    let _ = replies.try_send((answer, dst, src));
                 });
             }
         }

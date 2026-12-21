@@ -367,12 +367,14 @@ async fn rule_mode_tcp_udp_match_rule_set_and_hot_mode_switch() {
         let (udp_echo_addr, udp_echo_server) = spawn_udp_echo(&[tcp_addr.port()]).await;
         let (udp_reject_addr, reject_hits, reject_server) =
             spawn_udp_sink(&[tcp_addr.port(), udp_echo_addr.port()]).await;
-        let (udp_node_addr, node_hits, node_server) = spawn_udp_sink(&[
-            tcp_addr.port(),
-            udp_echo_addr.port(),
-            udp_reject_addr.port(),
-        ])
-        .await;
+        let endpoint = loop {
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            if socket.local_addr().unwrap().port() != tcp_addr.port() {
+                break socket;
+            }
+        };
+        let udp_node_addr = endpoint.local_addr().unwrap();
+        let udp_proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
 
         // RRS rule set: exact domain set.test + IPv4 127.0.0.1/32.
         let mut builder = RrsBuilder::new();
@@ -387,11 +389,13 @@ async fn rule_mode_tcp_udp_match_rule_set_and_hot_mode_switch() {
             {"type": "DOMAIN-SUFFIX", "payload": "node.test", "target": "Auto"},
             {"type": "DST-PORT", "payload": udp_echo_addr.port().to_string(), "target": "DIRECT"},
             {"type": "DST-PORT", "payload": udp_reject_addr.port().to_string(), "target": "REJECT"},
-            {"type": "DST-PORT", "payload": udp_node_addr.port().to_string(), "target": "Auto"},
+            {"type": "DST-PORT", "payload": udp_node_addr.port().to_string(), "target": "B"},
             {"type": "RULE-SET", "payload": "cn", "target": TCP_ROUTE}
         ]);
         let pool = pool_document(echo_addr, rules, Some(json!({"cn": rule_set})));
-        let mut running = spawn_lumi(pool, vec!["--shards".into(), "2".into()]).await;
+        let mut pool: Value = serde_json::from_str(&pool).unwrap();
+        pool["nodes"][1] = echo::node("B", udp_proxy.local_addr().unwrap());
+        let mut running = spawn_lumi(pool.to_string(), vec!["--shards".into(), "2".into()]).await;
 
         let (status, health) = http(running.ipc, "GET", "/internal/health", None).await;
         assert_eq!(status, 200);
@@ -534,7 +538,7 @@ async fn rule_mode_tcp_udp_match_rule_set_and_hot_mode_switch() {
         let entry = wait_for_new_connection(running.ipc, &known).await;
         assert_eq!(entry["outbound"], "A");
 
-        // UDP rule mode: DIRECT target replies, REJECT and Outbound(name) drop.
+        // One association splits DIRECT, REJECT and a non-primary node.
         let (control, relay, udp) = socks_udp_associate(running.proxy).await;
         let known = known_ids(running.ipc).await;
         let echo_target = format!("127.0.0.1:{}", udp_echo_addr.port());
@@ -577,16 +581,56 @@ async fn rule_mode_tcp_udp_match_rule_set_and_hot_mode_switch() {
         assert_eq!(reject_hits.load(Ordering::SeqCst), 0);
 
         let node_target = format!("127.0.0.1:{}", udp_node_addr.port());
-        udp.send_to(&udp_packet(&node_target, b"node-udp"), relay)
-            .await
-            .unwrap();
+        let known = known_ids(running.ipc).await;
+        let request = udp_packet(&node_target, b"node-udp");
+        udp.send_to(&request, relay).await.unwrap();
+        if cfg!(feature = "static-vless") {
+            // Terminate the real VLESS stream at B, then relay to a separate
+            // UDP endpoint. An echo at A or a direct send must not pass.
+            let (mut stream, _) = udp_proxy.accept().await.unwrap();
+            let mut header = [0; 26];
+            stream.read_exact(&mut header).await.unwrap();
+            assert_eq!(&header[1..17], &[0x11; 16]);
+            assert_eq!(&header[17..19], &[0, 2]);
+            assert_eq!(&header[19..21], &udp_node_addr.port().to_be_bytes());
+            assert_eq!(&header[21..], &[1, 127, 0, 0, 1]);
+            let egress = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let n = stream.read_u16().await.unwrap() as usize;
+            assert_eq!(n, 8);
+            stream.read_exact(&mut buf[..n]).await.unwrap();
+            egress.send_to(&buf[..n], udp_node_addr).await.unwrap();
+            let (n, peer) = endpoint.recv_from(&mut buf).await.unwrap();
+            assert_eq!(peer, egress.local_addr().unwrap());
+            assert_eq!(&buf[..n], b"node-udp");
+            stream.write_all(&[0, 0]).await.unwrap();
+            for reply in [b"one", b"two"] {
+                endpoint.send_to(reply, peer).await.unwrap();
+                let (n, from) = egress.recv_from(&mut buf).await.unwrap();
+                assert_eq!(from, udp_node_addr);
+                stream.write_u16(n as u16).await.unwrap();
+                stream.write_all(&buf[..n]).await.unwrap();
+                let (n, from) = udp.recv_from(&mut buf).await.unwrap();
+                assert_eq!(from, relay);
+                assert_eq!(&buf[..n], udp_packet(&node_target, reply));
+            }
+            let entry = wait_for_new_connection(running.ipc, &known).await;
+            assert_eq!(entry["outbound"], "B");
+            assert_eq!(entry["upload"], 8);
+            assert_eq!(entry["download"], 6);
+        } else {
+            // The module-only fixture uses a TCP-only SOCKS5 outbound.
+            assert!(
+                timeout(Duration::from_millis(400), udp.recv_from(&mut buf))
+                    .await
+                    .is_err()
+            );
+        }
         assert!(
-            timeout(Duration::from_millis(400), udp.recv_from(&mut buf))
+            timeout(Duration::from_millis(150), endpoint.recv_from(&mut buf))
                 .await
                 .is_err(),
-            "proxied UDP target must not leak direct"
+            "unexpected direct UDP delivery"
         );
-        assert_eq!(node_hits.load(Ordering::SeqCst), 0);
 
         // Hot switch mode: rule -> direct -> global -> rule, preserving rules
         // and never interrupting the established connection.
@@ -698,7 +742,6 @@ async fn rule_mode_tcp_udp_match_rule_set_and_hot_mode_switch() {
         tcp_server.abort();
         udp_echo_server.abort();
         reject_server.abort();
-        node_server.abort();
         let accepts = tcp_accepts.load(Ordering::SeqCst);
         if cfg!(feature = "static-direct") {
             assert!(accepts >= 1, "direct TCP path never reached echo");

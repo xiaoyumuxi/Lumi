@@ -19,6 +19,8 @@
 - **Observability & management:** Live connections and traffic speeds, batch delay testing and hot node switching, connectivity checks, logs and metrics, and profile backup/restore.
 - **Native cross-platform apps:** Desktop UI built with `nsh` (tray, Dock/shortcut reopen, and optional web target). Android arm64 uses the [Rill mobile core](rill/mobile/) without Go or gomobile.
 
+**Flow management:** Android TUN and desktop SOCKS5 rule mode share routing, tracking and UDP session management in Rill. Each ingress reuses sessions by source and original destination and supports multiple replies. Rule or node changes invalidate UDP sessions, while established TCP connections keep their original outbound. Unsupported or failed UDP proxy flows never fall back to direct. Desktop global mode still uses driver-managed UDP associations.
+
 ## Protocols and import formats
 
 These are Rill outbounds. Desktop HTTP CONNECT, SOCKS5 and Mixed are **local inbounds**, not remote node formats.
@@ -69,10 +71,11 @@ To check which route a request took, open Connections and inspect its proxy chai
 | --- | --- |
 | [ui/](ui/) | Native Rust UI and desktop shell built on `longbridge/nsh` (supports `--target web`) |
 | [rill/](rill/) | Rill Rust proxy core, protocols, rule engine, DNS/FakeIP, and connection tracking |
+| [rill/src/flow.rs](rill/src/flow.rs) | `FlowManager`: TCP/UDP routing, connection tracking, traffic accounting and UDP session reuse and cleanup |
 | [rill/lumi/](rill/lumi/) | Desktop daemon (`lumi-core`) managing profiles, subscriptions, workers, API, and OS integration |
-| [rill/tun-helper/](rill/tun-helper/) | Privileged desktop TUN helper (`lumi-tun-helper`, including macOS `utun` data plane) |
+| [rill/tun-helper/](rill/tun-helper/) | Privileged desktop TUN helper (`lumi-tun-helper`): macOS `utun` and Windows Wintun (IPv4 FakeIP only) |
 | [rill/modules/](rill/modules/) | Signed dynamic outbound modules (`direct` / `vless` / `hy2` / `ss`) |
-| [rill/mobile/](rill/mobile/) | Android arm64 static Rust VPN core |
+| [rill/mobile/](rill/mobile/) | Android arm64 Rust VPN adapter: connects the `VpnService` TUN file descriptor to Rill’s Flow layer |
 | [tailscale-helper/](tailscale-helper/) | Embedded userspace Tailscale helper (`lumi-tailscale`, Go `tsnet`) |
 | [android/](android/) | Android app shell and packaging scripts |
 | [packaging/](packaging/) | Native desktop packaging scripts, launcher, delta, and mirror tooling |

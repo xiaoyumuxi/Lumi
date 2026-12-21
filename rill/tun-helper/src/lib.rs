@@ -1024,6 +1024,7 @@ mod tests {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut hello = [0u8; 3];
             stream.read_exact(&mut hello).await.unwrap();
+            assert_eq!(hello, [5, 1, 0]);
             stream.write_all(&[5, 0]).await.unwrap();
             let mut req = [0u8; 10];
             stream.read_exact(&mut req).await.unwrap();

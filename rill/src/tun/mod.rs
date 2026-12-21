@@ -1,16 +1,14 @@
-//! Platform-independent TUN data-plane engine shared by macOS, Windows and
-//! Android. Restores FakeIP destinations to domains, routes flows through the
-//! compiled rule plan and never needs a loopback TCP socket pair.
+//! Platform-independent TUN adapter for the routed flow manager.
 #![forbid(unsafe_code)]
 
 use crate::{
-    dispatch::Driver,
     dns::DnsResolver,
-    outbound::{Outbound, Stream},
+    flow::{FlowManager, TunReply, UdpFlows},
+    outbound::Outbound,
     pool::OutboundPool,
-    router::{NetProto, Router, RuleAction},
-    socks::{Host, Target},
-    tracker::{CountedStream, Tracker, wait_cancel},
+    router::Router,
+    socks::Target,
+    tracker::Tracker,
 };
 use std::{
     io,
@@ -20,7 +18,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    net::{UdpSocket, lookup_host},
+    sync::mpsc,
     time::timeout,
 };
 
@@ -185,11 +183,7 @@ fn parse_ports(
 }
 
 pub struct TunEngine {
-    router: Router,
-    pool: Arc<OutboundPool>,
-    direct: Arc<Outbound>,
-    direct_available: bool,
-    tracker: Arc<Tracker>,
+    flows: FlowManager,
     dns: Arc<DnsResolver>,
     deadline: Duration,
 }
@@ -205,45 +199,30 @@ impl TunEngine {
         deadline: Duration,
     ) -> Self {
         Self {
-            router,
-            pool,
-            direct,
-            direct_available,
-            tracker,
+            flows: FlowManager::new(router, pool, direct_available.then_some(direct), tracker),
             dns,
             deadline,
         }
     }
 
     pub fn router(&self) -> &Router {
-        &self.router
+        &self.flows.router
     }
-
     pub fn pool(&self) -> &Arc<OutboundPool> {
-        &self.pool
+        &self.flows.pool
     }
-
     pub fn tracker(&self) -> &Arc<Tracker> {
-        &self.tracker
+        &self.flows.tracker
     }
-
     pub fn dns(&self) -> &Arc<DnsResolver> {
         &self.dns
     }
 
-    /// Restore a FakeIP destination to its original domain name.
     pub fn resolve_target(&self, dst: SocketAddr) -> (Target, bool) {
-        if let Some(domain) = self.dns.fake_ip().lookup(dst.ip()) {
-            (
-                Target {
-                    host: Host::Domain(domain),
-                    port: dst.port(),
-                },
-                true,
-            )
-        } else {
-            (Target::from(dst), false)
-        }
+        let original = Target::from(dst);
+        let target = self.dns.restore_target(&original);
+        let restored = target != original;
+        (target, restored)
     }
 
     pub async fn handle_tcp<S>(
@@ -256,112 +235,39 @@ impl TunEngine {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let (target, _was_fake) = self.resolve_target(dst);
-        let decision = self.router.snapshot().evaluate(NetProto::Tcp, &target);
-        let (driver, outbound_name) = match &decision.action {
-            RuleAction::Reject => {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "rejected by routing rule",
-                ));
-            }
-            RuleAction::Direct if !self.direct_available => {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "direct outbound unavailable",
-                ));
-            }
-            RuleAction::Direct => (self.direct.clone(), "DIRECT".to_string()),
-            RuleAction::Outbound(name) => match self.pool.resolve(name) {
-                Some((resolved, driver)) => (driver, resolved),
-                None => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::HostUnreachable,
-                        "routing target not found",
-                    ));
-                }
-            },
-        };
-        let guard = self.tracker.register(
-            shard,
-            "tcp",
-            src.to_string(),
-            target.address(),
-            outbound_name,
-            decision.rule_label,
-        );
-        let remote = match timeout(self.deadline, driver.open(&target)).await {
-            Ok(Ok(remote)) => remote,
-            Ok(Err(error)) => return Err(error),
-            Err(_) => return Err(io::ErrorKind::TimedOut.into()),
-        };
-        let counted = CountedStream::new(local, guard.counters.clone());
-        let local: Box<dyn Stream> = Box::new(counted);
-        let cancelled = wait_cancel(&guard.cancel);
-        tokio::pin!(cancelled);
-        tokio::select! {
-            biased;
-            _ = &mut cancelled => Ok(()),
-            result = driver.relay_boxed(local, remote) => result,
+        let (target, restored) = self.resolve_target(dst);
+        if !restored && self.dns.is_fake_ip(dst.ip()) {
+            return Err(io::ErrorKind::HostUnreachable.into());
         }
+        let (session, remote) = timeout(
+            self.deadline,
+            self.flows.open_tcp(shard, src.to_string(), &target),
+        )
+        .await??;
+        session.relay(local, remote).await
     }
 
+    /// Create once per TUN ingress. Replies are independent of submissions.
+    pub fn udp_flows(&self, replies: mpsc::Sender<TunReply>) -> UdpFlows {
+        self.flows.tun_udp(self.dns.clone(), replies, self.deadline)
+    }
+
+    /// Compatibility API for DNS and callers requiring just the first reply.
+    /// Use udp_flows for streaming; routing errors and timeouts are explicit.
     pub async fn handle_udp_packet(
         &self,
-        _src: SocketAddr,
+        src: SocketAddr,
         dst: SocketAddr,
         payload: &[u8],
     ) -> io::Result<Option<(SocketAddr, Vec<u8>)>> {
         if dst.port() == 53 {
-            let answer = self.dns.resolve_packet_async(payload).await?;
-            return Ok(Some((dst, answer)));
+            return Ok(Some((dst, self.dns.resolve_packet_async(payload).await?)));
         }
-        let (target, _was_fake) = self.resolve_target(dst);
-        let decision = self.router.snapshot().evaluate(NetProto::Udp, &target);
-        match decision.action {
-            RuleAction::Reject => Ok(None),
-            RuleAction::Direct => {
-                if !self.direct_available {
-                    return Ok(None);
-                }
-                let Some(answer) = self.direct_udp(&target, payload).await? else {
-                    return Ok(None);
-                };
-                Ok(Some((dst, answer)))
-            }
-            // Upper layers own proxy UDP associations.
-            RuleAction::Outbound(_) => Ok(None),
-        }
-    }
-
-    async fn direct_udp(&self, target: &Target, payload: &[u8]) -> io::Result<Option<Vec<u8>>> {
-        let peer = match target.host {
-            Host::Ip(ip) => SocketAddr::new(ip, target.port),
-            Host::Domain(_) => match timeout(self.deadline, lookup_host(target.address())).await {
-                Ok(Ok(mut addrs)) => match addrs.next() {
-                    Some(addr) => addr,
-                    None => return Ok(None),
-                },
-                _ => return Ok(None),
-            },
-        };
-        let bind = if peer.is_ipv4() {
-            "0.0.0.0:0"
-        } else {
-            "[::]:0"
-        };
-        let exchange = async {
-            let socket = UdpSocket::bind(bind).await?;
-            socket.connect(peer).await?;
-            socket.send(payload).await?;
-            let mut buf = vec![0u8; 65535];
-            let n = socket.recv(&mut buf).await?;
-            Ok::<_, io::Error>(buf[..n].to_vec())
-        };
-        match timeout(self.deadline, exchange).await {
-            Ok(Ok(answer)) => Ok(Some(answer)),
-            Ok(Err(_)) | Err(_) => Ok(None),
-        }
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut flows = self.udp_flows(tx);
+        flows.send(src, dst, payload)?;
+        let (data, from, _) = timeout(self.deadline, flows.first_reply(&mut rx)).await??;
+        Ok(Some((from, data)))
     }
 }
 
@@ -369,10 +275,12 @@ impl TunEngine {
 mod tests {
     use super::*;
     use crate::{
+        dispatch::Driver,
         dns::DnsConfig,
         outbound::Outbound,
         pool::OutboundPool,
         router::{RoutingMode, RulePlan, RuleSpec},
+        socks::Host,
         tracker::Tracker,
     };
     use std::{
@@ -381,7 +289,6 @@ mod tests {
     };
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt, DuplexStream},
-        net::UdpSocket,
         time::timeout,
     };
 
@@ -682,57 +589,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn udp_direct_reject_and_proxy_passthrough() {
-        // Direct UDP forwarding uses a real socket.
-        let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let echo_addr = echo.local_addr().unwrap();
-        let echo_task = tokio::spawn(async move {
-            let mut buf = [0u8; 512];
-            while let Ok((n, from)) = echo.recv_from(&mut buf).await {
-                let _ = echo.send_to(&buf[..n], from).await;
-            }
-        });
-        let h = harness(RoutingMode::Direct, vec![], true);
-        let (from, answer) = h
-            .engine
-            .handle_udp_packet("127.0.0.1:30000".parse().unwrap(), echo_addr, b"pong")
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(from, echo_addr);
-        assert_eq!(&answer, b"pong");
-        echo_task.abort();
-
-        // Reject drops the datagram.
+    async fn legacy_udp_reports_rejection() {
         let h = harness(
             RoutingMode::Rule,
             vec![RuleSpec::new("NETWORK", "udp", "REJECT")],
             true,
         );
-        assert!(
-            h.engine
-                .handle_udp_packet(
-                    "127.0.0.1:30000".parse().unwrap(),
-                    "127.0.0.1:9999".parse().unwrap(),
-                    b"drop"
-                )
-                .await
-                .unwrap()
-                .is_none()
-        );
-
-        // Proxy traffic is handed back to the caller (None) after target rewrite.
-        let h = harness(RoutingMode::Global, vec![], true);
-        assert!(
-            h.engine
-                .handle_udp_packet(
-                    "127.0.0.1:30000".parse().unwrap(),
-                    "1.1.1.1:9999".parse().unwrap(),
-                    b"proxy"
-                )
-                .await
-                .unwrap()
-                .is_none()
-        );
+        let err = h
+            .engine
+            .handle_udp_packet(
+                "127.0.0.1:30000".parse().unwrap(),
+                "127.0.0.1:9999".parse().unwrap(),
+                b"drop",
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(h.tracker.active_count(), 0);
     }
 }

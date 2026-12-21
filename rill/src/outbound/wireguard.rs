@@ -3,7 +3,7 @@ use super::{Outbound, Parameters, direct::resolve_ips};
 use crate::{
     dispatch::Driver,
     socks::Target,
-    udp::{self, BUFFER, IDLE, respond},
+    udp::{self, BUFFER, IDLE},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Deserialize;
@@ -267,24 +267,35 @@ impl Driver for WireGuard {
         hint: Target,
         deadline: Duration,
     ) -> io::Result<()> {
-        let tunnel = self.0.clone();
-        udp::serve_fixed(control,hint,deadline,move |mut flow|{
-            let tunnel=tunnel.clone();
-            async move {
-                let (socket,dst)=timeout(deadline,async {
-                    let dst=tunnel.destination(&flow.dst).await?;
-                    let socket=tunnel.socket(dst).await?;
-                    Ok::<_,io::Error>((socket,dst))
-                }).await??;
-                let src=Target::from(dst);
-                let mut buf=vec![0;BUFFER];
-                loop {tokio::select!{
-                    _=sleep(IDLE)=>return Ok(()),
-                    data=flow.queue.recv()=>{let Some(data)=data else{return Ok(())};timeout(IDLE,socket.send_to(&data,dst)).await??;},
-                    packet=socket.recv_from(&mut buf[..])=>{let (n,from)=packet?;if from==dst {respond(&flow.relay,flow.client,&src,&buf[..n]).await;}}
-                }}
+        udp::serve_fixed(control, hint, deadline, |flow| {
+            let driver = WireGuard(self.0.clone());
+            async move { driver.udp_flow(flow, deadline).await }
+        })
+        .await
+    }
+
+    async fn udp_flow(&self, mut flow: udp::Flow, deadline: Duration) -> io::Result<()> {
+        let (socket, dst) = timeout(deadline, async {
+            let dst = self.0.destination(&flow.dst).await?;
+            let socket = self.0.socket(dst).await?;
+            Ok::<_, io::Error>((socket, dst))
+        })
+        .await??;
+        let src = Target::from(dst);
+        let mut buf = vec![0; BUFFER];
+        loop {
+            tokio::select! {
+                _ = sleep(IDLE) => return Ok(()),
+                data = flow.recv() => {
+                    let Some(data) = data else { return Ok(()) };
+                    timeout(IDLE, socket.send_to(&data, dst)).await??;
+                }
+                packet = socket.recv_from(&mut buf[..]) => {
+                    let (n, from) = packet?;
+                    if from == dst { flow.respond(&src, &buf[..n]).await; }
+                }
             }
-        }).await
+        }
     }
 }
 

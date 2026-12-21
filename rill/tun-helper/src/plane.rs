@@ -378,10 +378,7 @@ async fn udp_flow(
 mod tests {
     use super::*;
     use crate::transaction::Plan;
-    use netstack_smoltcp::smoltcp::wire::{Ipv4Packet, UdpPacket};
     use rill::dns::wire;
-    use tokio::io::AsyncWriteExt;
-    use tokio::net::TcpListener;
 
     const A: &[u8] =
         b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x04lumi\x07invalid\x00\x00\x01\x00\x01";
@@ -419,30 +416,23 @@ mod tests {
             self.output.send(p.to_vec()).await.map_err(io::Error::other)
         }
     }
-    fn udp(dst: u8, port: u16, data: &[u8]) -> Vec<u8> {
-        let mut packet = vec![
-            0x45, 0, 0, 0, 0, 0, 0, 0, 64, 17, 0, 0, 198, 18, 0, 1, 198, 18, 0, dst, 0x15, 0xb3, 0,
-            0, 0, 0, 0, 0,
-        ];
-        packet.extend_from_slice(data);
-        packet[2..4].copy_from_slice(&((data.len() + 28) as u16).to_be_bytes());
-        packet[22..24].copy_from_slice(&port.to_be_bytes());
-        packet[24..26].copy_from_slice(&((data.len() + 8) as u16).to_be_bytes());
-        Ipv4Packet::new_unchecked(&mut packet[..]).fill_checksum();
-        packet
-    }
+
     #[tokio::test]
     async fn raw_ip_dns_then_socks_udp_roundtrip_and_device_eof() -> io::Result<()> {
-        let host = Ipv4Addr::LOCALHOST;
-        let upstream = UdpSocket::bind((host, 0)).await?;
-        let socks = TcpListener::bind((host, 0)).await?;
+        use crate::udp_test::{Route, assert_packet, packet};
+
+        let route = Route::new().await?;
+        let upstream = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let params = lumi_tun_helper::StartParams {
-            mixed_port: socks.local_addr()?.port(),
+            mixed_port: route.mixed_port,
             dns_port: upstream.local_addr()?.port(),
             fake_ip_range: "198.18.0.0/15".into(),
             mtu: 1500,
         };
         let plan = Plan::new(&params).unwrap();
+        let src = (plan.local, 5555);
+        let dns = (plan.dns, 53);
+        let dst = (Ipv4Addr::new(198, 18, 0, 5), 443);
         let plane = Plane::for_fakeip(
             DataPlaneConfig {
                 mixed_port: params.mixed_port,
@@ -457,44 +447,40 @@ mod tests {
             input: tokio::sync::Mutex::new(input),
             output,
         }));
-        timeout(Duration::from_secs(3), async {
-            tx.send(udp(2, 53, A)).await.unwrap();
-            let mut buf = [0; 512];
-            let (n, from) = upstream.recv_from(&mut buf).await?;
-            assert_eq!(&buf[..n], A);
-            let answer =
-                wire::build_a_response(&wire::parse_query(A)?, Ipv4Addr::new(198, 18, 0, 5), 1);
-            upstream.send_to(&answer, from).await?;
-            let packet = rx.recv().await.unwrap();
-            assert_eq!(packet[0] >> 4, 4);
-            assert_eq!(
-                UdpPacket::new_checked(&packet[20..]).unwrap().payload(),
-                answer
-            );
-            tx.send(udp(5, 443, b"ping")).await.unwrap();
-            let (mut ctrl, _) = socks.accept().await?;
-            ctrl.read_exact(&mut buf[..3]).await?;
-            assert_eq!(&buf[..3], &[5, 1, 0]);
-            ctrl.write_all(&[5, 0]).await?;
-            ctrl.read_exact(&mut buf[..10]).await?;
-            assert_eq!(&buf[..10], &[5, 3, 0, 1, 0, 0, 0, 0, 0, 0]);
-            let relay = UdpSocket::bind((host, 0)).await?;
-            ctrl.write_all(&Target::from(relay.local_addr()?).packet([5, 0, 0], &[]))
-                .await?;
-            let (n, from) = relay.recv_from(&mut buf).await?;
-            let (target, data) = rill::socks::datagram(&buf[..n]).unwrap();
-            assert_eq!(target.address(), "lumi.invalid:443");
-            assert_eq!(data, b"ping");
-            relay.send_to(&buf[..n], from).await?;
-            let packet = rx.recv().await.unwrap();
-            assert_eq!(&packet[12..20], &[198, 18, 0, 5, 198, 18, 0, 1]);
-            assert_eq!(
-                UdpPacket::new_checked(&packet[20..]).unwrap().payload(),
-                b"ping"
-            );
-            drop(tx);
-            task.await?
-        })
-        .await?
+        // Keep the DNS mapping out of the inbound resolver: the Windows plane
+        // itself must send lumi.invalid:443 rather than the synthetic address.
+        let resolver = route.separate_dns();
+        resolver.fake_ip().allocate_v4("first.invalid");
+        resolver.fake_ip().allocate_v4("second.invalid");
+        route
+            .run(async |endpoint| {
+                tx.send(packet(src, dns, A)).await.unwrap();
+                let mut buf = [0; 512];
+                let (n, from) = upstream.recv_from(&mut buf).await?;
+                assert_eq!(&buf[..n], A);
+                let answer = resolver.resolve_packet_async(&buf[..n]).await?;
+                assert_eq!(
+                    answer,
+                    wire::build_a_response(&wire::parse_query(A)?, dst.0, 1)
+                );
+                upstream.send_to(&answer, from).await?;
+                assert_packet(&rx.recv().await.unwrap(), dns, src, &answer);
+
+                tx.send(packet(src, dst, b"ping")).await.unwrap();
+                let client = endpoint.receive(b"ping").await?;
+                for reply in [b"one", b"two"] {
+                    endpoint.reply(client, reply).await?;
+                    assert_packet(&rx.recv().await.unwrap(), dst, src, reply);
+                }
+                tx.send(packet(src, dst, b"again")).await.unwrap();
+                assert_eq!(endpoint.receive(b"again").await?, client);
+                endpoint.reply(client, b"done").await?;
+                assert_packet(&rx.recv().await.unwrap(), dst, src, b"done");
+                endpoint.assert_route("lumi.invalid:443", "DOMAIN,lumi.invalid");
+                Ok(())
+            })
+            .await?;
+        drop(tx);
+        timeout(Duration::from_secs(3), task).await??
     }
 }

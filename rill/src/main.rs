@@ -432,6 +432,7 @@ fn assemble(
                         shard,
                         source,
                     );
+                    let routed = dispatch::RestoreDriver::new(routed, r.dns.clone());
                     rill::mixed::handle_with_lan(s, &routed, r.deadline, r.allow_lan).await
                 }
             })

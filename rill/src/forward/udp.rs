@@ -1,3 +1,4 @@
+use crate::dns::DnsResolver;
 use crate::socks::{self, Host, Target};
 use crate::tracker::ConnCounters;
 use std::{collections::HashMap, io, net::SocketAddr, sync::Arc, time::Duration};
@@ -12,6 +13,17 @@ use tokio::{
 tokio::task_local! {
     pub(crate) static UDP_COUNTERS: Arc<ConnCounters>;
     static INBOUND_ALLOW_LAN: bool;
+    static DNS: Arc<DnsResolver>;
+}
+
+pub(crate) async fn scope_dns<F: Future>(dns: Arc<DnsResolver>, future: F) -> F::Output {
+    DNS.scope(dns, future).await
+}
+
+pub(crate) fn resolver() -> Option<Arc<DnsResolver>> {
+    DNS.try_with(Clone::clone)
+        .ok()
+        .or_else(crate::dns::direct_resolver)
 }
 
 pub(crate) fn allow_lan_enabled() -> bool {
@@ -27,9 +39,9 @@ pub(crate) async fn scope_udp<F: Future>(counters: Arc<ConnCounters>, future: F)
 }
 
 static ASSOCIATIONS: Semaphore = Semaphore::const_new(128);
-static FLOWS: Semaphore = Semaphore::const_new(512);
-const MAX_TARGETS: usize = 64;
-const QUEUE: usize = 8;
+pub(crate) static FLOWS: Semaphore = Semaphore::const_new(512);
+pub(crate) const MAX_TARGETS: usize = 64;
+pub(crate) const QUEUE: usize = 8;
 pub(crate) const IDLE: Duration = Duration::from_secs(60);
 pub(crate) const BUFFER: usize = 65536;
 
@@ -107,11 +119,74 @@ pub(crate) async fn respond(relay: &UdpSocket, client: SocketAddr, src: &Target,
     let _ = timeout(Duration::from_secs(1), relay.send_to(&packet, client)).await;
 }
 
-pub(crate) struct Flow {
-    pub relay: Arc<UdpSocket>,
-    pub client: SocketAddr,
+/// A single driver session. Both SOCKS associations and routed flows use
+/// the same protocol loop; only their reply sink differs.
+pub struct Flow {
     pub dst: Target,
-    pub queue: mpsc::Receiver<Vec<u8>>,
+    pub(crate) queue: mpsc::Receiver<Vec<u8>>,
+    pub(crate) output: Output,
+}
+
+pub(crate) enum Output {
+    Socks(Arc<UdpSocket>, SocketAddr),
+    Routed(Box<crate::flow::ReturnPath>),
+}
+
+impl Flow {
+    /// Do not drain queued packets into a stale session after a slow dial.
+    pub async fn recv(&mut self) -> Option<Vec<u8>> {
+        let packet = self.queue.recv().await?;
+        if let Output::Routed(path) = &self.output
+            && !path.current()
+        {
+            return None;
+        }
+        Some(packet)
+    }
+
+    pub async fn respond(&self, src: &Target, data: &[u8]) {
+        match &self.output {
+            Output::Socks(relay, client) => respond(relay, *client, src, data).await,
+            Output::Routed(path) => path.respond(src, data).await,
+        }
+    }
+}
+
+/// SS and HY2 normally multiplex destinations over one SOCKS association.
+/// A routed session instead supplies a pinned destination and bounded queue.
+pub(crate) enum Association {
+    Socks(UdpSocket, SocketAddr),
+    Routed(Flow),
+}
+
+impl Association {
+    pub async fn recv(&mut self, buf: &mut [u8]) -> io::Result<(Target, usize)> {
+        match self {
+            Self::Socks(relay, client) => loop {
+                let (n, from) = relay.recv_from(buf).await?;
+                if let Some((dst, data)) = accept(client, from, &buf[..n]) {
+                    let len = data.len();
+                    buf.copy_within(n - len..n, 0);
+                    return Ok((dst, len));
+                }
+            },
+            Self::Routed(flow) => {
+                let data = flow.recv().await.ok_or(io::ErrorKind::BrokenPipe)?;
+                let n = data.len();
+                buf.get_mut(..n)
+                    .ok_or(io::ErrorKind::InvalidData)?
+                    .copy_from_slice(&data);
+                Ok((flow.dst.clone(), n))
+            }
+        }
+    }
+
+    pub async fn respond(&self, src: &Target, data: &[u8]) {
+        match self {
+            Self::Socks(relay, client) => respond(relay, *client, src, data).await,
+            Self::Routed(flow) => flow.respond(src, data).await,
+        }
+    }
 }
 
 pub(crate) async fn serve_fixed<F: Future<Output = io::Result<()>> + Send + 'static>(
@@ -168,8 +243,7 @@ async fn fixed_targets<F: Future<Output = io::Result<()>> + Send + 'static>(
         flows.insert(dst.clone(), tx);
         let relay = relay.clone();
         let work = start(Flow {
-            relay,
-            client,
+            output: Output::Socks(relay, client),
             dst,
             queue: rx,
         });

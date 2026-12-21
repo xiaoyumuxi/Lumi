@@ -28,6 +28,13 @@ impl Driver for Native {
         first_connected(addresses.map(|addr| self.0.connect(addr))).await
     }
 
+    async fn udp_flow(&self, flow: crate::dispatch::UdpFlow, deadline: Duration) -> io::Result<()> {
+        super::direct::run(flow, deadline, |peer| {
+            std::future::ready(self.0.udp(peer).and_then(UdpSocket::from_std))
+        })
+        .await
+    }
+
     async fn associate(
         &self,
         control: TcpStream,

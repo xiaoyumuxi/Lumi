@@ -27,6 +27,11 @@ base64 = "0.22"
 sha2 = "0.10"
 bzip2-rs = "0.1"
 
+[dev-dependencies]
+rill-loader = { path = "../loader" }
+rill-sdk = { path = "../sdk" }
+rill-ss = { path = "../modules/ss" }
+
 [profile.release]
 strip = true
 opt-level = 3

@@ -149,6 +149,7 @@ pub fn protocol_info(args: &[String]) -> (&'static str, bool) {
             || a.starts_with("--grpc-service=")
     });
     match args.first().map(String::as_str) {
+        Some("direct" | "native-direct") => ("Other", true),
         Some("vless" | "native-vless") => ("VLESS", !has_framed_transport),
         Some("hysteria2" | "hy2" | "native-hy2") => ("Hysteria2", true),
         Some("ss" | "shadowsocks" | "native-ss") => ("Shadowsocks", true),
@@ -370,6 +371,7 @@ fn parse_group_spec(value: &Value) -> Result<GroupSpec, &'static str> {
 pub struct OutboundPool {
     state: Arc<RwLock<PoolState>>,
     router: crate::router::Router,
+    selection: tokio::sync::watch::Sender<()>,
 }
 
 impl Clone for OutboundPool {
@@ -377,6 +379,7 @@ impl Clone for OutboundPool {
         Self {
             state: self.state.clone(),
             router: self.router.clone(),
+            selection: self.selection.clone(),
         }
     }
 }
@@ -416,6 +419,7 @@ impl OutboundPool {
                 group_order: vec!["GLOBAL".to_string()],
             })),
             router: crate::router::Router::default(),
+            selection: tokio::sync::watch::Sender::new(()),
         })
     }
 
@@ -552,12 +556,21 @@ impl OutboundPool {
     /// Resolve a rule target name: policy groups map to their currently
     /// selected node, while direct node names resolve to themselves.
     pub fn resolve(&self, name: &str) -> Option<(String, Arc<Outbound>)> {
+        self.resolve_entry(name)
+            .map(|(name, driver, _)| (name, driver))
+    }
+
+    pub(crate) fn subscribe_selection(&self) -> tokio::sync::watch::Receiver<()> {
+        self.selection.subscribe()
+    }
+
+    pub(crate) fn resolve_entry(&self, name: &str) -> Option<(String, Arc<Outbound>, bool)> {
         let state = self.state.read().unwrap_or_else(|e| e.into_inner());
         if let Some(group) = state.groups.get(name) {
             let mut current = group.now.clone();
             for _ in 0..4 {
                 if let Some(entry) = state.nodes.get(&current) {
-                    return Some((current, entry.driver.clone()));
+                    return Some((current, entry.driver.clone(), entry.udp));
                 }
                 if let Some(next) = state.groups.get(&current) {
                     current = next.now.clone();
@@ -570,7 +583,7 @@ impl OutboundPool {
         state
             .nodes
             .get(name)
-            .map(|entry| (entry.name.clone(), entry.driver.clone()))
+            .map(|entry| (entry.name.clone(), entry.driver.clone(), entry.udp))
     }
 
     pub fn add_node(
@@ -673,7 +686,10 @@ impl OutboundPool {
             if !entry.all.iter().any(|member| member == name) {
                 return Err("node not in group");
             }
-            entry.now = name.to_string();
+            if entry.now != name {
+                entry.now = name.to_string();
+                self.selection.send_replace(());
+            }
         }
         if is_global {
             state.primary = name.to_string();
@@ -961,8 +977,11 @@ impl OutboundPool {
         let now = if let Some(selected) = &chosen {
             let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
             if state.nodes.contains_key(selected) {
-                if let Some(entry) = state.groups.get_mut(group) {
+                if let Some(entry) = state.groups.get_mut(group)
+                    && entry.now != *selected
+                {
                     entry.now = selected.clone();
+                    self.selection.send_replace(());
                 }
                 if group == "GLOBAL" {
                     state.primary = selected.clone();
