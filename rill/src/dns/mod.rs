@@ -133,7 +133,7 @@ fn normalize_domain_name(name: &str) -> Result<String, String> {
     Ok(normalized)
 }
 
-fn build_query_packet(id: u16, name: &str, qtype: u16) -> io::Result<Vec<u8>> {
+pub(crate) fn build_query_packet(id: u16, name: &str, qtype: u16) -> io::Result<Vec<u8>> {
     let name = normalize_domain_name(name)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid DNS domain"))?;
     let mut packet = Vec::with_capacity(wire::HEADER_LEN + name.len() + 6);
@@ -183,7 +183,7 @@ fn skip_dns_name(packet: &[u8], mut pos: usize) -> io::Result<usize> {
     }
 }
 
-fn extract_addresses(packet: &[u8], qtype: u16) -> io::Result<Vec<IpAddr>> {
+pub(crate) fn extract_addresses(packet: &[u8], qtype: u16) -> io::Result<Vec<IpAddr>> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid DNS answer");
     if !(wire::HEADER_LEN..=wire::MAX_MESSAGE).contains(&packet.len()) {
         return Err(invalid());

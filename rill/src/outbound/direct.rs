@@ -26,7 +26,7 @@ fn is_reserved_fake_ip(ip: IpAddr) -> bool {
     }
 }
 
-fn is_fake_destination(ip: IpAddr) -> bool {
+pub(super) fn is_fake_destination(ip: IpAddr) -> bool {
     is_reserved_fake_ip(ip)
         || dns::direct_resolver().is_some_and(|resolver| resolver.is_fake_ip(ip))
 }

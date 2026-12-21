@@ -42,8 +42,10 @@ pub struct Interface {
 }
 
 /// Remote peer configuration
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Peer {
+    /// Optional WireGuard PSK. Do not expose it through Debug.
+    pub preshared_key: Option<[u8; 32]>,
     /// Endpoint of the remote peer
     ///
     /// If not specified, the endpoint will be automatically populated when
@@ -61,6 +63,12 @@ pub struct Peer {
     /// This is useful when the local interface is behind a NAT to
     /// keep the connection alive.
     pub persistent_keepalive: Option<u16>,
+}
+
+impl fmt::Debug for Peer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Peer").field("has_psk", &self.preshared_key.is_some()).finish_non_exhaustive()
+    }
 }
 
 /// An IPv4 or IPv6 address, or both, and their associated network mask

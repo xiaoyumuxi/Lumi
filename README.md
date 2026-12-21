@@ -7,18 +7,41 @@
   <strong>简体中文</strong> · <a href="README.en.md">English</a>
 </p>
 
-**Lumi 是一款基于 [Rill Rust 网络内核](rill/README.md) 和原生 Rust 界面（[NSH](https://github.com/longbridge/nsh)）的跨平台代理客户端**，支持 macOS、Windows 和 Android。你可以导入 Clash 订阅、sing-box 配置或节点链接，按规则或模式分流流量，对比节点延迟，并实时查看每条连接的去向。
+**Lumi 是一款基于 [Rill Rust 网络内核](rill/README.md) 和原生 Rust 界面（[NSH](https://github.com/longbridge/nsh)）的跨平台代理客户端**，支持 macOS、Windows 和 Android。你可以导入 Clash 订阅、sing-box 配置或 WireGuard 配置，按规则或模式分流流量，对比节点延迟，并实时查看每条连接的去向。
 
 > 当前主分支已完成向 Rust 内核（Rill）与原生 UI 的迁移，不再依赖 sing-box。GitHub Releases 中截至 v0.0.7 的公开安装包仍为历史版本。
 
 ## 核心特性
 
-- **多协议支持**：VLESS（TLS / WebSocket(WSS) / REALITY）、Hysteria 2（支持 Salamander 混淆）、Shadowsocks（AEAD）、Trojan、VMess（AEAD），以及 Direct 与回环 SOCKS5 出站；桌面端同时支持 HTTP CONNECT、SOCKS5 和 Mixed 本地入站及签名动态模块（ABI v3）。
-- **WireGuard（实验性）**：在配置页导入单 Peer 的 wg-quick `.conf` 或 Clash `type: wireguard` 节点。用户态出站支持 TCP、UDP。`.conf` 需包含 `Address`、`PrivateKey`、`PublicKey`、`Endpoint`、`AllowedIPs`，可选 `MTU`（1280–9000）和 `PersistentKeepalive`。Clash 未指定 `allowed-ips` 时允许已配置地址族的全部目标。域名通过 Rill 直连解析器解析，DNS 查询不经过隧道；不接受自定义 `DNS`、预共享密钥、多 Peer 或脚本。配置和备份含私钥，请妥善保存。
+- **多协议支持**：VLESS（TLS / WebSocket(WSS) / REALITY）、Hysteria 2（支持 Salamander 混淆）、Shadowsocks（AEAD）、Trojan、VMess（AEAD）、WireGuard（实验性），以及 Direct 与回环 SOCKS5 出站；桌面端同时支持 HTTP CONNECT、SOCKS5 和 Mixed 本地入站及签名动态模块（ABI v3）。
 - **分流与网络栈**：内置编译型规则引擎与 `.rrs` 规则集管理，支持零重启切换路由模式、有序前置分流（`exitRoute`）、内置 DNS / FakeIP、`allow-lan`，以及 macOS / Windows 系统代理和独立特权 TUN 助手（`lumi-tun-helper`，macOS 支持一键安装/卸载后台服务）。
 - **Tailscale 集成**：内置用户态 Tailscale 助手（`lumi-tailscale`），支持无订阅的 Tailscale-only 模式（可按模式与规则走 Exit Node）及与代理共存路由，并保留可选的官方客户端联动。
 - **可观测与日常管理**：实时连接列表与速率监控、批量测速与节点热切换、连通性检测、日志与指标查看、配置备份与恢复。
 - **跨平台原生体验**：桌面端基于 `nsh` 构建原生界面（支持托盘、Dock/快捷键唤起与 Web 预览），Android arm64 使用 [Rill 移动核心](rill/mobile/)（无需 Go/gomobile）。
+
+## 协议与导入格式
+
+下表列出 Rill 出站能力。桌面端的 HTTP CONNECT、SOCKS5 和 Mixed 是**本地入站**，不代表能导入同名远程代理。
+
+| 出站协议 | TCP | UDP | 支持范围与限制 |
+| --- | :---: | :---: | --- |
+| VLESS | ✓ | 原生传输 | TLS、REALITY、WebSocket、gRPC；WS / gRPC 不转发 UDP |
+| Hysteria 2 | ✓ | ✓ | QUIC，支持 Salamander 混淆 |
+| Shadowsocks | ✓ | ✓ | AEAD：AES-128-GCM、AES-256-GCM、ChaCha20-Poly1305；不支持插件和 SS2022 |
+| Trojan | ✓ | TLS 直连传输 | TLS、WSS、gRPC；WSS / gRPC 不转发 UDP |
+| VMess | ✓ | 原生传输 | AEAD（alterId = 0），支持 TLS、WS、gRPC；WS / gRPC 不转发 UDP |
+| WireGuard（实验性） | ✓ | ✓ | 单 Peer，IPv4 / IPv6、PSK、AllowedIPs、MTU（1280–9000）、Keepalive、隧道内 DNS |
+| Direct | ✓ | ✓ | 内置直连路由，不是订阅节点 |
+| SOCKS5 | ✓ | — | 仅回环地址，供本地 Tailscale 助手使用 |
+
+| 导入格式 | 入口或结构 | 支持内容 |
+| --- | --- | --- |
+| Clash YAML（.yaml / .yml） | `proxies` | 上表前六种协议；只导入节点，不接管订阅的策略组、规则或全局 DNS |
+| sing-box JSON（.json） | `outbounds` | VLESS、Hysteria 2、Shadowsocks、Trojan、VMess；不支持 WireGuard endpoints |
+| wg-quick（.conf） | 一个 `[Interface]` 和一个 `[Peer]` | 必填 Address、PrivateKey、PublicKey、Endpoint、AllowedIPs；可选 PresharedKey、DNS、MTU、PersistentKeepalive；不执行脚本 |
+| HTTPS 订阅 | 配置页粘贴链接 | 返回上述配置文本，可外包一层 Base64；订阅上限 1 MiB |
+
+**WireGuard DNS**：Clash 使用 `pre-shared-key` 配置 PSK。设置 `dns` 后默认在隧道内解析目标域名（可用 `remote-dns-resolve: false` 关闭）；显式开启时必须提供 DNS。wg-quick 的 `DNS` 同样启用隧道解析。服务器须为 AllowedIPs 内的 IP 地址（UDP 53），查询失败不会回退直连。未开启时及解析隧道端点自身时使用直连解析器。配置与备份含密钥，请勿公开。
 
 ## 下载安装
 
@@ -34,7 +57,7 @@
 
 ## 第一次使用
 
-1. **导入配置**：在配置页粘贴订阅链接或节点 URI，或导入 Clash YAML、sing-box JSON、`.bpf` 文件。也可以不导入订阅，直接开启 Tailscale-only 模式。
+1. **导入配置**：在配置页粘贴订阅链接，或导入 Clash YAML、sing-box JSON、WireGuard `.conf` 文件。也可以不导入订阅，直接开启 Tailscale-only 模式。
 2. **选择节点**：启用配置后，在代理页批量测速，按延迟排序并切换节点。
 3. **开启代理**：桌面端可在仪表盘开启系统代理或 TUN（macOS 可在应用内一键安装 `lumi-tun-helper` 后台服务）；Android 首次连接时按系统提示授权 VPN。
 

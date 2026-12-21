@@ -29,6 +29,9 @@ struct Options {
     ip: Option<String>,
     ipv6: Option<String>,
     private_key: String,
+    pre_shared_key: Option<String>,
+    dns: Option<Vec<IpAddr>>,
+    remote_dns_resolve: Option<bool>,
     public_key: String,
     allowed_ips: Option<Vec<String>>,
     mtu: Option<usize>,
@@ -38,7 +41,7 @@ fn key(s: &str) -> Option<[u8; 32]> {
     let bytes = STANDARD.decode(s).ok()?.try_into().ok()?;
     (bytes != [0; 32]).then_some(bytes)
 }
-fn parse(raw: &str) -> Option<Config> {
+fn parse(raw: &str) -> Option<(Config, Vec<IpAddr>)> {
     let o: Options = serde_json::from_str(raw).ok()?;
     let mut addresses = Vec::new();
     let mut defaults = Vec::new();
@@ -72,7 +75,9 @@ fn parse(raw: &str) -> Option<Config> {
     if public_key == PublicKey::from(&private_key) {
         return None;
     }
-    Some(Config {
+    let dns = o.dns.unwrap_or_default();
+    let remote = o.remote_dns_resolve.unwrap_or(!dns.is_empty());
+    let config = Config {
         interface: config::Interface {
             address: addresses.join(",").parse().ok()?,
             private_key,
@@ -81,6 +86,10 @@ fn parse(raw: &str) -> Option<Config> {
         },
         peers: vec![config::Peer {
             endpoint: None,
+            preshared_key: match o.pre_shared_key {
+                Some(s) => Some(key(&s)?),
+                None => None,
+            },
             public_key,
             allowed_ips: allowed
                 .iter()
@@ -89,18 +98,39 @@ fn parse(raw: &str) -> Option<Config> {
                 .ok()?,
             persistent_keepalive: o.persistent_keepalive.filter(|n| *n != 0),
         }],
-    })
+    };
+    if dns.len() > 8
+        || (remote && dns.is_empty())
+        || dns.iter().any(|ip| {
+            ip.is_unspecified() || ip.is_multicast() || (remote && !allowed_target(&config, *ip))
+        })
+    {
+        return None;
+    }
+    Some((config, if remote { dns } else { Vec::new() }))
+}
+fn allowed_target(cfg: &Config, ip: IpAddr) -> bool {
+    !ip.is_unspecified()
+        && !ip.is_multicast()
+        && !super::direct::is_fake_destination(ip)
+        && cfg
+            .interface
+            .address
+            .addresses()
+            .any(|local| local.is_ipv4() == ip.is_ipv4())
+        && cfg.peers[0].allowed_ips.iter().any(|net| net.contains(&ip))
 }
 pub fn valid_options(raw: &str) -> bool {
     parse(raw).is_some()
 }
 pub(super) fn factory(p: &mut Parameters) -> Result<Outbound, &'static str> {
     let server = p.server()?;
-    let config = super::credential("RILL_WG_CONFIG")
+    let (config, dns) = super::credential("RILL_WG_CONFIG")
         .and_then(|s| parse(&s))
         .ok_or("invalid WireGuard configuration")?;
     Ok(Outbound::new(WireGuard(Arc::new(Tunnel {
         server,
+        dns,
         config,
         iface: OnceCell::new(),
     }))))
@@ -108,6 +138,7 @@ pub(super) fn factory(p: &mut Parameters) -> Result<Outbound, &'static str> {
 struct Tunnel {
     server: crate::model::Server,
     config: Config,
+    dns: Vec<IpAddr>,
     iface: OnceCell<Interface>,
 }
 struct WireGuard(Arc<Tunnel>);
@@ -145,20 +176,76 @@ impl Tunnel {
             })
             .await
     }
+    async fn socket(&self, dst: SocketAddr) -> io::Result<UdpSocket> {
+        let iface = self.interface().await?;
+        let bind = iface
+            .address()
+            .addresses()
+            .find(|ip| ip.is_ipv4() == dst.is_ipv4())
+            .ok_or(io::ErrorKind::AddrNotAvailable)?;
+        UdpSocket::bind(SocketAddr::new(bind, 0), iface).await
+    }
+    async fn query(&self, server: IpAddr, name: &str, kind: u16) -> io::Result<Vec<IpAddr>> {
+        use crate::dns::{self, wire};
+        use ring::rand::{SecureRandom, SystemRandom};
+        let mut bytes = [0; 2];
+        SystemRandom::new()
+            .fill(&mut bytes)
+            .map_err(|_| io::Error::other("DNS query ID"))?;
+        let id = u16::from_be_bytes(bytes);
+        let query = dns::build_query_packet(id, name, kind)?;
+        let dst = SocketAddr::new(server, 53);
+        let socket = self.socket(dst).await?;
+        socket.send_to(&query, dst).await?;
+        let mut buf = [0; wire::MAX_MESSAGE + 1];
+        loop {
+            let (n, from) = socket.recv_from(&mut buf[..]).await?;
+            let answer = &buf[..n];
+            if from != dst
+                || wire::response_id(answer) != Some(id)
+                || n < query.len()
+                || answer[4..6] != [0, 1]
+                || answer[12..query.len()] != query[12..]
+            {
+                continue;
+            }
+            if answer[2] & 0xfa != 0x80 || answer[3] & 15 != 0 {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            return dns::extract_addresses(answer, kind);
+        }
+    }
+    // Bootstrap only the endpoint directly. A failed tunnel query never retries via the OS.
+    async fn remote_lookup(&self, name: &str) -> io::Result<Vec<IpAddr>> {
+        let address = self.config.interface.address;
+        for &server in &self.dns {
+            for (enabled, kind) in [
+                (address.v4().is_some(), crate::dns::TYPE_A),
+                (address.v6().is_some(), crate::dns::TYPE_AAAA),
+            ] {
+                if enabled
+                    && let Ok(Ok(ips)) =
+                        timeout(Duration::from_secs(2), self.query(server, name, kind)).await
+                    && ips.iter().any(|ip| allowed_target(&self.config, *ip))
+                {
+                    return Ok(ips);
+                }
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "WireGuard DNS returned no allowed address",
+        ))
+    }
     async fn destination(&self, target: &Target) -> io::Result<SocketAddr> {
-        let address = &self.config.interface.address;
-        resolve_ips(target)
-            .await?
-            .into_iter()
-            .find(|ip| {
-                address
-                    .addresses()
-                    .any(|local| local.is_ipv4() == ip.is_ipv4())
-                    && self.config.peers[0]
-                        .allowed_ips
-                        .iter()
-                        .any(|net| net.contains(ip))
-            })
+        let ips = match &target.host {
+            crate::socks::Host::Domain(name) if !self.dns.is_empty() => {
+                self.remote_lookup(name).await?
+            }
+            _ => resolve_ips(target).await?,
+        };
+        ips.into_iter()
+            .find(|ip| allowed_target(&self.config, *ip))
             .map(|ip| SocketAddr::new(ip, target.port))
             .ok_or_else(|| {
                 io::Error::new(
@@ -186,9 +273,7 @@ impl Driver for WireGuard {
             async move {
                 let (socket,dst)=timeout(deadline,async {
                     let dst=tunnel.destination(&flow.dst).await?;
-                    let iface=tunnel.interface().await?;
-                    let bind=iface.address().addresses().find(|ip|ip.is_ipv4()==dst.is_ipv4()).ok_or(io::ErrorKind::AddrNotAvailable)?;
-                    let socket=UdpSocket::bind(SocketAddr::new(bind,0),iface).await?;
+                    let socket=tunnel.socket(dst).await?;
                     Ok::<_,io::Error>((socket,dst))
                 }).await??;
                 let src=Target::from(dst);
@@ -213,15 +298,27 @@ mod tests {
             let (a,ap)=tokio_wireguard::x25519::keypair();
             let (b,bp)=tokio_wireguard::x25519::keypair();
             let port=std::net::UdpSocket::bind("[::1]:0").unwrap().local_addr().unwrap().port();
-            let mut remote=parse(&serde_json::json!({"ip":"10.12.0.1","private-key":STANDARD.encode(b.to_bytes()),"public-key":STANDARD.encode(ap.as_bytes())}).to_string()).unwrap();
+            let psk=STANDARD.encode([19u8;32]);
+            let (mut remote,_)=parse(&serde_json::json!({"ip":"10.12.0.1","pre-shared-key":psk,"private-key":STANDARD.encode(b.to_bytes()),"public-key":STANDARD.encode(ap.as_bytes())}).to_string()).unwrap();
             remote.interface.listen_port=Some(port);
             let peer=Interface::new(remote).unwrap();
             let listener=tokio_wireguard::TcpListener::bind("10.12.0.1:8000",&peer).await.unwrap();
-            let config=parse(&serde_json::json!({"ip":"10.12.0.2","private-key":STANDARD.encode(a.to_bytes()),"public-key":STANDARD.encode(bp.as_bytes()),"allowed-ips":["10.12.0.1/32"]}).to_string()).unwrap();
-            let driver=WireGuard(Arc::new(Tunnel{config,server:format!("127.0.0.1:{port}").parse().unwrap(),iface:OnceCell::new()}));
+            let (config,dns)=parse(&serde_json::json!({"ip":"10.12.0.2","pre-shared-key":psk,"dns":["10.12.0.1"],"remote-dns-resolve":true,"private-key":STANDARD.encode(a.to_bytes()),"public-key":STANDARD.encode(bp.as_bytes()),"allowed-ips":["10.12.0.1/32"]}).to_string()).unwrap();
+            let driver=WireGuard(Arc::new(Tunnel{config,dns,server:format!("127.0.0.1:{port}").parse().unwrap(),iface:OnceCell::new()}));
             let target=|s:&str|Target::from(s.parse::<SocketAddr>().unwrap());
             assert!(driver.0.destination(&target("10.12.0.3:8000")).await.is_err());
-            let mut client=driver.open(&target("10.12.0.1:8000")).await.unwrap();
+            let resolver=UdpSocket::bind("10.12.0.1:53",&peer).await.unwrap();
+            let answer=async {
+                let mut buf=[0;512];
+                let (n,src)=resolver.recv_from(&mut buf[..]).await.unwrap();
+                let q=crate::dns::wire::parse_query(&buf[..n]).unwrap();
+                assert_eq!(q.qname, "only-in-tunnel.invalid");
+                let response=crate::dns::wire::build_a_response(&q,[10,12,0,1].into(),60);
+                resolver.send_to(&response,src).await.unwrap();
+            };
+            let domain=Target{host:crate::socks::Host::Domain("only-in-tunnel.invalid".into()),port:8000};
+            let (result,())=tokio::join!(driver.open(&domain),answer);
+            let mut client=result.unwrap();
             let (mut server,_)=listener.accept().await.unwrap();
             client.write_all(b"abc").await.unwrap();
             let mut buf=[0;3];

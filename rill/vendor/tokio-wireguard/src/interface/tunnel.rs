@@ -216,7 +216,7 @@ impl Tunnel {
         let peer = Tunn::new(
             private.clone(),
             config.public_key,
-            None,
+            config.preshared_key,
             config.persistent_keepalive,
             index,
             Some(rate_limiter.clone()),

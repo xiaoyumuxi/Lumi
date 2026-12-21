@@ -36,6 +36,7 @@
 //!     },
 //!     peers: vec![Peer {
 //!         public_key: remote_public_key,
+//!         preshared_key: None,
 //!         // This is where the tunneled WireGuard traffic will be sent
 //!         endpoint: Some("198.51.100.30:51820".parse().unwrap()),
 //!         // IP addresses the peer can handle traffic to and from on the WireGuard network
