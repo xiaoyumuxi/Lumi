@@ -2,11 +2,10 @@ use super::*;
 use rill::{
     dns::DnsConfig,
     pool::{OutboundPool, build_node, protocol_info},
-    router::{RoutingMode, RulePlan, compile_routing_value},
+    router::RulePlan,
 };
 use serde_json::Value;
-use std::{fs, io::Write};
-use tempfile::NamedTempFile;
+use std::fs;
 
 const STORE: &str = "rill-mobile-v2.json";
 const LIMIT: usize = 16 << 20;
@@ -82,7 +81,7 @@ pub fn private_dir(dir: &Path) -> Result<PathBuf, String> {
     Ok(root)
 }
 
-pub fn validate(db: &Value) -> Result<(), String> {
+pub fn validate(dir: &Path, db: &Value) -> Result<(), String> {
     let profiles = db["profiles"].as_array().ok_or(INVALID)?;
     let next = db["next"].as_u64().ok_or(INVALID)?;
     let mut ids = std::collections::HashSet::new();
@@ -119,7 +118,7 @@ pub fn validate(db: &Value) -> Result<(), String> {
         return Err(INVALID.into());
     }
     DnsConfig::from_value(&db["dns"]).map_err(|_| INVALID)?;
-    plan(db)?;
+    crate::routing::validate(dir, db)?;
     Ok(())
 }
 
@@ -136,14 +135,8 @@ pub fn read(dir: &Path) -> Result<Value, String> {
         }
         fs::rename(old, &path).map_err(|_| SAVE)?;
     }
-    if path.try_exists().map_err(|_| INVALID)? {
-        let meta = fs::symlink_metadata(&path).map_err(|_| INVALID)?;
-        if !meta.is_file() || meta.len() > LIMIT as u64 {
-            return Err(INVALID.into());
-        }
-        let db: Value =
-            serde_json::from_slice(&fs::read(path).map_err(|_| INVALID)?).map_err(|_| INVALID)?;
-        validate(&db)?;
+    if let Some(db) = lumi_shared::config::read_json(&path, LIMIT).map_err(|_| INVALID)? {
+        validate(dir, &db)?;
         return Ok(db);
     }
     let dns = DnsConfig::default();
@@ -172,15 +165,8 @@ pub fn save(dir: &Path, db: &mut Value) -> Result<(), String> {
             .checked_add(1)
             .ok_or(INVALID)?
     );
-    let data = serde_json::to_vec(db).map_err(|_| SAVE)?;
-    if data.len() > LIMIT {
-        return Err("配置总量超过 16 MiB".into());
-    }
     let root = private_dir(dir)?;
-    let mut file = NamedTempFile::new_in(&root).map_err(|_| SAVE)?;
-    file.write_all(&data).map_err(|_| SAVE)?;
-    file.as_file().sync_all().map_err(|_| SAVE)?;
-    file.persist(root.join(STORE)).map_err(|_| SAVE)?;
+    lumi_shared::runtime::save_json(&root.join(STORE), db, LIMIT).map_err(|_| SAVE)?;
     // Only retire the old credentials after atomic replacement succeeded.
     let _ = fs::remove_file(dir.join(LEGACY));
     Ok(())
@@ -229,7 +215,12 @@ pub fn insert(
     let item = json!({"id":id,"name":format!("{id} · {name}"),"format":format,"payload":raw,"source":source,"hasUrl":source.is_some(),"nodes":list.len(),"items":list,"selected":name,"expire":report["expire"].as_u64(),"total":report["total"].as_u64(),"used":report["used"].as_u64(),"skipped":report["skipped"].as_array().map_or(0,Vec::len)});
     let profiles = db["profiles"].as_array_mut().ok_or(INVALID)?;
     if replace.is_some() {
-        *profiles.iter_mut().find(|p| p["id"] == id).ok_or(INVALID)? = item;
+        let current = profiles.iter_mut().find(|p| p["id"] == id).ok_or(INVALID)?;
+        let mut item = item;
+        if let Some(binding) = current.get("ruleProfileId") {
+            item["ruleProfileId"] = binding.clone();
+        }
+        *current = item;
     } else {
         profiles.push(item);
         db["active"] = json!(id);
@@ -249,54 +240,30 @@ pub fn active(db: &Value) -> Result<&Value, String> {
     Ok(&db["profiles"][index(db, &db["active"])?])
 }
 
-pub fn plan(db: &Value) -> Result<RulePlan, String> {
-    plan_with_tailscale(db, None, false)
-}
-
 pub fn plan_with_tailscale(
+    dir: &Path,
     db: &Value,
     ts: Option<&crate::tailscale::TailscaleRoute>,
     tailscale_only: bool,
 ) -> Result<RulePlan, String> {
+    let root = private_dir(dir)?;
+    let settings = crate::routing::resolved(db);
     let routing = if let Some(ts) = ts {
-        let mut rules = vec![
-            json!({"type": "IP-CIDR", "payload": "100.64.0.0/10", "target": "TAILSCALE"}),
-            json!({"type": "IP-CIDR6", "payload": "fd7a:115c:a1e0::/48", "target": "TAILSCALE"}),
-            json!({"type": "DOMAIN-SUFFIX", "payload": "ts.net", "target": "TAILSCALE"}),
-        ];
-        if ts.accept_routes {
-            for cidr in &ts.advertised_subnets {
-                let kind = if cidr.contains(':') {
-                    "IP-CIDR6"
-                } else {
-                    "IP-CIDR"
-                };
-                rules.push(json!({"type": kind, "payload": cidr, "target": "TAILSCALE"}));
-            }
-        }
-        if tailscale_only && !ts.exit_node {
-            // In Tailscale-only mode without an Exit Node, route tailnet
-            // destinations through TAILSCALE and keep all other traffic DIRECT
-            // via rule mode + trailing MATCH so tailnet rules are not bypassed.
-            rules.push(json!({"type": "MATCH", "target": "DIRECT"}));
-            json!({
-                "mode": "rule",
-                "rules": rules,
-            })
-        } else {
-            if let Some(existing) = db["routing"]["rules"].as_array() {
-                rules.extend(existing.iter().cloned());
-            }
-            json!({
-                "mode": db["routing"]["mode"].clone(),
-                "rules": rules,
-            })
-        }
+        let route = lumi_shared::config::TailscaleRouteConfig {
+            socks_addr: ts.socks_addr.clone(),
+            subnets: if ts.accept_routes {
+                ts.advertised_subnets.clone()
+            } else {
+                Vec::new()
+            },
+            exit_node: ts.exit_node,
+        };
+        lumi_shared::config::routing_with_tailscale(&root, &settings, &route, tailscale_only)?
     } else {
-        db["routing"].clone()
+        lumi_shared::config::routing_document(&settings, &root, None)?
+            .unwrap_or_else(|| json!({"mode":"global","rules":[]}))
     };
-    let plan =
-        compile_routing_value(&routing, RoutingMode::Global, true).map_err(|_| "规则或模式无效")?;
+    let plan = lumi_shared::runtime::compile(&routing).map_err(|_| "规则或模式无效")?;
     if plan.rules.iter().any(|r| {
         !matches!(
             r.action.label(),
@@ -308,7 +275,7 @@ pub fn plan_with_tailscale(
     Ok(plan)
 }
 
-pub fn pool(db: &Value, only: Option<&str>) -> Result<Arc<OutboundPool>, String> {
+pub fn pool(dir: &Path, db: &Value, only: Option<&str>) -> Result<Arc<OutboundPool>, String> {
     let ts_route = if only.is_none() || only == Some("TAILSCALE") {
         crate::tailscale::active_route()
     } else {
@@ -364,6 +331,7 @@ pub fn pool(db: &Value, only: Option<&str>) -> Result<Arc<OutboundPool>, String>
         pool.select("GLOBAL", "TAILSCALE").map_err(|_| INVALID)?;
     }
     pool.router().replace_plan(plan_with_tailscale(
+        dir,
         db,
         ts_route.as_ref(),
         active_proxy.is_none(),

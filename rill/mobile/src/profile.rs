@@ -1,43 +1,11 @@
-#[path = "../../lumi/src/subscription.rs"]
-pub(crate) mod subscription;
 use super::store;
+pub(crate) use lumi_shared::subscription;
 use serde_json::Value;
 #[cfg(test)]
 use serde_json::json;
 use std::path::Path;
 
-pub fn report(input: &str) -> Result<Value, String> {
-    let mut report = subscription::preview(input)?;
-    // The shared parser accepts names (e.g. containing '/') that the live
-    // selector rejects. Keep the preview and the saved list identical.
-    let names = report["names"].as_array().ok_or(subscription::INVALID)?;
-    let keep = |name: &Value| name.as_str().is_some_and(rill::pool::valid_node_name);
-    if names.iter().all(keep) {
-        return Ok(report);
-    }
-    let mut payload: Value = serde_json::from_str(store::text(&report, "payload")?)
-        .map_err(|_| subscription::INVALID)?;
-    let (list, key) = if payload["outbounds"].is_array() {
-        ("outbounds", "tag")
-    } else {
-        ("proxies", "name")
-    };
-    payload[list]
-        .as_array_mut()
-        .ok_or(subscription::INVALID)?
-        .retain(|item| keep(&item[key]));
-    let skipped = names.iter().filter(|n| !keep(n)).count();
-    if skipped == names.len() {
-        return Err(subscription::INVALID.into());
-    }
-    report["names"].as_array_mut().unwrap().retain(keep);
-    report["skipped"]
-        .as_array_mut()
-        .ok_or(subscription::INVALID)?
-        .extend((0..skipped).map(|_| serde_json::json!({"reason":"节点名不适用于移动选择器"})));
-    report["payload"] = Value::String(payload.to_string());
-    Ok(report)
-}
+pub use lumi_shared::subscription::preview_for_pool as report;
 
 pub fn preview(input: &str) -> Result<String, String> {
     report(input).map(|v| v.to_string())
@@ -58,7 +26,10 @@ mod test_support {
         import(dir, &json!({"payload":payload}).to_string(), name)
     }
     pub fn load(dir: &Path) -> Result<(String, ()), String> {
-        Ok((store::pool(&store::read(dir)?, None)?.active_name(), ()))
+        Ok((
+            store::pool(dir, &store::read(dir)?, None)?.active_name(),
+            (),
+        ))
     }
 }
 
@@ -107,6 +78,22 @@ mod tests {
         assert_eq!(fs::read_to_string(legacy).unwrap(), "legacy");
         fs::write(dir.join(FILE), CLASH).unwrap();
         assert!(load(dir).is_err());
+    }
+
+    #[test]
+    fn wireguard_shared_preview_to_mobile_pool() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw = format!(
+            "[Interface]\nAddress = 10.0.0.2/32\nDNS = 10.0.0.1\nPrivateKey = {}\n[Peer]\nPublicKey = {}\nPresharedKey = {}\nAllowedIPs = 0.0.0.0/0\nEndpoint = wg.invalid:51820",
+            STANDARD.encode([7u8; 32]),
+            STANDARD.encode([8u8; 32]),
+            STANDARD.encode([9u8; 32])
+        );
+        let desktop = subscription::preview(&raw).unwrap();
+        let mobile = report(&raw).unwrap();
+        assert!(desktop == mobile, "platform previews differ");
+        import(dir.path(), &mobile.to_string(), "WireGuard").unwrap();
+        assert_eq!(load(dir.path()).unwrap().0, "WireGuard");
     }
 
     #[test]

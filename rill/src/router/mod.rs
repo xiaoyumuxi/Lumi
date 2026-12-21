@@ -22,7 +22,7 @@ use crate::{
     forward::udp,
     outbound::Outbound,
     pool::OutboundPool,
-    socks::{Host, Target},
+    socks::Target,
     tracker::{ConnCounters, ConnGuard, Tracker, wait_cancel},
 };
 use serde::{Deserialize, Deserializer};
@@ -30,7 +30,7 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     io,
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
     sync::{Arc, OnceLock, RwLock},
     time::Duration,
 };
@@ -170,67 +170,12 @@ impl RuleSpec {
 }
 
 #[derive(Clone, Debug)]
-enum Matcher {
-    Domain(String),
-    DomainSuffix(String),
-    DomainKeyword(String),
-    Ipv4(u32, u32),
-    Ipv6(u128, u128),
-    Port(u16, u16),
-    Network(NetProto),
-    RuleSet(Arc<RuleSet>),
-    Match,
-}
-
-#[derive(Clone, Debug)]
 pub struct CompiledRule {
     pub rule_type: String,
     pub payload: String,
     pub action: RuleAction,
     pub label: String,
-    matcher: Matcher,
-}
-
-impl CompiledRule {
-    fn matches(
-        &self,
-        network: NetProto,
-        ip: Option<IpAddr>,
-        domain: Option<&str>,
-        host: &Host,
-        port: u16,
-    ) -> bool {
-        match &self.matcher {
-            Matcher::Domain(expected) => domain == Some(expected.as_str()),
-            Matcher::DomainSuffix(suffix) => domain.is_some_and(|value| {
-                value == suffix
-                    || value
-                        .strip_suffix(suffix.as_str())
-                        .is_some_and(|prefix| prefix.ends_with('.'))
-            }),
-            Matcher::DomainKeyword(keyword) => {
-                domain.is_some_and(|value| value.contains(keyword.as_str()))
-            }
-            Matcher::Ipv4(start, end) => match ip {
-                Some(IpAddr::V4(v4)) => {
-                    let value = u32::from(v4);
-                    value >= *start && value <= *end
-                }
-                _ => false,
-            },
-            Matcher::Ipv6(start, end) => match ip {
-                Some(IpAddr::V6(v6)) => {
-                    let value = u128::from(v6);
-                    value >= *start && value <= *end
-                }
-                _ => false,
-            },
-            Matcher::Port(start, end) => port >= *start && port <= *end,
-            Matcher::Network(expected) => network == *expected,
-            Matcher::RuleSet(set) => set.matches(host, port),
-            Matcher::Match => true,
-        }
-    }
+    matcher: Arc<RuleSet>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -250,64 +195,67 @@ fn compile_rule(
         return Err("invalid rule payload".to_string());
     }
     let action = parse_action(&spec.target)?;
-    let (matcher, normalized, label) = match kind.as_str() {
+    // Compile once per plan, never per connection. Actions and order remain
+    // on the plan: an RRS represents a predicate, not a routing destination.
+    let mut b = RrsBuilder::new();
+    let normalized = match kind.as_str() {
         "DOMAIN" => {
-            let domain = rrs::normalize_domain(payload).map_err(str::to_string)?;
-            let label = format!("DOMAIN,{domain}");
-            (Matcher::Domain(domain.clone()), domain, label)
+            b.add_domain(payload)?;
+            rrs::normalize_domain(payload)?
         }
         "DOMAIN-SUFFIX" => {
-            let suffix = rrs::normalize_domain(payload).map_err(str::to_string)?;
-            let label = format!("DOMAIN-SUFFIX,{suffix}");
-            (Matcher::DomainSuffix(suffix.clone()), suffix, label)
+            b.add_domain_suffix(payload)?;
+            rrs::normalize_domain(payload)?
         }
         "DOMAIN-KEYWORD" => {
-            let keyword = rrs::normalize_keyword(payload).map_err(str::to_string)?;
-            let label = format!("DOMAIN-KEYWORD,{keyword}");
-            (Matcher::DomainKeyword(keyword.clone()), keyword, label)
+            b.add_domain_keyword(payload)?;
+            rrs::normalize_keyword(payload)?
         }
-        "IP-CIDR" => match rrs::parse_cidr(payload).map_err(str::to_string)? {
-            rrs::Cidr::V4(start, end) => {
-                let label = format!("IP-CIDR,{payload}");
-                (Matcher::Ipv4(start, end), payload.to_string(), label)
+        "IP-CIDR" | "IP-CIDR6" => {
+            if matches!(rrs::parse_cidr(payload)?, rrs::Cidr::V4(..)) != (kind == "IP-CIDR") {
+                return Err("CIDR address family mismatch".into());
             }
-            rrs::Cidr::V6(..) => return Err("IP-CIDR requires an IPv4 CIDR".to_string()),
-        },
-        "IP-CIDR6" => match rrs::parse_cidr(payload).map_err(str::to_string)? {
-            rrs::Cidr::V6(start, end) => {
-                let label = format!("IP-CIDR6,{payload}");
-                (Matcher::Ipv6(start, end), payload.to_string(), label)
-            }
-            rrs::Cidr::V4(..) => return Err("IP-CIDR6 requires an IPv6 CIDR".to_string()),
-        },
+            b.add_ip_cidr(payload)?;
+            payload.to_owned()
+        }
         "DST-PORT" => {
-            let (start, end) = rrs::parse_port_range(payload).map_err(str::to_string)?;
-            let label = format!("DST-PORT,{payload}");
-            (Matcher::Port(start, end), payload.to_string(), label)
+            let (a, z) = rrs::parse_port_range(payload)?;
+            b.add_port_range(a, z)?;
+            payload.to_owned()
         }
         "NETWORK" => {
-            let proto = NetProto::parse(payload).map_err(|error| error.to_string())?;
-            let label = format!("NETWORK,{}", proto.as_str());
-            (Matcher::Network(proto), proto.as_str().to_string(), label)
-        }
-        "RULE-SET" => {
-            if !valid_rule_set_name(payload) {
-                return Err("invalid RULE-SET name".to_string());
-            }
-            let set = rule_sets
-                .get(payload)
-                .ok_or_else(|| format!("unknown rule set: {payload}"))?
-                .clone();
-            let label = format!("RULE-SET,{payload}");
-            (Matcher::RuleSet(set), payload.to_string(), label)
+            let net = NetProto::parse(payload)?;
+            b.add_network(net);
+            net.as_str().to_owned()
         }
         "MATCH" => {
             if !payload.is_empty() {
-                return Err("MATCH takes no payload".to_string());
+                return Err("MATCH takes no payload".into());
             }
-            (Matcher::Match, String::new(), "MATCH".to_string())
+            b.add_network(NetProto::Tcp);
+            b.add_network(NetProto::Udp);
+            String::new()
+        }
+        "RULE-SET" => {
+            if !valid_rule_set_name(payload) {
+                return Err("invalid RULE-SET name".into());
+            }
+            payload.to_owned()
         }
         other => return Err(format!("unsupported rule type: {other}")),
+    };
+    let matcher = if kind == "RULE-SET" {
+        rule_sets
+            .get(payload)
+            .ok_or_else(|| format!("unknown rule set: {payload}"))?
+            .clone()
+    } else {
+        Arc::new(RuleSet::from_bytes(&b.compile()?)?)
+    };
+    let label = if kind == "MATCH" {
+        kind.clone()
+    } else {
+        format!("{kind},{normalized}")
     };
     Ok(CompiledRule {
         rule_type: kind,
@@ -375,7 +323,10 @@ pub fn compile_routing_value(
 ) -> Result<RulePlan, String> {
     let object = value.as_object().ok_or("routing must be an object")?;
     for key in object.keys() {
-        if !matches!(key.as_str(), "mode" | "rules" | "ruleSets") {
+        if !matches!(
+            key.as_str(),
+            "mode" | "rules" | "ruleSets" | "protocolRouting"
+        ) {
             return Err(format!("unknown routing field: {key}"));
         }
     }
@@ -397,11 +348,37 @@ pub fn compile_routing_value(
         None | Some(Value::Null) => HashMap::new(),
         Some(value) => parse_rule_sets_value(value)?,
     };
-    RulePlan::compile(mode, &specs, &rule_sets)
+    let mut plan = RulePlan::compile(mode, &specs, &rule_sets)?;
+    plan.protocol_routing = protocol_routing(value)?;
+    Ok(plan)
+}
+
+pub const ROUTABLE_PROTOCOLS: [&str; 6] = [
+    "VLESS",
+    "Hysteria2",
+    "Shadowsocks",
+    "Trojan",
+    "VMess",
+    "WireGuard",
+];
+pub fn protocol_routing(settings: &Value) -> Result<HashMap<String, bool>, String> {
+    let Some(value) = settings.get("protocolRouting") else {
+        return Ok(HashMap::new());
+    };
+    let map = value.as_object().ok_or("invalid protocolRouting")?;
+    let mut result = HashMap::new();
+    for (key, v) in map {
+        if !ROUTABLE_PROTOCOLS.contains(&key.as_str()) {
+            return Err("unsupported routing protocol".into());
+        }
+        result.insert(key.clone(), v.as_bool().ok_or("expected routing switch")?);
+    }
+    Ok(result)
 }
 
 #[derive(Clone, Debug)]
 pub struct RulePlan {
+    protocol_routing: HashMap<String, bool>,
     pub mode: RoutingMode,
     pub rules: Vec<CompiledRule>,
     pub default_action: RuleAction,
@@ -418,6 +395,7 @@ impl RulePlan {
         Self {
             mode,
             rules: Vec::new(),
+            protocol_routing: HashMap::new(),
             default_action: RuleAction::Outbound("GLOBAL".to_string()),
         }
     }
@@ -437,11 +415,22 @@ impl RulePlan {
         Ok(Self {
             mode,
             rules,
+            protocol_routing: HashMap::new(),
             default_action: RuleAction::Outbound("GLOBAL".to_string()),
         })
     }
 
     pub fn evaluate(&self, network: NetProto, target: &Target) -> Decision {
+        self.evaluate_for("", network, target)
+    }
+    pub fn evaluate_for(&self, protocol: &str, network: NetProto, target: &Target) -> Decision {
+        if self.mode == RoutingMode::Rule && self.protocol_routing.get(protocol) == Some(&false) {
+            return Decision {
+                action: RuleAction::Outbound("GLOBAL".into()),
+                rule_index: None,
+                rule_label: "PROTOCOL-BYPASS".into(),
+            };
+        }
         match self.mode {
             RoutingMode::Global => {
                 return Decision {
@@ -459,16 +448,11 @@ impl RulePlan {
             }
             RoutingMode::Rule => {}
         }
-        let domain = match &target.host {
-            Host::Domain(name) => Some(rrs::normalize_host(name)),
-            Host::Ip(_) => None,
-        };
-        let ip = match &target.host {
-            Host::Ip(ip) => Some(*ip),
-            Host::Domain(_) => None,
-        };
         for (index, rule) in self.rules.iter().enumerate() {
-            if rule.matches(network, ip, domain.as_deref(), &target.host, target.port) {
+            if rule
+                .matcher
+                .matches_network(network, &target.host, target.port)
+            {
                 return Decision {
                     action: rule.action.clone(),
                     rule_index: Some(index),
@@ -613,7 +597,7 @@ impl Driver for RoutedDriver {
 
     async fn open(&self, target: &Target) -> io::Result<Self::Connection> {
         let plan = self.router.snapshot();
-        let decision = plan.evaluate(NetProto::Tcp, target);
+        let decision = plan.evaluate_for(self.pool.primary_protocol(), NetProto::Tcp, target);
         let (driver, outbound_name) = match &decision.action {
             RuleAction::Reject => {
                 return Err(io::Error::new(
@@ -672,7 +656,10 @@ impl Driver for RoutedDriver {
         deadline: Duration,
     ) -> io::Result<()> {
         let plan = self.router.snapshot();
-        if plan.mode == RoutingMode::Global {
+        if plan.mode == RoutingMode::Global
+            || (plan.mode == RoutingMode::Rule
+                && plan.protocol_routing.get(self.pool.primary_protocol()) == Some(&false))
+        {
             let (name, driver) = self.pool.active();
             let guard = self.tracker.register(
                 self.shard,
@@ -762,7 +749,7 @@ async fn routed_udp_flows(
             continue;
         }
         let plan = router.snapshot();
-        let decision = plan.evaluate(NetProto::Udp, &dst);
+        let decision = plan.evaluate_for(pool.primary_protocol(), NetProto::Udp, &dst);
         match decision.action {
             RuleAction::Reject => continue,
             RuleAction::Direct => {
@@ -871,6 +858,58 @@ mod tests {
 
     fn plan(mode: RoutingMode, specs: &[(&str, &str, &str)]) -> RulePlan {
         RulePlan::compile(mode, &rules(specs), &HashMap::new()).unwrap()
+    }
+
+    #[test]
+    fn protocol_switches_apply_to_new_flows_and_preserve_rrs() {
+        let mut doc = json!({"mode":"rule","rules":[
+            {"type":"NETWORK","payload":"udp","target":"REJECT"},
+            {"type":"DOMAIN-SUFFIX","payload":"example.org","target":"DIRECT"},
+            {"type":"MATCH","target":"REJECT"}
+        ]});
+        let compile = |v: &Value| compile_routing_value(v, RoutingMode::Global, true).unwrap();
+        let router = Router::new(compile(&doc));
+        let old = router.snapshot();
+        let dst = target("www.example.org:443");
+        for rule in &old.rules {
+            let bytes = rule.matcher.to_bytes().unwrap();
+            assert_eq!(&bytes[..4], b"RRS1");
+            let decoded = RuleSet::from_bytes(&bytes).unwrap();
+            assert_eq!(decoded.to_bytes().unwrap(), bytes);
+        }
+        for protocol in ROUTABLE_PROTOCOLS {
+            doc["protocolRouting"] = json!({(protocol):false});
+            router.replace_plan(compile(&doc));
+            for net in [NetProto::Tcp, NetProto::Udp] {
+                assert_eq!(
+                    router
+                        .snapshot()
+                        .evaluate_for(protocol, net, &dst)
+                        .action
+                        .label(),
+                    "GLOBAL"
+                );
+                assert_eq!(
+                    old.evaluate_for(protocol, net, &dst).action.label(),
+                    if net == NetProto::Tcp {
+                        "DIRECT"
+                    } else {
+                        "REJECT"
+                    }
+                );
+            }
+            router.set_mode(RoutingMode::Direct);
+            assert_eq!(
+                router
+                    .snapshot()
+                    .evaluate_for(protocol, NetProto::Tcp, &dst)
+                    .action
+                    .label(),
+                "DIRECT"
+            );
+        }
+        doc["protocolRouting"] = json!({"WireGuard":"false"});
+        assert!(compile_routing_value(&doc, RoutingMode::Rule, true).is_err());
     }
 
     #[test]

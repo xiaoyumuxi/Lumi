@@ -1066,13 +1066,25 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
+ "lumi-shared",
  "pico-args",
+ "reqwest",
+ "rill",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "lumi-shared"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
  "reqwest",
  "rill",
  "serde_json",
  "serde_yaml_ng",
  "tempfile",
- "tokio",
  "uuid",
 ]
 

@@ -965,6 +965,110 @@ fn tailscale(ui: Ui) -> View {
     }))
 }
 
+fn mobile_policies(ui: Ui, data: &Value) -> View {
+    let active = string(data, "activeRuleProfileId");
+    let profile = string(data, "activeProfileId").to_owned();
+    let default = data["defaultRuleProfile"].as_str().unwrap_or("global");
+    let mut plans = panel().child(title("分流方案")).child(note(
+        "绑定当前订阅优先于默认方案。规则模式下，新连接立即生效。",
+    ));
+    if !profile.is_empty() {
+        let p = profile.clone();
+        plans = plans.child(button(
+            "当前订阅跟随默认",
+            string(data, "binding").is_empty(),
+            move || {
+                command(ui, json!({"op":"planBind","profile":p,"id":""}));
+            },
+        ));
+    }
+    for item in data["ruleProfiles"].as_array().into_iter().flatten() {
+        let id = string(item, "id");
+        let key = id.to_owned();
+        let mut actions = view().flex_row().flex_wrap().gap_2().child(button(
+            if id == default {
+                "默认方案"
+            } else {
+                "设为默认"
+            },
+            id == default,
+            move || command(ui, json!({"op":"planDefault","id":key})),
+        ));
+        if !profile.is_empty() {
+            let key = id.to_owned();
+            let p = profile.clone();
+            actions = actions.child(button(
+                "绑定当前订阅",
+                string(data, "binding") == id,
+                move || command(ui, json!({"op":"planBind","id":key,"profile":p})),
+            ));
+        }
+        if item["custom"] == true {
+            actions = actions.child(rule_delete(ui, "planDelete", id));
+        }
+        plans = plans
+            .child(title(format!(
+                "{}{}",
+                string(item, "name"),
+                if id == active { " · 当前生效" } else { "" }
+            )))
+            .child(actions);
+    }
+    plans.child(field(ui.new_rp_id,"方案 ID（英文、数字、-、_）",false))
+        .child(field(ui.new_rp_name,"方案名称",false))
+        .child(button("复制当前方案为新方案",false,move ||command(ui,json!({"op":"planCreate","id":ui.new_rp_id.get_untracked().trim(),"name":ui.new_rp_name.get_untracked().trim()}))))
+}
+
+fn rule_delete(ui: Ui, op: &'static str, id: &str) -> View {
+    let key = format!("{op}:{id}");
+    let name = id.to_owned();
+    let confirm = ui.confirm_delete_ruleset.get().as_ref() == Some(&key);
+    button(
+        if confirm { "确认删除" } else { "删除" },
+        false,
+        move || {
+            if confirm {
+                ui.confirm_delete_ruleset.set(None);
+                command(ui, json!({"op":op,"id":name,"name":name}));
+            } else {
+                ui.confirm_delete_ruleset.set(Some(key.clone()));
+            }
+        },
+    )
+}
+
+fn mobile_sets(ui: Ui, data: &Value) -> View {
+    let mut sets = panel()
+        .child(title("规则集 · .rrs"))
+        .child(note("点选规则集填入下方编辑器，选择动作后添加到当前方案。"));
+    for item in data["ruleSets"].as_array().into_iter().flatten() {
+        let name = string(item, "name").to_owned();
+        let key = name.clone();
+        let mut actions =
+            view()
+                .flex_row()
+                .flex_wrap()
+                .gap_2()
+                .child(button(name.clone(), false, move || {
+                    ui.new_rule_type.set("RULE-SET".into());
+                    ui.new_rule_payload.set(key.clone());
+                }));
+        if item["remote"] == true {
+            let key = name.clone();
+            actions = actions.child(button("更新", false, move || {
+                command(ui, json!({"op":"setRefresh","name":key}))
+            }));
+        }
+        if item["builtin"] != true {
+            actions = actions.child(rule_delete(ui, "setDelete", &name));
+        }
+        sets = sets.child(actions);
+    }
+    sets.child(field(ui.new_ruleset_name,"规则集名称（不含 .rrs）",false))
+        .child(field(ui.new_ruleset_source,"HTTPS 地址、规则文本或 base64: 开头的 .rrs",false))
+        .child(button("导入规则集",true,move ||command(ui,json!({"op":"setImport","name":ui.new_ruleset_name.get_untracked().trim(),"source":ui.new_ruleset_source.get_untracked().trim()}))))
+}
+
 fn rules_page(ui: Ui) -> View {
     let data = ui.rules.get();
     if !data["rules"].is_array() {
@@ -972,6 +1076,7 @@ fn rules_page(ui: Ui) -> View {
     }
     let rules = data["rules"].as_array().cloned().unwrap_or_default();
     let mut rows = panel()
+        .child(protocol_routing_controls(ui))
         .child(title(format!("自定义规则 · {}", rules.len())))
         .child(note("规则模式按顺序首次命中生效；未命中使用 GLOBAL。"));
     for (i, r) in rules.iter().enumerate() {
@@ -1031,8 +1136,17 @@ fn rules_page(ui: Ui) -> View {
             string(&matched, "action")
         )));
     }
-    view().gap_3().child(check).child(rows).child(panel().child(title("添加规则"))
-        .child(note("类型：DOMAIN / DOMAIN-SUFFIX / IP-CIDR"))
+    let root = view()
+        .gap_3()
+        .child(check)
+        .child(mobile_policies(ui, &data))
+        .child(mobile_sets(ui, &data))
+        .child(rows);
+    if data["activeRuleProfileId"] == "builtin-cn-direct" {
+        return root.child(note("内置方案只读，请复制后编辑。"));
+    }
+    root.child(panel().child(title("添加规则"))
+        .child(note("类型：RULE-SET / DOMAIN / DOMAIN-SUFFIX / DOMAIN-KEYWORD / IP-CIDR / IP-CIDR6 / DST-PORT / NETWORK / MATCH"))
         .child(field(ui.new_rule_type,"DOMAIN-SUFFIX",false)).child(field(ui.new_rule_payload,"匹配内容",false)).child(targets)
         .child(button("添加到末尾",true,move ||{
             let mut rules=ui.rules.get_untracked()["rules"].as_array().cloned().unwrap_or_default();

@@ -12,6 +12,119 @@ fn import(dir: &Path) {
 }
 
 #[test]
+fn mobile_rrs_survives_rotation_and_restarts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = &tmp.path().join("files");
+    std::fs::create_dir(dir).unwrap();
+    import(dir);
+    let send = |mut v: Value| {
+        v["revision"] = store::read(dir).unwrap()["revision"].clone();
+        request(dir, &v)
+    };
+    send(json!({"op":"setImport","name":"work","source":"DOMAIN-SUFFIX,internal.example"}))
+        .unwrap();
+    let file = tmp.path().join("no_backup/rulesets/work.rrs");
+    assert!(file.is_file());
+    send(json!({"op":"planCreate","id":"office","name":"工作"})).unwrap();
+    send(json!({"op":"planBind","profile":"m1","id":"office"})).unwrap();
+    send(json!({"op":"rules","rules":[{"type":"RULE-SET","payload":"work","target":"REJECT"}]}))
+        .unwrap();
+    send(json!({"op":"mode","mode":"rule"})).unwrap();
+    let check =
+        || send(json!({"op":"match","host":"a.internal.example"})).unwrap()["action"].clone();
+    assert_eq!(check(), "REJECT");
+    let db = store::read(dir).unwrap();
+    let pool = store::pool(dir, &db, None).unwrap();
+    assert_eq!(
+        pool.router()
+            .snapshot()
+            .evaluate_for(
+                pool.primary_protocol(),
+                NetProto::Tcp,
+                &Target::from_address("a.internal.example:443").unwrap()
+            )
+            .action
+            .label(),
+        "REJECT"
+    );
+    let backup = send(json!({"op":"backup_export"})).unwrap();
+    let restored = tempfile::tempdir().unwrap();
+    request(
+        restored.path(),
+        &json!({"op":"backup_import","raw":backup["backup"]}),
+    )
+    .unwrap();
+    let restored_db = store::read(restored.path()).unwrap();
+    assert_eq!(
+        request(
+            restored.path(),
+            &json!({"op":"match","host":"a.internal.example","revision":restored_db["revision"]})
+        )
+        .unwrap()["action"],
+        "REJECT"
+    );
+    let mut corrupt: Value = serde_json::from_str(backup["backup"].as_str().unwrap()).unwrap();
+    corrupt["routing"]["defaultRuleProfile"] = json!("missing");
+    let clean = tempfile::tempdir().unwrap();
+    assert!(
+        request(
+            clean.path(),
+            &json!({"op":"backup_import","raw":corrupt.to_string()})
+        )
+        .is_err()
+    );
+    assert!(!clean.path().join("rulesets/work.rrs").exists());
+    assert!(send(json!({"op":"planDelete","id":"office"})).is_err());
+    assert!(send(json!({"op":"setDelete","name":"work"})).is_err());
+    assert!(
+        send(json!({"op":"setImport","name":"bad","source":"http://example.invalid"})).is_err()
+    );
+    assert!(send(json!({"op":"setImport","name":"../bad","source":"example.org"})).is_err());
+    assert!(send(json!({"op":"setImport","name":"bad","source":"base64:!"})).is_err());
+    assert_eq!(check(), "REJECT");
+    let mut db = store::read(dir).unwrap();
+    mutate(
+        dir,
+        &mut db,
+        &json!({"op":"update","id":"m1"}),
+        None,
+        Some(profile::report(RAW).unwrap()),
+    )
+    .unwrap();
+    assert_eq!(check(), "REJECT");
+    import(dir);
+    assert_eq!(check(), "GLOBAL");
+    send(json!({"op":"planDefault","id":"office"})).unwrap();
+    assert_eq!(check(), "REJECT");
+    send(json!({"op":"planDefault","id":"global"})).unwrap();
+    send(json!({"op":"activate","id":"m1"})).unwrap();
+    assert_eq!(check(), "REJECT");
+    send(json!({"op":"planBind","profile":"m1","id":""})).unwrap();
+    assert!(send(json!({"op":"setDelete","name":"work"})).is_err());
+    send(json!({"op":"planDelete","id":"office"})).unwrap();
+    send(json!({"op":"setDelete","name":"work"})).unwrap();
+    assert!(!file.exists());
+}
+
+#[test]
+fn protocol_routing_reload_and_preview() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    import(dir);
+    let send = |mut v: Value| {
+        v["revision"] = store::read(dir).unwrap()["revision"].clone();
+        request(dir, &v).unwrap()
+    };
+    send(json!({"op":"rules","rules":[{"type":"MATCH","target":"REJECT"}]}));
+    send(json!({"op":"mode","mode":"rule"}));
+    for (enabled, expected) in [(false, "GLOBAL"), (true, "REJECT")] {
+        send(json!({"op":"protocolRouting","protocol":"Hysteria2","enabled":enabled}));
+        let result = send(json!({"op":"match","host":"example.org"}));
+        assert_eq!(result["action"], expected);
+    }
+}
+
+#[test]
 fn abi_snapshots_are_public_and_revision_checked() {
     extern "C" fn copy(ctx: *mut libc::c_void, p: *const u8, n: usize) {
         unsafe { (*ctx.cast::<Vec<u8>>()).extend_from_slice(std::slice::from_raw_parts(p, n)) }
@@ -98,7 +211,7 @@ fn session_snapshot_limits_history_and_connection_visibility() {
         .build()
         .unwrap();
     let _entered = rt.enter();
-    let live = Live::new(store::pool(&db, None).unwrap());
+    let live = Live::new(store::pool(tmp.path(), &db, None).unwrap());
     let flow = live.tracker.register(
         0,
         "tcp",
@@ -174,7 +287,7 @@ async fn offline_refresh_preserves_selection_and_other_profiles() {
     assert!(mutate(dir, &mut db, &q, None, Some(missing)).is_err());
     assert_eq!(store::read(dir).unwrap(), before);
     request(dir, &json!({"op":"activate","id":"m1","revision":3})).unwrap();
-    let pool = store::pool(&store::read(dir).unwrap(), None).unwrap();
+    let pool = store::pool(dir, &store::read(dir).unwrap(), None).unwrap();
     assert_eq!(pool.node_names(), vec!["A"]);
 }
 
@@ -184,7 +297,7 @@ async fn hot_changes_commit_before_switching() {
     let dir = tmp.path();
     import(dir);
     let mut db = store::read(dir).unwrap();
-    let live = Live::new(store::pool(&db, None).unwrap());
+    let live = Live::new(store::pool(tmp.path(), &db, None).unwrap());
     let q = json!({"op":"select","name":"B"});
     assert!(mutate(&dir.join("missing"), &mut db, &q, Some(&live), None).is_err());
     assert_eq!(live.pool.active_name(), "A");
@@ -289,7 +402,23 @@ fn tailscale_profile_card_switches_and_disables_helper() {
         exit_node: false,
         advertised_subnets: vec![],
     };
-    let plan_no_exit = store::plan_with_tailscale(&db, Some(&ts_no_exit), true).unwrap();
+    // Global/direct must not bypass higher priority tailnet rules.
+    for (mode, fallback) in [("global", "GLOBAL"), ("direct", "DIRECT")] {
+        let settings = json!({"routing":{"mode":mode,"rules":[]}});
+        let plan = store::plan_with_tailscale(dir, &settings, Some(&ts_no_exit), false).unwrap();
+        for (host, expected) in [
+            ("box.tail.ts.net:443", "TAILSCALE"),
+            ("example.org:443", fallback),
+        ] {
+            assert_eq!(
+                plan.evaluate(NetProto::Tcp, &Target::from_address(host).unwrap())
+                    .action
+                    .label(),
+                expected
+            );
+        }
+    }
+    let plan_no_exit = store::plan_with_tailscale(dir, &db, Some(&ts_no_exit), true).unwrap();
     assert_eq!(
         plan_no_exit
             .evaluate(
@@ -315,7 +444,7 @@ fn tailscale_profile_card_switches_and_disables_helper() {
         exit_node: true,
         ..ts_no_exit
     };
-    let plan_with_exit = store::plan_with_tailscale(&db, Some(&ts_with_exit), true).unwrap();
+    let plan_with_exit = store::plan_with_tailscale(dir, &db, Some(&ts_with_exit), true).unwrap();
     assert_eq!(
         plan_with_exit
             .evaluate(

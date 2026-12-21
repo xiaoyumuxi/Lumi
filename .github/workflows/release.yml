@@ -92,7 +92,7 @@ jobs:
           nsh --version
           nsh check .
           cargo test --locked --manifest-path ui/Cargo.toml --lib
-          cargo test --locked --manifest-path rill/Cargo.toml -p lumi-core
+          cargo test --locked --manifest-path rill/Cargo.toml -p lumi-core -p lumi-shared
       - name: Build and verify installer (macOS)
         if: runner.os == 'macOS'
         run: bash packaging/build-macos.sh --mode test
