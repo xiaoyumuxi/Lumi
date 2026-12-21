@@ -21,6 +21,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -375,8 +376,12 @@ func (m *Manager) StartTS(ctx context.Context) error {
 	if err := os.MkdirAll(m.cfg.StateDir, tsnetStateDirPerm); err != nil {
 		return fmt.Errorf("server: create state dir: %w", err)
 	}
-	if err := os.Chmod(m.cfg.StateDir, tsnetStateDirPerm); err != nil {
-		return fmt.Errorf("server: chmod state dir: %w", err)
+	// Windows Chmod only toggles the read-only attribute and can fail even
+	// on a writable directory. tsnet's state store applies the Windows ACL.
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(m.cfg.StateDir, tsnetStateDirPerm); err != nil {
+			return fmt.Errorf("server: chmod state dir: %w", err)
+		}
 	}
 	if err := ts.Start(); err != nil {
 		_ = ts.Close()
@@ -399,7 +404,13 @@ func (m *Manager) StartTS(ctx context.Context) error {
 			return fmt.Errorf("server: exit node: %w", err)
 		}
 	}
-	prefsCtx, cancel := context.WithTimeout(ctx, m.prefsTimeout)
+	// The parent waits 10s for readiness, including tsnet startup. A slow
+	// best-effort edit must not use that entire budget on Windows.
+	initialTimeout := m.prefsTimeout
+	if runtime.GOOS == "windows" {
+		initialTimeout = min(initialTimeout, 3*time.Second)
+	}
+	prefsCtx, cancel := context.WithTimeout(ctx, initialTimeout)
 	defer cancel()
 	prefs, err := lc.EditPrefs(prefsCtx, mp)
 	if err != nil {

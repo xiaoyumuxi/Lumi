@@ -26,6 +26,21 @@ async fn quit() {
     #[cfg(not(unix))]
     let _ = tokio::signal::ctrl_c().await;
 }
+
+#[cfg(any(windows, test))]
+async fn launcher_quit(mut pipe: impl std::io::Read + Send + 'static) -> std::io::Result<()> {
+    // A blocking stdin read must not stall the current-thread runtime or
+    // make runtime shutdown wait for an uncancellable blocking task.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("launcher-eof".into())
+        .spawn(move || {
+            let result = std::io::copy(&mut pipe, &mut std::io::sink());
+            let _ = tx.send(result.map(|_| ()));
+        })?;
+    rx.await.map_err(std::io::Error::other)?
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The Rill worker and Tailscale helper inherit this limit.
@@ -50,6 +65,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.opt_value_from_str("--ipc")?
             .unwrap_or("127.0.0.1:9092".into()),
     )?;
+    #[cfg(windows)]
+    let supervised = args.contains("--exit-on-stdin-eof");
     if !args.finish().is_empty() || listen == ipc {
         return Err("invalid daemon arguments".into());
     }
@@ -103,12 +120,41 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let shared = Arc::new(Mutex::new(d));
     let server = axum::serve(listener, app(shared.clone(), listen)).into_future();
+    let shutdown = async {
+        #[cfg(windows)]
+        if supervised {
+            return launcher_quit(std::io::stdin()).await;
+        }
+        quit().await;
+        Ok(())
+    };
     let result = tokio::select! {
         res = server => res,
-        _ = quit() => Ok(()),
+        res = shutdown => res,
         _ = api::schedule_subscriptions(shared.clone()) => Ok(()),
     };
     shared.lock().await.stop().await?;
     result?;
     Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test(flavor = "current_thread")]
+async fn launcher_shutdown_waits_for_pipe_eof_without_blocking_runtime() {
+    use std::{io::Write, time::Duration};
+    use tokio::time::timeout;
+
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    writer.write_all(b"not a shutdown command").unwrap();
+    let mut shutdown = std::pin::pin!(launcher_quit(reader));
+    assert!(
+        timeout(Duration::from_millis(50), &mut shutdown)
+            .await
+            .is_err()
+    );
+    drop(writer);
+    timeout(Duration::from_secs(3), shutdown)
+        .await
+        .unwrap()
+        .unwrap();
 }

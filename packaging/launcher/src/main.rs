@@ -64,21 +64,31 @@ fn ready(agent: &ureq::Agent) -> bool {
 
 struct Daemon(Child);
 
-fn stop(child: &mut Child, graceful: bool) {
-    if graceful && matches!(child.try_wait(), Ok(None)) {
+fn stop(child: &mut Child, graceful: bool) -> io::Result<std::process::ExitStatus> {
+    if let Ok(Some(status)) = child.try_wait() {
+        return Ok(status);
+    }
+    if graceful {
+        #[cfg(unix)]
         platform::terminate(child.id());
+        #[cfg(windows)]
+        drop(child.stdin.take());
         let deadline = Instant::now() + Duration::from_secs(15);
-        while Instant::now() < deadline && matches!(child.try_wait(), Ok(None)) {
-            sleep(POLL);
+        while Instant::now() < deadline {
+            match child.try_wait() {
+                Ok(Some(status)) => return Ok(status),
+                Ok(None) => sleep(POLL),
+                Err(_) => break,
+            }
         }
     }
-    let _ = child.kill();
-    let _ = child.wait();
+    child.kill()?;
+    child.wait()
 }
 
 impl Drop for Daemon {
     fn drop(&mut self) {
-        stop(&mut self.0, true);
+        let _ = stop(&mut self.0, true);
         platform::cleanup(self.0.id());
     }
 }
@@ -135,7 +145,16 @@ fn supervise(bin: &Path, data: &Path) -> io::Result<()> {
     runner.env_remove("NSH_APP_DIR"); // Always load the packaged sibling nsh/.
     let mut ui = runner.current_dir(bin).spawn()?;
     let result = monitor(&mut daemon.0, &mut ui);
-    stop(&mut ui, cfg!(unix));
+    let _ = stop(&mut ui, cfg!(unix));
+    #[cfg(windows)]
+    {
+        let status = stop(&mut daemon.0, true)?;
+        if result.is_ok() && !status.success() && status.code() != Some(42) {
+            return Err(io::Error::other(format!(
+                "lumi-core shutdown failed ({status}); check system proxy settings"
+            )));
+        }
+    }
     result
 }
 

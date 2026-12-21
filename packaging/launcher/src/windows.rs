@@ -14,7 +14,7 @@ use std::{
 use windows_sys::{
     Win32::{
         Foundation::*,
-        System::{Console::*, JobObjects::*, Threading::*},
+        System::{JobObjects::*, Threading::*},
         UI::WindowsAndMessaging::*,
     },
     core::w,
@@ -86,17 +86,11 @@ pub fn acquire(_: &Path) -> io::Result<Option<OwnedHandle>> {
 }
 
 pub fn configure(cmd: &mut Command) {
-    cmd.creation_flags(CREATE_NO_WINDOW);
-}
-pub fn terminate(pid: u32) {
-    unsafe {
-        if AttachConsole(pid) != 0 {
-            if SetConsoleCtrlHandler(None, 1) != 0 {
-                GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0);
-            }
-            FreeConsole();
-        }
-    }
+    // The launcher owns the only writer. CREATE_NO_WINDOW has no console
+    // to signal; closing Child::stdin requests an orderly daemon shutdown.
+    cmd.creation_flags(CREATE_NO_WINDOW)
+        .arg("--exit-on-stdin-eof")
+        .stdin(std::process::Stdio::piped());
 }
 pub fn cleanup(_: u32) {} // Job object owns descendants.
 pub fn report(message: &str) {

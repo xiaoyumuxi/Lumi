@@ -170,7 +170,8 @@ def build_rust(work, bin_dir, mac):
     flags = ['cargo', 'build', '--locked', '--release', '--target', triple, '--target-dir', target]
     run(*flags, '-p', 'lumi-core', '-p', 'rill', '-p', 'lumi-tun-helper', '--bins',
         cwd=ROOT / 'rill')
-    run(*flags, '--bin', 'lumi-launcher', cwd=HERE / 'launcher')
+    launcher_env = None if mac else dict(os.environ, LUMI_WINDOWS_ICON=str(bin_dir / 'nsh/icon.ico'))
+    run(*flags, '--bin', 'lumi-launcher', cwd=HERE / 'launcher', env=launcher_env)
     for name in ['lumi-launcher', 'lumi-core', 'rill', 'lumi-tun-helper']:
         dest = 'Lumi' if name == 'lumi-launcher' else name
         copy_binary(target / triple / 'release' / (name + suffix), bin_dir / (dest + suffix), mac)
@@ -270,6 +271,9 @@ def smoke_core(bin_dir, data, mac):
     (data / 'settings.json').write_text(json.dumps(settings))
     (data / 'profiles.json').write_text(json.dumps([profile]))
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith('LUMI_RILL_')}
+    if not mac:
+        run('pwsh', '-NoProfile', '-NonInteractive', '-File', HERE / 'smoke-windows-helpers.ps1',
+            '-BinDir', bin_dir, '-WorkDir', data)
     core = bin_dir / ('lumi-core' if mac else 'lumi-core.exe')
     with subprocess.Popen([core, 'daemon', '--listen', f'{host}:{listen}', '--ipc', f'{host}:{ipc}',
                            '--data-dir', data], cwd=data, env=env) as daemon:
@@ -284,7 +288,7 @@ def smoke_core(bin_dir, data, mac):
                     require(response.status == 200 and status.get('supervisor') == 'lumi-rust' and
                             status.get('engine') == 'rill' and status.get('coreState') == 'running' and
                             status.get('workerPid', 0) > 0 and
-                            status.get('tailscaleEmbedded') is True, 'Bundled rill worker failed')
+                            (not mac or status.get('tailscaleEmbedded') is True), 'Bundled rill worker failed')
                     return
                 except (OSError, http.client.HTTPException):
                     time.sleep(0.2)

@@ -40,8 +40,32 @@ function Ensure-Daemon {
     Write-Host "[nexa] Reusing daemon at $Listen"
     return
   }
-  cargo build --locked --manifest-path (Join-Path $Dir 'rill\Cargo.toml') --target-dir (Join-Path $Dir 'rill\target') -p lumi-core -p rill
-  if ($LASTEXITCODE -ne 0) { throw 'Core build failed' }
+  $target = Join-Path $Dir 'rill\target'
+  cargo build --locked --manifest-path (Join-Path $Dir 'rill\Cargo.toml') --target-dir $target -p lumi-core -p rill -p lumi-tun-helper --bins
+  if ($LASTEXITCODE -ne 0) { throw 'Core or TUN helper build failed' }
+  $tailscale = Join-Path $target 'debug\lumi-tailscale.exe'
+  $prevCgo = $env:CGO_ENABLED
+  $prevGoos = $env:GOOS
+  $prevGoarch = $env:GOARCH
+  Push-Location (Join-Path $Dir 'tailscale-helper')
+  try {
+    $env:CGO_ENABLED = '0'
+    $env:GOOS = 'windows'
+    $env:GOARCH = 'amd64'
+    if (Get-Command go -ErrorAction SilentlyContinue) {
+      go build -trimpath -o $tailscale ./cmd/lumi-tailscale
+      if ($LASTEXITCODE -ne 0) { throw 'Tailscale helper build failed' }
+    } elseif (-not (Test-Path -LiteralPath $tailscale -PathType Leaf)) {
+      Write-Warning 'Go not found. Install Go to build embedded Tailscale; starting Lumi without building it.'
+    }
+  } catch {
+    Write-Warning "Tailscale helper build skipped: $($_.Exception.Message)"
+  } finally {
+    $env:CGO_ENABLED = $prevCgo
+    $env:GOOS = $prevGoos
+    $env:GOARCH = $prevGoarch
+    Pop-Location
+  }
   if (Test-DaemonReady) { return }
   $arguments = "daemon --listen $Listen --ipc `"$Ipc`" --data-dir `"$($DataDir.TrimEnd('\'))`""
   $script:DaemonProc = Start-Process -FilePath $CoreBin -ArgumentList $arguments -NoNewWindow -PassThru

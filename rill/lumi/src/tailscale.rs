@@ -31,6 +31,7 @@ type Reply = Result<Json<V>, Error>;
 const DISABLED_MESSAGE: &str =
     "内置 Tailscale 小核就绪，开启后可直接与 VPN 规则分流共存（无需官方客户端）";
 const READY_TIMEOUT: Duration = Duration::from_secs(10);
+const DIAGNOSTIC_LIMIT: usize = 4096;
 const STOP_TIMEOUT: Duration = Duration::from_secs(2);
 const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 const PREFS_TIMEOUT: Duration = Duration::from_secs(10);
@@ -215,6 +216,21 @@ impl TailscaleManager {
                     return Some(parent_bin);
                 }
                 if let Some(repo) = parent.parent() {
+                    // In a Cargo checkout the core is under rill/target/{debug,release},
+                    // but the Go module is a sibling of rill, not inside it.
+                    if cfg!(windows)
+                        && parent.ends_with("target")
+                        && repo.ends_with("rill")
+                        && let Some(root) = repo.parent()
+                    {
+                        let helper = root.join("tailscale-helper");
+                        for candidate in [helper.join(BIN_NAME), helper.join("bin").join(BIN_NAME)]
+                        {
+                            if candidate.is_file() {
+                                return Some(candidate);
+                            }
+                        }
+                    }
                     for candidate in [
                         repo.join("target").join(BIN_NAME),
                         repo.join("target").join("debug").join(BIN_NAME),
@@ -249,16 +265,15 @@ impl TailscaleManager {
 
     fn prune_locked(st: &mut State) {
         if let Some(child) = st.child.as_mut()
-            && let Ok(Some(_)) = child.try_wait()
+            && let Ok(Some(status)) = child.try_wait()
         {
             st.child = None;
             st.control = None;
             st.socks = None;
             st.running = false;
             st.advertised_subnets.clear();
-            if st.last_error.is_empty() {
-                st.last_error = "内置 Tailscale 小核已退出".into();
-            }
+            st.token.clear();
+            st.last_error = format!("内置 Tailscale 小核已退出（{status}）");
         }
     }
 
@@ -366,7 +381,7 @@ impl TailscaleManager {
         let cfg = self.lock().config.clone();
         let bin = self
             .find_binary()
-            .ok_or_else(|| "未找到内置 lumi-tailscale 可执行文件".to_string())?;
+            .ok_or_else(|| format!("未找到内置 {BIN_NAME}，请检查安装或设置 LUMI_TAILSCALE_BIN"))?;
         let state_dir = self.data_dir.join("tailscale");
         let token = random_token();
         let spawned = tokio::task::spawn_blocking(move || spawn_helper(bin, state_dir, cfg, token))
@@ -484,7 +499,12 @@ impl TailscaleManager {
         let socks_string = socks.map(|a| a.to_string()).unwrap_or_default();
         let mut base = Self::snapshot_base(&cfg, available, false, &socks_string);
         if !cfg.enabled {
-            base.insert("message".into(), json!(DISABLED_MESSAGE));
+            if last_error.is_empty() {
+                base.insert("message".into(), json!(DISABLED_MESSAGE));
+            } else {
+                base.insert("error".into(), json!(last_error));
+                base.insert("message".into(), json!(last_error));
+            }
             return (V::Object(base), false);
         }
         if !available {
@@ -738,9 +758,7 @@ impl TailscaleManager {
         {
             let mut st = self.lock();
             st.config = next.clone();
-            if next.enabled {
-                st.last_error.clear();
-            }
+            st.last_error.clear();
         }
         save_config(&self.data_dir, &next);
         let mut route_changed = false;
@@ -1304,7 +1322,11 @@ fn spawn_helper(
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(if cfg!(windows) {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -1313,41 +1335,115 @@ fn spawn_helper(
     let mut child = command
         .spawn()
         .map_err(|e| format!("无法启动内置 Tailscale 小核: {e}"))?;
-    let Some(stdout) = child.stdout.take() else {
-        kill_wait(&mut child);
-        return Err("内置 Tailscale 小核缺少就绪输出".into());
+    let diagnostics = child.stderr.take().map(|stderr| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(drain_diagnostics(stderr));
+        });
+        rx
+    });
+    let (control, socks) = match wait_ready(&mut child) {
+        Ok(addresses) => addresses,
+        Err(mut error) => {
+            if let Ok(Some(status)) = child.try_wait() {
+                error.push_str(&format!("（{status}）"));
+            } else {
+                kill_wait(&mut child);
+            }
+            if let Some(rx) = diagnostics
+                && let Ok(Some(hint)) = rx.recv_timeout(Duration::from_millis(200))
+            {
+                error.push_str(" · ");
+                error.push_str(hint);
+            }
+            return Err(error);
+        }
     };
+    Ok(Spawned {
+        child,
+        control,
+        socks,
+        token,
+    })
+}
+
+// Never return raw tsnet logs: even ordinary startup messages can include
+// authorization URLs, paths, hostnames or keys. Keep draining after readiness
+// so a long-running helper cannot block on a full stderr pipe.
+fn drain_diagnostics(mut stderr: impl Read) -> Option<&'static str> {
+    let mut tail = [0u8; DIAGNOSTIC_LIMIT];
+    let mut buf = [0u8; 1024];
+    loop {
+        match stderr.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                tail.copy_within(n.., 0);
+                tail[DIAGNOSTIC_LIMIT - n..].copy_from_slice(&buf[..n]);
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    diagnostic_hint(&String::from_utf8_lossy(&tail))
+}
+
+fn diagnostic_hint(text: &str) -> Option<&'static str> {
+    let text = text[..text.floor_char_boundary(DIAGNOSTIC_LIMIT)].to_ascii_lowercase();
+    [
+        (
+            "access is denied",
+            "访问被拒绝，请检查状态目录权限和安全软件",
+        ),
+        ("permission denied", "权限不足，请检查状态目录和安全软件"),
+        (
+            "being used by another process",
+            "状态文件被占用，请关闭其他实例后重试",
+        ),
+        (
+            "creating state directory",
+            "无法设置状态目录权限，请检查文件系统和访问权限",
+        ),
+        ("state dir", "无法初始化状态目录，请检查写入权限"),
+        ("logpolicy.", "无法读写 tsnet 日志配置"),
+        ("creating filch", "无法打开 tsnet 日志文件"),
+        ("listen control", "无法监听本地控制端口"),
+        ("socks: listen", "无法监听本地 SOCKS5 端口"),
+        ("deadline exceeded", "连接超时，请检查网络"),
+        ("no such host", "域名解析失败，请检查 DNS"),
+        ("x509:", "证书验证失败，请检查系统时间和网络"),
+        ("tsnet local client", "tsnet 本地客户端初始化失败"),
+        ("start tsnet", "tsnet 初始化失败，请检查状态目录和网络"),
+        ("panic:", "小核运行时异常"),
+    ]
+    .into_iter()
+    .find_map(|(pattern, hint)| text.contains(pattern).then_some(hint))
+}
+
+fn wait_ready(child: &mut Child) -> Result<(SocketAddr, SocketAddr), String> {
+    const MAX_READY: u64 = 4096;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or("内置 Tailscale 小核缺少就绪输出")?;
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut line = String::new();
-        let mut reader = BufReader::new(stdout);
-        let result = reader.read_line(&mut line).map(|n| (n, line));
-        let _ = tx.send(result);
+        let mut reader = BufReader::new(stdout.take(MAX_READY + 1));
+        let _ = tx.send(reader.read_line(&mut line).map(|_| line));
     });
-    let line = match rx.recv_timeout(READY_TIMEOUT) {
-        Ok(Ok((n, line))) if n > 0 => line,
-        Ok(Ok(_)) => {
-            kill_wait(&mut child);
-            return Err("内置 Tailscale 小核在就绪前退出".into());
-        }
-        Ok(Err(e)) => {
-            kill_wait(&mut child);
-            return Err(format!("读取内置 Tailscale 小核就绪输出失败: {e}"));
-        }
-        Err(_) => {
-            kill_wait(&mut child);
-            return Err("等待内置 Tailscale 小核就绪超时（10 秒）".into());
-        }
-    };
-    let ready: V = match serde_json::from_str(line.trim()) {
-        Ok(value) => value,
-        Err(_) => {
-            kill_wait(&mut child);
-            return Err("内置 Tailscale 小核就绪输出无效".into());
-        }
-    };
+    let line = rx
+        .recv_timeout(READY_TIMEOUT)
+        .map_err(|_| "等待内置 Tailscale 小核就绪超时（10 秒）")?
+        .map_err(|e| format!("读取内置 Tailscale 小核就绪输出失败: {e}"))?;
+    if line.is_empty() {
+        return Err("内置 Tailscale 小核在就绪前退出".into());
+    }
+    if line.len() > MAX_READY as usize {
+        return Err("内置 Tailscale 小核就绪输出过大".into());
+    }
+    let ready: V =
+        serde_json::from_str(line.trim()).map_err(|_| "内置 Tailscale 小核就绪输出无效")?;
     if ready["ready"] != true {
-        kill_wait(&mut child);
         return Err("内置 Tailscale 小核未就绪".into());
     }
     let parse_addr = |key: &str| -> Result<SocketAddr, String> {
@@ -1362,26 +1458,7 @@ fn spawn_helper(
         }
         Ok(addr)
     };
-    let control = match parse_addr("controlAddr") {
-        Ok(addr) => addr,
-        Err(e) => {
-            kill_wait(&mut child);
-            return Err(e);
-        }
-    };
-    let socks = match parse_addr("socksAddr") {
-        Ok(addr) => addr,
-        Err(e) => {
-            kill_wait(&mut child);
-            return Err(e);
-        }
-    };
-    Ok(Spawned {
-        child,
-        control,
-        socks,
-        token,
-    })
+    Ok((parse_addr("controlAddr")?, parse_addr("socksAddr")?))
 }
 
 fn kill_wait(child: &mut Child) {
@@ -1443,7 +1520,19 @@ fn http_request(
             Err(e) => return Err(format!("读取内置 Tailscale 小核响应失败: {e}")),
         }
     }
-    parse_http(&buffer)
+    parse_http(&buffer).map_err(|error| {
+        if cfg!(windows) && matches!(path, "/login" | "/status") {
+            let action = if path == "/login" {
+                "登录"
+            } else {
+                "读取状态"
+            };
+            let hint = diagnostic_hint(&error).unwrap_or("请检查小核状态和网络后重试");
+            format!("Tailscale {action}失败 · {hint}")
+        } else {
+            error
+        }
+    })
 }
 
 fn parse_http(buffer: &[u8]) -> Result<V, String> {
@@ -1640,6 +1729,50 @@ pub(crate) fn routes(shared: crate::Shared) -> Router {
 mod tests {
     use super::*;
     use std::env;
+
+    #[test]
+    fn startup_diagnostics_are_bounded_and_never_echo_helper_output() {
+        let sensitive = "LUMI_TSNET_TOKEN=private\nhttps://login.tailscale.com/a/private\n";
+        assert_eq!(drain_diagnostics(sensitive.as_bytes()), None);
+        let logs = format!(
+            "permission denied{}{}server: start tsnet: Access is denied.",
+            "x".repeat(65536),
+            sensitive
+        );
+        let hint = drain_diagnostics(logs.as_bytes()).unwrap();
+        assert_eq!(hint, "访问被拒绝，请检查状态目录权限和安全软件");
+        assert_eq!(
+            drain_diagnostics(format!("panic:{}", "x".repeat(4096)).as_bytes()),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_failure_survives_rollback_until_explicit_disable() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = TailscaleManager::with_options(
+            dir.path().to_owned(),
+            false,
+            Some(dir.path().join(BIN_NAME)),
+        );
+        let error = manager.ensure_enabled_and_running().await.unwrap_err();
+        let (status, _) = manager.status_snapshot().await;
+        assert_eq!(status["enabled"], false);
+        assert_eq!(status["running"], false);
+        assert_eq!(status["error"], error);
+        assert_eq!(status["message"], error);
+        assert!(error.contains(BIN_NAME));
+        assert!(manager.route_config().is_none());
+        let (status, _) = manager
+            .apply_config(ConfigUpdate {
+                enabled: Some(false),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(status.get("error").is_none());
+        assert_eq!(status["message"], DISABLED_MESSAGE);
+    }
 
     #[test]
     fn config_persists_enabled_preference_and_ignores_corrupt_files() {
