@@ -734,7 +734,10 @@ impl Evented for Socket<'static> {
     fn readiness(&self) -> Ready {
         // Lumi: may_send is false during SYN; WRITE_CLOSED would spin in connect.
         use smoltcp::socket::tcp::State;
-        if matches!(self.state(), State::SynSent | State::SynReceived | State::Listen) {
+        if matches!(
+            self.state(),
+            State::SynSent | State::SynReceived | State::Listen
+        ) {
             return Ready::EMPTY;
         }
         let mut readiness = Ready::EMPTY;

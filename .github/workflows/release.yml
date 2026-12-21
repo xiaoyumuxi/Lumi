@@ -50,16 +50,19 @@ jobs:
           printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
 
   desktop:
+    name: ${{ matrix.label }}
     needs: prepare
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: macos-15
+            label: macos
             platform: macos-arm64
             archive: nsh-macos-arm64.tar.gz
             sha256: 023f7b2d5c6fa2cc8d4bfe7e65810424234bdd0b3eb4f2f7d0f4dfec96026301
           - os: windows-2025
+            label: windows
             platform: windows-x64
             archive: nsh-windows-x86_64.zip
             sha256: 2afa06c3d2514c062a7b02d7acec1a3ff6bdd8a3187b9dc40cc804e23681c8d2
