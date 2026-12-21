@@ -308,13 +308,17 @@ class ReleaseTests(unittest.TestCase):
                     info = zipfile.ZipInfo(name)
                     info.external_attr = (stat.S_IFREG | 0o755) << 16
                     zf.writestr(info, b'exe')
+                for path in ra.WINTUN_SHA256:
+                    zf.writestr(path, path.encode())
                 zf.writestr('nsh/app.json', json.dumps(app))
                 zf.writestr('nsh/assets/nsh-updater.json', json.dumps(dict(app, github=ra.PUBLIC, publicKey='test')))
             item = self.release(tag)
             self.add(ra.SOURCE, item, full, (root / full).read_bytes())
             files = {full: item['assets'][-1]}
             (root / full).unlink()
-            with patch.object(ra, 'updater_public', return_value='test'), \
+            pins = {k: digest(k.encode()) for k in ra.WINTUN_SHA256}
+            with patch.object(ra, 'WINTUN_SHA256', pins), \
+                    patch.object(ra, 'updater_public', return_value='test'), \
                     patch.object(delta, 'sign_manifest', side_effect=lambda obj, dst, _: dst.write_text(json.dumps(obj))):
                 outputs = delta.build_updates(history, tag, files, root)
             self.assertEqual([p.name for p in outputs], [ra.update_manifests(tag)['Windows-x64'], ra.UPDATE_SUMS])

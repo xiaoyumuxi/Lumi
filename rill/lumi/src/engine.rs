@@ -116,6 +116,9 @@ impl Daemon {
     }
     pub(crate) fn status(&mut self) -> V {
         self.check();
+        self.status_with_tun(self.tun_service.status())
+    }
+    pub(crate) fn status_with_tun(&self, tun_service: V) -> V {
         let state = if self.worker.is_some() {
             "running"
         } else if self.error.is_empty() {
@@ -131,9 +134,9 @@ impl Daemon {
         };
         let mode = self.settings["mode"].as_str().unwrap_or("global");
         let rule_count = self.settings["rules"].as_array().map_or(0, Vec::len);
-        let tun_service = self.tun_service.status();
+        // A second /health can observe a different phase of the same activation.
         let system_proxy_active = self.sysproxy.is_active();
-        let tun_active = self.tun_service.is_active();
+        let tun_active = tun_service["active"] == true;
         let allow_lan = self.settings["allowLan"] == true;
         let fake_ip = self.settings["fakeIp"] == true;
         let dns_listen = self.dns_listen.map(|addr| addr.to_string());
@@ -151,7 +154,12 @@ impl Daemon {
         };
         let tailscale_only = config::active_is_tailscale(&self.settings, &self.profiles)
             || (self.worker.is_some() && config::no_active_profile(&self.settings, &self.profiles));
-        json!({"selectedNode":selected,"coreState":state,"supervisor":"lumi-rust","engine":"rill","tailscaleOnly":tailscale_only,"version":env!("CARGO_PKG_VERSION"),"mode":mode,"ruleCount":rule_count,"workerPid":self.worker.as_ref().map_or(0,Worker::pid),"startedAt":self.started,"restartCount":self.restarts,"lastError":self.error,"settings":self.public(),"activeProfileId":self.settings["activeProfileId"],"tailscaleState":tailscale_state,"tailscaleEmbedded":true,"tailscaleSocksAddr":tailscale_socks,"tailscaleExitNode":tailscale_exit_node,"goroutines":0,"memoryBytes":0,"uploadTotal":0u64,"downloadTotal":0u64,"uploadSpeed":0u64,"downloadSpeed":0u64,"activeConnections":0usize,"shards":0usize,"poolSize":0usize,"tunService":tun_service,"systemProxyActive":system_proxy_active,"tunActive":tun_active,"allowLan":allow_lan,"fakeIp":fake_ip,"dnsListen":dns_listen,"warnings":[]})
+        let mut status = json!({"selectedNode":selected,"coreState":state,"supervisor":"lumi-rust","engine":"rill","tailscaleOnly":tailscale_only,"version":env!("CARGO_PKG_VERSION"),"mode":mode,"ruleCount":rule_count,"workerPid":self.worker.as_ref().map_or(0,Worker::pid),"startedAt":self.started,"restartCount":self.restarts,"lastError":self.error,"settings":self.public(),"activeProfileId":self.settings["activeProfileId"],"tailscaleState":tailscale_state,"tailscaleEmbedded":true,"tailscaleSocksAddr":tailscale_socks,"tailscaleExitNode":tailscale_exit_node,"goroutines":0,"memoryBytes":0,"uploadTotal":0u64,"downloadTotal":0u64,"uploadSpeed":0u64,"downloadSpeed":0u64,"activeConnections":0usize,"shards":0usize,"poolSize":0usize,"tunService":tun_service,"systemProxyActive":system_proxy_active,"tunActive":tun_active,"allowLan":allow_lan,"fakeIp":fake_ip,"dnsListen":dns_listen,"warnings":[]});
+        if tun_service["platform"] == "windows" {
+            status["tunPending"] = json!(tun_service["pending"] == true);
+            status["tunError"] = tun_service["error"].clone();
+        }
+        status
     }
     pub(crate) async fn stop(&mut self) -> Result<(), String> {
         self.error.clear();
@@ -373,8 +381,9 @@ impl Daemon {
         }
         .await;
         if let Err(e) = result {
-            self.stop().await?;
+            let stopped = self.stop().await;
             self.settings = prev;
+            stopped?;
             if revoked {
                 self.settings["autoSwitch"] = json!(false);
                 self.settings["directFallback"] = json!(false);

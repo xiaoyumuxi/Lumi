@@ -8,17 +8,22 @@
 use serde_json::{Value, json};
 use std::sync::Mutex;
 
+#[cfg(any(windows, test))]
+#[path = "windows_tun_install.rs"]
+mod windows_install;
+
 const DEFAULT_FAKEIP_RANGE: &str = "198.18.0.0/15";
 const MAC_SOCKET: &str = "/var/run/lumi-tun.sock";
 #[cfg(target_os = "macos")]
 const MAC_PLIST: &str = "/Library/LaunchDaemons/com.lumi.tun.plist";
 #[cfg(target_os = "macos")]
 const MAC_HELPER_BIN: &str = "/usr/local/libexec/lumi-tun-helper";
+#[cfg(not(windows))]
 const MAC_HELPER_NAME: &str = "lumi-tun-helper";
 const WINDOWS_SERVICE: &str = "LumiTunService";
 
 const UNINSTALLED_MESSAGE: &str = "独立提权 TUN 服务未安装或未运行，请先在设置页按指引安装服务";
-#[cfg(any(not(target_os = "macos"), test))]
+#[cfg(any(not(any(target_os = "macos", windows)), test))]
 const NON_MACOS_INSTALL_MESSAGE: &str = "当前平台暂不支持弹窗一键安装，请参考安装命令手动安装";
 #[cfg(target_os = "macos")]
 const MISSING_HELPER_MESSAGE: &str = "未找到内置 lumi-tun-helper 程序，请使用完整桌面安装包";
@@ -144,23 +149,27 @@ pub fn install_plan() -> Value {
 }
 
 /// Locate the `lumi-tun-helper` binary shipped alongside the desktop app.
-/// `LUMI_TUN_HELPER_BIN` overrides, otherwise the directory of the current
-/// executable is checked (covers `Lumi.app/Contents/MacOS` and cargo targets).
+/// Only non-Windows callers may override the sibling location with
+/// `LUMI_TUN_HELPER_BIN` (including cargo and macOS development builds).
 pub fn find_bundled_helper() -> Option<std::path::PathBuf> {
-    if cfg!(windows) {
-        return None;
-    }
-    if let Some(raw) = std::env::var_os("LUMI_TUN_HELPER_BIN")
-        && !raw.is_empty()
+    #[cfg(windows)]
     {
-        let path = std::path::PathBuf::from(raw);
-        if path.is_file() {
-            return Some(path);
-        }
+        windows_install::helper_path()
     }
-    let exe = std::env::current_exe().ok()?;
-    let candidate = exe.parent()?.join(MAC_HELPER_NAME);
-    candidate.is_file().then_some(candidate)
+    #[cfg(not(windows))]
+    {
+        if let Some(raw) = std::env::var_os("LUMI_TUN_HELPER_BIN")
+            && !raw.is_empty()
+        {
+            let path = std::path::PathBuf::from(raw);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+        let exe = std::env::current_exe().ok()?;
+        let candidate = exe.parent()?.join(MAC_HELPER_NAME);
+        candidate.is_file().then_some(candidate)
+    }
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -282,13 +291,17 @@ impl TunServiceClient {
         {
             find_bundled_helper().is_some()
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        {
+            windows_install::available()
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
         {
             false
         }
     }
 
-    /// One-click privileged install via the native macOS administrator prompt.
+    /// One-click privileged install via the native administrator prompt.
     #[allow(dead_code)]
     pub fn install(&self) -> Result<Value, String> {
         if self.dry_run {
@@ -306,6 +319,8 @@ impl TunServiceClient {
             self.clear_state();
             return Ok(self.status());
         }
+        // On Windows only SCM may stop the service, after UAC and ownership checks.
+        #[cfg(not(windows))]
         let _ = self.stop();
         Self::uninstall_blocking(self.dry_run)?;
         self.clear_state();
@@ -336,7 +351,12 @@ impl TunServiceClient {
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        {
+            windows_install::run(true)?;
+            windows_health().map(|_| ())
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
         {
             Err(NON_MACOS_INSTALL_MESSAGE.into())
         }
@@ -351,7 +371,11 @@ impl TunServiceClient {
         {
             run_privileged(&macos_uninstall_script())
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        {
+            windows_install::run(false)
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
         {
             Err(NON_MACOS_INSTALL_MESSAGE.into())
         }
@@ -400,9 +424,17 @@ impl TunServiceClient {
             } else {
                 "Windows TUN 服务运行中，隧道未启用"
             });
+            let available = self.can_one_click_install();
+            let hint = if !available {
+                "请使用包含已签名 Lumi 和官方 Wintun 的完整 x64 发行包，或参考手动安装方案"
+            } else if !running {
+                "请授权 Windows 安装或启动当前用户的 Lumi TUN 服务"
+            } else {
+                ""
+            };
             return json!({"supported":supported,"platform":platform_name(),"installed":installed,"running":running,
-                "privileged":running,"active":active,"pending":pending,"canOneClickInstall":false,"helperBinary":null,
-                "socketPath":WINDOWS_SERVICE,"message":message,"installHint":if running {""} else {"请检查服务、用户 SID 与 Wintun 版本"},"installPlan":install_plan()});
+                "privileged":running,"active":active,"pending":pending,"canOneClickInstall":available,"helperBinary":find_bundled_helper(),
+                "socketPath":WINDOWS_SERVICE,"message":message,"error":error.filter(|_| installed),"installHint":hint,"installPlan":install_plan()});
         }
         #[cfg(windows)]
         let (installed, running, privileged) = (true, true, true);
@@ -492,7 +524,10 @@ impl TunServiceClient {
         // Engine launches Rill only after this call. Preparing must not be
         // mistaken for a working tunnel; /health owns the active transition.
         #[cfg(windows)]
-        let result = prepared(&platform_request("POST", "/prepare", Some(&body))?)?;
+        let result = {
+            let _guard = windows_install::reserve()?;
+            prepared(&platform_request("POST", "/prepare", Some(&body))?)?
+        };
         #[cfg(not(windows))]
         let result = {
             let reply = platform_request("POST", "/start", Some(&body))?;

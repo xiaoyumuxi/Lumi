@@ -3,6 +3,7 @@ mod desktop_shell;
 mod icons;
 mod pages;
 mod state;
+mod windows_tun;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 mod updates;
 
@@ -278,7 +279,22 @@ fn desktop_toggles(ui: Ui) -> View {
         .items_center()
         .gap_2()
         .child(mode_seg)
-        .child(top_chip("TUN", tun, move || {
+        .child(top_chip(move || {
+            if cfg!(windows) {
+                ui.status.with(|s| windows_tun::feedback(s).0)
+            } else {
+                "TUN"
+            }
+        }, move || {
+            if cfg!(windows) {
+                ui.status.with(|s| matches!(windows_tun::feedback(s).1, Tone::Green))
+            } else {
+                tun()
+            }
+        }, move || {
+            if cfg!(windows) {
+                return windows_tun::toggle(ui);
+            }
             if tun() {
                 ui.request(
                     "/api/v1/settings",
@@ -347,7 +363,7 @@ fn desktop_toggles(ui: Ui) -> View {
 }
 
 fn top_chip(
-    label: &'static str,
+    label: impl nsh_core::element::IntoReactive<SharedString>,
     active: impl Fn() -> bool + Copy + 'static,
     click: impl Fn() + 'static,
 ) -> View {

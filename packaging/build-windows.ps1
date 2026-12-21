@@ -26,6 +26,43 @@ function Invoke-Checked {
     }
 }
 
+# Official Wintun 0.14.1, Prebuilt Binaries License section 3(d). Keep the DLL byte-for-byte.
+$wintunUrl = 'https://www.wintun.net/builds/wintun-0.14.1.zip'
+$wintunZipHash = '07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51'
+$wintunDll = 'wintun/amd64/wintun.dll'
+$wintunSigner = 'DF98E075A012ED8C86FBCF14854B8F9555CB3D45' # WireGuard LLC
+$wintunHashes = @{
+    $wintunDll = 'e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce'
+    'wintun/LICENSE.txt' = '183adac21e7d96c508c8fd34d394b7b6708bc81564ad1bad61ab66143a008cd2'
+}
+
+function Assert-Wintun([string]$Root) {
+    foreach ($rel in $wintunHashes.Keys) {
+        $path = Join-Path $Root $rel
+        if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $wintunHashes[$rel]) {
+            throw "Wintun SHA256 mismatch: $rel"
+        }
+    }
+}
+
+function Add-Wintun([string]$Root, [string]$Archive) {
+    Invoke-WebRequest -Uri $wintunUrl -OutFile $Archive -TimeoutSec 60 -MaximumRedirection 0
+    if ((Get-FileHash -LiteralPath $Archive -Algorithm SHA256).Hash -ne $wintunZipHash) {
+        throw 'Wintun ZIP SHA256 mismatch'
+    }
+    $zip = [IO.Compression.ZipFile]::OpenRead($Archive)
+    try {
+        New-Item -ItemType Directory -Path (Join-Path $Root 'wintun/amd64') | Out-Null
+        foreach ($rel in $wintunHashes.Keys) {
+            $member = if ($rel -ceq $wintunDll) { 'wintun/bin/amd64/wintun.dll' } else { $rel }
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($zip.GetEntry($member), (Join-Path $Root $rel))
+        }
+    } finally {
+        $zip.Dispose()
+    }
+    Assert-Wintun $Root
+}
+
 $nshVersion = (& nsh --version).Trim()
 if ($LASTEXITCODE -ne 0 -or $nshVersion -notmatch '^nsh 0\.10\.\d+(\s|$)') {
     throw "Expected longbridge/nsh 0.10.x, got: $nshVersion"
@@ -112,6 +149,7 @@ try {
     foreach ($item in Get-ChildItem -LiteralPath $native -Force -Recurse) {
         $rel = [IO.Path]::GetRelativePath($native, $item.FullName)
         if (-not $seen.Add($rel) -or $item.Name -match '[. ]$' -or
+            $item.Name -eq 'wintun.dll' -or $rel -eq 'wintun' -or
             ($rel -in ($required + 'ui') -and $rel -ne 'Lumi.exe') -or
             $rel -match '^unins[0-9]{3}\.(exe|dat|msg)$') {
             throw "Windows payload collision: $rel"
@@ -210,21 +248,32 @@ try {
         }
     }
 
-    Write-Host '==> Verifying packaged archive'
+    # Stage only after signing, never send the vendor DLL to signtool sign.
+    Write-Host '==> Fetching official Wintun 0.14.1 (amd64)'
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
+    Add-Wintun $appDir (Join-Path $work 'wintun.zip')
+
+    Write-Host '==> Verifying packaged archive'
     $archive = Join-Path $work 'desktop.zip'
     $verifyRoot = Join-Path $work 'verify'
     [System.IO.Compression.ZipFile]::CreateFromDirectory($appDir, $archive, [System.IO.Compression.CompressionLevel]::Optimal, $true)
     [System.IO.Compression.ZipFile]::ExtractToDirectory($archive, $verifyRoot)
     $verifiedApp = Join-Path $verifyRoot 'Lumi'
 
+    Assert-Wintun $verifiedApp
     $verifiedFiles = Get-WindowsCodeFiles -Root $verifiedApp
-    if ($Mode -eq 'release') {
-        foreach ($file in $verifiedFiles) {
+    foreach ($file in $verifiedFiles) {
+        $rel = [IO.Path]::GetRelativePath($verifiedApp, $file.FullName).Replace('\', '/')
+        $vendor = $rel -ceq $wintunDll
+        if ($file.Name -eq 'wintun.dll' -and -not $vendor) { throw "Unexpected Wintun path: $rel" }
+        if ($Mode -eq 'release') {
             Invoke-Checked { signtool.exe verify /pa /all /v /tw $file.FullName } "signtool verify failed for $($file.Name)"
+        }
+        if ($Mode -eq 'release' -or $vendor) {
+            $expectedSigner = if ($vendor) { $wintunSigner } else { $thumb }
             $sig = Get-AuthenticodeSignature -LiteralPath $file.FullName
-            if ($sig.Status -ne 'Valid' -or -not $sig.TimeStamperCertificate -or $sig.SignerCertificate.Thumbprint -ne $thumb) {
+            if ($sig.Status -ne 'Valid' -or -not $sig.TimeStamperCertificate -or $sig.SignerCertificate.Thumbprint -ne $expectedSigner) {
                 throw "Invalid Authenticode signature for $($file.Name)"
             }
         }
@@ -257,6 +306,7 @@ try {
         $hashes[$rel] = (Get-FileHash -Algorithm SHA256 -LiteralPath $file.FullName).Hash
     }
     function Assert-Payload([string]$Root) {
+        Assert-Wintun $Root
         $files = @(Get-ChildItem -LiteralPath $Root -Force -Recurse -File)
         if ($files.Count -ne $hashes.Count) { throw 'Archive file count mismatch' }
         foreach ($file in $files) {

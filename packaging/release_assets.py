@@ -53,6 +53,12 @@ SIGNATURE = LATEST + '.sig'
 APP_ID = 'io.github.xiaoyumuxi.lumi'
 WINDOWS_EXES = {'Lumi.exe', 'Lumi-ui.exe', 'lumi-core.exe', 'rill.exe',
                 'lumi-tailscale.exe', 'lumi-tun-helper.exe'}
+# Exact bytes from the signed Wintun 0.14.1 distribution, not a local build.
+WINTUN_DLL = 'wintun/amd64/wintun.dll'
+WINTUN_SHA256 = {
+    WINTUN_DLL: 'e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce',
+    'wintun/LICENSE.txt': '183adac21e7d96c508c8fd34d394b7b6708bc81564ad1bad61ab66143a008cd2',
+}
 
 
 def updater_public():
@@ -82,6 +88,12 @@ def app_entries(zf, prefix=''):
     return entries
 
 
+def check_wintun_path(path):
+    parts = path.casefold().split('/')
+    require(path in WINTUN_SHA256 or (parts[0] != 'wintun' and 'wintun.dll' not in parts),
+            'Unexpected Wintun path: ' + path)
+
+
 def windows_layout(zf, tag, public, *, native=False, baseline=False):
     """Return False only for a complete, verified legacy nested baseline."""
     entries = app_entries(zf, 'Lumi/' if native else '')
@@ -90,7 +102,14 @@ def windows_layout(zf, tag, public, *, native=False, baseline=False):
     binaries = (WINDOWS_EXES - {'Lumi-ui.exe'} | {'ui/Lumi.exe'}) if nested else WINDOWS_EXES
     required = binaries | {resources + 'app.json', resources + 'assets/nsh-updater.json'}
     require(required <= entries.keys(), 'Incomplete Rust app')
+    # Older signed baselines may predate bundling. Never accept a partial pair.
+    if not baseline or WINTUN_SHA256.keys() & entries.keys():
+        for path, digest in WINTUN_SHA256.items():
+            require(path in entries and entries[path].file_size < 1024**2 and
+                    hashlib.sha256(zf.read(entries[path])).hexdigest() == digest,
+                    'Missing or invalid Wintun payload: ' + path)
     for path, item in entries.items():
+        check_wintun_path(path)
         parts = path.casefold().split('/')
         require(parts[0] not in ('lumi', 'nsh' if nested else 'ui')
                 and 'bundle.nshc' not in parts and 'nexa-core.exe' not in parts

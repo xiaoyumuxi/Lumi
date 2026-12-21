@@ -1,4 +1,5 @@
 """Real CLI and offline GitHub fixtures. Only disposable keys under packaging/."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -25,6 +26,8 @@ class NativeReleaseTests(unittest.TestCase):
         self.secret = (self.root / 'test.secret').read_text()
         self.updater = dict(github=ra.PUBLIC, publicKey=self.public)
         self.common = os.urandom(32000)
+        pins = {k: hashlib.sha256(k.encode()).hexdigest() for k in ra.WINTUN_SHA256}
+        self.enterContext(patch.object(ra, 'WINTUN_SHA256', pins))
         self.history = {'v0.0.7': dict(draft=False, prerelease=False, published_at='date',
                                        assets=[dict(name=n) for n in ra.update_zips('v0.0.7').values()])}
 
@@ -50,6 +53,9 @@ class NativeReleaseTests(unittest.TestCase):
                 if mac:
                     z.writestr('Contents/Info.plist', b'plist')
                     z.writestr('Contents/_CodeSignature/CodeResources', b'signature')
+                else:
+                    for path in ra.WINTUN_SHA256:
+                        z.writestr(path, path.encode())
                 z.writestr(resources + 'app.json', json.dumps(app))
                 z.writestr(resources + 'assets/nsh-updater.json', json.dumps(dict(app, **self.updater)))
         return dist
@@ -69,7 +75,8 @@ class NativeReleaseTests(unittest.TestCase):
             self.assertTrue(all(n.startswith('Lumi/') for n in app.namelist()))
             self.assertEqual(set(app.namelist()), {'Lumi/' + p for p in (
                 'Lumi.exe', 'Lumi-ui.exe', 'lumi-core.exe', 'rill.exe', 'lumi-tailscale.exe',
-                'lumi-tun-helper.exe', 'nsh/app.json', 'nsh/assets/nsh-updater.json')})
+                'lumi-tun-helper.exe', 'nsh/app.json', 'nsh/assets/nsh-updater.json',
+                'wintun/amd64/wintun.dll', 'wintun/LICENSE.txt')})
             self.assertEqual(app.read('Lumi/lumi-tailscale.exe'), self.common + tag.encode())
         assets = []
         for i, (name, meta) in enumerate(files.items(), 1):
@@ -154,6 +161,7 @@ class NativeReleaseTests(unittest.TestCase):
             files = {i.filename: (i, zf.read(i)) for i in zf.infolist()}
         bad = self.root / 'invalid.zip'
         for path in [*files, 'ui/Lumi.exe', 'UI/nsh/app.json', 'Lumi/nsh/app.json',
+                     'wintun.dll', 'WINtun.DLL', 'other/wintun.dll', 'wintun/x86/wintun.dll',
                      'nexa-core.exe', 'nsh/bundle.nshc', 'LUMI-UI.EXE', 'other/Lumi.exe']:
             with self.subTest(path=path):
                 with zipfile.ZipFile(bad, 'w') as zf:
@@ -169,6 +177,25 @@ class NativeReleaseTests(unittest.TestCase):
             zf.writestr('ui/nsh/app.json', b'{}')
         with self.assertRaisesRegex(ValueError, 'Mixed'):
             nr.verify(dist, tag, None, self.public)
+
+    def test_windows_wintun_pins_and_pre_bundle_baseline(self):
+        tag = 'v0.1.0'
+        source = self.stage(tag) / ra.update_zips(tag)['Windows-x64']
+        target = self.root / 'fixture.zip'
+        for changed in [None, *ra.WINTUN_SHA256]:
+            with zipfile.ZipFile(source) as src, zipfile.ZipFile(target, 'w') as dst:
+                for info in src.infolist():
+                    if changed is None and info.filename in ra.WINTUN_SHA256:
+                        continue
+                    dst.writestr(info, b'tampered' if info.filename == changed else src.read(info))
+            with zipfile.ZipFile(target) as zf:
+                with self.assertRaisesRegex(ValueError, 'Wintun'):
+                    ra.windows_layout(zf, tag, self.public)
+                if changed is None:
+                    self.assertTrue(ra.windows_layout(zf, tag, self.public, baseline=True))
+                else:
+                    with self.assertRaisesRegex(ValueError, 'Wintun'):
+                        ra.windows_layout(zf, tag, self.public, baseline=True)
 
     def test_previous_nested_windows_is_full_only(self):
         old, new = 'v0.1.0', 'v0.1.1'
