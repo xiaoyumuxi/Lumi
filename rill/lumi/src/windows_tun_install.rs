@@ -801,9 +801,13 @@ mod tests {
                         .unwrap(),
                 )
                 .unwrap();
+            let (words, remainder) = raw.as_chunks::<2>();
+            assert!(remainder.is_empty());
             let script = String::from_utf16(
-                &raw.chunks_exact(2)
-                    .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                &words
+                    .iter()
+                    .copied()
+                    .map(u16::from_le_bytes)
                     .collect::<Vec<_>>(),
             )
             .unwrap();

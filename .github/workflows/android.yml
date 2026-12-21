@@ -107,4 +107,4 @@ jobs:
           name: Lumi-arm64-test-only
           path: android/out/**/*.apk
           if-no-files-found: error
-          retention-days: 3
+          retention-days: 7

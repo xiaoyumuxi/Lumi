@@ -67,7 +67,9 @@ pub struct Peer {
 
 impl fmt::Debug for Peer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Peer").field("has_psk", &self.preshared_key.is_some()).finish_non_exhaustive()
+        f.debug_struct("Peer")
+            .field("has_psk", &self.preshared_key.is_some())
+            .finish_non_exhaustive()
     }
 }
 
