@@ -94,6 +94,10 @@ pub fn parse_with_lan(
             name: "Shadowsocks",
             udp: true,
         },
+        "wireguard" => super::lumi::Protocol {
+            name: "WireGuard",
+            udp: true,
+        },
         "trojan" => super::lumi::Protocol {
             name: "Trojan",
             udp: !args.clone().contains("--ws-host"),

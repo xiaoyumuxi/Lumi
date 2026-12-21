@@ -36,7 +36,7 @@ fn is_fake_destination(ip: IpAddr) -> bool {
 /// any address inside the FakeIP range is dropped so DIRECT never loops into
 /// TUN. Falls back to the system resolver (still with FakeIP filtering) only
 /// when the direct upstream lookup fails.
-async fn resolve_ips(target: &Target) -> io::Result<Vec<IpAddr>> {
+pub(super) async fn resolve_ips(target: &Target) -> io::Result<Vec<IpAddr>> {
     match &target.host {
         Host::Ip(ip) => {
             if is_fake_destination(*ip) {

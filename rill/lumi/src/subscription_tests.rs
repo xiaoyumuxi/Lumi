@@ -1872,7 +1872,10 @@ async fn wave5b_clash_airport_all_protocols_reality_obfs_insecure() {
         report.skipped[0].reason,
         "暂不支持旧版非 AEAD VMess（alterId > 0）"
     );
-    assert_eq!(report.skipped[1].reason, "暂不支持协议 wireguard");
+    assert_eq!(
+        report.skipped[1].reason,
+        "包含当前 Rill 暂不支持的传输或参数"
+    );
     assert!(
         report
             .warnings

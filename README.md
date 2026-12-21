@@ -14,6 +14,7 @@
 ## 核心特性
 
 - **多协议支持**：VLESS（TLS / WebSocket(WSS) / REALITY）、Hysteria 2（支持 Salamander 混淆）、Shadowsocks（AEAD）、Trojan、VMess（AEAD），以及 Direct 与回环 SOCKS5 出站；桌面端同时支持 HTTP CONNECT、SOCKS5 和 Mixed 本地入站及签名动态模块（ABI v3）。
+- **WireGuard（实验性）**：在配置页导入单 Peer 的 wg-quick `.conf` 或 Clash `type: wireguard` 节点。用户态出站支持 TCP、UDP。`.conf` 需包含 `Address`、`PrivateKey`、`PublicKey`、`Endpoint`、`AllowedIPs`，可选 `MTU`（1280–9000）和 `PersistentKeepalive`。Clash 未指定 `allowed-ips` 时允许已配置地址族的全部目标。域名通过 Rill 直连解析器解析，DNS 查询不经过隧道；不接受自定义 `DNS`、预共享密钥、多 Peer 或脚本。配置和备份含私钥，请妥善保存。
 - **分流与网络栈**：内置编译型规则引擎与 `.rrs` 规则集管理，支持零重启切换路由模式、有序前置分流（`exitRoute`）、内置 DNS / FakeIP、`allow-lan`，以及 macOS / Windows 系统代理和独立特权 TUN 助手（`lumi-tun-helper`，macOS 支持一键安装/卸载后台服务）。
 - **Tailscale 集成**：内置用户态 Tailscale 助手（`lumi-tailscale`），支持无订阅的 Tailscale-only 模式（可按模式与规则走 Exit Node）及与代理共存路由，并保留可选的官方客户端联动。
 - **可观测与日常管理**：实时连接列表与速率监控、批量测速与节点热切换、连通性检测、日志与指标查看、配置备份与恢复。
