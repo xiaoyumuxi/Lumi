@@ -24,7 +24,7 @@ def write_update_zip(app_dir: Path, dst: Path):
 
 
 def verify_windows_zip(app_dir, archive):
-    desktop.windows_code(app_dir)
+    desktop.verify_windows(app_dir, None)
     expected = desktop.windows_hashes(app_dir)
     with zipfile.ZipFile(archive) as zf:
         desktop.require(sorted(zf.namelist()) == sorted(expected), 'Windows update file mismatch')

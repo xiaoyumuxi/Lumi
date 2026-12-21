@@ -1545,6 +1545,12 @@ fn merge_settings_patch(obj: &serde_json::Map<String, V>, next: &mut V) -> Resul
 async fn patch(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
     let mut d = s.lock().await;
     let obj = body.as_object().ok_or_else(|| bad("object required"))?;
+    // A second window must not change the requested state mid-authorization.
+    let _tun_guard = if obj.contains_key("tunMode") || obj.contains_key("fakeIp") {
+        reserve_tun_admin(d.tun_service.is_dry_run()).map_err(bad)?
+    } else {
+        None
+    };
     let mut next = d.settings.clone();
     merge_settings_patch(obj, &mut next).map_err(bad)?;
     config::validate(&next).map_err(bad)?;
@@ -1644,9 +1650,81 @@ async fn manage(State(s): State<Shared>, RoutePath(action): RoutePath<String>) -
     .map_err(bad)?;
     Ok(Json(d.status()))
 }
+// Native Windows health lives in the helper, not in the client. Keep the
+// synchronous pipe exchange off the daemon's single-threaded runtime and
+// outside its mutex. Dry-run and macOS use the original client's local state.
+async fn windows_health_snapshot(s: &Shared) -> Option<V> {
+    if !cfg!(windows) || s.lock().await.tun_service.is_dry_run() {
+        return None;
+    }
+    Some(
+        tokio::task::spawn_blocking(|| {
+            crate::tun_service::TunServiceClient::with_dry_run(false).status()
+        })
+        .await
+        .unwrap_or_else(|e| json!({"platform":"windows","error":e.to_string()})),
+    )
+}
+
 async fn tun_service_status(State(s): State<Shared>) -> Json<V> {
-    let d = s.lock().await;
-    Json(d.tun_service.status())
+    if let Some(service) = windows_health_snapshot(&s).await {
+        return Json(service);
+    }
+    Json(s.lock().await.tun_service.status())
+}
+
+// One system service per Windows machine. Retain the reservation even if the
+// caller disconnects or times out while a blocking UAC operation is running.
+static TUN_ADMIN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn tun_admin_task(
+    guard: Option<tokio::sync::MutexGuard<'static, ()>>,
+    deadline: Duration,
+    operation: impl FnOnce() -> Result<(), String> + Send + 'static,
+) -> Result<Option<tokio::sync::MutexGuard<'static, ()>>, String> {
+    let bounded = guard.is_some();
+    let task = tokio::task::spawn_blocking(move || operation().map(|_| guard));
+    let result = if bounded {
+        tokio::time::timeout(deadline, task)
+            .await
+            .map_err(|_| "TUN 管理员操作超时，请稍后检查服务状态")?
+    } else {
+        task.await
+    };
+    result.map_err(|e| format!("TUN 服务任务失败: {e}"))?
+}
+
+fn reserve_tun_admin(
+    dry_run: bool,
+) -> Result<Option<tokio::sync::MutexGuard<'static, ()>>, String> {
+    if cfg!(windows) && !dry_run {
+        return TUN_ADMIN
+            .try_lock()
+            .map(Some)
+            .map_err(|_| "TUN 服务操作正在进行".into());
+    }
+    Ok(None)
+}
+
+fn disable_tun_setting(d: &mut Daemon) -> Result<(), String> {
+    if d.settings["tunMode"] == true {
+        let mut next = d.settings.clone();
+        next["tunMode"] = json!(false);
+        config::validate(&next).map_err(|e| format!("关闭 TUN 设置失败: {e}"))?;
+        save(&d.dir.join("settings.json"), &next).map_err(|e| format!("保存设置失败: {e}"))?;
+        d.settings = next;
+    }
+    Ok(())
+}
+
+async fn tun_service_result(s: &Shared) -> Reply {
+    let health = windows_health_snapshot(s).await;
+    let mut d = s.lock().await;
+    d.check();
+    let status = d.status_with_tun(health.unwrap_or_else(|| d.tun_service.status()));
+    Ok(Json(
+        json!({"ok":true, "tunService":status["tunService"], "status":status}),
+    ))
 }
 
 async fn tun_service_plan() -> Json<V> {
@@ -1668,12 +1746,12 @@ async fn tun_service_install(State(s): State<Shared>, body: Bytes) -> Reply {
             Some(_) => return Err(bad("enableTun 必须为布尔值")),
         }
     };
-    let dry_run = { s.lock().await.tun_service.is_dry_run() };
-    tokio::task::spawn_blocking(move || {
+    let dry_run = s.lock().await.tun_service.is_dry_run();
+    let guard = reserve_tun_admin(dry_run).map_err(bad)?;
+    let _guard = tun_admin_task(guard, Duration::from_secs(90), move || {
         crate::tun_service::TunServiceClient::install_blocking(dry_run)
     })
     .await
-    .map_err(|e| bad(format!("安装独立提权 TUN 服务任务失败: {e}")))?
     .map_err(bad)?;
     let mut d = s.lock().await;
     d.logs.push("info", "daemon", "安装独立提权 TUN 服务成功");
@@ -1684,50 +1762,40 @@ async fn tun_service_install(State(s): State<Shared>, body: Bytes) -> Reply {
         config::validate(&next).map_err(bad)?;
         d.apply(next, false).await.map_err(bad)?;
     }
-    Ok(Json(json!({
-        "ok": true,
-        "tunService": d.tun_service.status(),
-        "status": d.status(),
-    })))
+    drop(d);
+    tun_service_result(&s).await
 }
 
 async fn tun_service_uninstall(State(s): State<Shared>) -> Reply {
     let dry_run = {
         let mut d = s.lock().await;
-        if d.tun_service.is_active()
-            && let Err(e) = d.tun_service.stop()
-        {
-            d.logs
-                .push("error", "daemon", &format!("停止独立 TUN 服务失败: {e}"));
-        }
-        if d.settings["tunMode"] == true {
-            let prev = d.settings.clone();
-            d.settings["tunMode"] = json!(false);
-            if let Err(e) = config::validate(&d.settings) {
-                d.settings = prev;
-                return Err(bad(format!("关闭 TUN 设置失败: {e}")));
+        if !cfg!(windows) {
+            if d.tun_service.is_active()
+                && let Err(e) = d.tun_service.stop()
+            {
+                d.logs
+                    .push("error", "daemon", &format!("停止独立 TUN 服务失败: {e}"));
             }
-            if let Err(e) = save(&d.dir.join("settings.json"), &d.settings) {
-                d.settings = prev;
-                return Err(bad(format!("保存设置失败: {e}")));
-            }
+            disable_tun_setting(&mut d).map_err(bad)?;
         }
         d.tun_service.is_dry_run()
     };
-    tokio::task::spawn_blocking(move || {
+    // On Windows SCM stops the helper (including pending jobs) after UAC
+    // approval. Never stop it or persist a change before that approval.
+    let guard = reserve_tun_admin(dry_run).map_err(bad)?;
+    let _guard = tun_admin_task(guard, Duration::from_secs(90), move || {
         crate::tun_service::TunServiceClient::uninstall_blocking(dry_run)
     })
     .await
-    .map_err(|e| bad(format!("卸载独立提权 TUN 服务任务失败: {e}")))?
     .map_err(bad)?;
     let mut d = s.lock().await;
     d.tun_service.clear_state();
+    if cfg!(windows) {
+        disable_tun_setting(&mut d).map_err(bad)?;
+    }
     d.logs.push("info", "daemon", "卸载独立提权 TUN 服务成功");
-    Ok(Json(json!({
-        "ok": true,
-        "tunService": d.tun_service.status(),
-        "status": d.status(),
-    })))
+    drop(d);
+    tun_service_result(&s).await
 }
 
 async fn configs_get(State(s): State<Shared>) -> Json<V> {
@@ -1744,9 +1812,11 @@ fn query_value<'a>(query: &'a str, key: &str) -> Option<&'a str> {
 }
 
 async fn status(State(s): State<Shared>) -> Json<V> {
+    let tun = windows_health_snapshot(&s).await;
     let (mut st, active, pid) = {
         let mut d = s.lock().await;
-        let mut st = d.status();
+        d.check();
+        let mut st = d.status_with_tun(tun.unwrap_or_else(|| d.tun_service.status()));
         let health = match d.worker.as_ref() {
             Some(worker) => Some((worker.pid(), worker.health().await.ok())),
             None => None,
@@ -2296,6 +2366,49 @@ mod tun_service_api_tests {
     }
 
     #[tokio::test]
+    async fn windows_tun_health_is_one_snapshot_not_the_saved_preference() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = fixture(dir.path(), true);
+        let d = s.lock().await;
+        for (pending, active, error) in [
+            (true, false, None),
+            (false, true, None),
+            (false, false, Some("Wintun 探测失败")),
+        ] {
+            let service =
+                json!({"platform":"windows", "pending":pending,"active":active,"error":error});
+            let st = d.status_with_tun(service.clone());
+            assert_eq!(st["tunService"], service);
+            assert_eq!(st["tunActive"], active);
+            assert_eq!(st["tunPending"], pending);
+            assert_eq!(st["tunError"], json!(error));
+        }
+    }
+
+    #[tokio::test]
+    async fn admin_timeout_does_not_allow_another_prompt_until_task_exits() {
+        static GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let task = tun_admin_task(
+            Some(GATE.try_lock().unwrap()),
+            Duration::from_millis(20),
+            move || {
+                rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                Ok(())
+            },
+        );
+        assert!(task.await.unwrap_err().contains("超时"));
+        assert!(GATE.try_lock().is_err());
+        tx.send(()).unwrap();
+        let guard = tokio::time::timeout(Duration::from_secs(1), GATE.lock())
+            .await
+            .unwrap();
+        let cancelled = tun_admin_task(Some(guard), Duration::from_secs(1), || Err("取消".into()));
+        assert_eq!(cancelled.await.unwrap_err(), "取消");
+        assert!(GATE.try_lock().is_ok());
+    }
+
+    #[tokio::test]
     async fn install_endpoint_accepts_empty_body_and_enables_tun() {
         let dir = tempfile::tempdir().unwrap();
         let s = fixture(dir.path(), false);
@@ -2342,6 +2455,30 @@ mod tun_service_api_tests {
             tun_service_install(State(s.clone()), Bytes::from_static(b"not-json"))
                 .await
                 .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_enable_preserves_both_preferences() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = fixture(dir.path(), false);
+        let saved = std::fs::read(dir.path().join("settings.json")).unwrap();
+        // A valid dry-run install but the subsequent settings save fails.
+        let before = {
+            let mut d = s.lock().await;
+            d.dir = dir.path().join("settings.json");
+            d.settings.clone()
+        };
+        let result = tun_service_install(
+            State(s.clone()),
+            Bytes::from_static(br#"{"enableTun":true}"#),
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(s.lock().await.settings, before);
+        assert_eq!(
+            std::fs::read(dir.path().join("settings.json")).unwrap(),
+            saved
         );
     }
 

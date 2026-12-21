@@ -344,7 +344,8 @@ impl Ui {
         let want_logs = tab == 6 && !self.logs_paused.get_untracked();
         let want_connectivity = tab == 7 && self.conn_targets.get_untracked().is_null();
         let want_connections = tab == 5;
-        let want_tun_service = tab == 8;
+        // Windows /status already includes the same named-pipe health snapshot.
+        let want_tun_service = tab == 8 && !cfg!(windows);
         if tail && self.status.get_untracked().is_null() {
             self.status.set(json!({}));
         }

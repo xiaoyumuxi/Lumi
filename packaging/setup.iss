@@ -23,6 +23,26 @@ Name: "{userprograms}\Lumi"; Filename: "{app}\Lumi.exe"
 Name: "{userdesktop}\Lumi"; Filename: "{app}\Lumi.exe"; Tasks: desktopicon
 
 [Code]
+{ The NSH per-user uninstaller is not a trusted elevation broker. Keep the
+  signed app available for UAC cleanup; never run per-user code as admin, or
+  remove a shared driver. Upgrades and other users' installs are unaffected. }
+function InitializeUninstall(): Boolean;
+var
+  Image, Prefix, Sid: String;
+begin
+  Result := True;
+  Prefix := '"C:\Program Files\LumiTun\lumi-tun-helper.exe" --service ';
+  if not RegQueryStringValue(HKLM64, 'SYSTEM\CurrentControlSet\Services\LumiTunService',
+                             'ImagePath', Image) then Exit;
+  if CompareText(Copy(Image, 1, Length(Prefix)), Prefix) <> 0 then Exit;
+  Sid := Copy(Image, Length(Prefix) + 1, Length(Image));
+  if not RegKeyExists(HKU, Sid) then Exit;
+  Log('Lumi TUN still installed; service removal requires separate UAC approval.');
+  Result := SuppressibleMsgBox(
+    'Lumi TUN is still installed. To remove it, cancel and use Lumi Settings > TUN before uninstalling. Continue and keep the system service?',
+    mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) = IDYES;
+end;
+
 function FileAttributes(Path: String): Cardinal;
   external 'GetFileAttributesW@kernel32.dll stdcall';
 

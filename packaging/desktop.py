@@ -12,6 +12,7 @@ import argparse
 import filecmp
 import hashlib
 import http.client
+import io
 import json
 import os
 from pathlib import Path
@@ -24,7 +25,10 @@ import struct
 import subprocess
 import tempfile
 import time
+import urllib.request
 import zipfile
+
+import release_assets as ra
 
 
 HERE = Path(__file__).resolve().parent
@@ -111,6 +115,28 @@ WINDOWS_BINARIES = ('Lumi.exe', 'lumi-core.exe', 'rill.exe', 'lumi-tailscale.exe
                     'lumi-tun-helper.exe', 'Lumi-ui.exe')
 
 
+WINTUN_URL = 'https://www.wintun.net/builds/wintun-0.14.1.zip'
+WINTUN_ZIP_SHA256 = '07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51'
+WINTUN_SIGNER = 'DF98E075A012ED8C86FBCF14854B8F9555CB3D45'  # WireGuard LLC
+
+
+def stage_wintun(app):
+    # Prebuilt Binaries License §3(d): distribute the exact DLL alongside its API consumer.
+    with urllib.request.urlopen(WINTUN_URL, timeout=60) as response:
+        data = response.read(1024 * 1024 + 1)
+    require(len(data) <= 1024 * 1024 and hashlib.sha256(data).hexdigest() == WINTUN_ZIP_SHA256,
+            'Wintun ZIP SHA256 mismatch')
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        (app / 'wintun').mkdir()
+        (app / 'wintun/amd64').mkdir()
+        for name, digest in ra.WINTUN_SHA256.items():
+            member = 'wintun/bin/amd64/wintun.dll' if name == ra.WINTUN_DLL else name
+            payload = archive.read(member)
+            require(hashlib.sha256(payload).hexdigest() == digest, 'Wintun SHA256 mismatch: ' + name)
+            with (app / name).open('xb') as dst:
+                dst.write(payload)
+
+
 def windows_entries(root):
     # Apply Windows collision rules even when cross-building on a case-sensitive host.
     seen = set()
@@ -133,8 +159,9 @@ def stage_windows(out, app):
     source = runner.parent
     require(source.resolve() == source.absolute() and not os.path.lexists(app),
             'Unsafe Windows staging directory')
-    reserved = {name.casefold() for name in WINDOWS_BINARIES} | {'ui'}
+    reserved = {name.casefold() for name in WINDOWS_BINARIES} | {'ui', 'wintun'}
     for path in windows_entries(source):
+        require(path.name.casefold() != 'wintun.dll', f'Windows payload collision: {path}')
         if path.parent == source and path != runner:
             require(path.name.casefold() not in reserved, f'Windows payload collision: {path}')
     require((source / 'nsh/app.json').is_file(), 'Missing NSH app.json')
@@ -245,13 +272,22 @@ def windows_code(app):
 
 
 def verify_windows(app, credentials):
-    for path in windows_code(app):
+    files = windows_code(app)
+    for name, digest in ra.WINTUN_SHA256.items():
+        path = app / name
+        require(path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == digest,
+                'Missing or invalid Wintun payload: ' + name)
+    for path in files:
+        vendor = path.relative_to(app).as_posix() == ra.WINTUN_DLL
+        require(vendor or path.name.casefold() != 'wintun.dll', f'Unexpected Wintun path: {path}')
         if credentials:
             run('signtool.exe', 'verify', '/pa', '/all', '/v', '/tw', path)
+        if credentials or (vendor and platform.system() == 'Windows'):
+            thumb = WINTUN_SIGNER if vendor else credentials[0]
             run('powershell.exe', '-NoProfile', '-NonInteractive', '-Command',
                 '$s = Get-AuthenticodeSignature -LiteralPath $env:LUMI_VERIFY_FILE; '
                 "if ($s.Status -ne 'Valid' -or !$s.TimeStamperCertificate -or "
-                f"$s.SignerCertificate.Thumbprint -ne '{credentials[0]}') {{exit 1}}",
+                f"$s.SignerCertificate.Thumbprint -ne '{thumb}') {{exit 1}}",
                 env=dict(os.environ, LUMI_VERIFY_FILE=str(path)))
     return app
 
@@ -325,6 +361,8 @@ def build(work, mac, credentials):
             for path in windows_code(app):
                 run('signtool.exe', 'sign', '/s', 'My', '/sha1', thumb, '/fd', 'SHA256',
                     '/tr', timestamp, '/td', 'SHA256', path)
+        # Never expose the vendor DLL to our signing pass.
+        stage_wintun(app)
         expected = windows_hashes(app)
         with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED) as output:
             for path in app.rglob('*'):

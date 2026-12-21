@@ -2026,11 +2026,16 @@ fn settings(ui: Ui) -> View {
                         });
                     })))
         }));
-    let tun_card = group("TUN 全局接管（增强模式）", "把整台电脑的网络流量都接过来，适合终端、游戏等不认系统代理的软件", None)
+    let (tun_title, tun_description) = if cfg!(windows) {
+        ("Windows TUN（仅 IPv4 FakeIP）", "仅处理 IPv4 FakeIP 地址范围内的流量，不接管默认路由或 IPv6。")
+    } else {
+        ("TUN 全局接管（增强模式）", "把整台电脑的网络流量都接过来，适合终端、游戏等不认系统代理的软件")
+    };
+    let tun_card = group(tun_title, tun_description, None)
                 .child(dynamic(move || {
                     let status = ui.status.get();
                     let fetched = ui.tun_service.get();
-                    let service = if fetched.is_object() {
+                    let service = if !cfg!(windows) && fetched.is_object() {
                         fetched
                     } else {
                         status["tunService"].clone()
@@ -2056,7 +2061,11 @@ fn settings(ui: Ui) -> View {
                     } else {
                         ("未安装", Tone::Slate)
                     };
-                    let tun_on = status["tunActive"] == true || s["tunMode"] == true;
+                    let tun_on = if cfg!(windows) {
+                        windows_tun::requested(&status)
+                    } else {
+                        status["tunActive"] == true || s["tunMode"] == true
+                    };
                     let fake_on = status["fakeIp"] == true || s["fakeIp"] == true;
                     let message = string(&service, "message").to_owned();
                     let install_hint = string(&service, "installHint").to_owned();
@@ -2101,11 +2110,22 @@ fn settings(ui: Ui) -> View {
                                     false,
                                 )),
                         );
+                    if cfg!(windows) {
+                        let (label, tone) = windows_tun::feedback(&status);
+                        body = body.child(row().child(badge(if label == "TUN" { "TUN 已关闭" } else { label }, tone, false)));
+                        let error = string(&service, "error");
+                        if !error.is_empty() && error != message {
+                            body = body.child(note(error.to_owned()));
+                        }
+                    }
                     if !message.is_empty() {
                         body = body.child(note(message));
                     }
-                    let one_click_hint =
-                        "点击一键安装后将弹出 macOS 管理员密码 / Touch ID 授权框，仅需授权一次";
+                    let one_click_hint = if cfg!(windows) {
+                        "开启时将先确认，再请求 Windows 管理员授权安装或启动服务。"
+                    } else {
+                        "点击一键安装后将弹出 macOS 管理员密码 / Touch ID 授权框，仅需授权一次"
+                    };
                     if !install_hint.is_empty() {
                         let hint = if !running && can_one_click {
                             format!("安装提示 · {install_hint} · {one_click_hint}")
@@ -2118,6 +2138,9 @@ fn settings(ui: Ui) -> View {
                     }
                     let tun_toggle = toggle(tun_on,
                         move || {
+                            if cfg!(windows) {
+                                return windows_tun::toggle(ui);
+                            }
                             if tun_on {
                                 ui.request(
                                     "/api/v1/settings",
@@ -2172,13 +2195,22 @@ fn settings(ui: Ui) -> View {
                         move || ui.tun_plan_open.update(|v| *v = !*v),
                     );
                     let mut section = view();
-                    if running || !can_one_click || tun_on {
+                    if cfg!(windows) || running || !can_one_click || tun_on {
                         section = section.child(setting("启用 TUN 模式", "如果只用浏览器上网，开上面的「系统代理」就够了。开启 TUN 时会同时启用 FakeIP。", tun_toggle));
                     }
-                    section = section.child(setting("免密提权服务", "安装一次后台服务，之后开关 TUN 不用每次输入电脑密码。",
-                        button("检查状态", false, move || ui.refresh())));
+                    let (title, hint) = if cfg!(windows) {
+                        ("Windows TUN 服务", "服务运行不代表隧道已激活，需等待内核和 Wintun 探测通过。")
+                    } else {
+                        ("免密提权服务", "安装一次后台服务，之后开关 TUN 不用每次输入电脑密码。")
+                    };
+                    section = section.child(setting(title, hint, button("检查状态", false, move || ui.refresh())));
                     let mut actions = row();
-                    if running {
+                    if cfg!(windows) {
+                        actions = actions.child(fake_ip_toggle);
+                        if installed || running {
+                            actions = actions.child(button("卸载 TUN 服务", false, move || windows_tun::uninstall(ui)));
+                        }
+                    } else if running {
                         actions = actions
                             .child(fake_ip_toggle)
                             .child(button("重装服务", false, move || {
@@ -2277,7 +2309,7 @@ fn settings(ui: Ui) -> View {
                                 ui.copy_text("安装命令", copy_all.clone());
                             }));
                         }
-                        body = body.child(settings_layer("提权服务安装命令", "TUN 全局接管（增强模式）", true,
+                        body = body.child(settings_layer("提权服务安装命令", tun_title, true,
                             content, footer.child(button("关闭", true, close)), close));
                     }
                     section.child(body)
