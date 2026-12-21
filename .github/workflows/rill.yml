@@ -3,10 +3,14 @@ on:
   pull_request:
     paths: ['start.sh', 'start.ps1', 'rill/**', '.github/workflows/rill*.yml', '.gitignore']
   push:
+    branches: [main]
     paths: ['start.sh', 'start.ps1', 'rill/**', '.github/workflows/rill*.yml', '.gitignore']
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   verify:
     strategy:
@@ -29,6 +33,14 @@ jobs:
       - run: rustup default stable
       - run: rustup component add rustfmt clippy
       - run: cargo fmt --all --check
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: |
+            rill
+            rill/modules/direct
+            rill/modules/vless
+            rill/modules/hy2
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
       - run: cargo test --locked --workspace --no-default-features

@@ -111,7 +111,7 @@ jobs:
             packaging/out/*.exe
             packaging/out/*.update.zip
           if-no-files-found: error
-          retention-days: 3
+          retention-days: 7
 
   android:
     needs: prepare
@@ -208,7 +208,7 @@ jobs:
           name: release-android-arm64
           path: android/out/**/*.apk
           if-no-files-found: error
-          retention-days: 3
+          retention-days: 7
 
   publish:
     needs: [prepare, desktop, android]
