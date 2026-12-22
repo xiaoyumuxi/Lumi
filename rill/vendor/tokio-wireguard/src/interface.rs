@@ -99,6 +99,7 @@ pub trait ToInterface {
 struct Shared {
     is_closed: AtomicBool,
     notify_closed: Notify,
+    listen_port: u16,
     options: Options,
     rng: AtomicXorShift32,
 }
@@ -206,6 +207,7 @@ impl Interface {
         let shared = Arc::new(Shared {
             is_closed: AtomicBool::new(false),
             notify_closed: Notify::new(),
+            listen_port: tunnel.listen_port()?,
             options,
             rng: AtomicXorShift32::from_entropy(),
         });
@@ -351,6 +353,11 @@ impl Interface {
 
     pub(crate) fn error() -> io::Error {
         io::Error::new(io::ErrorKind::BrokenPipe, "interface is closed")
+    }
+
+    /// The UDP port this interface listens on, also when the system chose it.
+    pub fn listen_port(&self) -> u16 {
+        self.shared.listen_port
     }
 
     pub(crate) fn request_poll(&self) {
