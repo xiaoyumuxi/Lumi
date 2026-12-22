@@ -236,7 +236,16 @@ impl TcpStream {
     }
     /// [`tokio::net::TcpStream::set_nodelay`]
     pub fn set_nodelay(&mut self, nodelay: bool) -> Result<()> {
-        self.socket.with(|s| s.set_nagle_enabled(!nodelay))
+        let wake = self.socket.with(|s| {
+            let wake = nodelay && s.nagle_enabled() && s.send_queue() != 0;
+            s.set_nagle_enabled(!nodelay);
+            wake
+        })?;
+        // A short write may already be waiting for an ACK under Nagle.
+        if wake {
+            self.interface().request_poll();
+        }
+        Ok(())
     }
 
     /// [`tokio::net::TcpStream::ttl`]
@@ -764,5 +773,89 @@ impl Evented for Socket<'static> {
 
     fn register_write_waker(&mut self, waker: &Waker) {
         self.register_send_waker(waker)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TcpListener, TcpStream};
+    use crate::{config, x25519, Config, Interface};
+    use std::{net::SocketAddr, time::Duration};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::UdpSocket,
+        time::timeout,
+    };
+
+    #[tokio::test]
+    async fn enabling_nodelay_releases_a_queued_write_before_ack() {
+        timeout(Duration::from_secs(5), async {
+            let relay = UdpSocket::bind("[::1]:0").await.unwrap();
+            let endpoint = relay.local_addr().unwrap();
+            let server = std::net::UdpSocket::bind("[::1]:0").unwrap().local_addr().unwrap();
+            let make = |address: &str, remote: &str, private_key, public_key, listen_port| {
+                Interface::new(Config {
+                    interface: config::Interface {
+                        address: address.parse().unwrap(),
+                        private_key,
+                        listen_port,
+                        mtu: None,
+                    },
+                    peers: vec![config::Peer {
+                        endpoint: Some(endpoint),
+                        public_key,
+                        allowed_ips: vec![remote.parse().unwrap()],
+                        preshared_key: None,
+                        persistent_keepalive: None,
+                    }],
+                }).unwrap()
+            };
+            let (a, ap) = x25519::keypair();
+            let (b, bp) = x25519::keypair();
+            let left = "192.0.2.1/32";
+            let right = "192.0.2.2/32";
+            let receiver = make(right, left, b, ap, Some(server.port()));
+            let sender = make(left, right, a, bp, None);
+            let addr: SocketAddr = "192.0.2.2:8080".parse().unwrap();
+            let listener = TcpListener::bind(addr, &receiver).await.unwrap();
+            let mut packet = [0; 2048];
+            let mut client = None;
+            let handshake = async {
+                loop {
+                    let (n, from) = relay.recv_from(&mut packet).await.unwrap();
+                    let dest = if from == server {
+                        client.unwrap()
+                    } else {
+                        client = Some(from);
+                        server
+                    };
+                    relay.send_to(&packet[..n], dest).await.unwrap();
+                }
+            };
+            let (tx, rx) = tokio::select! {
+                _ = handshake => unreachable!(),
+                pair = async { tokio::join!(TcpStream::connect(addr, &sender), listener.accept()) } => pair,
+            };
+            let mut tx = tx.unwrap();
+            let mut rx = rx.unwrap().0;
+            // Forward only outbound data: no ACK can release the second byte.
+            let forward = async {
+                loop {
+                    let (n, from) = relay.recv_from(&mut packet).await.unwrap();
+                    if Some(from) == client {
+                        relay.send_to(&packet[..n], server).await.unwrap();
+                    }
+                }
+            };
+            let check = async {
+                tx.write_all(b"a").await.unwrap();
+                assert_eq!(rx.read_u8().await.unwrap(), b'a');
+                tx.write_all(b"b").await.unwrap();
+                assert!(timeout(Duration::from_millis(10), rx.read_u8()).await.is_err());
+                tx.set_nodelay(true).unwrap();
+                assert_eq!(timeout(Duration::from_millis(50), rx.read_u8()).await.unwrap().unwrap(), b'b');
+            };
+            tokio::select! { _ = forward => unreachable!(), _ = check => {} }
+        }).await.unwrap();
     }
 }
