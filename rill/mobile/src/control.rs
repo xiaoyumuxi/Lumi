@@ -19,7 +19,6 @@ use store::{Store, text};
 #[path = "control_tests.rs"]
 mod tests;
 
-const STOP: &str = "请先断开 VPN";
 const INVALID: &str = "无效操作";
 const CHECKS: [(&str, &str); 4] = [
     ("Google", "https://www.gstatic.com/generate_204"),
@@ -182,6 +181,49 @@ fn snapshot(dir: &Path, db: &Store, session: Option<&Session>, tab: u64) -> Valu
     out
 }
 
+/// Changes a running tunnel takes without interrupting its connections.
+fn in_place(op: &str) -> bool {
+    matches!(op, "select" | "mode" | "rules" | "protocolRouting")
+}
+
+/// Whether the packet path must be rebuilt to go from `old` to `new`.
+fn tunnel_differs(old: &Store, new: &Store) -> bool {
+    let node = |db: &Store| {
+        db.active()
+            .map(|p| ["id", "rawConfig", "selectedNode"].map(|key| p[key].clone()))
+    };
+    node(old) != node(new) || old.dns() != new.dns()
+}
+
+/// Save a change and bring the running tunnel in line with it.
+fn change(
+    dir: &Path,
+    db: &mut Store,
+    q: &Value,
+    report: Option<Value>,
+    session: &mut Option<Session>,
+) -> Result<(), String> {
+    let op = text(q, "op")?;
+    if in_place(op) {
+        return mutate(
+            dir,
+            db,
+            q,
+            session.as_ref().map(|s| s.live.as_ref()),
+            report,
+        );
+    }
+    if session.is_some() && op == "delete" && q["id"] == db.settings["activeProfileId"] {
+        return Err("正在使用的订阅不能删除，请先切换到其他订阅或断开 VPN".into());
+    }
+    let before = db.clone();
+    mutate(dir, db, q, None, report)?;
+    if tunnel_differs(&before, db) {
+        reload(dir, session, &before)?;
+    }
+    Ok(())
+}
+
 fn mutate(
     dir: &Path,
     db: &mut Store,
@@ -190,8 +232,8 @@ fn mutate(
     report: Option<Value>,
 ) -> Result<(), String> {
     let op = text(q, "op")?;
-    if live.is_some() && !matches!(op, "select" | "mode" | "rules" | "protocolRouting") {
-        return Err(STOP.into());
+    if live.is_some() && !in_place(op) {
+        return Err(INVALID.into());
     }
     // Edit a copy: a rejected change must leave the caller's state alone.
     let mut next = db.clone();
@@ -386,21 +428,20 @@ pub fn request(dir: &Path, q: &Value) -> Result<Value, String> {
             return Ok(json!({"backup": raw}));
         }
         "backup_import" => {
-            if guard.is_some() {
-                return Err(STOP.into());
-            }
             let raw = text(q, "raw")?.trim();
             if raw.is_empty() {
                 return Err("请先粘贴备份 JSON".into());
             }
             let incoming: Value =
                 serde_json::from_str(raw).map_err(|_| "备份格式无效，请检查 JSON 内容")?;
-            let was_tailscale = db.active_is_tailscale();
+            let before = db.clone();
             routing::restore(dir, &mut db, &incoming)?;
-            if state::Helper::after(was_tailscale, db.active_is_tailscale()) == state::Helper::Stop
+            if state::Helper::after(before.active_is_tailscale(), db.active_is_tailscale())
+                == state::Helper::Stop
             {
                 tailscale::manager(dir)?.disable_and_stop();
             }
+            reload(dir, &mut guard, &before)?;
             log("info", "已从备份恢复移动端配置");
             return Ok(json!({"restored": true}));
         }
@@ -549,9 +590,6 @@ pub fn request(dir: &Path, q: &Value) -> Result<Value, String> {
     }
     let mut report = None;
     if op == "update" {
-        if guard.is_some() {
-            return Err(STOP.into());
-        }
         let i = state::position(&db.profiles, text(q, "id")?).ok_or("请选择有效配置")?;
         let p = db.profiles[i].clone();
         text(&p, "url").map_err(|_| "本地配置请重新导入")?;
@@ -567,13 +605,7 @@ pub fn request(dir: &Path, q: &Value) -> Result<Value, String> {
             return Err("配置已变化，请重试".into());
         }
     }
-    mutate(
-        dir,
-        &mut db,
-        q,
-        guard.as_ref().map(|s| s.live.as_ref()),
-        report,
-    )?;
+    change(dir, &mut db, q, report, &mut guard)?;
     Ok(json!({}))
 }
 

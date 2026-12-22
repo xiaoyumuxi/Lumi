@@ -233,7 +233,13 @@ fn session_snapshot_limits_history_and_connection_visibility() {
     let task = thread::spawn(move || {
         let _ = rx.blocking_recv();
     });
-    let session = Session { live, stop, task };
+    let fd = std::os::unix::net::UnixDatagram::unbound().unwrap().into();
+    let session = Session {
+        live,
+        stop,
+        task,
+        fd,
+    };
     let home = snapshot(tmp.path(), &db, Some(&session), 0);
     assert_eq!(home["status"]["coreState"], "running");
     assert_eq!(home["status"]["samples"].as_array().unwrap().len(), 24);
@@ -345,13 +351,81 @@ async fn hot_changes_commit_before_switching() {
     for op in ["activate", "delete", "update", "dns"] {
         assert_eq!(
             mutate(dir, &mut db, &json!({"op":op}), Some(&live), None).unwrap_err(),
-            STOP
+            INVALID
         );
     }
     live.up.store(32, Relaxed);
     live.down.store(64, Relaxed);
     live.sample((0, 0), Duration::from_secs(2));
     assert_eq!(live.samples.lock().unwrap()[0], (16, 32));
+}
+
+/// Profile, subscription and DNS changes take over an open tunnel; one that
+/// cannot start leaves the previous configuration running.
+#[test]
+fn profile_changes_keep_the_tunnel_open() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let first = import(dir);
+    let second = import(dir);
+    let mut db = store::read(dir).unwrap();
+    let (fd, _peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
+    let mut session = Some(launch(dir, fd.into()).unwrap());
+    let running = |session: &Option<Session>| {
+        let s = session.as_ref().unwrap();
+        assert!(!s.task.is_finished());
+        Arc::as_ptr(&s.live)
+    };
+    let mut live = running(&session);
+    let update = |id: &str| json!({"op":"update","id":id});
+    let mut apply = |session: &mut Option<Session>, q: Value, report, restarts: bool| {
+        change(dir, &mut db, &q, report, session).unwrap();
+        let now = running(session);
+        assert_eq!(now != live, restarts, "{q}");
+        live = now;
+        assert_eq!(store::read(dir).unwrap(), db);
+    };
+    apply(&mut session, json!({"op":"select","name":"B"}), None, false);
+    // Refreshing another subscription does not touch the tunnel.
+    let same = || Some(profile::report(RAW).unwrap());
+    let moved = profile::report(&RAW.replace("port: 443", "port: 8443")).unwrap();
+    apply(&mut session, update(&first), same(), false);
+    apply(&mut session, update(&second), Some(moved), true);
+    assert_eq!(session.as_ref().unwrap().live.pool.active_name(), "B");
+    apply(
+        &mut session,
+        json!({"op":"activate","id":first}),
+        None,
+        true,
+    );
+    assert_eq!(session.as_ref().unwrap().live.pool.active_name(), "A");
+    let dns = json!({"fakeIp":true,"directServer":"192.0.2.1:53"});
+    apply(&mut session, json!({"op":"dns","dns":dns}), None, true);
+    apply(
+        &mut session,
+        json!({"op":"delete","id":second}),
+        None,
+        false,
+    );
+
+    // The active subscription must stay; without a helper binary the
+    // Tailscale card cannot start and the subscription comes back.
+    let mut db = store::read(dir).unwrap();
+    let before = db.clone();
+    let q = json!({"op":"delete","id":first});
+    assert!(change(dir, &mut db, &q, None, &mut session).is_err());
+    let q = json!({"op":"add_tailscale_profile"});
+    let error = change(dir, &mut db, &q, None, &mut session).unwrap_err();
+    assert_eq!(error, "新配置无法启动，已恢复原来的配置");
+    running(&session);
+    let after = store::read(dir).unwrap();
+    assert_eq!(after.settings, before.settings);
+    assert_eq!(after.profiles, before.profiles);
+    let status = tailscale::manager(dir).unwrap().status_snapshot().0;
+    assert_eq!(status["enabled"], false);
+    let session = session.unwrap();
+    session.stop.send(()).unwrap();
+    session.task.join().unwrap();
 }
 
 #[test]
