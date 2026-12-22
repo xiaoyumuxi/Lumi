@@ -147,7 +147,7 @@ async fn failed_launch_rolls_back_and_keeps_permissions_revoked() {
     let mut d = s.lock().await;
     assert_eq!(d.profiles, old);
     assert!(d.worker.is_none());
-    public(&d.status());
+    public(&json!(d.status()));
 }
 
 #[test]
@@ -576,7 +576,7 @@ async fn subscription_offline_edit_refresh_and_preview() {
     let p = json!({"id":"r","kind":"remote","name":"Other","format":"Clash",
         "nodes":2,"rawConfig":CLASH,"selectedNode":"A","updated":1,
         "url":"https://example.invalid/private-marker"});
-    assert_eq!(summary(&p)["autoUpdate"], false);
+    assert_eq!(summary(&p).auto_update, Some(false));
     s.lock().await.profiles.push(p.clone());
     let path = || RoutePath("r".to_string());
     for body in [
@@ -912,9 +912,9 @@ async fn real_worker_selection_restart_backup_and_reset() {
     assert_eq!(d.settings["backupNode"], "A");
     assert_eq!(d.settings["webdav"]["url"], "private-marker");
     assert_eq!(d.profiles[0]["id"], "legacy");
-    public(&summary(&d.profiles[1]));
+    public(&json!(summary(&d.profiles[1])));
     d.start().await.unwrap();
-    assert_eq!(d.status()["selectedNode"], "B");
+    assert_eq!(d.status().selected_node, "B");
     let proxies = d.worker.as_ref().unwrap().proxies().await.unwrap();
     public(&proxies);
     assert_eq!(proxies["proxies"]["GLOBAL"]["now"], "B");
@@ -1297,6 +1297,7 @@ async fn real_worker_hot_switch_connections_and_batch_delays() {
     assert_eq!(proxies["proxies"]["GLOBAL"]["now"], "B");
 
     let Json(st) = status(State(s.clone())).await;
+    let st = json!(st);
     assert_eq!(st["selectedNode"], "B");
     assert!(st["shards"].as_u64().unwrap() >= 1);
     assert_eq!(st["poolSize"], 2);

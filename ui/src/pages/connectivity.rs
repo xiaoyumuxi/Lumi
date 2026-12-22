@@ -6,9 +6,9 @@ pub(super) fn connectivity(ui: Ui) -> View {
         .gap_4()
         .child(dynamic(move || {
             let status = ui.status.get();
-            if let Some(error) = status["readError"].as_str() {
+            if let Some(error) = status.read_error.as_deref() {
                 warning_box(error.to_owned())
-            } else if status["coreState"] == "running" || status.is_null() {
+            } else if status.running() || status.loading() {
                 nothing()
             } else {
                 warning_box("还没有连接，请先在仪表页点「连接」再测试。")

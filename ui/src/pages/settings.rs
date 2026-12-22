@@ -67,27 +67,24 @@ pub(super) fn settings(ui: Ui) -> View {
 
     let core_card = move || {
         let status = ui.status.get();
-        let s = &status["settings"];
-        let (state, tone) = match string(&status, "coreState") {
-            "running" => ("运行中", Tone::Green),
-            "stopped" => ("已停止", Tone::Slate),
-            "error" => ("异常", Tone::Red),
+        let (state, tone) = match status.core_state {
+            CoreState::Running => ("运行中", Tone::Green),
+            CoreState::Stopped => ("已停止", Tone::Slate),
+            CoreState::Error => ("异常", Tone::Red),
             _ => ("状态未知", Tone::Slate),
         };
         let mut body = group("连接与出站方式", "决定 Lumi 平时怎么帮你转发网络、掉线时怎么处理",
             Some(badge(state, tone, false)));
-        if !s.is_object() {
+        if status.settings.is_none() {
             return body.child(line().child(dashed_note("暂时无法读取内核设置")));
         }
-        let mode = status["mode"].as_str().filter(|m| !m.is_empty()).unwrap_or_else(|| string(s, "mode"));
+        let mode = status.mode();
         body = body.child(setting("默认分流模式", "规则（推荐：国内直连、国外走代理）、全局（全部走代理）、直连（不代理）",
             segments(mode, &[("rule", "规则"), ("global", "全局"), ("direct", "直连")], move |key| ui.set_mode(key))));
-        if let Some(warnings) = status["warnings"].as_array() {
-            for warning in warnings.iter().filter_map(Value::as_str) {
-                body = body.child(line().child(note(warning.to_owned())));
-            }
+        for warning in &status.warnings {
+            body = body.child(line().child(note(warning.to_owned())));
         }
-        if let Some(error) = status["readError"].as_str() {
+        if let Some(error) = status.read_error.as_deref() {
             body = body.child(line().child(warning_box(error.to_owned())));
         }
         body
@@ -95,21 +92,21 @@ pub(super) fn settings(ui: Ui) -> View {
     let proxy_card = group("系统代理与局域网共享", "控制哪些软件或设备可以通过 Lumi 上网", None)
         .child(dynamic(move || {
             let status = ui.status.get();
-            let s = &status["settings"];
-            let proxy = status["systemProxyActive"] == true || s["systemProxy"] == true;
-            let lan = status["allowLan"] == true || s["allowLan"] == true;
+            let s = status.settings();
+            let proxy = status.system_proxy_active == Some(true) || s.system_proxy == Some(true);
+            let lan = status.allow_lan == Some(true) || s.allow_lan == Some(true);
             view()
                 .child(setting("系统代理", "打开后，浏览器等常见软件会自动走 Lumi，无需逐个配置。停止内核时恢复原系统代理。",
                     toggle(proxy, "系统代理", move || {
                         ui.request("/api/v1/settings", json!({"systemProxy": !proxy}), move |settings| {
-                            ui.status.update(|v| v["settings"] = settings);
+                            ui.set_settings(settings);
                             ui.message.set(if proxy { "已关闭系统代理" } else { "已开启系统代理" }.into());
                         });
                     })))
                 .child(setting("允许局域网设备接入", "同一 Wi-Fi 下的手机或平板也能共用代理。仅允许私网与回环设备，控制面仍限本机。",
                     toggle(lan, "允许局域网设备接入", move || {
                         ui.request("/api/v1/settings", json!({"allowLan": !lan}), move |settings| {
-                            ui.status.update(|v| v["settings"] = settings);
+                            ui.set_settings(settings);
                             ui.message.set(if lan { "已关闭局域网共享" } else { "已开启局域网共享" }.into());
                         });
                     })))
@@ -123,22 +120,20 @@ pub(super) fn settings(ui: Ui) -> View {
                 .child(dynamic(move || {
                     let status = ui.status.get();
                     let fetched = ui.tun_service.get();
-                    let service = if !cfg!(windows) && fetched.is_object() {
-                        fetched
-                    } else {
-                        status["tunService"].clone()
-                    };
-                    let s = &status["settings"];
-                    let platform = match string(&service, "platform") {
+                    let service = fetched
+                        .filter(|_| !cfg!(windows))
+                        .unwrap_or_else(|| status.tun().clone());
+                    let s = status.settings();
+                    let platform = match text_of(&service.platform) {
                         "macos" => "macOS",
                         "windows" => "Windows",
                         "android" => "Android",
                         _ => "当前平台",
                     };
-                    let supported = service["supported"] == true;
-                    let installed = service["installed"] == true;
-                    let running = service["running"] == true;
-                    let can_one_click = service["canOneClickInstall"] == true;
+                    let supported = service.supported == Some(true);
+                    let installed = service.installed == Some(true);
+                    let running = service.running == Some(true);
+                    let can_one_click = service.can_one_click_install == Some(true);
                     let (service_label, service_tone) = if !supported {
                         ("当前平台不支持", Tone::Red)
                     } else if running {
@@ -151,31 +146,14 @@ pub(super) fn settings(ui: Ui) -> View {
                     let tun_on = if cfg!(windows) {
                         windows_tun::requested(&status)
                     } else {
-                        status["tunActive"] == true || s["tunMode"] == true
+                        status.tun_active == Some(true) || s.tun_mode == Some(true)
                     };
-                    let fake_on = status["fakeIp"] == true || s["fakeIp"] == true;
-                    let message = string(&service, "message").to_owned();
-                    let install_hint = string(&service, "installHint").to_owned();
+                    let fake_on = status.fake_ip == Some(true) || s.fake_ip == Some(true);
+                    let message = text_of(&service.message).to_owned();
+                    let install_hint = text_of(&service.install_hint).to_owned();
                     let plan_open = ui.tun_plan_open.get();
-                    let plan = service["installPlan"].clone();
-                    let install_cmds = plan["commands"]
-                        .as_array()
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(Value::as_str)
-                                .map(str::to_owned)
-                                .collect::<Vec<_>>()
-                        })
-                        .unwrap_or_default();
-                    let uninstall_cmds = plan["uninstallCommands"]
-                        .as_array()
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(Value::as_str)
-                                .map(str::to_owned)
-                                .collect::<Vec<_>>()
-                        })
-                        .unwrap_or_default();
+                    let plan = service.install_plan.clone().unwrap_or_default();
+                    let (install_cmds, uninstall_cmds) = (plan.commands, plan.uninstall_commands);
                     let mut body = line()
                         .gap_2p5()
                         .child(
@@ -196,7 +174,7 @@ pub(super) fn settings(ui: Ui) -> View {
                     if cfg!(windows) {
                         let (label, tone) = windows_tun::feedback(&status);
                         body = body.child(row().child(badge(if label == "TUN" { "TUN 已关闭" } else { label }, tone, false)));
-                        let error = string(&service, "error");
+                        let error = text_of(&service.error);
                         if !error.is_empty() && error != message {
                             body = body.child(note(error.to_owned()));
                         }
@@ -233,7 +211,7 @@ pub(super) fn settings(ui: Ui) -> View {
                             return ui.fail("TUN 模式需要 FakeIP，请先关闭 TUN");
                         }
                         ui.request("/api/v1/settings", json!({"fakeIp": !fake_on}), move |settings| {
-                            ui.status.update(|v| v["settings"] = settings);
+                            ui.set_settings(settings);
                             ui.message.set(if fake_on { "已关闭 FakeIP" } else { "已开启 FakeIP" }.into());
                         });
                     }));
@@ -301,7 +279,7 @@ pub(super) fn settings(ui: Ui) -> View {
                         if install_cmds.is_empty() && uninstall_cmds.is_empty() {
                             content = content.child(dashed_note("当前平台没有可用的安装命令"));
                         }
-                        if let Some(title) = plan["title"].as_str().filter(|s| !s.is_empty()) {
+                        if let Some(title) = Some(plan.title.as_str()).filter(|t| !t.is_empty()).filter(|s| !s.is_empty()) {
                             content = content.child(note(title.to_owned()));
                         }
                         for cmd in &install_cmds {
@@ -344,19 +322,19 @@ pub(super) fn settings(ui: Ui) -> View {
         let body = dns_params(&ui.dns_fake_range.get(), &ui.dns_direct.get(),
             &ui.dns_remote.get(), &ui.dns_hosts.get());
         ui.request("/api/v1/settings", body, move |settings| {
-            ui.status.update(|v| v["settings"] = settings);
+            ui.set_settings(settings);
             ui.reset_dns_draft();
             ui.message.set("DNS 设置已保存".into());
         });
     });
     let connection = view().child(dynamic(move || {
         let status = ui.status.get();
-        let s = &status["settings"];
-        if !s.is_object() {
+        let s = status.settings();
+        if status.settings.is_none() {
             return core_card();
         }
-        let current = string(&status, "selectedNode").to_owned();
-        let backup = if s["autoSwitch"] == true { string(s, "backupNode") } else { "" };
+        let current = status.selected_node.clone();
+        let backup = if s.auto_switch == Some(true) { text_of(&s.backup_node) } else { "" };
         let mut items = vec![(String::new(), "不切换".to_owned())];
         for node in ui.nodes.get()["nodes"].as_array().into_iter().flatten() {
             let name = string(node, "name");
@@ -371,7 +349,7 @@ pub(super) fn settings(ui: Ui) -> View {
             view().w(px(220.)).child(choice("备用节点", items, backup, move |name| {
                 save(ui, json!({"autoSwitch": !name.is_empty(), "backupNode": name}));
             })));
-        let direct = s["directFallback"] == true;
+        let direct = s.direct_fallback == Some(true);
         let mut body = setting("代理都连不上时允许直连", "保持上网，但会暴露真实 IP。",
             toggle(direct, "代理都连不上时允许直连", move || {
                 if direct {
@@ -646,7 +624,7 @@ pub(super) fn settings_params(
 
 pub(super) fn save_params(ui: Ui, body: Value) {
     ui.request("/api/v1/settings", body, move |settings| {
-        ui.status.update(|v| v["settings"] = settings);
+        ui.set_settings(settings);
         ui.reset_settings_draft();
         ui.message.set("设置已保存".into());
     });
@@ -655,7 +633,7 @@ pub(super) fn save_params(ui: Ui, body: Value) {
 pub(super) fn save(ui: Ui, body: Value) {
     ui.confirm_direct.set(false);
     ui.request("/api/v1/settings", body, move |settings| {
-        ui.status.update(|v| v["settings"] = settings);
+        ui.set_settings(settings);
         ui.message.set("设置已更新".into());
     });
 }

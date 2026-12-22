@@ -54,9 +54,9 @@ fn setup(ui: Ui, label: &'static str, primary: bool) -> View {
 /// to, so it opens the import page instead.
 pub(crate) fn toggle_vpn(ui: Ui) {
     let s = ui.status.get_untracked();
-    ui.open(match s["coreState"].as_str() {
-        Some("running" | "error") => "lumi://vpn/stop",
-        _ if string(&s, "activeProfileId").is_empty() => "lumi://vpn/setup",
+    ui.open(match s.core_state {
+        CoreState::Running | CoreState::Error => "lumi://vpn/stop",
+        _ if s.active_profile_id.as_deref().unwrap_or_default().is_empty() => "lumi://vpn/setup",
         _ => "lumi://vpn/start",
     });
 }
@@ -119,10 +119,10 @@ fn segment(label: &'static str, active: bool) -> View {
 
 fn home(ui: Ui) -> View {
     let s = ui.status.get();
-    let android = s["supervisor"] == "lumi-android-rust";
-    let running = android && s["coreState"] == "running";
-    let failed = android && s["coreState"] == "error";
-    let started = s["startedAt"].as_u64().unwrap_or(0);
+    let android = s.supervisor == "lumi-android-rust";
+    let running = android && s.running();
+    let failed = android && s.core_state == CoreState::Error;
+    let started = s.started_at.unwrap_or(0);
     let state = if running && started > 0 {
         format!("●  已连接 · {}", fmt_uptime(true, started))
     } else if running {
@@ -132,9 +132,9 @@ fn home(ui: Ui) -> View {
     } else {
         "●  未连接".to_owned()
     };
-    let selected = string(&s, "selectedNode");
-    let tailscale_only = s["tailscaleOnly"] == true;
-    let ts_exit = s["tailscaleExitNode"] == true;
+    let selected = s.selected_node.as_str();
+    let tailscale_only = s.tailscale_only;
+    let ts_exit = s.tailscale_exit_node;
     let tail = ui.tail.get();
     let ts_exit_label = {
         let cur = string(&tail, "exitNode");
@@ -171,7 +171,7 @@ fn home(ui: Ui) -> View {
             "仅 Tailscale".to_owned()
         }
     } else {
-        value(&s, "selectedNode", "还没有订阅").to_owned()
+        or(&s.selected_node, "还没有订阅").to_owned()
     };
     let hero_sub = if tailscale_only {
         if ts_exit {
@@ -186,7 +186,7 @@ fn home(ui: Ui) -> View {
     } else {
         format!("{protocol}{delay}")
     };
-    let mode = status_mode(&s);
+    let mode = s.mode();
     let power = view().size(px(52.)).flex_shrink_0().rounded(px(26.))
         .items_center().justify_center().active(|a| a.opacity(0.65))
         .bg(move || if running { theme().primary } else { theme().muted })
@@ -238,14 +238,14 @@ fn home(ui: Ui) -> View {
             "direct" => "全部流量都不走代理",
             _ => "按规则决定哪些流量走代理",
         }));
-    if string(&s, "activeProfileId").is_empty() {
+    if s.active_profile_id.as_deref().unwrap_or_default().is_empty() {
         return view()
             .gap_3()
             .child(hero.child(setup(ui, "添加订阅", true)))
             .child(tailscale_offer(ui));
     }
     let profiles = ui.profiles.get();
-    let active = value(&s, "activeProfileId", string(&profiles, "activeProfileId"));
+    let active = or(s.active_profile_id.as_deref().unwrap_or_default(), profiles.active_profile_id.as_deref().unwrap_or_default());
     let sub = match active_profile(&profiles, active) {
         Some(p) => profile_summary(p, true, true),
         None => panel().child(note("添加订阅后，这里会显示流量和到期时间")),
@@ -278,11 +278,10 @@ fn home(ui: Ui) -> View {
         .child(quick)
 }
 
-fn traffic(_ui: Ui, s: &Value) -> View {
+fn traffic(_ui: Ui, s: &Core) -> View {
     let mut metrics = line();
-    for (label, key) in [("下载", "downloadSpeed"), ("上传", "uploadSpeed")] {
-        let rate = s[key]
-            .as_u64()
+    for (label, speed) in [("下载", s.download_speed), ("上传", s.upload_speed)] {
+        let rate = speed
             .map(|n| format!("{}/s", fmt_bytes(n)))
             .unwrap_or_else(|| "—".into());
         metrics = metrics.child(
@@ -300,7 +299,7 @@ fn traffic(_ui: Ui, s: &Value) -> View {
     let mut result = panel()
         .child(title("实时流量"))
         .child(metrics);
-    if let (Some(up), Some(down)) = (s["uploadTotal"].as_u64(), s["downloadTotal"].as_u64()) {
+    if let (Some(up), Some(down)) = (s.upload_total, s.download_total) {
         result = result.child(note(format!(
             "本次连接  ↓ {}   ↑ {}",
             fmt_bytes(down),
@@ -309,7 +308,7 @@ fn traffic(_ui: Ui, s: &Value) -> View {
     } else {
         return result.child(note("连接后显示实时速度"));
     }
-    let samples: Vec<(u64, u64)> = serde_json::from_value(s["samples"].clone()).unwrap_or_default();
+    let samples = &s.samples;
     if samples.len() < 2 {
         return result.child(note("正在统计…"));
     }
@@ -360,7 +359,7 @@ fn node_rows(ui: Ui, mut nodes: Vec<Value>, query: &str, quick: bool) -> View {
     }
     let s = ui.status.get();
     let data = ui.nodes.get();
-    let selected = value(&s, "selectedNode", string(&data, "selectedNode"));
+    let selected = or(&s.selected_node, string(&data, "selectedNode"));
     let q = query.trim().to_lowercase();
     nodes.retain(|n| {
         ["name", "protocol", "region"]
@@ -439,11 +438,9 @@ fn node_page(ui: Ui) -> View {
         })))
 }
 
-fn profile_summary(p: &Value, active: bool, compact: bool) -> View {
-    if p["format"] == "Tailscale" {
-        let mut header = line().child(view().flex_1().min_w(px(0.)).child(title(value(
-            p,
-            "name",
+fn profile_summary(p: &Profile, active: bool, compact: bool) -> View {
+    if p.is_tailscale() {
+        let mut header = line().child(view().flex_1().min_w(px(0.)).child(title(or(&p.name,
             "Tailscale",
         ))));
         header = if compact {
@@ -458,16 +455,13 @@ fn profile_summary(p: &Value, active: bool, compact: bool) -> View {
             .child(header)
             .child(note("只连接 Tailscale 网络，不使用代理节点"));
     }
-    let expiry = expire_status(p["expire"].as_u64().unwrap_or(0))
+    let expiry = expire_status(p.expire.unwrap_or(0))
         .map(|(label, _)| label)
         .unwrap_or_default();
-    let count = p["nodes"]
-        .as_u64()
+    let count = p.nodes
         .map(|n| format!("{n} 个节点"))
         .unwrap_or_else(|| "节点数未知".into());
-    let mut header = line().child(view().flex_1().min_w(px(0.)).child(title(value(
-        p,
-        "name",
+    let mut header = line().child(view().flex_1().min_w(px(0.)).child(title(or(&p.name,
         "未命名配置",
     ))));
     header = if compact {
@@ -475,10 +469,10 @@ fn profile_summary(p: &Value, active: bool, compact: bool) -> View {
     } else if active {
         header.child(badge("使用中", Tone::Green, false))
     } else {
-        header.child(badge(value(p, "format", "配置"), Tone::Slate, false))
+        header.child(badge(or(&p.format, "配置"), Tone::Slate, false))
     };
     let mut summary = panel().gap_2().child(header);
-    let usage = match (p["used"].as_u64(), p["total"].as_u64()) {
+    let usage = match (p.used, p.total) {
         (Some(used), Some(total)) if total > 0 => {
             let ratio = (used as f32 / total as f32).min(1.);
             summary = summary.child(
@@ -493,7 +487,7 @@ fn profile_summary(p: &Value, active: bool, compact: bool) -> View {
         _ => expiry.clone(),
     };
     summary = summary.child(line().child(note(usage)).child(note(count)));
-    if p["total"].as_u64().is_some_and(|n| n > 0) && !expiry.is_empty() {
+    if p.total.is_some_and(|n| n > 0) && !expiry.is_empty() {
         summary = summary.child(note(expiry));
     }
     summary
@@ -502,7 +496,7 @@ fn profile_summary(p: &Value, active: bool, compact: bool) -> View {
 fn subscriptions(ui: Ui) -> View {
     let profiles = ui.profiles.get();
     let s = ui.status.get();
-    let active = value(&s, "activeProfileId", string(&profiles, "activeProfileId"));
+    let active = or(s.active_profile_id.as_deref().unwrap_or_default(), profiles.active_profile_id.as_deref().unwrap_or_default());
     if let Some(id) = ui.edit_profile_id.get() {
         let Some(p) = active_profile(&profiles, &id) else {
             return panel().child(button("返回订阅列表", false, move || {
@@ -510,17 +504,17 @@ fn subscriptions(ui: Ui) -> View {
             }));
         };
         let current = id == active;
-        let is_ts = p["format"] == "Tailscale";
+        let is_ts = p.is_tailscale();
         let mut included = panel().child(title("节点"));
         if current {
             included = included.child(node_rows(ui, node_data(ui), "", false));
-        } else if let Some(items) = p["items"].as_array() {
+        } else if let Some(items) = &p.items {
             for n in items {
-                included = included.child(detail_row(string(n, "name"), string(n, "protocol")));
+                included = included.child(detail_row(&n.name, &n.protocol));
             }
         }
         let mut actions = profile_summary(p, current, false);
-        if let Some(skipped) = p["skipped"].as_u64().filter(|n| *n > 0) {
+        if let Some(skipped) = p.skipped.filter(|n| *n > 0) {
             actions = actions.child(note(format!("有 {skipped} 个节点因协议不支持没有导入")));
         }
         if !current {
@@ -534,7 +528,7 @@ fn subscriptions(ui: Ui) -> View {
                 ui.edit_profile_id.set(None);
                 ui.navigate(3);
             }));
-        } else if p["hasUrl"] == true {
+        } else if p.has_url {
             let key = id.clone();
             actions = actions.child(button("更新订阅", false, move || {
                 command(ui, json!({"op":"update","id":key}))
@@ -542,7 +536,7 @@ fn subscriptions(ui: Ui) -> View {
         } else {
             actions = actions.child(note("从文件或文本导入，内容有变化时请重新添加"));
         }
-        let running = s["coreState"] == "running";
+        let running = s.running();
         actions = actions.child(if current && running {
             view().child(note("正在使用，断开 VPN 或换用其他订阅后才能删除"))
         } else {
@@ -558,17 +552,16 @@ fn subscriptions(ui: Ui) -> View {
         }
         return detail;
     }
-    let has_ts_profile = profiles["profiles"]
-        .as_array()
-        .is_some_and(|a| a.iter().any(|p| p["format"] == "Tailscale"));
+    let has_ts_profile = profiles.profiles.as_ref()
+        .is_some_and(|a| a.iter().any(|p| p.is_tailscale()));
     let mut list = view().gap_3().child(setup(ui, "添加订阅", true));
-    let Some(items) = profiles["profiles"].as_array().filter(|a| !a.is_empty()) else {
+    let Some(items) = profiles.profiles.as_ref().filter(|a| !a.is_empty()) else {
         return list
             .child(dashed_note("支持订阅链接、配置文本和文件"))
             .child(tailscale_offer(ui));
     };
     for p in items {
-        let id = string(p, "id").to_owned();
+        let id = p.id.clone();
         let mut item = profile_summary(p, !id.is_empty() && id == active, false);
         if !id.is_empty() {
             item = item
@@ -597,7 +590,7 @@ fn tailscale_offer(ui: Ui) -> View {
 fn preferences(ui: Ui) -> View {
     let s = ui.status.get();
     let upd = ui.mobile_update.get();
-    let cur_ver = value(&s, "version", "未知");
+    let cur_ver = or(&s.version, "未知");
     let has_update = upd["hasUpdate"] == true;
     let ready = upd["readyToInstall"] == true;
     let latest_ver = string(&upd, "latestVersion").to_owned();
@@ -705,7 +698,7 @@ fn tailscale(ui: Ui) -> View {
         let enabled = tail["enabled"] == true;
         let logged_in = tail["loggedIn"] == true;
         let accept_routes = tail["acceptRoutes"] == true;
-        let state = value(&tail, "backendState", string(&s, "tailscaleState"));
+        let state = value(&tail, "backendState", s.tailscale_state.as_str());
         let mut card = panel().child(control_row(
             "Tailscale",
             match (enabled, state) {
@@ -741,7 +734,7 @@ fn tailscale(ui: Ui) -> View {
                 .child(confirm_button(ui, "ts-logout".into(), "退出登录", "确认退出登录", move || {
                     command(ui, json!({"op": "tailscale_logout"}))
                 }));
-            if s["coreState"] != "running" {
+            if !s.running() {
                 card = card.child(note("连接 VPN 后，其他应用才能访问 Tailscale 设备。"));
             }
         } else if auth_url.is_empty() {
@@ -767,7 +760,7 @@ fn tailscale(ui: Ui) -> View {
             }),
         ));
         let mut root = view().gap_3().child(card).child(options);
-        if s["tailscaleOnly"] == true {
+        if s.tailscale_only {
             root = root.child(note(if has_exit {
                 "正在使用「只用 Tailscale」。要换回代理，到「订阅」页选择其他订阅。"
             } else {
@@ -815,7 +808,7 @@ fn connections_page(ui: Ui) -> View {
                 return dashed_note("正在读取连接…");
             };
             if items.is_empty() {
-                return dashed_note(if ui.status.get()["coreState"] == "running" {
+                return dashed_note(if ui.status.get().running() {
                     "当前没有活动连接"
                 } else {
                     "连接 VPN 后，这里会显示正在进行的连接"
@@ -901,13 +894,13 @@ fn tests(ui: Ui) -> View {
                     ui,
                     json!({
                         "op": "probe_connectivity_all",
-                        "name": ui.status.get_untracked()["selectedNode"],
+                        "name": ui.status.get_untracked().selected_node,
                     }),
                 );
             })),
     );
     let status = ui.status.get();
-    if string(&status, "selectedNode").is_empty() {
+    if status.selected_node.as_str().is_empty() {
         return rows.child(note("请先添加并使用一个订阅"));
     }
     for target in targets["targets"].as_array().into_iter().flatten() {
@@ -919,7 +912,7 @@ fn tests(ui: Ui) -> View {
             None => "未测试".into(),
         };
         rows=rows.child(line().child(view().flex_1().child(title(&id)).child(note(label))).child(button("测试",false,move ||{
-            command(ui,json!({"op":"probe","target":id,"name":ui.status.get_untracked()["selectedNode"],"connectivity":true}));
+            command(ui,json!({"op":"probe","target":id,"name":ui.status.get_untracked().selected_node,"connectivity":true}));
         })));
     }
     rows.child(note("不连接 VPN 也可以测试。"))

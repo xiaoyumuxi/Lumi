@@ -5,6 +5,7 @@
 //! channel. `LUMI_TUN_DRY_RUN=1` simulates an installed, startable service and
 //! records the accepted parameters without touching host networking.
 
+use lumi_types::{TunService, read};
 use serde_json::{Value, json};
 use std::sync::Mutex;
 
@@ -303,7 +304,7 @@ impl TunServiceClient {
 
     /// One-click privileged install via the native administrator prompt.
     #[allow(dead_code)]
-    pub fn install(&self) -> Result<Value, String> {
+    pub fn install(&self) -> Result<TunService, String> {
         if self.dry_run {
             return Ok(self.status());
         }
@@ -314,7 +315,7 @@ impl TunServiceClient {
     /// One-click privileged uninstall. Stops any active tunnel first so the
     /// system route/DNS state is restored before the helper disappears.
     #[allow(dead_code)]
-    pub fn uninstall(&self) -> Result<Value, String> {
+    pub fn uninstall(&self) -> Result<TunService, String> {
         if self.dry_run {
             self.clear_state();
             return Ok(self.status());
@@ -401,7 +402,7 @@ impl TunServiceClient {
         (false, false, false)
     }
 
-    pub fn status(&self) -> Value {
+    pub fn status(&self) -> TunService {
         let supported = self.is_supported();
         #[cfg(windows)]
         if !self.dry_run {
@@ -432,9 +433,11 @@ impl TunServiceClient {
             } else {
                 ""
             };
-            return json!({"supported":supported,"platform":platform_name(),"installed":installed,"running":running,
+            return read(
+                json!({"supported":supported,"platform":platform_name(),"installed":installed,"running":running,
                 "privileged":running,"active":active,"pending":pending,"canOneClickInstall":available,"helperBinary":find_bundled_helper(),
-                "socketPath":WINDOWS_SERVICE,"message":message,"error":error.filter(|_| installed),"installHint":hint,"installPlan":install_plan()});
+                "socketPath":WINDOWS_SERVICE,"message":message,"error":error.filter(|_| installed),"installHint":hint,"installPlan":install_plan()}),
+            );
         }
         #[cfg(windows)]
         let (installed, running, privileged) = (true, true, true);
@@ -469,7 +472,7 @@ impl TunServiceClient {
         };
         let active = self.is_active();
         let helper = find_bundled_helper().map(|p| p.to_string_lossy().into_owned());
-        json!({
+        read(json!({
             "supported": supported,
             "platform": platform_name(),
             "installed": installed,
@@ -482,7 +485,7 @@ impl TunServiceClient {
             "message": message,
             "installHint": hint,
             "installPlan": install_plan(),
-        })
+        }))
     }
 
     pub fn start(
@@ -784,7 +787,7 @@ mod tests {
     #[test]
     fn dry_run_status_and_plan() {
         let client = TunServiceClient::with_dry_run(true);
-        let status = client.status();
+        let status = json!(client.status());
         assert_eq!(
             status["supported"],
             json!(cfg!(any(target_os = "macos", target_os = "windows")))
@@ -827,10 +830,10 @@ mod tests {
                     fake_ip_range: DEFAULT_FAKEIP_RANGE.into()
                 })
             );
-            assert_eq!(client.status()["active"], json!(true));
+            assert_eq!(json!(client.status())["active"], json!(true));
             client.stop().unwrap();
             assert!(!client.is_active());
-            assert_eq!(client.status()["active"], json!(false));
+            assert_eq!(json!(client.status())["active"], json!(false));
             client.stop().unwrap();
         }
     }
@@ -909,13 +912,12 @@ mod tests {
     #[test]
     fn dry_run_install_uninstall_and_status_fields() {
         let client = TunServiceClient::with_dry_run(true);
-        let status = client.status();
+        let status = json!(client.status());
         assert_eq!(
             status["canOneClickInstall"],
             json!(cfg!(any(target_os = "macos", target_os = "windows")))
         );
-        assert!(status.as_object().unwrap().contains_key("helperBinary"));
-        let installed = client.install().unwrap();
+        let installed = json!(client.install().unwrap());
         assert_eq!(
             installed["canOneClickInstall"],
             status["canOneClickInstall"]
@@ -923,7 +925,7 @@ mod tests {
         if cfg!(any(target_os = "macos", target_os = "windows")) {
             client.start(7890, 5353, DEFAULT_FAKEIP_RANGE).unwrap();
             assert!(client.is_active());
-            let after = client.uninstall().unwrap();
+            let after = json!(client.uninstall().unwrap());
             assert_eq!(after["active"], json!(false));
             assert!(!client.is_active());
         } else {
@@ -939,7 +941,7 @@ mod tests {
             return;
         }
         let client = TunServiceClient::with_dry_run(false);
-        let status = client.status();
+        let status = json!(client.status());
         assert_eq!(status["canOneClickInstall"], json!(false));
         assert_eq!(status["helperBinary"], Value::Null);
         assert_eq!(client.install().unwrap_err(), NON_MACOS_INSTALL_MESSAGE);

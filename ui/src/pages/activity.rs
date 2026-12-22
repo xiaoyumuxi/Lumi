@@ -12,10 +12,10 @@ pub(super) fn connections(ui: Ui) -> View {
         .child(field(ui.conn_filter, "按网址、出口或规则筛选", false))
         .child(dynamic(move || {
             let status = ui.status.get();
-            if let Some(error) = status["readError"].as_str() {
+            if let Some(error) = status.read_error.as_deref() {
                 return warning_box(error.to_owned());
             }
-            if !status.is_null() && status["coreState"] != "running" {
+            if !status.loading() && !status.running() {
                 return dashed_note("还没有连接。在仪表页点「连接」后，这里会显示正在进行的连接。");
             }
             let data = ui.connections.get();
@@ -112,7 +112,7 @@ pub(super) fn logs(ui: Ui) -> View {
     card()
         .child(dynamic(move || {
             let paused = ui.logs_paused.get();
-            let state = if paused { "已暂停" } else if ui.status.get()["readError"].is_string() { "未连接" } else { "最新的在最上面" };
+            let state = if paused { "已暂停" } else if ui.status.get().read_error.is_some() { "未连接" } else { "最新的在最上面" };
             plain_header("运行日志", state, Some(row()
                 .child(button(if paused { "继续" } else { "暂停" }, false, move || ui.logs_paused.update(|v| *v = !*v)))
                 .child(button("复制", false, move || {
@@ -161,7 +161,7 @@ pub(super) fn logs(ui: Ui) -> View {
             let logs = current();
             let entries = filtered_logs(&logs, &ui.logs_level.get(), &ui.logs_query.get());
             let mut panel = view().rounded(px(10.)).bg(|| theme().muted).p_3().gap_2();
-            if let Some(error) = ui.status.get()["readError"].as_str() {
+            if let Some(error) = ui.status.get().read_error.as_deref() {
                 panel = panel.child(warning_box(error.to_owned()));
             }
             if entries.is_empty() {

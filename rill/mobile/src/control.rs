@@ -1,5 +1,6 @@
 use super::*;
 use lumi_shared::{config, state};
+use lumi_types::{CoreState, Profile, ProfileNode, Profiles, Settings, Status, TAILSCALE, pick};
 use rill::{
     Target,
     dns::DnsConfig,
@@ -80,17 +81,21 @@ pub fn log(level: &'static str, message: &str) {
 }
 
 /// Names and protocols only: no endpoint or credential crosses the ABI.
-fn public_nodes(profile: &Value) -> Value {
+fn public_nodes(profile: &Value) -> Vec<ProfileNode> {
     if config::is_tailscale_profile(profile) {
-        return json!([{"name": state::TAILSCALE_NODE, "protocol": "Tailscale"}]);
+        return vec![ProfileNode {
+            name: state::TAILSCALE_NODE.into(),
+            protocol: TAILSCALE.into(),
+        }];
     }
-    match state::nodes(profile) {
-        Ok(nodes) => nodes
-            .iter()
-            .map(|n| json!({"name": n.name, "protocol": n.protocol}))
-            .collect(),
-        Err(_) => json!([]),
-    }
+    state::nodes(profile)
+        .unwrap_or_default()
+        .iter()
+        .map(|n| ProfileNode {
+            name: n.name.clone(),
+            protocol: n.protocol.to_string(),
+        })
+        .collect()
 }
 
 fn snapshot(dir: &Path, db: &Store, session: Option<&Session>, tab: u64) -> Value {
@@ -127,37 +132,60 @@ fn snapshot(dir: &Path, db: &Store, session: Option<&Session>, tab: u64) -> Valu
             .as_ref()
             .and_then(|v| v["exitNode"].as_str())
             .is_some_and(|s| !s.is_empty());
-    let mut status = json!({"supervisor":"lumi-android-rust","engine":"rill","version":updater::current_version(),"coreState":"stopped","activeProfileId":db.settings["activeProfileId"],"selectedNode":active["selectedNode"],"tailscaleState":ts_state,"tailscaleOnly":tailscale_only,"tailscaleExitNode":tailscale_exit_node,"settings":{"mode":db.settings["mode"],"dns":db.dns()},"revision":db.revision});
+    let mut status = Status {
+        core_state: CoreState::Stopped,
+        supervisor: "lumi-android-rust".into(),
+        engine: "rill".into(),
+        version: updater::current_version().into(),
+        active_profile_id: pick(&db.settings["activeProfileId"]),
+        selected_node: pick(&active["selectedNode"]),
+        tailscale_state: ts_state.into(),
+        tailscale_only,
+        tailscale_exit_node,
+        settings: Some(Settings {
+            mode: pick(&db.settings["mode"]),
+            dns: pick(&db.dns()),
+            ..Default::default()
+        }),
+        revision: Some(json!(db.revision)),
+        ..Default::default()
+    };
     let mut connections = json!({"connections":[]});
     if let Some(s) = session {
         let live = &s.live;
-        status["coreState"] = json!(if s.task.is_finished() {
-            "error"
+        status.core_state = if s.task.is_finished() {
+            CoreState::Error
         } else {
-            "running"
-        });
-        status["startedAt"] = json!(live.started);
+            CoreState::Running
+        };
+        status.started_at = Some(live.started);
         let (up, down) = live.totals();
-        status["uploadTotal"] = json!(up);
-        status["downloadTotal"] = json!(down);
-        let samples = live.samples.lock().unwrap();
-        status["samples"] = json!(*samples);
-        if let Some((u, d)) = samples.back() {
-            status["uploadSpeed"] = json!(u);
-            status["downloadSpeed"] = json!(d);
+        status.upload_total = Some(up);
+        status.download_total = Some(down);
+        status.samples = live.samples.lock().unwrap().iter().copied().collect();
+        if let Some(&(up, down)) = status.samples.back() {
+            status.upload_speed = Some(up);
+            status.download_speed = Some(down);
         }
         if tab == 5 {
             connections = live.tracker.snapshot();
         }
     }
     // Allow-list metadata. No raw subscription, server credentials or refresh URL cross the ABI.
-    let profiles:Vec<_>=db.profiles.iter().map(|p|{
-        let mut item=json!({"id":p["id"].as_str(),"name":p["name"].as_str(),"format":p["format"].as_str(),"selectedNode":p["selectedNode"].as_str(),"hasUrl":p["url"].as_str().is_some_and(|u|!u.is_empty())});
-        for key in ["nodes","used","total","expire","skipped","updated"]{item[key]=json!(p[key].as_u64());}
-        if tab==2 {item["items"]=public_nodes(p);}
-        item
-    }).collect();
-    let mut out = json!({"status":status,"profiles":{"profiles":profiles,"activeProfileId":db.settings["activeProfileId"]},"connections":connections});
+    let profiles = db
+        .profiles
+        .iter()
+        .map(|p| Profile {
+            has_url: p["url"].as_str().is_some_and(|u| !u.is_empty()),
+            items: (tab == 2).then(|| public_nodes(p)),
+            ..pick(p)
+        })
+        .collect();
+    let profiles = Profiles {
+        active_profile_id: status.active_profile_id.clone(),
+        profiles: Some(profiles),
+    };
+    let mut out = json!({"status": status, "profiles": profiles, "connections": connections});
     match tab {
         0..=2 => {
             out["nodes"] =

@@ -8,7 +8,7 @@ Rill 与 Lumi 同仓维护，可独立构建和测试。桌面开发启动器默
 
 桌面后台现已支持：
 - **入站与分流**：回环或受控局域网（`allow-lan`）Mixed / SOCKS5 / HTTP CONNECT 入站、编译型规则引擎与 `.rrs` 规则集、零重启模式切换、有序前置分流（`exitRoute`），以及显式授权的备用出站与故障策略。
-- **协议与配置**：VLESS（TLS / WSS / REALITY）、Hysteria 2（含 Salamander 混淆）、Shadowsocks（AEAD）、Trojan、VMess（AEAD）、Direct 与回环 SOCKS5（Tailscale/tsnet）出站；支持 Clash 订阅导入/更新与本地配置管理；`LUMI_RILL_NODE` 可指定唯一节点，`LUMI_RILL_MODULE_DIR` 可指定签名模块目录。
+- **协议与配置**：VLESS（TLS / WSS / REALITY）、Hysteria 2（含 Salamander 混淆）、Shadowsocks（AEAD）、Trojan、VMess（AEAD）、Direct 与回环 SOCKS5（Tailscale/tsnet）出站；支持 Clash 订阅导入/更新与本地配置管理；`LUMI_RILL_NODE` 可指定唯一节点。
 - **系统网络与 Tailscale**：内置 DNS / FakeIP、macOS / Windows 系统代理、独立特权 TUN 助手（`lumi-tun-helper`，macOS 支持一键安装/卸载后台服务），以及内嵌用户态 Tailscale 助手（`lumi-tailscale`）和无订阅 Tailscale-only 模式；同时保留可选的官方系统客户端联动。
 - **观测与运维**：连接追踪、实时速率、批量测速、节点热切换、连通性检测、日志/指标与配置备份恢复。
 
@@ -22,7 +22,8 @@ Rill 与 Lumi 同仓维护，可独立构建和测试。桌面开发启动器默
 | [lumi](lumi/) | 桌面后台服务（`lumi-core`）：配置、订阅、规则集、Worker、API、系统代理、TUN 服务与 Tailscale 管理 |
 | [tun-helper](tun-helper/) | 桌面特权 TUN 助手（`lumi-tun-helper`）：macOS `utun` 与 Windows Wintun（仅 IPv4 FakeIP） |
 | [mobile](mobile/) | Android arm64 Rust VPN 适配层：将 `VpnService` 的 TUN 文件描述符接入 Rill Flow 层 |
-| [loader](loader/) · [sdk](sdk/) · [modules](modules/) · [tools](tools/) | ABI v3 验签加载、模块 SDK、独立动态库（`direct` / `vless` / `hy2` / `ss`）和构建验证工具 |
+| [types](types/) | 守护进程和 Android 核心告诉界面的状态、设置与订阅摘要的类型 |
+| [loader](loader/) · [sdk](sdk/) · [modules](modules/) · [tools](tools/) | （[已冻结](MODULES.md)）ABI v3 验签加载、模块 SDK、独立动态库（`direct` / `vless` / `hy2` / `ss`）和构建验证工具 |
 | [relay](relay/) | 自适应窗口转发器 |
 | [tests](tests/) | 回环、协议互通与扩展测试 |
 
@@ -40,7 +41,7 @@ LUMI_ANDROID_OUT="$PWD/android/out/rust" bash android/package.sh
 
 默认 release；传 debug 可使用未优化的调试核心。脚本使用临时调试签名，不可直接作为商店更新包。无需 gomobile 或 Go。Kotlin 申请 VPN 权限、保留主 FD 并排除应用自身以防出口回环，Rust 复制 FD，负责用户态 TCP/IP、UDP、DNS 和静态 Rill 协议。仅接管 IPv4；不提供全机 Kill Switch、ICMP 或动态换模块。停机后由用户显式重新选点，不自动切换或直连。
 
-首次使用须重新导入 HTTPS 订阅、Clash / sing-box 配置或其标准 Base64 包装（最多 1 MiB）；仅支持兼容的 VLESS（含 WSS）及 Hysteria2，只保存选中节点，不读取或改写旧 Go 配置。订阅下载与节点域名引导使用系统网络；接管的 UDP/53 通过所选节点转发到 1.1.1.1:53 TCP，并非 DoH。上限为 128 条 TCP、64 条 UDP 流、32 个并发 DNS 查询。状态 API 仅供本机读取概况，不提供桌面 Mixed 监听、规则编辑、Tailscale 或后台订阅更新。
+首次使用须重新导入 HTTPS 订阅、Clash / sing-box 配置或其标准 Base64 包装（最多 1 MiB）；订阅、规则和设置与桌面端使用同一套 [共用逻辑](shared/)，不读取或改写旧 Go 配置。订阅下载与节点域名引导使用系统网络。上限为 128 条 TCP、64 条 UDP 流、32 个并发 DNS 查询。状态只在应用内读取，不提供桌面的 Mixed 监听。
 
 ## 通用前置分流（桌面 TCP）
 

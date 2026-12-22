@@ -32,12 +32,8 @@ fn string<'a>(v: &'a Value, key: &str) -> &'a str {
 /// Applies a `{ok, tunService, status}` service install/uninstall response and
 /// reports the outcome in the status bar.
 fn apply_tun_service_result(ui: Ui, data: Value, ok_message: &'static str) {
-    if data["tunService"].is_object() {
-        ui.tun_service.set(data["tunService"].clone());
-    }
-    if data["status"].is_object() {
-        ui.status.set(data["status"].clone());
-    }
+    ui.tun_service.set(read(data["tunService"].clone()));
+    ui.set_status(data["status"].clone());
     ui.message.set(ok_message.to_owned());
 }
 
@@ -100,15 +96,6 @@ fn warning_box(msg: impl Into<String>) -> View {
         )
 }
 
-
-fn status_mode(status: &Value) -> &str {
-    let top = string(status, "mode");
-    if top.is_empty() {
-        string(&status["settings"], "mode")
-    } else {
-        top
-    }
-}
 
 /// Zero-downtime mode switch buttons shared by the dashboard and settings.
 /// Mode switch for windows too narrow for the one in the top bar.
@@ -383,7 +370,7 @@ fn split_cards(main: View, side: View) -> View {
 }
 
 fn unavailable(ui: Ui, fallback: &'static str) -> View {
-    match ui.status.get()["readError"].as_str() {
+    match ui.status.get().read_error.as_deref() {
         Some(error) => warning_box(error.to_owned()),
         None => dashed_note(fallback),
     }

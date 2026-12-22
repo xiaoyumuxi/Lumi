@@ -34,29 +34,28 @@ pub(super) fn dashboard_link(label: &str, click: impl Fn() + 'static) -> View {
         .on_press(click).child(note(label).font_weight(FontWeight::MEDIUM))
 }
 
-pub(super) fn active_strip(ui: Ui, status: &Value, span: u16) -> View {
-    let state = string(status, "coreState");
-    let running = state == "running";
-    let name = string(status, "selectedNode");
-    let read_error = string(status, "readError");
-    let last_error = string(status, "lastError");
-    let settings = &status["settings"];
+pub(super) fn active_strip(ui: Ui, status: &Core, span: u16) -> View {
+    let state = status.core_state;
+    let running = status.running();
+    let name = status.selected_node.as_str();
+    let read_error = text_of(&status.read_error);
+    let last_error = text_of(&status.last_error);
+    let settings = status.settings();
     let (state_label, state_tone) = match state {
         _ if !read_error.is_empty() => ("读取失败", Tone::Red),
-        "running" => ("运行中", Tone::Green),
-        "stopped" => ("未运行", Tone::Slate),
-        "error" => ("连接异常", Tone::Red),
-        "restarting" => ("重启中", Tone::Amber),
-        _ if status.is_null() => ("读取中", Tone::Slate),
+        CoreState::Running => ("运行中", Tone::Green),
+        CoreState::Stopped => ("未运行", Tone::Slate),
+        CoreState::Error => ("连接异常", Tone::Red),
+        CoreState::Restarting => ("重启中", Tone::Amber),
+        _ if status.loading() => ("读取中", Tone::Slate),
         _ => ("服务不可用", Tone::Amber),
     };
-    let started = status["startedAt"].as_u64().unwrap_or(0);
+    let started = status.started_at.unwrap_or(0);
     let uptime = fmt_uptime(running, started);
-    let port = settings["mixedPort"]
-        .as_u64()
+    let port = settings.mixed_port
         .map(|p| format!("127.0.0.1:{p}"))
         .unwrap_or_else(|| "—".into());
-    let mode_key = status_mode(status).to_owned();
+    let mode_key = status.mode().to_owned();
     let data = ui.nodes.get();
     let protocol = data["nodes"].as_array().into_iter().flatten()
         .find(|n| !name.is_empty() && string(n, "name") == name)
@@ -75,11 +74,11 @@ pub(super) fn active_strip(ui: Ui, status: &Value, span: u16) -> View {
     if !protocol.is_empty() {
         meta = meta.child(note(protocol.to_owned()));
     }
-    let action_btn = if status.is_null() || !read_error.is_empty() {
+    let action_btn = if status.loading() || !read_error.is_empty() {
         button("刷新状态", true, move || ui.refresh())
     } else if running {
         button("断开", true, move || ui.toggle_core()).bg(|| tone_bg(Tone::Red))
-    } else if matches!(state, "stopped" | "error") {
+    } else if matches!(state, CoreState::Stopped | CoreState::Error) {
         button("连接", true, move || ui.toggle_core())
     } else {
         button("刷新状态", false, move || ui.refresh())
@@ -147,29 +146,28 @@ pub(super) fn active_strip(ui: Ui, status: &Value, span: u16) -> View {
     card_view
 }
 
-pub(super) fn sub_card(ui: Ui, status: &Value, profiles: &Value, span: u16) -> View {
-    let active_id = status["activeProfileId"]
-        .as_str()
+pub(super) fn sub_card(ui: Ui, status: &Core, profiles: &Profiles, span: u16) -> View {
+    let active_id = status.active_profile_id.as_deref()
         .filter(|s| !s.is_empty())
-        .or_else(|| profiles["activeProfileId"].as_str())
+        .or_else(|| profiles.active_profile_id.as_deref())
         .unwrap_or("");
     let profile = active_profile(profiles, active_id);
     let format = profile
-        .and_then(|p| p["format"].as_str())
+        .map(|p| p.format.as_str())
         .filter(|s| !s.is_empty())
         .unwrap_or("—")
         .to_owned();
-    let tailscale_only = status["tailscaleOnly"] == true;
-    let is_ts_profile = profile.is_some_and(|p| p["format"] == "Tailscale");
+    let tailscale_only = status.tailscale_only;
+    let is_ts_profile = profile.is_some_and(|p| p.is_tailscale());
     let name = if tailscale_only || is_ts_profile {
-        if status["tailscaleExitNode"] == true {
+        if status.tailscale_exit_node {
             "仅 Tailscale · 出口节点".to_owned()
         } else {
             "仅 Tailscale · 直连".to_owned()
         }
     } else {
         profile
-            .and_then(|p| p["name"].as_str())
+            .map(|p| p.name.as_str())
             .filter(|s| !s.is_empty())
             .unwrap_or(if active_id.is_empty() {
                 "未选择订阅"
@@ -190,23 +188,21 @@ pub(super) fn sub_card(ui: Ui, status: &Value, profiles: &Value, span: u16) -> V
     } else if let Some(p) = profile {
         c = c.child(profile_usage(p));
         let mut footer = row().justify_between();
-        if let Some((label, tone)) = expire_status(p["expire"].as_u64().unwrap_or_default()) {
+        if let Some((label, tone)) = expire_status(p.expire.unwrap_or_default()) {
             footer = footer.child(badge(label, tone, false));
         } else {
-            footer = footer.child(note(if p["hasUrl"] == true { "可手动更新" } else { "本地配置" }));
+            footer = footer.child(note(if p.has_url { "可手动更新" } else { "本地配置" }));
         }
         c = c.child(footer.child(badge(format, Tone::Blue, false)));
-    } else if !profiles.is_null() && profiles.get("profiles").is_none() {
-        c = c.child(dashed_note("当前核心未返回配置列表。"));
     } else if !tailscale_only {
         c = c.child(note("导入并启用订阅后可查看用量。"));
     }
     c
 }
 
-pub(super) fn profile_usage(p: &Value) -> View {
-    let used = p["used"].as_u64();
-    let total = p["total"].as_u64().filter(|v| *v > 0);
+pub(super) fn profile_usage(p: &Profile) -> View {
+    let used = p.used;
+    let total = p.total.filter(|v| *v > 0);
     let mut usage = view().gap_1p5().child(row().justify_between()
         .child(note(used.map(|v| format!("{} 已用", fmt_bytes(v)))
             .unwrap_or_else(|| "用量未提供".into())))
@@ -221,10 +217,10 @@ pub(super) fn profile_usage(p: &Value) -> View {
     usage
 }
 
-pub(super) fn traffic_card(ui: Ui, status: &Value, span: u16) -> View {
+pub(super) fn traffic_card(ui: Ui, status: &Core, span: u16) -> View {
     let history = ui.traffic_history.get();
-    let running = status["coreState"] == "running" && string(status, "readError").is_empty();
-    let valid = running && status["downloadSpeed"].is_u64() && status["uploadSpeed"].is_u64();
+    let running = status.running();
+    let valid = running && status.download_speed.is_some() && status.upload_speed.is_some();
     let recent = &history[history.len().saturating_sub(24)..];
     // Inactive polls also produce (0, 0); keep idle samples only after traffic starts.
     let first = recent.iter().position(|&sample| sample != (0, 0)).unwrap_or(recent.len());
@@ -235,8 +231,8 @@ pub(super) fn traffic_card(ui: Ui, status: &Value, span: u16) -> View {
     let mut legend = row();
     let mut metrics = row().gap(px(10.));
     for (down, label, token, speed, total) in [
-        (true, "下行", "down", "downloadSpeed", "downloadTotal"),
-        (false, "上行", "up", "uploadSpeed", "uploadTotal"),
+        (true, "下行", "down", status.download_speed, status.download_total),
+        (false, "上行", "up", status.upload_speed, status.upload_total),
     ] {
         let color = match (down, dark()) {
             (true, false) => "#2563eb",
@@ -246,7 +242,7 @@ pub(super) fn traffic_card(ui: Ui, status: &Value, span: u16) -> View {
         };
         legend = legend.child(view().size(px(7.)).rounded(px(4.)).bg(move || token_color(token)))
             .child(note(label));
-        let speed = status[speed].as_u64().filter(|_| running).map(fmt_bytes);
+        let speed = speed.filter(|_| running).map(fmt_bytes);
         let mut rate = view().flex_row().items_baseline().gap_1p5();
         if let Some((number, unit)) = speed.as_deref().and_then(|s| s.split_once(' ')) {
             rate = rate.child(headline(number).text_size(px(24.)))
@@ -254,7 +250,7 @@ pub(super) fn traffic_card(ui: Ui, status: &Value, span: u16) -> View {
         } else {
             rate = rate.child(headline("—").text_size(px(24.)));
         }
-        let total = status[total].as_u64().map(fmt_bytes).unwrap_or_else(|| "—".into());
+        let total = total.map(fmt_bytes).unwrap_or_else(|| "—".into());
         metrics = metrics.child(view().min_w(px(112.)).gap(px(2.))
             .child(note(format!("{label}速率")))
             .child(rate)
@@ -291,16 +287,16 @@ pub(super) fn traffic_card(ui: Ui, status: &Value, span: u16) -> View {
         .child(svg(nsh_core::element::ImageSrc::svg_markup(&chart)).w_full().h(px(112.)))
 }
 
-pub(super) fn status_row_card(ui: Ui, status: &Value) -> View {
+pub(super) fn status_row_card(ui: Ui, status: &Core) -> View {
     let expanded = ui.status_open.get();
-    let version = string(status, "version");
-    let engine = match string(status, "engine") {
+    let version = status.version.as_str();
+    let engine = match status.engine.as_str() {
         "rill" => "Rill (Rust)",
         "" => "—",
         other => other,
     };
-    let dns = match status["fakeIp"].as_bool().or_else(|| status["settings"]["fakeIp"].as_bool()) {
-        Some(true) => match string(&status["settings"]["dns"], "fakeIpRange") {
+    let dns = match status.fake_ip.or(status.settings().fake_ip) {
+        Some(true) => match status.settings().dns.as_ref().map_or("", |dns| text_of(&dns.fake_ip_range)) {
             "" => "FakeIP".to_owned(),
             range => format!("FakeIP · {range}"),
         },
@@ -317,12 +313,12 @@ pub(super) fn status_row_card(ui: Ui, status: &Value) -> View {
         "" => "—".into(),
         other => other.to_owned(),
     };
-    let count = |key: &str| status[key].as_u64().map(|v| v.to_string()).unwrap_or_else(|| "—".into());
+    let count = |n: Option<u64>| n.map(|v| v.to_string()).unwrap_or_else(|| "—".into());
     fn network_row(label: &str, value: impl Into<String>) -> View {
         detail_row(label, value).min_h(px(34.)).border_b(px(1.))
             .border_b_color(|| theme().border.opacity(0.7))
     }
-    let connections = status["activeConnections"].as_u64().map(|v| format!("{v} 条"))
+    let connections = status.active_connections.map(|v| format!("{v} 条"))
         .unwrap_or_else(|| "—".into());
     let mut c = card().p(px(19.)).min_h(px(270.)).gap(px(0.))
         .child(dashboard_header("内核与网络", "", row()
@@ -333,16 +329,16 @@ pub(super) fn status_row_card(ui: Ui, status: &Value) -> View {
         .child(network_row("活动连接", connections).on_press(move || ui.navigate(5)))
         .child(network_row("DNS 模式", dns))
         .child(network_row("Tailscale", online).on_press(move || ui.navigate(3)))
-        .child(network_row("内存占用", status["memoryBytes"].as_u64().map(fmt_bytes).unwrap_or_else(|| "—".into()))
+        .child(network_row("内存占用", status.memory_bytes.map(fmt_bytes).unwrap_or_else(|| "—".into()))
             .border_b(px(if expanded { 1. } else { 0. })));
     if expanded {
         c = c.child(network_row("任务 / 分片 / PID", format!("{} / {} / {}",
-            count("activeInboundTasks"), count("shards"), count("workerPid"))))
-            .child(network_row("守护重启", count("restartCount")))
-            .child(network_row("混合端口", status["settings"]["mixedPort"].as_u64()
+            count(status.active_inbound_tasks), count(status.shards), count(status.worker_pid.map(u64::from)))))
+            .child(network_row("守护重启", count(status.restart_count.map(u64::from))))
+            .child(network_row("混合端口", status.settings().mixed_port
                 .map(|v| format!("127.0.0.1:{v}")).unwrap_or_else(|| "—".into())))
-            .child(detail_row("运行时长", fmt_uptime(status["coreState"] == "running",
-                status["startedAt"].as_u64().unwrap_or_default())).min_h(px(34.)));
+            .child(detail_row("运行时长", fmt_uptime(status.running(),
+                status.started_at.unwrap_or_default())).min_h(px(34.)));
     }
     c
 }
@@ -522,11 +518,11 @@ pub(super) fn node_delay_badge(node_delays: &Value, node: &str) -> Option<View> 
     node_delay_result(node_delays, node).and_then(delay_result_badge)
 }
 
-pub(super) fn quick_nodes_card(ui: Ui, status: &Value, span: u16) -> View {
+pub(super) fn quick_nodes_card(ui: Ui, status: &Core, span: u16) -> View {
     let data = ui.nodes.get();
     let mut nodes: Vec<Value> = data["nodes"].as_array().cloned().unwrap_or_default();
     let selected = {
-        let from_status = string(status, "selectedNode");
+        let from_status = status.selected_node.as_str();
         if from_status.is_empty() {
             string(&data, "selectedNode").to_owned()
         } else {

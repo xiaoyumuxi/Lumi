@@ -1,13 +1,12 @@
 //! Subscription profiles.
 use super::*;
 
-pub(crate) fn injection_choice(p: &Value) -> Option<bool> {
-    p["injectTailscale"].as_bool().filter(|enabled| {
-        *enabled || p["injectTailscaleOverride"] == true
-    })
+pub(crate) fn injection_choice(p: &Profile) -> Option<bool> {
+    p.inject_tailscale
+        .filter(|enabled| *enabled || p.inject_tailscale_override == Some(true))
 }
 
-pub(super) fn injection_label(p: &Value) -> &'static str {
+pub(super) fn injection_label(p: &Profile) -> &'static str {
     match injection_choice(p) {
         None => "跟随全局",
         Some(true) => "开启 · 需全局启用",
@@ -16,9 +15,9 @@ pub(super) fn injection_label(p: &Value) -> &'static str {
 }
 
 
-pub(super) fn source_counts(p: &Value) -> String {
-    let stats = &p["sourceStats"];
-    match (stats["groups"].as_u64(), stats["ruleSets"].as_u64(), stats["rules"].as_u64()) {
+pub(super) fn source_counts(p: &Profile) -> String {
+    let stats = p.source_stats.clone().unwrap_or_default();
+    match (stats.groups, stats.rule_sets, stats.rules) {
         (Some(g), Some(s), Some(r)) => format!("{g} 个策略组 · {s} 个规则集 · {r} 条规则"),
         _ => "未记录源统计".into(),
     }
@@ -92,14 +91,13 @@ pub(super) fn preview_subscription(ui: Ui, paste: bool) {
 pub(super) fn profiles_card(ui: Ui) -> View {
     let profiles = ui.profiles.get();
     let status = ui.status.get();
-    let active = status["activeProfileId"]
-        .as_str()
-        .or_else(|| profiles["activeProfileId"].as_str())
+    let active = status.active_profile_id.as_deref()
+        .or_else(|| profiles.active_profile_id.as_deref())
         .unwrap_or_default();
-    let Some(items) = profiles["profiles"].as_array() else {
+    let Some(items) = profiles.profiles.as_ref() else {
         return card().child(missing_list(&status, "订阅列表"));
     };
-    let has_ts_profile = items.iter().any(|p| p["format"] == "Tailscale");
+    let has_ts_profile = items.iter().any(|p| p.is_tailscale());
     let mut header_actions = row().gap_1p5();
     if !has_ts_profile {
         header_actions = header_actions.child(button("+ 只用 Tailscale", false, move || {
@@ -121,21 +119,21 @@ pub(super) fn profiles_card(ui: Ui) -> View {
     let target = ui.selected_profile_id.get();
     let detail = items
         .iter()
-        .find(|p| string(p, "id") == target)
-        .or_else(|| items.iter().find(|p| string(p, "id") == active))
+        .find(|p| p.id.as_str() == target)
+        .or_else(|| items.iter().find(|p| p.id.as_str() == active))
         .unwrap_or(&items[0]);
     for p in items {
-        let id = string(p, "id").to_owned();
+        let id = p.id.as_str().to_owned();
         let current = valid_profile_id(&id) && id == active;
-        let chosen = id == string(detail, "id");
+        let chosen = id == detail.id;
         let label = if current {
             "使用中"
-        } else if p["kind"] == "local" {
+        } else if p.kind.as_deref() == Some("local") {
             "本地"
         } else {
-            string(p, "format")
+            p.format.as_str()
         };
-        let name = string(p, "name");
+        let name = p.name.as_str();
         let entry = view()
             .gap_1p5()
             .p_2()
@@ -178,7 +176,7 @@ pub(super) fn profiles_card(ui: Ui) -> View {
                     )),
             )
             .child(subscription_meter(p))
-            .child(if p["format"] == "Tailscale" {
+            .child(if p.is_tailscale() {
                 row().child(note("只连接 Tailscale 网络").text_size(px(11.)))
             } else {
                 row().justify_between()
@@ -200,13 +198,13 @@ pub(super) fn profiles_card(ui: Ui) -> View {
     }
 }
 
-pub(super) fn subscription_node_count(p: &Value) -> String {
-    p["nodes"].as_u64().map(|n| format!("{n} 个节点"))
+pub(super) fn subscription_node_count(p: &Profile) -> String {
+    p.nodes.map(|n| format!("{n} 个节点"))
         .unwrap_or_else(|| "节点数未提供".into())
 }
 
-pub(super) fn subscription_usage(p: &Value) -> String {
-    match (p["used"].as_u64(), p["total"].as_u64().filter(|v| *v > 0)) {
+pub(super) fn subscription_usage(p: &Profile) -> String {
+    match (p.used, p.total.filter(|v| *v > 0)) {
         (Some(used), Some(total)) => format!("{} / {}", fmt_bytes(used), fmt_bytes(total)),
         (Some(used), None) => format!("已用 {}", fmt_bytes(used)),
         (None, Some(total)) => format!("共 {}", fmt_bytes(total)),
@@ -214,8 +212,8 @@ pub(super) fn subscription_usage(p: &Value) -> String {
     }
 }
 
-pub(super) fn subscription_meter(p: &Value) -> View {
-    let (Some(used), Some(total)) = (p["used"].as_u64(), p["total"].as_u64().filter(|v| *v > 0)) else {
+pub(super) fn subscription_meter(p: &Profile) -> View {
+    let (Some(used), Some(total)) = (p.used, p.total.filter(|v| *v > 0)) else {
         return view();
     };
     let ratio = (used as f32 / total as f32).min(1.);
@@ -232,13 +230,13 @@ pub(super) fn plan_row(ui: Ui, id: &str, bound: &str) -> View {
         rules::subscription_plan(ui, id.to_owned(), bound))
 }
 
-pub(super) fn profile_item(ui: Ui, p: &Value, active_id: &str) -> View {
-    let id = string(p, "id").to_owned();
-    let bound_rp = string(p, "ruleProfileId").to_owned();
-    let is_ts = p["format"] == "Tailscale";
-    let has_url = p["hasUrl"] == true;
+pub(super) fn profile_item(ui: Ui, p: &Profile, active_id: &str) -> View {
+    let id = p.id.as_str().to_owned();
+    let bound_rp = p.rule_profile_id.as_deref().unwrap_or_default().to_owned();
+    let is_ts = p.is_tailscale();
+    let has_url = p.has_url;
     let is_active = valid_profile_id(&id) && id == active_id;
-    let display_name = match string(p, "name") {
+    let display_name = match p.name.as_str() {
         "" => "未命名配置",
         name => name,
     };
@@ -246,7 +244,7 @@ pub(super) fn profile_item(ui: Ui, p: &Value, active_id: &str) -> View {
     if is_active {
         title = title.child(badge("使用中", Tone::Green, false));
     }
-    title = title.child(badge(string(p, "format"), Tone::Blue, false));
+    title = title.child(badge(p.format.as_str(), Tone::Blue, false));
     let mut item = card().gap_2p5();
     let mut actions = view().flex_row().flex_wrap().items_center().gap_2();
     if !is_active && valid_profile_id(&id) {
@@ -259,7 +257,7 @@ pub(super) fn profile_item(ui: Ui, p: &Value, active_id: &str) -> View {
         actions = actions.child(button("选择出口节点", false, move || ui.navigate(3)));
         if valid_profile_id(&id) {
             let delete_id = id.clone();
-            let name = string(p, "name").to_owned();
+            let name = p.name.as_str().to_owned();
             actions = actions.child(button("删除", false, move || {
                 ui.show_profile_layer(ProfileLayer::Delete {
                     id: delete_id.clone(),
@@ -297,7 +295,7 @@ pub(super) fn profile_item(ui: Ui, p: &Value, active_id: &str) -> View {
             ui.show_profile_layer(ProfileLayer::Preview(preview_id.clone()))
         }));
         let delete_id = id.clone();
-        let name = string(p, "name").to_owned();
+        let name = p.name.as_str().to_owned();
         actions = actions.child(button("删除", false, move || {
             ui.show_profile_layer(ProfileLayer::Delete {
                 id: delete_id.clone(),
@@ -307,12 +305,12 @@ pub(super) fn profile_item(ui: Ui, p: &Value, active_id: &str) -> View {
         }));
     }
     item = item.child(row().justify_between().child(title).child(actions));
-    let expiry = expire_status(p["expire"].as_u64().unwrap_or_default());
-    let policy = if has_url && p["autoUpdate"] == true {
-        p["intervalHours"].as_u64().map(|h| format!("每 {h} 小时")).unwrap_or_else(|| "自动更新".into())
+    let expiry = expire_status(p.expire.unwrap_or_default());
+    let policy = if has_url && p.auto_update == Some(true) {
+        p.interval_hours.map(|h| format!("每 {h} 小时")).unwrap_or_else(|| "自动更新".into())
     } else if has_url {
         "仅手动".to_owned()
-    } else if p["kind"] == "local" {
+    } else if p.kind.as_deref() == Some("local") {
         "本地配置".to_owned()
     } else {
         "无更新地址".to_owned()
@@ -334,7 +332,7 @@ pub(super) fn profile_item(ui: Ui, p: &Value, active_id: &str) -> View {
             .unwrap_or_else(|| badge("未提供", Tone::Slate, false))));
     item = item.child(summary).child(subscription_meter(p));
     if has_url && valid_profile_id(&id) {
-        let auto = p["autoUpdate"] == true;
+        let auto = p.auto_update == Some(true);
         let target = id.clone();
         item = item.child(control_row("自动更新", "", toggle(auto, "自动更新订阅", move || {
             ui.patch(format!("/api/v1/profiles/{target}"), json!({"autoUpdate":!auto}), move |_| {
@@ -342,7 +340,7 @@ pub(super) fn profile_item(ui: Ui, p: &Value, active_id: &str) -> View {
             });
         })));
     }
-    if let Some(updated) = p["updated"].as_u64().filter(|v| *v > 0) {
+    if let Some(updated) = p.updated.filter(|v| *v > 0) {
         let mins = (nsh_core::time::unix_ms() as u64).saturating_sub(updated) / 60_000;
         let ago = match mins {
             0 => "刚刚".to_owned(),
@@ -356,7 +354,7 @@ pub(super) fn profile_item(ui: Ui, p: &Value, active_id: &str) -> View {
     if injection_choice(p).is_some() {
         item = item.child(detail_row("Tailscale 路由", injection_label(p)));
     }
-    let selected = string(p, "selectedNode");
+    let selected = p.selected_node.as_deref().unwrap_or_default();
     if !selected.is_empty() {
         item = item.child(detail_row("使用的节点", selected));
     }

@@ -1021,6 +1021,7 @@ dependencies = [
  "jni",
  "libc",
  "lumi-shared",
+ "lumi-types",
  "netstack-smoltcp",
  "pico-args",
  "reqwest",
@@ -1046,6 +1047,14 @@ dependencies = [
  "serde_yaml_ng",
  "tempfile",
  "uuid",
+]
+
+[[package]]
+name = "lumi-types"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -2,6 +2,7 @@ use crate::{
     config, logs::LogBuffer, metrics::SpeedMeter, state, sysproxy::SysProxyManager,
     tun_service::TunServiceClient, worker::Worker,
 };
+use lumi_types::{CoreState, Settings, Status, TunService, read};
 use serde_json::{Value as V, json};
 use std::{
     net::{Ipv4Addr, SocketAddr},
@@ -61,35 +62,36 @@ fn dns_listen_addr(
 /// may hold the daemon while the core restarts; the snapshot stays readable.
 pub(crate) struct Core {
     daemon: tokio::sync::Mutex<Daemon>,
-    status: std::sync::Mutex<V>,
+    status: std::sync::Mutex<Option<Status>>,
 }
 
 impl Core {
     pub(crate) fn new(daemon: Daemon) -> Self {
         Self {
             daemon: tokio::sync::Mutex::new(daemon),
-            status: std::sync::Mutex::new(V::Null),
+            status: std::sync::Mutex::new(None),
         }
     }
     pub(crate) async fn lock(&self) -> tokio::sync::MutexGuard<'_, Daemon> {
         self.daemon.lock().await
     }
     /// The daemon, or the last status marked `busy` while a command holds it.
-    pub(crate) async fn lock_or_status(&self) -> Result<tokio::sync::MutexGuard<'_, Daemon>, V> {
+    pub(crate) async fn lock_or_status(
+        &self,
+    ) -> Result<tokio::sync::MutexGuard<'_, Daemon>, Box<Status>> {
         match tokio::time::timeout(BUSY_AFTER, self.daemon.lock()).await {
             Ok(daemon) => Ok(daemon),
             Err(_) => {
-                let mut last = self.status.lock().unwrap().clone();
-                if last.is_null() {
-                    return Ok(self.daemon.lock().await);
+                let last = self.status.lock().unwrap().clone();
+                match last {
+                    Some(last) => Err(Box::new(Status { busy: true, ..last })),
+                    None => Ok(self.daemon.lock().await),
                 }
-                last["busy"] = json!(true);
-                Err(last)
             }
         }
     }
-    pub(crate) fn publish(&self, status: &V) {
-        *self.status.lock().unwrap() = status.clone();
+    pub(crate) fn publish(&self, status: &Status) {
+        *self.status.lock().unwrap() = Some(status.clone());
     }
 }
 
@@ -153,52 +155,73 @@ impl Daemon {
         self.check();
         self.worker.is_some()
     }
-    pub(crate) fn status(&mut self) -> V {
+    pub(crate) fn status(&mut self) -> Status {
         self.check();
         self.status_with_tun(self.tun_service.status())
     }
-    pub(crate) fn status_with_tun(&self, tun_service: V) -> V {
-        let state = if self.worker.is_some() {
-            "running"
+    pub(crate) fn status_with_tun(&self, tun: TunService) -> Status {
+        let core_state = if self.worker.is_some() {
+            CoreState::Running
         } else if self.error.is_empty() {
-            "stopped"
+            CoreState::Stopped
         } else {
-            "error"
+            CoreState::Error
         };
-        let selected = match &self.worker {
+        let selected_node = match &self.worker {
             Some(worker) => worker.selected_node.clone(),
             None => config::selected(&self.settings, &self.profiles)
                 .map(|node| node.name)
                 .unwrap_or_default(),
         };
-        let mode = self.settings["mode"].as_str().unwrap_or("global");
-        let rule_count = self.settings["rules"].as_array().map_or(0, Vec::len);
-        // A second /health can observe a different phase of the same activation.
-        let system_proxy_active = self.sysproxy.is_active();
-        let tun_active = tun_service["active"] == true;
-        let allow_lan = self.settings["allowLan"] == true;
-        let fake_ip = self.settings["fakeIp"] == true;
-        let dns_listen = self.dns_listen.map(|addr| addr.to_string());
-        let tailscale_route = self.tailscale().route_config();
-        let tailscale_socks = tailscale_route
-            .as_ref()
-            .map(|route| route.socks_addr.clone());
-        let tailscale_exit_node = tailscale_route
-            .as_ref()
-            .is_some_and(|route| route.exit_node);
-        let tailscale_state = if tailscale_socks.is_some() {
+        let settings: Settings = read(self.public());
+        let route = self.tailscale().route_config();
+        let tailscale_state = if route.is_some() {
             "Running"
         } else {
             "Stopped"
         };
         let tailscale_only = config::active_is_tailscale(&self.settings, &self.profiles)
             || (self.worker.is_some() && config::no_active_profile(&self.settings, &self.profiles));
-        let mut status = json!({"selectedNode":selected,"coreState":state,"supervisor":"lumi-rust","engine":"rill","tailscaleOnly":tailscale_only,"version":env!("CARGO_PKG_VERSION"),"mode":mode,"ruleCount":rule_count,"workerPid":self.worker.as_ref().map_or(0,Worker::pid),"startedAt":self.started,"restartCount":self.restarts,"lastError":self.error,"settings":self.public(),"activeProfileId":self.settings["activeProfileId"],"tailscaleState":tailscale_state,"tailscaleEmbedded":true,"tailscaleSocksAddr":tailscale_socks,"tailscaleExitNode":tailscale_exit_node,"goroutines":0,"memoryBytes":0,"uploadTotal":0u64,"downloadTotal":0u64,"uploadSpeed":0u64,"downloadSpeed":0u64,"activeConnections":0usize,"shards":0usize,"poolSize":0usize,"tunService":tun_service,"systemProxyActive":system_proxy_active,"tunActive":tun_active,"allowLan":allow_lan,"fakeIp":fake_ip,"dnsListen":dns_listen,"warnings":[]});
-        if tun_service["platform"] == "windows" {
-            status["tunPending"] = json!(tun_service["pending"] == true);
-            status["tunError"] = tun_service["error"].clone();
+        let windows = tun.platform.as_deref() == Some("windows");
+        Status {
+            core_state,
+            supervisor: "lumi-rust".into(),
+            engine: "rill".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            selected_node,
+            mode: Some(settings.mode.clone().unwrap_or_else(|| "global".into())),
+            active_profile_id: settings.active_profile_id.clone(),
+            started_at: Some(self.started),
+            restart_count: Some(self.restarts),
+            worker_pid: Some(self.worker.as_ref().map_or(0, Worker::pid)),
+            last_error: Some(self.error.clone()),
+            rule_count: Some(self.settings["rules"].as_array().map_or(0, Vec::len) as u64),
+            tailscale_state: tailscale_state.into(),
+            tailscale_only,
+            tailscale_exit_node: route.as_ref().is_some_and(|route| route.exit_node),
+            tailscale_embedded: Some(true),
+            tailscale_socks_addr: route.map(|route| route.socks_addr),
+            upload_total: Some(0),
+            download_total: Some(0),
+            upload_speed: Some(0),
+            download_speed: Some(0),
+            active_connections: Some(0),
+            goroutines: Some(0),
+            memory_bytes: Some(0),
+            shards: Some(0),
+            pool_size: Some(0),
+            system_proxy_active: Some(self.sysproxy.is_active()),
+            allow_lan: Some(settings.allow_lan == Some(true)),
+            fake_ip: Some(settings.fake_ip == Some(true)),
+            dns_listen: self.dns_listen.map(|addr| addr.to_string()),
+            // A second /health can observe a different phase of the same activation.
+            tun_active: Some(tun.active == Some(true)),
+            tun_pending: windows.then_some(tun.pending == Some(true)),
+            tun_error: tun.error.clone().filter(|_| windows),
+            tun_service: Some(tun),
+            settings: Some(settings),
+            ..Status::default()
         }
-        status
     }
     pub(crate) async fn stop(&mut self) -> Result<(), String> {
         self.error.clear();

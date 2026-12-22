@@ -1,5 +1,9 @@
 use super::*;
-use std::time::Duration;
+use std::{
+    ops::{Deref, DerefMut},
+    sync::LazyLock,
+    time::Duration,
+};
 
 #[cfg(target_os = "android")]
 #[path = "mobile_bridge.rs"]
@@ -12,47 +16,80 @@ pub(super) const DEFAULT_DNS_FAKE_RANGE: &str = "198.18.0.0/15";
 pub(super) const DEFAULT_DNS_DIRECT: &str = "223.5.5.5:53";
 pub(super) const DEFAULT_DNS_REMOTE: &str = "1.1.1.1:53";
 
+/// The last thing heard from the core: its status, or why there is none.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct Core {
+    status: Status,
+    heard: bool,
+    pub read_error: Option<String>,
+}
+
+impl Core {
+    pub fn failed(error: String) -> Self {
+        Self { read_error: Some(error), ..Self::default() }
+    }
+    /// Nothing has been heard yet, neither a status nor an error.
+    pub fn loading(&self) -> bool {
+        !self.heard && self.read_error.is_none()
+    }
+    /// The TUN service, empty when the core did not report one.
+    pub fn tun(&self) -> &TunService {
+        static NONE: LazyLock<TunService> = LazyLock::new(TunService::default);
+        self.status.tun_service.as_ref().unwrap_or(&NONE)
+    }
+}
+
+impl From<Status> for Core {
+    fn from(status: Status) -> Self {
+        Self { status, heard: true, read_error: None }
+    }
+}
+
+impl Deref for Core {
+    type Target = Status;
+    fn deref(&self) -> &Status {
+        &self.status
+    }
+}
+
+impl DerefMut for Core {
+    fn deref_mut(&mut self) -> &mut Status {
+        &mut self.status
+    }
+}
+
 /// Daemon settings may omit optional fields on a fresh install; fall back to
 /// the same defaults the UI shows so the draft is always saveable.
-pub(super) fn settings_draft_defaults(settings: &Value) -> (String, String, String) {
-    let text = |key: &str, fallback: &str| {
-        settings[key]
-            .as_str()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(fallback)
-            .to_owned()
-    };
-    let number = |key: &str, fallback: &str| {
-        settings[key]
-            .as_u64()
-            .map(|v| v.to_string())
-            .unwrap_or_else(|| fallback.to_owned())
-    };
+pub(super) fn settings_draft_defaults(settings: &Settings) -> (String, String, String) {
     (
-        text("logLevel", DEFAULT_LOG_LEVEL),
-        text("delayTestUrl", DEFAULT_DELAY_URL),
-        number("delayTestTimeout", DEFAULT_DELAY_TIMEOUT),
+        text_or(&settings.log_level, DEFAULT_LOG_LEVEL),
+        text_or(&settings.delay_test_url, DEFAULT_DELAY_URL),
+        settings
+            .delay_test_timeout
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| DEFAULT_DELAY_TIMEOUT.to_owned()),
     )
+}
+
+fn text_or(value: &Option<String>, fallback: &str) -> String {
+    value
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(fallback)
+        .to_owned()
 }
 
 /// DNS draft fields fall back to the same defaults the UI shows when the
 /// daemon omits them; hosts render one entry per line.
-pub(super) fn dns_draft_defaults(settings: &Value) -> (String, String, String, String) {
-    let dns = &settings["dns"];
-    let text = |key: &str, fallback: &str| {
-        dns[key]
-            .as_str()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(fallback)
-            .to_owned()
-    };
-    let hosts = match &dns["hosts"] {
-        Value::Array(items) => items
+pub(super) fn dns_draft_defaults(settings: &Settings) -> (String, String, String, String) {
+    let dns = settings.dns.clone().unwrap_or_default();
+    let hosts = match &dns.hosts {
+        Some(Value::Array(items)) => items
             .iter()
             .filter_map(Value::as_str)
             .collect::<Vec<_>>()
             .join("\n"),
-        Value::Object(map) => map
+        Some(Value::Object(map)) => map
             .iter()
             .filter_map(|(name, value)| {
                 let ip = value.as_str().map(str::to_owned).or_else(|| {
@@ -69,9 +106,9 @@ pub(super) fn dns_draft_defaults(settings: &Value) -> (String, String, String, S
         _ => String::new(),
     };
     (
-        text("fakeIpRange", DEFAULT_DNS_FAKE_RANGE),
-        text("directServer", DEFAULT_DNS_DIRECT),
-        text("remoteServer", DEFAULT_DNS_REMOTE),
+        text_or(&dns.fake_ip_range, DEFAULT_DNS_FAKE_RANGE),
+        text_or(&dns.direct_server, DEFAULT_DNS_DIRECT),
+        text_or(&dns.remote_server, DEFAULT_DNS_REMOTE),
         hosts,
     )
 }
@@ -104,9 +141,9 @@ pub(super) struct Ui {
     pub theme: Signal<String>,
     /// The shortcuts in effect: show window, connect.
     pub shortcuts: Signal<(String, String)>,
-    pub status: Signal<Value>,
+    pub status: Signal<Core>,
     pub tail: Signal<Value>,
-    pub profiles: Signal<Value>,
+    pub profiles: Signal<Profiles>,
     pub nodes: Signal<Value>,
     pub rules: Signal<Value>,
     pub node_query: Signal<String>,
@@ -152,7 +189,7 @@ pub(super) struct Ui {
     pub delay_url: Signal<String>,
     pub delay_timeout: Signal<String>,
     pub settings_synced: Signal<bool>,
-    pub tun_service: Signal<Value>,
+    pub tun_service: Signal<Option<TunService>>,
     pub tun_plan_open: Signal<bool>,
     pub dns_fake_range: Signal<String>,
     pub dns_direct: Signal<String>,
@@ -206,9 +243,9 @@ impl Ui {
             confirm: signal(None),
             theme: signal("system".into()),
             shortcuts: signal(Default::default()),
-            status: signal(Value::Null),
+            status: signal(Core::default()),
             tail: signal(Value::Null),
-            profiles: signal(Value::Null),
+            profiles: signal(Profiles::default()),
             nodes: signal(Value::Null),
             rules: signal(Value::Null),
             node_query: signal(String::new()),
@@ -254,7 +291,7 @@ impl Ui {
             delay_url: signal(String::new()),
             delay_timeout: signal(String::new()),
             settings_synced: signal(false),
-            tun_service: signal(Value::Null),
+            tun_service: signal(None),
             tun_plan_open: signal(false),
             dns_fake_range: signal(String::new()),
             dns_direct: signal(String::new()),
@@ -347,24 +384,21 @@ impl Ui {
         let want_connections = tab == 5;
         // Windows /status already includes the same named-pipe health snapshot.
         let want_tun_service = tab == 8 && !cfg!(windows);
-        if tail && self.status.get_untracked().is_null() {
-            self.status.set(json!({}));
-        }
         let rev = self.revision.get_untracked();
         self.polling.set(true);
         self.owner.run(|| {
             spawn(async move {
-                let status = backend::get("/api/v1/status").await;
-                if status.as_ref().is_ok_and(|s| s["busy"] == true) {
+                let status = backend::get("/api/v1/status").await.map(read::<Status>);
+                if status.as_ref().is_ok_and(|s| s.busy) {
                     // A command is running; everything else would wait for it.
                     self.polling.set(false);
                     return;
                 }
                 let result: Result<
                     (
-                        Value,
+                        Core,
                         Option<Result<Value, String>>,
-                        Option<Value>,
+                        Option<Profiles>,
                         Option<Value>,
                         Option<Value>,
                         Option<Value>,
@@ -375,13 +409,13 @@ impl Ui {
                     ),
                     String,
                 > = async move {
-                    let status = status?;
+                    let status = Core::from(status?);
                     let peers = if tail {
                         Some(backend::get("/api/v1/tailscale/status").await)
                     } else {
                         None
                     };
-                    let profiles = backend::get("/api/v1/profiles").await.ok();
+                    let profiles = backend::get("/api/v1/profiles").await.ok().map(read::<Profiles>);
                     let nodes = if want_nodes {
                         backend::get("/api/v1/nodes").await.ok()
                     } else {
@@ -460,7 +494,7 @@ impl Ui {
                     tun_service,
                 ) = result.unwrap_or_else(|e| {
                     (
-                        json!({"readError": e.clone()}),
+                        Core::failed(e.clone()),
                         Some(Err(e)),
                         None,
                         None,
@@ -472,10 +506,10 @@ impl Ui {
                         None,
                     )
                 });
-                let sample = if data["coreState"] == "running" {
+                let sample = if data.running() {
                     (
-                        data["uploadSpeed"].as_u64().unwrap_or(0),
-                        data["downloadSpeed"].as_u64().unwrap_or(0),
+                        data.upload_speed.unwrap_or(0),
+                        data.download_speed.unwrap_or(0),
                     )
                 } else {
                     (0, 0)
@@ -489,16 +523,12 @@ impl Ui {
                 if history != self.traffic_history.get_untracked() {
                     self.traffic_history.set(history);
                 }
-                let status_tun = data["tunService"].clone();
+                let tun = tun_service.map(read).or_else(|| data.tun_service.clone());
                 if data != self.status.get() {
                     self.status.set(data);
                 }
-                if let Some(tun) = tun_service.filter(|v| v.is_object()) {
-                    if tun != self.tun_service.get() {
-                        self.tun_service.set(tun);
-                    }
-                } else if status_tun.is_object() && status_tun != self.tun_service.get() {
-                    self.tun_service.set(status_tun);
+                if tun.is_some() && tun != self.tun_service.get() {
+                    self.tun_service.set(tun);
                 }
                 self.sync_settings_draft();
                 if let Some(peers) = peers {
@@ -510,17 +540,18 @@ impl Ui {
                 if let Some(profiles) = profiles {
                     if tab == 2 && self.tab.get_untracked() == 2 && is_desktop() {
                         let selected = self.selected_profile_id.get_untracked();
-                        if let Some(items) = profiles["profiles"].as_array()
-                            && let Some(p) = items.iter().find(|p| p["id"] == selected)
-                                .or_else(|| items.iter().find(|p| p["id"] == profiles["activeProfileId"]))
-                                .or_else(|| items.first())
-                            && let Some(id) = p["id"].as_str()
-                            && (self.profile_detail.get_untracked()["id"] != id
-                                || self.profiles.get_untracked()["profiles"].as_array()
-                                    .and_then(|items| items.iter().find(|old| old["id"] == id))
-                                    .is_none_or(|old| old["updated"] != p["updated"]))
+                        let find = |list: &Profiles, id: &str| {
+                            list.profiles.iter().flatten().find(|p| p.id == id).cloned()
+                        };
+                        let active = profiles.active_profile_id.as_deref().unwrap_or_default();
+                        if let Some(p) = find(&profiles, &selected)
+                            .or_else(|| find(&profiles, active))
+                            .or_else(|| profiles.profiles.iter().flatten().next().cloned())
+                            && (self.profile_detail.get_untracked()["id"] != p.id
+                                || find(&self.profiles.get_untracked(), &p.id)
+                                    .is_none_or(|old| old.updated != p.updated))
                         {
-                            self.load_profile_detail(id.to_owned());
+                            self.load_profile_detail(p.id);
                         }
                     }
                     if profiles != self.profiles.get() {
@@ -561,6 +592,20 @@ impl Ui {
         });
     }
 
+    /// Takes the status a command answered with.
+    pub fn set_status(self, status: Value) {
+        if status.is_object() {
+            self.status.set(read::<Status>(status).into());
+        }
+    }
+
+    /// Takes the settings a command answered with, until the next status.
+    pub fn set_settings(self, settings: Value) {
+        if settings.is_object() {
+            self.status.update(|core| core.settings = Some(read(settings)));
+        }
+    }
+
     pub fn request(self, path: impl Into<String>, body: Value, done: impl FnOnce(Value) + 'static) {
         self.send_request("REQUEST", path.into(), body, done);
     }
@@ -595,7 +640,7 @@ impl Ui {
             _ => "全局",
         };
         self.request("/api/v1/mode", json!({"mode": mode}), move |status| {
-            self.status.set(status);
+            self.set_status(status);
             self.message.set(format!("已切换到{label}模式"));
         });
     }
@@ -609,7 +654,7 @@ impl Ui {
             "/api/v1/nodes/select",
             json!({"name": target}),
             move |status| {
-                self.status.set(status);
+                self.set_status(status);
                 self.message.set(format!("已切换到 {name}"));
             },
         );
@@ -668,7 +713,7 @@ impl Ui {
                 match result {
                     Ok(data) if data["id"] == id && data["rawConfig"].is_string() => {
                         self.show_profile_layer(ProfileLayer::Edit(id));
-                        let injection = crate::pages::injection_choice(&data);
+                        let injection = crate::pages::injection_choice(&pick(&data));
                         self.loaded_injection.set(injection);
                         self.profile_injection.set(injection);
                         self.profile_agent.set(data["userAgent"].as_str().unwrap_or_default().to_owned());
@@ -735,10 +780,9 @@ impl Ui {
     /// Fills the settings draft from the first `status.settings` snapshot we
     /// see; fields the user already typed in are left untouched.
     pub fn sync_settings_draft(self) {
-        let settings = self.status.get_untracked()["settings"].clone();
-        if !settings.is_object() {
+        let Some(settings) = self.status.get_untracked().settings.clone() else {
             return;
-        }
+        };
         if !self.dns_synced.get_untracked() {
             self.fill_dns_draft(&settings);
             self.dns_synced.set(true);
@@ -748,12 +792,12 @@ impl Ui {
         }
         let (log_level, delay_url, delay_timeout) = settings_draft_defaults(&settings);
         if self.mixed_port.get_untracked().trim().is_empty()
-            && let Some(v) = settings["mixedPort"].as_u64()
+            && let Some(v) = settings.mixed_port
         {
             self.mixed_port.set(v.to_string());
         }
         if self.api_port.get_untracked().trim().is_empty()
-            && let Some(v) = settings["apiPort"].as_u64()
+            && let Some(v) = settings.api_port
         {
             self.api_port.set(v.to_string());
         }
@@ -770,7 +814,7 @@ impl Ui {
     }
 
     /// Fills empty DNS draft fields from the daemon snapshot.
-    fn fill_dns_draft(self, settings: &Value) {
+    fn fill_dns_draft(self, settings: &Settings) {
         let (fake_range, direct, remote, hosts) = dns_draft_defaults(settings);
         if self.dns_fake_range.get_untracked().trim().is_empty() {
             self.dns_fake_range.set(fake_range);
@@ -788,10 +832,9 @@ impl Ui {
 
     /// Overwrites the DNS draft with the current daemon values.
     pub fn reset_dns_draft(self) {
-        let settings = self.status.get_untracked()["settings"].clone();
-        if !settings.is_object() {
+        let Some(settings) = self.status.get_untracked().settings.clone() else {
             return;
-        }
+        };
         let (fake_range, direct, remote, hosts) = dns_draft_defaults(&settings);
         self.dns_fake_range.set(fake_range);
         self.dns_direct.set(direct);
@@ -802,19 +845,16 @@ impl Ui {
 
     /// Overwrites the settings draft with the current daemon values.
     pub fn reset_settings_draft(self) {
-        let settings = self.status.get_untracked()["settings"].clone();
-        if !settings.is_object() {
+        let Some(settings) = self.status.get_untracked().settings.clone() else {
             return;
-        }
+        };
         self.mixed_port.set(
-            settings["mixedPort"]
-                .as_u64()
+            settings.mixed_port
                 .map(|v| v.to_string())
                 .unwrap_or_default(),
         );
         self.api_port.set(
-            settings["apiPort"]
-                .as_u64()
+            settings.api_port
                 .map(|v| v.to_string())
                 .unwrap_or_default(),
         );
@@ -835,14 +875,14 @@ impl Ui {
         if !is_desktop() || self.busy.get_untracked() {
             return;
         }
-        let running = self.status.get_untracked()["coreState"] == "running";
+        let running = self.status.get_untracked().running();
         let path = if running {
             "/api/v1/core/stop"
         } else {
             "/api/v1/core/start"
         };
         self.request(path, json!({}), move |status| {
-            self.status.set(status);
+            self.set_status(status);
         });
     }
 
@@ -862,7 +902,7 @@ impl Ui {
             format!("/api/v1/profiles/{id}/activate"),
             json!({}),
             move |status| {
-                self.status.set(status);
+                self.set_status(status);
                 self.message.set("已切换订阅".into());
             },
         );
@@ -932,9 +972,7 @@ impl Ui {
                         }),
                     };
                 let key = result["node"].as_str().unwrap_or(&name).to_owned();
-                let current = self.status.get_untracked()["selectedNode"]
-                    .as_str()
-                    .unwrap_or("")
+                let current = self.status.get_untracked().selected_node
                     .to_owned();
                 if !current.is_empty() && key == current {
                     self.node_delay.set(result.clone());
@@ -953,9 +991,7 @@ impl Ui {
             spawn(async move {
                 let result = backend::post("/api/v1/nodes/delays", json!({})).await;
                 self.node_delays_busy.set(false);
-                let current = self.status.get_untracked()["selectedNode"]
-                    .as_str()
-                    .unwrap_or("")
+                let current = self.status.get_untracked().selected_node
                     .to_owned();
                 match result {
                     Ok(data) => {
@@ -1155,7 +1191,7 @@ mod tests {
     fn settings_draft_defaults_fill_missing_optional_fields() {
         let compact = json!({"mixedPort": 7890, "apiPort": 9090});
         assert_eq!(
-            settings_draft_defaults(&compact),
+            settings_draft_defaults(&pick(&compact)),
             (
                 DEFAULT_LOG_LEVEL.to_owned(),
                 DEFAULT_DELAY_URL.to_owned(),
@@ -1168,7 +1204,7 @@ mod tests {
             "delayTestTimeout": 1200
         });
         assert_eq!(
-            settings_draft_defaults(&full),
+            settings_draft_defaults(&pick(&full)),
             (
                 "debug".to_owned(),
                 "https://example.com/ping".to_owned(),
@@ -1177,7 +1213,7 @@ mod tests {
         );
         let blank = json!({"logLevel": " ", "delayTestUrl": "", "delayTestTimeout": null});
         assert_eq!(
-            settings_draft_defaults(&blank),
+            settings_draft_defaults(&pick(&blank)),
             (
                 DEFAULT_LOG_LEVEL.to_owned(),
                 DEFAULT_DELAY_URL.to_owned(),

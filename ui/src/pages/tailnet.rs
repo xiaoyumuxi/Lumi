@@ -213,7 +213,7 @@ pub(super) fn tailnet(ui: Ui) -> View {
                 ));
             }
             let live_status = ui.status.get();
-            let tailscale_only = live_status["tailscaleOnly"] == true;
+            let tailscale_only = live_status.tailscale_only;
             if !tailscale_only {
                 actions = actions.child(button("只用 Tailscale", false, move || {
                     ui.request(
@@ -291,7 +291,7 @@ pub(super) fn tailnet(ui: Ui) -> View {
             }
             let mut c = c.child(actions);
             if tailscale_only {
-                let exit_ready = ui.status.get()["tailscaleExitNode"] == true;
+                let exit_ready = ui.status.get().tailscale_exit_node;
                 c = c.child(note(if exit_ready {
                     "正在使用「仅 Tailscale」：普通流量经出口节点或直连，不使用代理节点。想换回代理，到「订阅」页选择其他订阅。"
                 } else {

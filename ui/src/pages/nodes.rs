@@ -40,8 +40,8 @@ pub(super) fn segment(label: &'static str, selected: bool, click: impl Fn() + 's
         .text_color(move || if selected { theme().foreground } else { theme().muted_foreground }))
 }
 
-pub(super) fn missing_list(status: &Value, list: &str) -> View {
-    dashed_note(if status.get("readError").is_some() || status.is_null() {
+pub(super) fn missing_list(status: &Core, list: &str) -> View {
+    dashed_note(if status.read_error.is_some() || status.loading() {
         format!("未连接到 Lumi 服务，暂时无法获取{list}。请检查服务后刷新。")
     } else {
         format!("当前服务未返回{list}，请刷新重试。")
@@ -272,7 +272,7 @@ pub(super) fn save_preview(ui: Ui) {
     }
     ui.request("/api/v1/subscription/select", body, move |status| {
         ui.selected_profile_id.set(string(&status, "activeProfileId").to_owned());
-        ui.status.set(status);
+        ui.set_status(status);
         ui.preview.set(Value::Null);
         ui.message.set(format!("订阅已保存，正在使用 {name}"));
     });
