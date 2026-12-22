@@ -35,6 +35,12 @@
 !/rill/shared/Cargo.toml
 !/rill/shared/src/
 !/rill/shared/src/*.rs
+!/rill/shared/src/config/
+!/rill/shared/src/config/*.rs
+!/rill/types/
+!/rill/types/Cargo.toml
+!/rill/types/src/
+!/rill/types/src/*.rs
 !/rill/lumi/
 !/rill/lumi/Cargo.toml
 !/rill/lumi/src/
