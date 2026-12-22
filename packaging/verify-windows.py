@@ -20,9 +20,15 @@ ROOT = HERE.parent
 
 def hosted_runner():
     required = {'GITHUB_ACTIONS': 'true', 'RUNNER_OS': 'Windows', 'RUNNER_ARCH': 'X64',
-                'ImageOS': 'win25', 'LUMI_VERIFY_RUNNER': 'github-hosted', 'GITHUB_JOB': 'build'}
-    if os.name != 'nt' or any(os.getenv(k) != v for k, v in required.items()):
-        raise SystemExit('Refusing to run outside the GitHub-hosted windows-2025 build')
+                'LUMI_VERIFY_RUNNER': 'github-hosted', 'GITHUB_JOB': 'build'}
+    wrong = [k for k, v in required.items() if os.getenv(k) != v]
+    # windows-2025 now resolves to the windows-2025-vs2026 image as well.
+    image = os.getenv('ImageOS', '')
+    if image != 'win25' and not image.startswith('win25-'):
+        wrong.append(f'ImageOS={image!r}')
+    if os.name != 'nt' or wrong:
+        raise SystemExit('Refusing to run outside the GitHub-hosted windows-2025 build: '
+                         + ', '.join(wrong or ['not Windows']))
     temp = Path(os.environ['RUNNER_TEMP'])
     ra.require(temp.is_absolute() and temp.is_dir() and not temp.is_junction()
                and not temp.is_symlink() and Path(os.environ['GITHUB_WORKSPACE']).resolve() == ROOT,
