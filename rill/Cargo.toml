@@ -1,7 +1,7 @@
 [workspace]
-members = ["core", "loader", "sdk", "relay", "lumi", "tun-helper"]
+members = ["core", "loader", "sdk", "relay", "shared", "lumi", "tun-helper"]
 exclude = ["vendor/tokio-wireguard", "modules/direct", "modules/vless", "modules/hy2", "modules/ss"]
-default-members = [".", "core"]
+default-members = [".", "core", "shared"]
 resolver = "3"
 
 [package]

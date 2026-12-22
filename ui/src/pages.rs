@@ -3524,10 +3524,34 @@ fn rules_editor_list(ui: Ui) -> View {
     rows
 }
 
+fn protocol_routing_controls(ui: Ui) -> View {
+    let data = ui.rules.get();
+    if !data["rules"].is_array() { return view(); }
+    let mut switches = view().flex_row().flex_wrap().gap_1p5();
+    for protocol in ["VLESS", "Hysteria2", "Shadowsocks", "Trojan", "VMess", "WireGuard"] {
+        let enabled = data["protocolRouting"][protocol].as_bool().unwrap_or(true);
+        let label = format!("{protocol} · {}", if enabled { "分流" } else { "仅代理" });
+        switches = switches.child(button(label, enabled, move || {
+            #[cfg(target_os = "android")]
+            ui.mobile_command(json!({"op":"protocolRouting", "protocol":protocol, "enabled":!enabled}));
+            #[cfg(not(target_os = "android"))]
+            ui.request("/api/v1/rules", json!({"protocolRouting":{"protocol":protocol,"enabled":!enabled}}), move |_| {
+                ui.rule_match.set(Value::Null);
+                ui.message.set("已更新协议分流，新连接生效".into());
+            });
+        }));
+    }
+    view().gap_2()
+        .child(text("按协议分流"))
+        .child(note("规则模式下，点选协议切换。仅代理会跳过分流和拒绝规则，新连接走当前节点。适用于所有订阅。"))
+        .child(switches)
+}
+
 fn rules_engine_card(ui: Ui, adding: Signal<bool>) -> View {
     let creating_rp = signal(false);
     card()
         .child(dynamic(move || rules_engine_header(ui, adding, creating_rp)))
+        .child(dynamic(move || protocol_routing_controls(ui)))
         .child(dynamic(move || rule_profile_switcher(ui, creating_rp)))
         .child(dynamic(move || if adding.get() { new_rule_form(ui) } else { view() }))
         .child(dynamic(move || rules_editor_list(ui)))

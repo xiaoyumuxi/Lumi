@@ -709,7 +709,11 @@ impl DnsResolver {
                 },
             ));
         }
-        let decision = inner.router.snapshot().evaluate(NetProto::Udp, &target);
+        let decision = inner.router.snapshot().evaluate_for(
+            inner.pool.primary_protocol(),
+            NetProto::Udp,
+            &target,
+        );
         match decision.action {
             RuleAction::Reject => Ok((
                 query.clone(),

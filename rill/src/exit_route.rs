@@ -47,8 +47,7 @@ pub fn first_match<'a, T>(table: &'a [(Route, T)], target: &Target) -> Option<&'
 pub struct Route {
     pub node: Option<String>,
     pub port: Option<u16>,
-    domains: Vec<String>,
-    networks: Vec<(IpAddr, u32)>,
+    set: std::sync::Arc<crate::router::RuleSet>,
 }
 fn masked(ip: IpAddr, bits: u32) -> Option<IpAddr> {
     match ip {
@@ -117,12 +116,7 @@ impl Route {
         {
             return Err(INVALID);
         }
-        let mut out = Self {
-            port,
-            node,
-            domains: vec![],
-            networks: vec![],
-        };
+        let mut builder = crate::router::RrsBuilder::new();
         for entry in entries {
             let s = entry.as_str().ok_or(INVALID)?;
             if let Some((ip, bits)) = s.split_once('/') {
@@ -131,9 +125,11 @@ impl Route {
                 if masked(ip, bits) != Some(ip) {
                     return Err(INVALID);
                 }
-                out.networks.push((ip, bits));
+                builder.add_ip_cidr(s).map_err(|_| INVALID)?;
             } else if let Ok(ip) = s.parse::<IpAddr>() {
-                out.networks.push((ip, if ip.is_ipv4() { 32 } else { 128 }));
+                builder
+                    .add_ip_cidr(&format!("{ip}/{}", if ip.is_ipv4() { 32 } else { 128 }))
+                    .map_err(|_| INVALID)?;
             } else {
                 let name = s.strip_suffix('.').unwrap_or(s);
                 if name.len() > 253
@@ -151,10 +147,15 @@ impl Route {
                 {
                     return Err(INVALID);
                 }
-                out.domains.push(name.to_ascii_lowercase());
+                builder.add_domain_suffix(name).map_err(|_| INVALID)?;
             }
         }
-        Ok(out)
+        let set = crate::router::RuleSet::from_bytes(&builder.compile()?)?;
+        Ok(Self {
+            port,
+            node,
+            set: std::sync::Arc::new(set),
+        })
     }
     pub fn matches(&self, target: &Target) -> bool {
         let ip = match &target.host {
@@ -164,21 +165,14 @@ impl Route {
                 if let Ok(ip) = name.parse::<IpAddr>() {
                     ip
                 } else {
-                    return self.domains.iter().any(|s| {
-                        name.eq_ignore_ascii_case(s)
-                            || name
-                                .get(name.len().saturating_sub(s.len() + 1)..)
-                                .is_some_and(|tail| {
-                                    tail.strip_prefix('.')
-                                        .is_some_and(|v| v.eq_ignore_ascii_case(s))
-                                })
-                    });
+                    return self
+                        .set
+                        .matches(&Host::Domain(name.to_owned()), target.port);
                 }
             }
         };
-        self.networks.iter().any(|(net, bits)| {
-            masked(ip, *bits) == Some(*net) || masked(ip.to_canonical(), *bits) == Some(*net)
-        })
+        self.set.matches(&Host::Ip(ip), target.port)
+            || self.set.matches(&Host::Ip(ip.to_canonical()), target.port)
     }
 }
 #[cfg(test)]

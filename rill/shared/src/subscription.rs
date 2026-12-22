@@ -3,13 +3,13 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use reqwest::{Url, blocking::Client, redirect::Policy};
 use serde_json::{Value, json};
 use std::{io::Read, time::Duration};
-pub(crate) const LIMIT: usize = 1 << 20;
-pub(crate) const INVALID: &str = "Rill: invalid or unsupported subscription";
+pub const LIMIT: usize = 1 << 20;
+pub const INVALID: &str = "Rill: invalid or unsupported subscription";
 const FETCH: &str = "Rill: cannot download HTTPS subscription";
 const USERINFO: &str = "subscription-userinfo";
 // Many subscription providers gate requests by client User-Agent and answer
 // the default library UA with an error page; present a Clash-compatible one.
-pub(super) const USER_AGENT: &str = "clash-verge/v2.0.3";
+pub const USER_AGENT: &str = "clash-verge/v2.0.3";
 // Called only after config validation (including YAML alias rejection), before
 // Rill strips provider routing policy from the executable node document.
 pub fn stats(raw: &str) -> Value {
@@ -40,7 +40,7 @@ pub fn stats(raw: &str) -> Value {
     json!({"groups":groups, "ruleSets":sets, "rules":rules})
 }
 
-pub(crate) fn allowed(url: &Url) -> bool {
+pub fn allowed(url: &Url) -> bool {
     url.scheme() == "https"
         && url.host().is_some()
         && url.username().is_empty()
@@ -95,7 +95,7 @@ pub fn parse_userinfo(value: &str) -> UserInfo {
     info
 }
 
-pub(crate) fn bounded(reader: impl Read) -> Result<String, String> {
+pub fn bounded(reader: impl Read) -> Result<String, String> {
     let mut text = String::new();
     reader
         .take((LIMIT + 1) as u64)
@@ -166,7 +166,7 @@ pub fn fetch_remote(link: &str, ua: &str) -> Result<(String, UserInfo), String> 
     Ok((payload, info))
 }
 
-pub(crate) fn decode_payload(payload: &str) -> Result<String, String> {
+pub fn decode_payload(payload: &str) -> Result<String, String> {
     // Accept a single base64 envelope around the same strict configuration.
     if payload.contains(':') {
         return Ok(payload.to_owned());
@@ -178,14 +178,24 @@ pub(crate) fn decode_payload(payload: &str) -> Result<String, String> {
     String::from_utf8(STANDARD.decode(compact).map_err(|_| INVALID)?).map_err(|_| INVALID.into())
 }
 
-pub(crate) fn nodes(payload: &str) -> Result<Vec<(Node, Value)>, String> {
+pub fn nodes(payload: &str) -> Result<Vec<(Node, Value)>, String> {
     if payload.len() > LIMIT {
         return Err(INVALID.into());
     }
     config::subscription(payload.trim().trim_start_matches('\u{feff}'))
 }
 
+/// Preview for adapters using the live Rill selector. Filter before serializing
+/// so the accepted names and the persisted payload always agree.
+pub fn preview_for_pool(input: &str) -> Result<Value, String> {
+    preview_inner(input, true)
+}
+
 pub fn preview(input: &str) -> Result<Value, String> {
+    preview_inner(input, false)
+}
+
+fn preview_inner(input: &str, live_pool: bool) -> Result<Value, String> {
     if input.len() > LIMIT {
         return Err(INVALID.into());
     }
@@ -204,7 +214,7 @@ pub fn preview(input: &str) -> Result<Value, String> {
         text.to_owned()
     };
     let payload = decode_payload(&raw)?;
-    let report = config::inspect_import(&payload)?;
+    let report = config::inspect_for_selector(&payload, live_pool)?;
     if report.accepted.is_empty() {
         let mut reasons: Vec<String> = Vec::new();
         for skipped in report.skipped.iter().take(3) {

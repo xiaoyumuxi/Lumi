@@ -381,7 +381,7 @@ impl State {
             Some(_) => return Err("invalid network".to_string()),
         };
         let plan = self.pool.router().snapshot();
-        let decision = plan.evaluate(network, &target);
+        let decision = plan.evaluate_for(self.pool.primary_protocol(), network, &target);
         let resolved = match &decision.action {
             rill::router::RuleAction::Direct => Some("DIRECT".to_string()),
             rill::router::RuleAction::Reject => None,

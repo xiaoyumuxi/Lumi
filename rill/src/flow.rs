@@ -58,7 +58,7 @@ impl FlowManager {
         target: &Target,
     ) -> io::Result<Session> {
         let plan = self.router.snapshot();
-        let decision = plan.evaluate(net, target);
+        let decision = plan.evaluate_for(self.pool.primary_protocol(), net, target);
         let (name, driver) = match decision.action {
             RuleAction::Reject => return Err(io::ErrorKind::PermissionDenied.into()),
             RuleAction::Direct => (

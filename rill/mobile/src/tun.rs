@@ -153,7 +153,11 @@ fn direct_fake_answer(engine: &TunEngine, packet: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let target = Target::from_address(&format!("{}:53", q.qname))?;
-    if plan.evaluate(NetProto::Udp, &target).action != RuleAction::Direct {
+    if plan
+        .evaluate_for(engine.pool().primary_protocol(), NetProto::Udp, &target)
+        .action
+        != RuleAction::Direct
+    {
         return None;
     }
     Some(wire::build_a_response(

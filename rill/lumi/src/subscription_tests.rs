@@ -1339,6 +1339,41 @@ async fn real_worker_hot_switch_connections_and_batch_delays() {
 }
 
 #[tokio::test]
+async fn desktop_protocol_patch_preserves_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = fixture(dir.path());
+    let body = json!({"mode":"rule","rules":[{"type":"MATCH","target":"REJECT"}]});
+    let _ = save_rules(State(s.clone()), Json(body.clone()))
+        .await
+        .unwrap();
+    let _ = save_rules(
+        State(s.clone()),
+        Json(json!({"protocolRouting":{"protocol":"WireGuard","enabled":false}})),
+    )
+    .await
+    .unwrap();
+    let Json(data) = rules_list(State(s.clone())).await.unwrap();
+    assert_eq!(data["protocolRouting"]["WireGuard"], false);
+    let stored: V =
+        serde_json::from_slice(&std::fs::read(dir.path().join("settings.json")).unwrap()).unwrap();
+    assert_eq!(stored["rules"], body["rules"]);
+    let (plan, _) = compiled_routing(dir.path(), &stored).unwrap();
+    let dst = rill::Target::from_address("example.org:443").unwrap();
+    assert_eq!(
+        plan.evaluate_for("WireGuard", rill::router::NetProto::Tcp, &dst)
+            .action
+            .label(),
+        "GLOBAL"
+    );
+    assert_eq!(
+        plan.evaluate_for("VLESS", rill::router::NetProto::Tcp, &dst)
+            .action
+            .label(),
+        "REJECT"
+    );
+}
+
+#[tokio::test]
 async fn rulesets_and_rules_api_cover_validation_modes_and_delete_guard() {
     let dir = tempfile::tempdir().unwrap();
     let s = fixture(dir.path());

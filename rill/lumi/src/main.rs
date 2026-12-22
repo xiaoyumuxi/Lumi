@@ -1,12 +1,10 @@
 mod api;
 mod backup;
-mod config;
+use lumi_shared::{config, rulesets, subscription};
 mod connectivity;
 mod engine;
 mod logs;
 mod metrics;
-mod rulesets;
-mod subscription;
 mod sysproxy;
 mod tailscale;
 mod tun_service;

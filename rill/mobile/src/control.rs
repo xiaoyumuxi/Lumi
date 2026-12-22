@@ -156,7 +156,7 @@ fn snapshot(dir: &Path, db: &Value, session: Option<&Session>, tab: u64) -> Valu
                 out["tailscale"] = ts;
             }
         }
-        4 => out["rules"] = db["routing"].clone(),
+        4 => out["rules"] = routing::snapshot(dir, db),
         6 => out["logs"] = json!({"entries":*LOG.lock().unwrap()}),
         7 => {
             out["targets"] = json!({"targets":CHECKS.map(|(name,_)|json!({"id":name,"name":name}))})
@@ -174,7 +174,7 @@ fn mutate(
     report: Option<Value>,
 ) -> Result<(), String> {
     let op = text(q, "op")?;
-    if live.is_some() && !matches!(op, "select" | "mode" | "rules") {
+    if live.is_some() && !matches!(op, "select" | "mode" | "rules" | "protocolRouting") {
         return Err(STOP.into());
     }
     let prev_active_ts = store::active_is_tailscale(db);
@@ -228,13 +228,15 @@ fn mutate(
                 }
             }
         }
-        "rules" => {
-            if !q["rules"].is_array() {
-                return Err(INVALID.into());
-            }
-            db["routing"]["rules"] = q["rules"].clone();
+        "rules" => routing::edit_rules(db, &q["rules"])?,
+        "protocolRouting" | "mode" => {
+            let patch = match op {
+                "protocolRouting" => json!({"protocolRouting":q}),
+                "mode" => json!({"mode":text(q,"mode")?}),
+                _ => json!({"rules":q["rules"]}),
+            };
+            lumi_shared::runtime::patch_routing(&mut db["routing"], &patch)?;
         }
-        "mode" => db["routing"]["mode"] = json!(text(q, "mode")?),
         "dns" => {
             let dns = &q["dns"];
             let config =
@@ -247,6 +249,7 @@ fn mutate(
         _ => return Err(INVALID.into()),
     }
     let plan = store::plan_with_tailscale(
+        dir,
         db,
         tailscale::active_route().as_ref(),
         store::is_tailscale_only(db),
@@ -271,6 +274,7 @@ fn mutate(
         match op {
             "select" => "已切换节点",
             "add_tailscale_profile" => "已切换到 Tailscale 模式",
+            "protocolRouting" => "已更新协议分流",
             "rules" => "已更新路由规则",
             "mode" => "已切换路由模式",
             "dns" => "已保存 DNS",
@@ -295,6 +299,7 @@ fn probe_runtime() -> Result<&'static tokio::runtime::Runtime, String> {
 }
 
 fn probe_pool(
+    dir: &Path,
     db: &Value,
     live_pool: Option<Arc<OutboundPool>>,
     name: Option<&str>,
@@ -304,7 +309,7 @@ fn probe_pool(
     {
         return Ok(pool);
     }
-    store::pool(db, name)
+    store::pool(dir, db, name)
 }
 
 pub fn request(dir: &Path, q: &Value) -> Result<Value, String> {
@@ -326,6 +331,7 @@ pub fn request(dir: &Path, q: &Value) -> Result<Value, String> {
             let res = tailscale::apply_config(dir, q)?;
             if let Some(live) = live
                 && let Ok(plan) = store::plan_with_tailscale(
+                    dir,
                     &db,
                     tailscale::active_route().as_ref(),
                     store::is_tailscale_only(&db),
@@ -367,8 +373,8 @@ pub fn request(dir: &Path, q: &Value) -> Result<Value, String> {
             return Ok(res);
         }
         "backup_export" => {
+            let raw = routing::export(dir, db)?;
             drop(guard);
-            let raw = serde_json::to_string_pretty(&db).map_err(|_| INVALID)?;
             log("info", "已导出移动端配置备份");
             return Ok(json!({"backup": raw}));
         }
@@ -384,8 +390,7 @@ pub fn request(dir: &Path, q: &Value) -> Result<Value, String> {
                 serde_json::from_str(raw).map_err(|_| "备份格式无效，请检查 JSON 内容")?;
             let next_rev = db["revision"].as_u64().unwrap_or(0);
             incoming["revision"] = json!(next_rev);
-            store::validate(&incoming).map_err(|_| "备份配置校验未通过，已保留原配置")?;
-            store::save(dir, &mut incoming)?;
+            routing::restore(dir, &mut incoming)?;
             log("info", "已从备份恢复移动端配置");
             return Ok(json!({"restored": true}));
         }
@@ -394,18 +399,33 @@ pub fn request(dir: &Path, q: &Value) -> Result<Value, String> {
     if q["revision"] != db["revision"] {
         return Err("配置已变化，请刷新后重试".into());
     }
+    if routing::handles(op) {
+        drop(guard);
+        return routing::change(dir, q, db);
+    }
     if op == "match" {
         let host = text(q, "host")?.trim();
         if host.is_empty() || host.contains(['/', ':', ' ']) {
             return Err("请输入域名或 IPv4 地址".into());
         }
         let target = Target::from_address(&format!("{host}:443")).ok_or(INVALID)?;
+        let active = store::active(&db).ok();
+        let protocol = active
+            .and_then(|p| {
+                p["items"]
+                    .as_array()?
+                    .iter()
+                    .find(|item| item["name"] == p["selected"])?["protocol"]
+                    .as_str()
+            })
+            .unwrap_or("");
         let decision = store::plan_with_tailscale(
+            dir,
             &db,
             tailscale::active_route().as_ref(),
             store::is_tailscale_only(&db),
         )?
-        .evaluate(NetProto::Tcp, &target);
+        .evaluate_for(protocol, NetProto::Tcp, &target);
         return Ok(json!({"action":decision.action.label(),"rule":decision.rule_label}));
     }
     if op == "probe_all" {
@@ -414,7 +434,7 @@ pub fn request(dir: &Path, q: &Value) -> Result<Value, String> {
         let url = CHECKS[0].1;
         let rt = probe_runtime()?;
         return rt.block_on(async {
-            let pool = probe_pool(&db, live_pool, None)?;
+            let pool = probe_pool(dir, &db, live_pool, None)?;
             let names: Vec<String> = pool
                 .node_names()
                 .into_iter()
@@ -466,7 +486,7 @@ pub fn request(dir: &Path, q: &Value) -> Result<Value, String> {
             .ok_or_else(|| "请先激活配置并选择节点".to_owned())?;
         let rt = probe_runtime()?;
         return rt.block_on(async {
-            let pool = probe_pool(&db, live_pool, Some(&name))?;
+            let pool = probe_pool(dir, &db, live_pool, Some(&name))?;
             let mut set = tokio::task::JoinSet::new();
             for (id, url) in CHECKS {
                 let pool = pool.clone();
@@ -512,7 +532,7 @@ pub fn request(dir: &Path, q: &Value) -> Result<Value, String> {
             .ok_or(INVALID)?;
         let rt = probe_runtime()?;
         return rt.block_on(async {
-            let pool = probe_pool(&db, live_pool, Some(name))?;
+            let pool = probe_pool(dir, &db, live_pool, Some(name))?;
             let result = pool
                 .probe_delay(name, url, 6000)
                 .await
@@ -567,11 +587,17 @@ unsafe extern "C" fn lumi_mobile_v1(
     reply: extern "C" fn(*mut libc::c_void, *const u8, usize),
 ) {
     let result = std::panic::catch_unwind(|| -> Result<Value, String> {
-        if data.is_null() || len > 1 << 20 {
+        if data.is_null() || len > 32 << 20 {
             return Err(INVALID.into());
         }
         let bytes = unsafe { std::slice::from_raw_parts(data, len) };
         let q: Value = serde_json::from_slice(bytes).map_err(|_| INVALID)?;
+        if len > 1 << 20
+            && !(q["op"] == "backup_import"
+                && q["raw"].as_str().is_some_and(|s| s.len() <= 16 << 20))
+        {
+            return Err(INVALID.into());
+        }
         let dir = Path::new(text(&q, "dir")?);
         if !dir.is_absolute() || !dir.is_dir() {
             return Err(INVALID.into());

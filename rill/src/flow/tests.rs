@@ -402,3 +402,36 @@ async fn tcp_keeps_selected_driver_until_tracker_cancel() -> io::Result<()> {
     assert_eq!(engine.tracker().active_count(), 0);
     Ok(())
 }
+
+/// Both networks of every ingress route through `begin`, so the per-protocol
+/// switch must be honoured here and not only by the rule-match preview.
+#[test]
+fn protocol_switch_bypasses_rules_for_new_flows() {
+    let engine = engine(Some("127.0.0.1:9".parse().unwrap()));
+    let flows = FlowManager::new(
+        engine.router().clone(),
+        engine.pool().clone(),
+        None,
+        engine.tracker().clone(),
+    );
+    let target = Target::from_address("blocked.test:443").unwrap();
+    for (switches, bypass) in [
+        (serde_json::json!({}), false),
+        (serde_json::json!({"Trojan": false}), false),
+        (serde_json::json!({"VLESS": false}), true),
+    ] {
+        let document = serde_json::json!({
+            "mode": "rule", "rules": [{"type": "MATCH", "target": "REJECT"}], "protocolRouting": switches,
+        });
+        let plan =
+            crate::router::compile_routing_value(&document, RoutingMode::Rule, true).unwrap();
+        engine.router().replace_plan(plan);
+        for net in [NetProto::Tcp, NetProto::Udp] {
+            let session = flows.begin(net, 0, "test".into(), &target);
+            assert_eq!(session.is_ok(), bypass, "{document} {net:?}");
+            if let Err(error) = session {
+                assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            }
+        }
+    }
+}
