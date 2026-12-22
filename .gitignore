@@ -11,6 +11,13 @@
 !/rill/vendor/tokio-wireguard/
 !/rill/vendor/tokio-wireguard/Cargo.toml
 !/rill/vendor/tokio-wireguard/README.md
+!/rill/vendor/tokio-wireguard/smoltcp/
+!/rill/vendor/tokio-wireguard/smoltcp/Cargo.toml
+!/rill/vendor/tokio-wireguard/smoltcp/build.rs
+!/rill/vendor/tokio-wireguard/smoltcp/LICENSE-0BSD.txt
+!/rill/vendor/tokio-wireguard/smoltcp/src/
+!/rill/vendor/tokio-wireguard/smoltcp/src/**/
+!/rill/vendor/tokio-wireguard/smoltcp/src/**/*.rs
 !/rill/vendor/tokio-wireguard/src/
 !/rill/vendor/tokio-wireguard/src/*.rs
 !/rill/vendor/tokio-wireguard/src/interface/

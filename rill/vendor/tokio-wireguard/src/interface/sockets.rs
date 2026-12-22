@@ -47,6 +47,17 @@ impl Sockets {
     }
 }
 
+impl Drop for Sockets {
+    fn drop(&mut self) {
+        // Even a cancelled driver may leave stream handles behind. Their Arcs
+        // must not keep unreachable rings (or budget credit) alive.
+        self.tcp.guards.clear();
+        for slot in &self.tcp.sockets {
+            slot.lock().take();
+        }
+    }
+}
+
 struct SocketsInner<T> {
     sockets: Vec<crate::Shared<T>>,
     guards: Vec<(SocketHandle, ArcMutexGuard<RawMutex, Option<T>>)>,
@@ -101,11 +112,16 @@ impl SocketsInner<tcp::Socket<'static>> {
     fn unlock(&mut self, set: &mut SocketSet<'static>) {
         let Self { guards, .. } = self;
 
+        let now = std::time::Instant::now();
         while let Some((handle, mut guard)) = guards.pop() {
-            if let Socket::Tcp(socket) = set.remove(handle) {
+            if let Socket::Tcp(mut socket) = set.remove(handle) {
                 if let (tcp::State::Closed, None) = (socket.state(), socket.local_endpoint()) {
+                    if Arc::strong_count(ArcMutexGuard::mutex(&guard)) > 2 && socket.retain_eof() {
+                        guard.replace(socket);
+                    }
                     continue;
                 }
+                socket.reclaim_idle(now);
                 guard.replace(socket);
             }
         }

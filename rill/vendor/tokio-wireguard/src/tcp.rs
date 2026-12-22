@@ -26,6 +26,8 @@ use crate::{
     io::{Evented, IO},
 };
 
+pub use smoltcp::socket::tcp::BufferBudget;
+
 /// A WireGuard TCP stream
 ///
 /// This type mostly behaves like and shares the same API as [`tokio::net::TcpStream`].
@@ -61,14 +63,17 @@ impl TcpStream {
                 continue;
             };
 
-            let socket = IO::new(
-                interface.clone(),
-                Socket::new(
-                    SocketBuffer::new(vec![0; interface.options().tcp.recv_buffer_size]),
-                    SocketBuffer::new(vec![0; interface.options().tcp.send_buffer_size]),
+            let tcp = &interface.options().tcp;
+            let socket = match &tcp.client_budget {
+                Some(budget) => {
+                    Socket::new_demand(tcp.recv_buffer_size, tcp.send_buffer_size, budget.clone())
+                }
+                None => Socket::new(
+                    SocketBuffer::new(vec![0; tcp.recv_buffer_size]),
+                    SocketBuffer::new(vec![0; tcp.send_buffer_size]),
                 ),
-                Some(allocation),
-            );
+            };
+            let socket = IO::new(interface.clone(), socket, Some(allocation));
 
             if socket
                 .interface()
@@ -169,6 +174,7 @@ impl TcpStream {
             (len, len)
         }) {
             Ok(len) if len > 0 => {
+                socket.note_read(len);
                 // A peer stopped at a zero window may send nothing else to
                 // trigger a poll. Let smoltcp decide whether to advertise space.
                 self.interface().request_poll();
@@ -260,6 +266,11 @@ impl TcpStream {
     /// [`tokio::net::TcpStream::set_ttl`]
     pub fn set_ttl(&mut self, ttl: u32) -> Result<()> {
         self.socket.with(|s| s.set_hop_limit(ttl.try_into().ok()))
+    }
+
+    /// Current RX/TX ring capacities in bytes, not their configured ceilings.
+    pub fn buffer_capacities(&self) -> Result<(usize, usize)> {
+        self.socket.with(|s| s.allocated_bytes())
     }
 
     /// Interface to which this stream is bound
