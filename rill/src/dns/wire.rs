@@ -38,7 +38,7 @@ fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-fn read_name(packet: &[u8], start: usize) -> io::Result<(String, usize)> {
+pub(super) fn read_name(packet: &[u8], start: usize) -> io::Result<(String, usize)> {
     let mut labels: Vec<String> = Vec::new();
     let mut total = 0usize;
     let mut pos = start;

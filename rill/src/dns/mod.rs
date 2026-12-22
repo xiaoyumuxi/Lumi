@@ -119,7 +119,7 @@ impl Default for DnsConfig {
     }
 }
 
-fn normalize_domain_name(name: &str) -> Result<String, String> {
+pub(crate) fn normalize_domain_name(name: &str) -> Result<String, String> {
     let normalized = name.trim_end_matches('.').to_ascii_lowercase();
     if normalized.is_empty()
         || normalized.len() > 253
@@ -183,6 +183,43 @@ fn skip_dns_name(packet: &[u8], mut pos: usize) -> io::Result<usize> {
     }
 }
 
+// Read the fixed header and RDATA after the owner name. Both the direct
+// resolver and tunnel DNS use the same bounds and address decoding.
+struct Record<'a> {
+    kind: u16,
+    class: u16,
+    ttl: u32,
+    data: &'a [u8],
+}
+
+impl<'a> Record<'a> {
+    fn read(packet: &'a [u8], pos: &mut usize) -> io::Result<Self> {
+        let header = packet
+            .get(*pos..*pos + 10)
+            .ok_or(io::ErrorKind::InvalidData)?;
+        let len = u16::from_be_bytes([header[8], header[9]]) as usize;
+        *pos += 10;
+        let data = packet
+            .get(*pos..*pos + len)
+            .ok_or(io::ErrorKind::InvalidData)?;
+        *pos += len;
+        Ok(Self {
+            kind: u16::from_be_bytes([header[0], header[1]]),
+            class: u16::from_be_bytes([header[2], header[3]]),
+            ttl: u32::from_be_bytes(header[4..8].try_into().unwrap()),
+            data,
+        })
+    }
+
+    fn address(&self) -> Option<IpAddr> {
+        match self.kind {
+            TYPE_A => <[u8; 4]>::try_from(self.data).ok().map(IpAddr::from),
+            TYPE_AAAA => <[u8; 16]>::try_from(self.data).ok().map(IpAddr::from),
+            _ => None,
+        }
+    }
+}
+
 pub(crate) fn extract_addresses(packet: &[u8], qtype: u16) -> io::Result<Vec<IpAddr>> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid DNS answer");
     if !(wire::HEADER_LEN..=wire::MAX_MESSAGE).contains(&packet.len()) {
@@ -212,34 +249,99 @@ pub(crate) fn extract_addresses(packet: &[u8], qtype: u16) -> io::Result<Vec<IpA
     let mut out = Vec::new();
     for _ in 0..ancount {
         pos = skip_dns_name(packet, pos)?;
-        let header_end = pos
-            .checked_add(10)
-            .filter(|end| *end <= packet.len())
-            .ok_or_else(invalid)?;
-        let rtype = u16::from_be_bytes([packet[pos], packet[pos + 1]]);
-        let class = u16::from_be_bytes([packet[pos + 2], packet[pos + 3]]);
-        let rdlen = u16::from_be_bytes([packet[pos + 8], packet[pos + 9]]) as usize;
-        pos = header_end;
-        let rdata_end = pos
-            .checked_add(rdlen)
-            .filter(|end| *end <= packet.len())
-            .ok_or_else(invalid)?;
-        let rdata = &packet[pos..rdata_end];
-        pos = rdata_end;
-        if class != CLASS_IN || rtype != qtype {
-            continue;
-        }
-        if rtype == TYPE_A && rdlen == 4 {
-            out.push(IpAddr::V4(Ipv4Addr::new(
-                rdata[0], rdata[1], rdata[2], rdata[3],
-            )));
-        } else if rtype == TYPE_AAAA && rdlen == 16 {
-            let mut octets = [0u8; 16];
-            octets.copy_from_slice(rdata);
-            out.push(IpAddr::V6(Ipv6Addr::from(octets)));
+        let record = Record::read(packet, &mut pos)?;
+        if record.class == CLASS_IN
+            && record.kind == qtype
+            && let Some(ip) = record.address()
+        {
+            out.push(ip);
         }
     }
     Ok(out)
+}
+
+/// Parse a matched response for a positive cache. Unlike direct resolution,
+/// require a complete packet and only trust addresses on the question's CNAME
+/// chain. RR order is not significant. Never take addresses from glue.
+pub(crate) fn address_answer(packet: &[u8], qtype: u16) -> io::Result<(Vec<IpAddr>, u32)> {
+    const CNAME: u16 = 5;
+    const OPT: u16 = 41;
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid DNS answer");
+    if !(wire::HEADER_LEN..=wire::MAX_MESSAGE).contains(&packet.len())
+        || packet[2] & 0xfa != 0x80 // QR, standard query, not truncated
+        || packet[3] & 0x4f != 0 // reserved bit and RCODE
+        || packet[4..6] != [0, 1]
+    {
+        return Err(invalid());
+    }
+    let answers = u16::from_be_bytes([packet[6], packet[7]]) as usize;
+    let authority = u16::from_be_bytes([packet[8], packet[9]]) as usize;
+    let additional = u16::from_be_bytes([packet[10], packet[11]]) as usize;
+    let (name, mut pos) = wire::read_name(packet, wire::HEADER_LEN)?;
+    if answers > 256
+        || name.is_empty()
+        || packet.get(pos..pos + 2) != Some(&qtype.to_be_bytes())
+        || packet.get(pos + 2..pos + 4) != Some(&CLASS_IN.to_be_bytes())
+    {
+        return Err(invalid());
+    }
+    pos += 4;
+    let mut aliases = HashMap::new();
+    let mut addresses = Vec::new();
+    let mut ttl = u32::MAX;
+    let mut seen_opt = false;
+    for index in 0..answers + authority + additional {
+        let (owner, end) = wire::read_name(packet, pos)?;
+        pos = end;
+        let rr = Record::read(packet, &mut pos)?;
+        if rr.kind == OPT {
+            // EDNS carries extended RCODE and flags in place of a TTL.
+            if index < answers + authority || !owner.is_empty() || seen_opt || rr.ttl >> 24 != 0 {
+                return Err(invalid());
+            }
+            seen_opt = true;
+            continue;
+        }
+        if rr.class != CLASS_IN {
+            return Err(invalid());
+        }
+        // RFC 2181: a TTL with the high bit set is treated as zero.
+        ttl = ttl.min(if rr.ttl > i32::MAX as u32 { 0 } else { rr.ttl });
+        match rr.kind {
+            CNAME => {
+                let (target, end) = wire::read_name(packet, pos - rr.data.len())?;
+                if end != pos || target.is_empty() {
+                    return Err(invalid());
+                }
+                if index < answers && aliases.insert(owner, target).is_some() {
+                    return Err(invalid());
+                }
+            }
+            TYPE_A | TYPE_AAAA => {
+                let ip = rr.address().ok_or_else(invalid)?;
+                if index < answers && rr.kind == qtype {
+                    addresses.push((owner, ip));
+                }
+            }
+            _ => {}
+        }
+    }
+    if pos != packet.len()
+        || addresses
+            .iter()
+            .any(|(owner, _)| aliases.contains_key(owner))
+    {
+        return Err(invalid());
+    }
+    let mut canonical = name;
+    while let Some(target) = aliases.remove(&canonical) {
+        canonical = target;
+    }
+    let ips = addresses
+        .into_iter()
+        .filter_map(|(owner, ip)| (owner == canonical).then_some(ip))
+        .collect();
+    Ok((ips, ttl))
 }
 
 fn parse_socket_addr(value: &Value, field: &str) -> Result<SocketAddr, String> {
@@ -893,6 +995,59 @@ mod tests {
         packet.extend_from_slice(&qtype.to_be_bytes());
         packet.extend_from_slice(&CLASS_IN.to_be_bytes());
         packet
+    }
+
+    #[test]
+    fn address_answer_obeys_cname_and_full_response_ttl() {
+        let q = wire::parse_query(&make_query("a.invalid", TYPE_A)).unwrap();
+        let mut packet = wire::build_empty_noerror(&q);
+        packet[7] = 3;
+        // a.invalid -> b.invalid, with the suffix compressed against QNAME.
+        packet.extend_from_slice(&[0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 3, 0, 4]);
+        let target = packet.len() as u8;
+        packet.extend_from_slice(&[1, b'b', 0xc0, 14]);
+        for (owner, last) in [(b'c', 9), (b'b', 1)] {
+            packet.extend_from_slice(&[
+                1, owner, 0xc0, 14, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 10, 0, 0, last,
+            ]);
+        }
+        let (ips, ttl) = address_answer(&packet, TYPE_A).unwrap();
+        assert_eq!(ips, [IpAddr::from([10, 0, 0, 1])]);
+        assert_eq!(ttl, 3);
+        packet[target as usize - 3] = 0;
+        assert_eq!(address_answer(&packet, TYPE_A).unwrap().1, 0);
+        packet[target as usize - 3] = 3;
+        packet[11] = 1;
+        packet.extend_from_slice(&[0xc0, target, 0, 1, 0, 1, 0, 0, 0, 1, 0, 4, 10, 0, 0, 2]);
+        let (ips, ttl) = address_answer(&packet, TYPE_A).unwrap();
+        assert_eq!(ips, [IpAddr::from([10, 0, 0, 1])]);
+        assert_eq!(ttl, 1);
+        packet[target as usize + 3] = target; // CNAME pointer loop
+        assert!(address_answer(&packet, TYPE_A).is_err());
+    }
+
+    #[test]
+    fn address_answer_rejects_partial_or_error_packets() {
+        let q = wire::parse_query(&make_query("a.invalid", TYPE_AAAA)).unwrap();
+        let valid = wire::build_aaaa_response(&q, Ipv6Addr::LOCALHOST, 30);
+        let (ips, ttl) = address_answer(&valid, TYPE_AAAA).unwrap();
+        assert_eq!(ips, [IpAddr::V6(Ipv6Addr::LOCALHOST)]);
+        assert_eq!(ttl, 30);
+        for end in 0..valid.len() {
+            assert!(address_answer(&valid[..end], TYPE_AAAA).is_err());
+        }
+        for (offset, mask) in [(2, 2), (3, 3), (7, 3), (9, 1), (11, 1)] {
+            let mut packet = valid.clone();
+            packet[offset] |= mask;
+            assert!(address_answer(&packet, TYPE_AAAA).is_err());
+        }
+        let mut malformed = valid.clone();
+        malformed[11] = 1;
+        malformed.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 3, 10, 0, 1]);
+        assert!(address_answer(&malformed, TYPE_AAAA).is_err());
+        let mut trailing = valid;
+        trailing.push(0);
+        assert!(address_answer(&trailing, TYPE_AAAA).is_err());
     }
 
     fn rcode(answer: &[u8]) -> u8 {
