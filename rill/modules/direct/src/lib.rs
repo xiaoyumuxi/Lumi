@@ -101,7 +101,7 @@ fn transfer(socket: Socket) -> i64 {
     {
         use std::os::windows::io::{AsRawSocket, IntoRawSocket};
         // Check before relinquishing ownership so an unrepresentable socket closes.
-        if socket.as_raw_socket() as u64 > i64::MAX as u64 {
+        if i64::try_from(socket.as_raw_socket()).is_err() {
             return -1;
         }
         socket.into_raw_socket() as i64

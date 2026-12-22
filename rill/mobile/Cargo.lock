@@ -1020,6 +1020,7 @@ dependencies = [
  "futures-util",
  "jni",
  "libc",
+ "lumi-shared",
  "netstack-smoltcp",
  "pico-args",
  "reqwest",
@@ -1029,10 +1030,21 @@ dependencies = [
  "rill-sdk",
  "rill-ss",
  "serde_json",
- "serde_yaml_ng",
  "sha2",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "lumi-shared"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "reqwest",
+ "rill",
+ "serde_json",
+ "serde_yaml_ng",
+ "tempfile",
  "uuid",
 ]
 

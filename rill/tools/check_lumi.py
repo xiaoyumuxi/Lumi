@@ -11,6 +11,7 @@ import shutil
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -404,16 +405,19 @@ def worker_listeners(pid):
 def check_network_stack(control, mixed, ipc, clash, dns_port):
     # 1. Real privileged TUN service status + platform install plan (dry-run env).
     service = call(control, '/api/v1/tun/service')
-    require(service.get('supported') is True, 'tun service unsupported')
-    require(service.get('platform') in ('macos', 'windows'), 'wrong TUN platform')
-    plan = service.get('installPlan')
-    require(isinstance(plan, dict) and plan.get('title') and plan.get('commands'),
-            'missing TUN install plan')
-    require(plan.get('uninstallCommands'), 'missing TUN uninstall plan')
-    require(service.get('socketPath') in ('/var/run/lumi-tun.sock', 'LumiTunService'),
-            'unexpected TUN socket path')
-    plan2 = call(control, '/api/v1/tun/service/plan', 'POST', {})
-    require(plan2.get('commands') == plan.get('commands'), 'tun plan endpoint mismatch')
+    # Linux has no TUN helper or system proxy: both must be refused, not faked.
+    desktop = sys.platform in ('darwin', 'win32')
+    require(service.get('supported') is desktop, 'wrong TUN support flag')
+    if desktop:
+        require(service.get('platform') in ('macos', 'windows'), 'wrong TUN platform')
+        plan = service.get('installPlan')
+        require(isinstance(plan, dict) and plan.get('title') and plan.get('commands'),
+                'missing TUN install plan')
+        require(plan.get('uninstallCommands'), 'missing TUN uninstall plan')
+        require(service.get('socketPath') in ('/var/run/lumi-tun.sock', 'LumiTunService'),
+                'unexpected TUN socket path')
+        plan2 = call(control, '/api/v1/tun/service/plan', 'POST', {})
+        require(plan2.get('commands') == plan.get('commands'), 'tun plan endpoint mismatch')
 
     # 2. allowLan keeps IPC/API loopback-only while mixed listens on all interfaces.
     call(control, '/api/v1/settings', 'PATCH', {'allowLan': True})
@@ -431,11 +435,14 @@ def check_network_stack(control, mixed, ipc, clash, dns_port):
                     for addr in listeners), f'mixed not LAN-bound: {listeners}')
 
     # 3. System proxy apply/revert through dry-run state machine.
-    patched = call(control, '/api/v1/settings', 'PATCH', {'systemProxy': True})
-    require(patched.get('systemProxy') is True, 'systemProxy not saved')
-    status = call(control, '/api/v1/status')
-    require(status.get('systemProxyActive') is True, 'system proxy not active')
-    call(control, '/api/v1/settings', 'PATCH', {'systemProxy': False})
+    if desktop:
+        patched = call(control, '/api/v1/settings', 'PATCH', {'systemProxy': True})
+        require(patched.get('systemProxy') is True, 'systemProxy not saved')
+        status = call(control, '/api/v1/status')
+        require(status.get('systemProxyActive') is True, 'system proxy not active')
+        call(control, '/api/v1/settings', 'PATCH', {'systemProxy': False})
+    else:
+        call(control, '/api/v1/settings', 'PATCH', {'systemProxy': True}, 400)
     status = call(control, '/api/v1/status')
     require(status.get('systemProxyActive') is False, 'system proxy not restored')
 
@@ -448,11 +455,12 @@ def check_network_stack(control, mixed, ipc, clash, dns_port):
     dns_cfg = {'override': True, 'fakeIpRange': '198.18.0.0/15',
                'hosts': ['local.invalid=192.0.2.10']}
     call(control, '/api/v1/settings', 'PATCH',
-         {'tunMode': True, 'fakeIp': True, 'dns': dns_cfg})
+         {'tunMode': desktop, 'fakeIp': True, 'dns': dns_cfg})
     status = call(control, '/api/v1/status')
-    require(status.get('tunActive') is True, 'tun not active')
+    require(status.get('tunActive') is desktop, 'wrong tun state')
     require(status.get('fakeIp') is True, 'fakeIp not active')
-    require(status.get('tunService', {}).get('running') is True, 'tun helper not running')
+    if desktop:
+        require(status.get('tunService', {}).get('running') is True, 'tun helper not running')
     require(status.get('dnsListen') == f'{HOST}:{dns_port}',
             f"unexpected dnsListen {status.get('dnsListen')}")
     local = dns_udp_query(dns_port, 'local.invalid')
@@ -470,10 +478,15 @@ def check_network_stack(control, mixed, ipc, clash, dns_port):
     require(status.get('dnsListen') is None, 'dns listener still active')
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
         probe.bind((HOST, dns_port))
-    call(control, '/api/v1/settings', 'PATCH', {'tunMode': True})
-    auto = call(control, '/api/v1/status')
-    require(auto.get('fakeIp') is True and auto.get('tunActive') is True,
-            'tunMode patch did not auto-enable fakeIp')
+    if desktop:
+        call(control, '/api/v1/settings', 'PATCH', {'tunMode': True})
+        auto = call(control, '/api/v1/status')
+        require(auto.get('fakeIp') is True and auto.get('tunActive') is True,
+                'tunMode patch did not auto-enable fakeIp')
+    else:
+        call(control, '/api/v1/settings', 'PATCH', {'tunMode': True}, 400)
+        require(call(control, '/api/v1/status').get('tunActive') is False,
+                'unsupported tun became active')
     call(control, '/api/v1/settings', 'PATCH', {'tunMode': False, 'fakeIp': False})
     call(control, '/api/v1/settings', 'PATCH', {'allowLan': False})
     final = call(control, '/api/v1/status')

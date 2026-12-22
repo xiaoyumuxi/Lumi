@@ -2,7 +2,7 @@
 //!
 //! Layout (all integers little-endian):
 //! - magic `b"RRS1"` (4 B)
-//! - version `u16` (1 or 2; writers emit 2), flags `u16 = 0`
+//! - version `u16` (1/2: flags = 0; 3: TCP=1, UDP=2, MATCH=3), flags `u16`
 //! - 6 section descriptors: `(count: u32, offset: u32)` in fixed order
 //! - section data: exact_domains, domain_suffixes, domain_keywords,
 //!   ipv4_ranges, ipv6_ranges, port_ranges
@@ -245,13 +245,9 @@ fn valid_stored_keyword(value: &str) -> bool {
             .all(|b| b.is_ascii_graphic() && !b.is_ascii_uppercase())
 }
 
-pub(crate) fn normalize_host(host: &str) -> String {
-    let lower = host.to_ascii_lowercase();
-    lower.strip_suffix('.').unwrap_or(&lower).to_string()
-}
-
 #[derive(Default)]
 pub struct RrsBuilder {
+    networks: u16,
     exact_domains: Vec<String>,
     domain_suffixes: Vec<String>,
     domain_keywords: Vec<String>,
@@ -263,6 +259,13 @@ pub struct RrsBuilder {
 impl RrsBuilder {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn add_network(&mut self, network: super::NetProto) {
+        self.networks |= match network {
+            super::NetProto::Tcp => 1,
+            super::NetProto::Udp => 2,
+        };
     }
 
     pub fn add_domain(&mut self, domain: &str) -> Result<(), &'static str> {
@@ -343,7 +346,15 @@ impl RrsBuilder {
         let v4 = merge_ranges(self.ipv4_ranges);
         let v6 = merge_ranges(self.ipv6_ranges);
         let ports = merge_ranges(self.port_ranges);
-        assemble(&exact, &suffixes, &keywords, &v4, &v6, &ports)
+        assemble(
+            &exact,
+            &suffixes,
+            &keywords,
+            &v4,
+            &v6,
+            &ports,
+            self.networks,
+        )
     }
 }
 
@@ -355,6 +366,7 @@ fn assemble(
     v4: &[(u32, u32)],
     v6: &[(u128, u128)],
     ports: &[(u16, u16)],
+    networks: u16,
 ) -> Result<Vec<u8>, &'static str> {
     let mut ipv4 = Vec::with_capacity(v4.len() * 8);
     for (start, end) in v4 {
@@ -390,8 +402,9 @@ fn assemble(
 
     let mut out = Vec::with_capacity(total);
     out.extend_from_slice(RRS_MAGIC);
-    out.extend_from_slice(&RRS_VERSION.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
+    let version = if networks == 0 { RRS_VERSION } else { 3 };
+    out.extend_from_slice(&version.to_le_bytes());
+    out.extend_from_slice(&networks.to_le_bytes());
     let mut offset = HEADER_LEN;
     for (data, count) in &sections {
         let count = u32::try_from(*count).map_err(|_| "rule set too large")?;
@@ -706,6 +719,7 @@ impl NextValue for u128 {
 
 #[derive(Debug)]
 pub struct RuleSet {
+    networks: u16,
     /// Reversed-byte keys.
     exact_domains: StrSection,
     /// Reversed-byte keys.
@@ -739,11 +753,11 @@ impl RuleSet {
             return Err("invalid rule set magic");
         }
         let version = u16::from_le_bytes([bytes[4], bytes[5]]);
-        if version != RRS_VERSION && version != RRS_VERSION_V1 {
+        let flags = u16::from_le_bytes([bytes[6], bytes[7]]);
+        if version != RRS_VERSION && version != RRS_VERSION_V1 && !(version == 3 && flags != 0) {
             return Err("unsupported rule set version");
         }
-        let flags = u16::from_le_bytes([bytes[6], bytes[7]]);
-        if flags != 0 {
+        if (version != 3 && flags != 0) || flags > 3 {
             return Err("unsupported rule set flags");
         }
         let data_end = bytes.len() - CHECKSUM_LEN;
@@ -866,6 +880,7 @@ impl RuleSet {
             + ipv6_ranges.capacity() * std::mem::size_of::<(u128, u128)>()
             + port_ranges.capacity() * std::mem::size_of::<(u16, u16)>();
         Ok(Self {
+            networks: flags,
             stats: RrsStats {
                 exact_domains: exact_domains.count,
                 domain_suffixes: domain_suffixes.count,
@@ -885,17 +900,43 @@ impl RuleSet {
         })
     }
 
+    pub fn matches_network(&self, network: super::NetProto, host: &Host, port: u16) -> bool {
+        let bit = match network {
+            super::NetProto::Tcp => 1,
+            super::NetProto::Udp => 2,
+        };
+        self.networks & bit != 0 || self.matches(host, port)
+    }
+
     pub fn matches(&self, host: &Host, port: u16) -> bool {
-        let host_match = match host {
+        if self.networks == 3 || self.matches_port(port) {
+            return true;
+        }
+        match host {
+            Host::Domain(_)
+                if self.exact_domains.count
+                    + self.domain_suffixes.count
+                    + self.domain_keywords.count
+                    == 0 =>
+            {
+                false
+            }
             Host::Domain(domain) => self.matches_domain(domain),
             Host::Ip(IpAddr::V4(v4)) => self.matches_v4(u32::from(*v4)),
             Host::Ip(IpAddr::V6(v6)) => self.matches_v6(u128::from(*v6)),
-        };
-        host_match || self.matches_port(port)
+        }
     }
 
     fn matches_domain(&self, raw: &str) -> bool {
-        let domain = normalize_host(raw);
+        let domain = raw.strip_suffix('.').unwrap_or(raw);
+        if domain.bytes().any(|b| b.is_ascii_uppercase()) {
+            self.matches_normalized(&domain.to_ascii_lowercase())
+        } else {
+            self.matches_normalized(domain)
+        }
+    }
+
+    fn matches_normalized(&self, domain: &str) -> bool {
         if domain.is_empty() {
             return false;
         }
@@ -931,6 +972,7 @@ impl RuleSet {
             &self.ipv4_ranges,
             &self.ipv6_ranges,
             &self.port_ranges,
+            self.networks,
         )
     }
 

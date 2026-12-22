@@ -19,6 +19,12 @@
 - **Observability & management:** Live connections and traffic speeds, batch delay testing and hot node switching, connectivity checks, logs and metrics, and profile backup/restore.
 - **Native cross-platform apps:** Desktop UI built with `nsh` (tray, Dock/shortcut reopen, and optional web target). Android arm64 uses the [Rill mobile core](rill/mobile/) without Go or gomobile.
 
+## Per-protocol routing
+
+On desktop and Android, open **Rules → Per-protocol routing**. In rule mode, all protocols use the active policy by default. Switching one to proxy-only skips all policy rules (including REJECT) for new connections using that protocol, across subscriptions. Traffic still uses the selected proxy, not a direct connection. Global/direct modes and existing connections are unchanged.
+
+`lumi-shared` handles JSON storage, routing updates and plan compilation. Rill compiles predicates to in-memory `.rrs` before publishing a plan, without creating files per rule. Actions and first-match order belong to the plan, not the protocol drivers. Readers accept v1/v2; ordinary sets still use v2 and NETWORK/MATCH use v3. On Android, paste text, an HTTPS URL or a `base64:`-prefixed `.rrs` under Rules. Tap a set to add a RULE-SET reference before MATCH. Refresh remote sets manually. Copy a policy to set a default or bind it to the active subscription (bindings take precedence). Mobile backups include custom sets as local copies without their download URLs.
+
 **Flow management:** Android TUN and desktop SOCKS5 rule mode share routing, tracking and UDP session management in Rill. Each ingress reuses sessions by source and original destination and supports multiple replies. Rule or node changes invalidate UDP sessions, while established TCP connections keep their original outbound. Unsupported or failed UDP proxy flows never fall back to direct. Desktop global mode still uses driver-managed UDP associations.
 
 ## Protocols and import formats
@@ -72,7 +78,8 @@ To check which route a request took, open Connections and inspect its proxy chai
 | [ui/](ui/) | Native Rust UI and desktop shell built on `longbridge/nsh` (supports `--target web`) |
 | [rill/](rill/) | Rill Rust proxy core, protocols, rule engine, DNS/FakeIP, and connection tracking |
 | [rill/src/flow.rs](rill/src/flow.rs) | `FlowManager`: TCP/UDP routing, connection tracking, traffic accounting and UDP session reuse and cleanup |
-| [rill/lumi/](rill/lumi/) | Desktop daemon (`lumi-core`) managing profiles, subscriptions, workers, API, and OS integration |
+| [rill/shared/](rill/shared/) | `lumi-shared`: configuration validation, subscriptions, node conversion and routing configuration for desktop and Android |
+| [rill/lumi/](rill/lumi/) | Desktop adapter (`lumi-core`): workers, HTTP API, persistence and OS integration |
 | [rill/tun-helper/](rill/tun-helper/) | Privileged desktop TUN helper (`lumi-tun-helper`): macOS `utun` and Windows Wintun (IPv4 FakeIP only) |
 | [rill/modules/](rill/modules/) | Signed dynamic outbound modules (`direct` / `vless` / `hy2` / `ss`) |
 | [rill/mobile/](rill/mobile/) | Android arm64 Rust VPN adapter: connects the `VpnService` TUN file descriptor to Rill’s Flow layer |
