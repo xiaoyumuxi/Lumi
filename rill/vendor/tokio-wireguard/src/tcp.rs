@@ -162,13 +162,18 @@ impl TcpStream {
         self.socket.poll_ready(Interest::READABLE, cx)
     }
 
-    fn read_io<B: BufMut>(socket: &mut Socket<'static>, mut buf: B) -> Poll<Result<usize>> {
+    fn read_io<B: BufMut>(&self, socket: &mut Socket<'static>, mut buf: B) -> Poll<Result<usize>> {
         match socket.recv(|data| {
             let len = usize::min(buf.remaining_mut(), data.len());
             buf.put_slice(&data[..len]);
             (len, len)
         }) {
-            Ok(len) if len > 0 => Poll::Ready(Ok(len)),
+            Ok(len) if len > 0 => {
+                // A peer stopped at a zero window may send nothing else to
+                // trigger a poll. Let smoltcp decide whether to advertise space.
+                self.interface().request_poll();
+                Poll::Ready(Ok(len))
+            }
             Ok(..) => Poll::Pending,
             Err(RecvError::Finished) => Poll::Ready(Ok(0)),
             Err(RecvError::InvalidState) => {
@@ -178,7 +183,7 @@ impl TcpStream {
     }
     /// [`tokio::net::TcpStream::try_read`]
     pub fn try_read<B: BufMut>(&self, buf: B) -> Result<usize> {
-        self.socket.try_io(|s| Self::read_io(s, buf))
+        self.socket.try_io(|s| self.read_io(s, buf))
     }
 
     /// [`tokio::net::TcpStream::writable`]
@@ -270,7 +275,7 @@ impl AsyncRead for TcpStream {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<Result<()>> {
         self.socket
-            .poll_io(Interest::READABLE, cx, |s| Self::read_io(s, buf))
+            .poll_io(Interest::READABLE, cx, |s| self.read_io(s, buf))
             .map_ok(drop)
     }
 }
@@ -508,7 +513,7 @@ impl AsyncRead for ReadHalf<'_> {
     ) -> Poll<Result<()>> {
         self.0
             .socket
-            .poll_io(Interest::READABLE, cx, |s| TcpStream::read_io(s, buf))
+            .poll_io(Interest::READABLE, cx, |s| self.0.read_io(s, buf))
             .map_ok(drop)
     }
 }
