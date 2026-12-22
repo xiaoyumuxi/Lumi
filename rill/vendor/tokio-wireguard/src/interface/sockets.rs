@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use parking_lot::{ArcMutexGuard, Mutex, RawMutex};
+use parking_lot::{ArcMutexGuard, RawMutex};
 use smoltcp::{
     iface::{SocketHandle, SocketSet},
     socket::{tcp, udp, Socket},
@@ -61,14 +61,13 @@ impl<T> SocketsInner<T> {
     }
 
     fn register(&mut self, socket: crate::Shared<T>) {
-        let slot = self.sockets.iter_mut().enumerate().find_map(|(i, s)| {
-            match Arc::get_mut(s).map(Mutex::get_mut) {
-                Some(..) => None,
-                None => Some(i),
-            }
-        });
-
-        if let Some(slot) = slot.and_then(|s| self.sockets.get_mut(s)) {
+        // A unique Arc may still hold a final UDP datagram or TCP reset.
+        // Reuse only slots already retired by unlock after a stack poll.
+        let vacant = self
+            .sockets
+            .iter_mut()
+            .find_map(|slot| Arc::get_mut(slot)?.get_mut().is_none().then_some(slot));
+        if let Some(slot) = vacant {
             *slot = socket;
         } else {
             self.sockets.push(socket);

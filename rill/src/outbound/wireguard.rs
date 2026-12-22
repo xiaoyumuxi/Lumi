@@ -303,43 +303,166 @@ impl Driver for WireGuard {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_wireguard::TcpListener;
+
+    fn loopback() -> (WireGuard, Interface) {
+        let (a, ap) = tokio_wireguard::x25519::keypair();
+        let (b, bp) = tokio_wireguard::x25519::keypair();
+        let psk = STANDARD.encode([19u8; 32]);
+        let (mut remote, _) = parse(
+            &serde_json::json!({
+                "ip": "10.12.0.1", "pre-shared-key": psk,
+                "private-key": STANDARD.encode(b.to_bytes()), "public-key": STANDARD.encode(ap.as_bytes())
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let port = std::net::UdpSocket::bind("[::]:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        remote.interface.listen_port = Some(port);
+        let mut options = tokio_wireguard::interface::Options::default();
+        // The peer must progress on events, never on the idle fallback during a test.
+        options.poll_interval = Duration::from_secs(60);
+        options.tcp.backlog = 4;
+        options.udp.send_buffer_size = 1024; // One datagram slot for the backpressure test.
+        let peer = Interface::new_with(remote, options).unwrap();
+        let (config, dns) = parse(
+            &serde_json::json!({
+                "ip": "10.12.0.2", "pre-shared-key": psk, "dns": ["10.12.0.1"],
+                "remote-dns-resolve": true, "allowed-ips": ["10.12.0.1/32"],
+                "private-key": STANDARD.encode(a.to_bytes()), "public-key": STANDARD.encode(bp.as_bytes())
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let driver = WireGuard(Arc::new(Tunnel {
+            config,
+            dns,
+            server: format!("127.0.0.1:{port}").parse().unwrap(),
+            iface: OnceCell::new(),
+        }));
+        (driver, peer)
+    }
+
+    #[tokio::test]
+    async fn wireguard_overlapping_tcp() {
+        timeout(Duration::from_secs(5), async {
+            let (driver, peer) = loopback();
+            let listener = TcpListener::bind("10.12.0.1:8000", &peer).await.unwrap();
+            let target = Target::from("10.12.0.1:8000".parse::<SocketAddr>().unwrap());
+            let mut first = driver.open(&target).await.unwrap();
+            let (mut one, _) = listener.accept().await.unwrap();
+            // Keep a request outstanding across registration on both interfaces.
+            first.write_all(b"a").await.unwrap();
+            assert_eq!(one.read_u8().await.unwrap(), b'a');
+            let mut second = driver.open(&target).await.unwrap();
+            let (mut two, _) = listener.accept().await.unwrap();
+            assert_ne!(first.local_addr().unwrap(), second.local_addr().unwrap());
+            second.write_all(b"b").await.unwrap();
+            assert_eq!(two.read_u8().await.unwrap(), b'b');
+            two.write_all(b"B").await.unwrap();
+            assert_eq!(one.try_write(b"A").unwrap(), 1);
+            let (a, b) = tokio::join!(first.read_u8(), second.read_u8());
+            assert_eq!((a.unwrap(), b.unwrap()), (b'A', b'B'));
+            drop(second);
+            first.write_all(b"c").await.unwrap();
+            assert_eq!(one.read_u8().await.unwrap(), b'c');
+        })
+        .await
+        .expect("overlapping WireGuard streams stalled");
+    }
+
+    #[tokio::test]
+    async fn wireguard_udp_send_wakes_after_backpressure() {
+        timeout(Duration::from_secs(5), async {
+            let (driver, peer) = loopback();
+            let dst = "10.12.0.1:8001".parse::<SocketAddr>().unwrap();
+            let server = UdpSocket::bind(dst, &peer).await.unwrap();
+            let client = driver.0.socket(dst).await.unwrap();
+            client.send_to(b"ready", dst).await.unwrap();
+            let mut buf = [0; 8];
+            let (_, src) = server.recv_from(&mut buf[..]).await.unwrap();
+
+            // On this single-thread runtime the stack cannot drain the first
+            // datagram before poll_send_to registers its writable waker.
+            server.try_send_to(&mut [1], src).unwrap();
+            let mut blocked = false;
+            std::future::poll_fn(|cx| {
+                let result = server.poll_send_to(cx, &[2], src);
+                blocked |= result.is_pending();
+                result
+            })
+            .await
+            .unwrap();
+            assert!(blocked);
+            for byte in [1, 2] {
+                let (n, from) = client.recv_from(&mut buf[..]).await.unwrap();
+                assert_eq!(from, dst);
+                assert_eq!(&buf[..n], &[byte]);
+            }
+        })
+        .await
+        .expect("UDP writer did not resume after the queue drained");
+    }
+
     #[tokio::test]
     async fn wireguard_loopback() {
-        timeout(Duration::from_secs(10),async {
-            let (a,ap)=tokio_wireguard::x25519::keypair();
-            let (b,bp)=tokio_wireguard::x25519::keypair();
-            let port=std::net::UdpSocket::bind("[::1]:0").unwrap().local_addr().unwrap().port();
-            let psk=STANDARD.encode([19u8;32]);
-            let (mut remote,_)=parse(&serde_json::json!({"ip":"10.12.0.1","pre-shared-key":psk,"private-key":STANDARD.encode(b.to_bytes()),"public-key":STANDARD.encode(ap.as_bytes())}).to_string()).unwrap();
-            remote.interface.listen_port=Some(port);
-            let peer=Interface::new(remote).unwrap();
-            let listener=tokio_wireguard::TcpListener::bind("10.12.0.1:8000",&peer).await.unwrap();
-            let (config,dns)=parse(&serde_json::json!({"ip":"10.12.0.2","pre-shared-key":psk,"dns":["10.12.0.1"],"remote-dns-resolve":true,"private-key":STANDARD.encode(a.to_bytes()),"public-key":STANDARD.encode(bp.as_bytes()),"allowed-ips":["10.12.0.1/32"]}).to_string()).unwrap();
-            let driver=WireGuard(Arc::new(Tunnel{config,dns,server:format!("127.0.0.1:{port}").parse().unwrap(),iface:OnceCell::new()}));
-            let target=|s:&str|Target::from(s.parse::<SocketAddr>().unwrap());
-            assert!(driver.0.destination(&target("10.12.0.3:8000")).await.is_err());
-            let resolver=UdpSocket::bind("10.12.0.1:53",&peer).await.unwrap();
-            let answer=async {
-                let mut buf=[0;512];
-                let (n,src)=resolver.recv_from(&mut buf[..]).await.unwrap();
-                let q=crate::dns::wire::parse_query(&buf[..n]).unwrap();
-                assert_eq!(q.qname, "only-in-tunnel.invalid");
-                let response=crate::dns::wire::build_a_response(&q,[10,12,0,1].into(),60);
-                resolver.send_to(&response,src).await.unwrap();
+        timeout(Duration::from_secs(10), async {
+            let (driver, peer) = loopback();
+            let listener = TcpListener::bind("10.12.0.1:8000", &peer).await.unwrap();
+            let denied = Target::from("10.12.0.3:8000".parse::<SocketAddr>().unwrap());
+            assert!(driver.0.destination(&denied).await.is_err());
+            let resolver = UdpSocket::bind("10.12.0.1:53", &peer).await.unwrap();
+            let domain = Target {
+                host: crate::socks::Host::Domain("only-in-tunnel.invalid".into()),
+                port: 8000,
             };
-            let domain=Target{host:crate::socks::Host::Domain("only-in-tunnel.invalid".into()),port:8000};
-            let (result,())=tokio::join!(driver.open(&domain),answer);
-            let mut client=result.unwrap();
-            let (mut server,_)=listener.accept().await.unwrap();
+            let answer = async || {
+                let mut buf = [0; 512];
+                let (n, src) = resolver.recv_from(&mut buf[..]).await.unwrap();
+                let q = crate::dns::wire::parse_query(&buf[..n]).unwrap();
+                assert_eq!(q.qname, "only-in-tunnel.invalid");
+                let response = crate::dns::wire::build_a_response(&q, [10, 12, 0, 1].into(), 60);
+                resolver.send_to(&response, src).await.unwrap();
+            };
+            let (result, ()) = tokio::join!(driver.open(&domain), answer());
+            let mut client = result.unwrap();
+            let (mut server, _) = listener.accept().await.unwrap();
             client.write_all(b"abc").await.unwrap();
-            let mut buf=[0;3];
+            let mut buf = [0; 3];
             server.read_exact(&mut buf).await.unwrap();
-            assert_eq!(&buf,b"abc");
-            let receiver=UdpSocket::bind("10.12.0.1:8001",&peer).await.unwrap();
-            let sender=UdpSocket::bind("10.12.0.2:0",driver.0.interface().await.unwrap()).await.unwrap();
-            sender.send_to(b"xyz","10.12.0.1:8001").await.unwrap();
-            receiver.recv_from(&mut buf[..]).await.unwrap();
-            assert_eq!(&buf,b"xyz");
-        }).await.expect("WireGuard loopback timed out");
+            assert_eq!(&buf, b"abc");
+
+            // Keep both UDP sockets live while each lookup creates a fresh one.
+            let dst: SocketAddr = "10.12.0.1:8001".parse().unwrap();
+            let receiver = UdpSocket::bind(dst, &peer).await.unwrap();
+            let sender = UdpSocket::bind("10.12.0.2:8002", driver.0.interface().await.unwrap())
+                .await
+                .unwrap();
+            for i in 0..6 {
+                let (resolved, ()) = tokio::join!(driver.0.destination(&domain), answer());
+                assert_eq!(resolved.unwrap(), client.peer_addr().unwrap());
+                let mut data = [i, 1, 2];
+                match i % 3 {
+                    0 => sender.send_to(&data, dst).await.unwrap(),
+                    1 => sender.try_send_to(&mut data, dst).unwrap(),
+                    _ => std::future::poll_fn(|cx| sender.poll_send_to(cx, &data, dst))
+                        .await
+                        .unwrap(),
+                };
+                let (n, src) = receiver.recv_from(&mut buf[..]).await.unwrap();
+                assert_eq!(src, sender.local_addr().unwrap());
+                assert_eq!(&buf[..n], &data);
+                receiver.send_to(&buf, src).await.unwrap();
+                let (n, from) = sender.recv_from(&mut buf[..]).await.unwrap();
+                assert_eq!(from, dst);
+                assert_eq!(&buf[..n], &data);
+            }
+        })
+        .await
+        .expect("WireGuard loopback timed out");
     }
 }

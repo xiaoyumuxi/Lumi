@@ -190,9 +190,12 @@ impl TcpStream {
         self.socket.poll_ready(Interest::WRITABLE, cx)
     }
 
-    fn write_io(socket: &mut Socket<'static>, buf: &[u8]) -> Poll<Result<usize>> {
+    fn write_io(&self, socket: &mut Socket<'static>, buf: &[u8]) -> Poll<Result<usize>> {
         match socket.send_slice(buf) {
-            Ok(len) if len > 0 => Poll::Ready(Ok(len)),
+            Ok(len) if len > 0 => {
+                self.interface().request_poll();
+                Poll::Ready(Ok(len))
+            }
             Ok(..) => Poll::Pending,
             Err(SendError::InvalidState) => {
                 Poll::Ready(Err(Error::from(ErrorKind::ConnectionAborted)))
@@ -201,14 +204,15 @@ impl TcpStream {
     }
     /// [`tokio::net::TcpStream::try_write`]
     pub fn try_write(&self, buf: &[u8]) -> Result<usize> {
-        self.socket.try_io(|s| Self::write_io(s, buf))
+        self.socket.try_io(|s| self.write_io(s, buf))
     }
 
-    fn shutdown_io(socket: &mut Socket<'static>) -> Poll<Result<()>> {
+    fn shutdown_io(&self, socket: &mut Socket<'static>) -> Poll<Result<()>> {
         if !socket.may_send() {
             Poll::Ready(Ok(()))
         } else {
             socket.close();
+            self.interface().request_poll();
             Poll::Pending
         }
     }
@@ -265,7 +269,7 @@ impl AsyncRead for TcpStream {
 impl AsyncWrite for TcpStream {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<Result<usize>> {
         self.socket
-            .poll_io(Interest::WRITABLE, cx, |s| Self::write_io(s, buf))
+            .poll_io(Interest::WRITABLE, cx, |s| self.write_io(s, buf))
     }
 
     fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<()>> {
@@ -274,7 +278,7 @@ impl AsyncWrite for TcpStream {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
         self.socket
-            .poll_io(Interest::WRITABLE, cx, Self::shutdown_io)
+            .poll_io(Interest::WRITABLE, cx, |s| self.shutdown_io(s))
     }
 }
 
@@ -549,7 +553,7 @@ impl AsyncWrite for WriteHalf<'_> {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<Result<usize>> {
         self.0
             .socket
-            .poll_io(Interest::WRITABLE, cx, |s| TcpStream::write_io(s, buf))
+            .poll_io(Interest::WRITABLE, cx, |s| self.0.write_io(s, buf))
     }
 
     fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<()>> {
@@ -559,7 +563,7 @@ impl AsyncWrite for WriteHalf<'_> {
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
         self.0
             .socket
-            .poll_io(Interest::WRITABLE, cx, TcpStream::shutdown_io)
+            .poll_io(Interest::WRITABLE, cx, |s| self.0.shutdown_io(s))
     }
 }
 

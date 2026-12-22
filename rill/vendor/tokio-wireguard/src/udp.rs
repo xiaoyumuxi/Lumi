@@ -80,12 +80,16 @@ impl UdpSocket {
     }
 
     fn send_to_io(
+        &self,
         socket: &mut Socket<'static>,
         buf: &[u8],
         target: SocketAddr,
     ) -> Poll<Result<usize>> {
         match socket.send_slice(buf, target) {
-            Ok(()) => Poll::Ready(Ok(buf.len())),
+            Ok(()) => {
+                self.interface().request_poll();
+                Poll::Ready(Ok(buf.len()))
+            }
             Err(SendError::Unaddressable) => Poll::Ready(Err(Error::new(
                 ErrorKind::InvalidInput,
                 "not a valid target address",
@@ -107,7 +111,7 @@ impl UdpSocket {
             })?;
 
         self.socket
-            .io(Interest::WRITABLE, |s| Self::send_to_io(s, buf, target))
+            .io(Interest::WRITABLE, |s| self.send_to_io(s, buf, target))
             .await
     }
     /// [`tokio::net::UdpSocket::poll_send_to`]
@@ -118,11 +122,11 @@ impl UdpSocket {
         target: SocketAddr,
     ) -> Poll<Result<usize>> {
         self.socket
-            .poll_io(Interest::READABLE, cx, |s| Self::send_to_io(s, buf, target))
+            .poll_io(Interest::WRITABLE, cx, |s| self.send_to_io(s, buf, target))
     }
     /// [`tokio::net::UdpSocket::try_send_to`]
     pub fn try_send_to(&self, buf: &mut [u8], target: SocketAddr) -> Result<usize> {
-        self.socket.try_io(|s| Self::send_to_io(s, buf, target))
+        self.socket.try_io(|s| self.send_to_io(s, buf, target))
     }
 
     /// [`tokio::net::UdpSocket::readable`]
