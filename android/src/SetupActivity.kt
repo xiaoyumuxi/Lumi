@@ -113,7 +113,8 @@ class SetupActivity : Activity() {
                     if (generation != id) return@post
                     task = null
                     preview = result
-                    if (result == null) error = "未能读取节点。请检查网络、HTTPS 地址或配置格式，文件需小于等于 1 MiB。"
+                    selected = result?.names?.firstOrNull()
+                    if (result == null) error = "没有读到节点。请检查网络，并确认链接或配置完整（文件不超过 1 MB）。"
                     refresh?.invoke()
                 }
             }
@@ -133,7 +134,7 @@ class SetupActivity : Activity() {
                     task = null
                     ready = success
                     if (success) preview = null
-                    if (!success) error = "导入失败，请先断开 VPN，并检查配置。"
+                    if (!success) error = "这个配置无法使用，原来的配置没有改动。"
                     refresh?.invoke()
                 }
             }
@@ -234,6 +235,8 @@ class SetupActivity : Activity() {
         if (isFinishing || isDestroyed) return
         if (session.ready && session.refresh != null) {
             session.ready = false
+            // The running VPN has already taken the new subscription.
+            if (LumiVpnService.activeRunning) return finish()
             try {
                 startActivity(Intent(this, VpnActivity::class.java).apply {
                     action = Intent.ACTION_VIEW
@@ -251,7 +254,7 @@ class SetupActivity : Activity() {
         when {
             session.task != null || session.ready -> {
                 page.addView(ProgressBar(this), LinearLayout.LayoutParams(-2, 0, 1f).apply { gravity = Gravity.CENTER })
-                page.item(label(if (preview == null) "正在读取节点…" else "正在应用节点…", 17).apply { gravity = Gravity.CENTER })
+                page.item(label(if (preview == null) "正在读取节点…" else "正在保存…", 17).apply { gravity = Gravity.CENTER })
                 if (preview == null) page.item(button("返回", false) { onBackPressed() }, 12)
             }
             preview == null -> showInput()
@@ -262,10 +265,9 @@ class SetupActivity : Activity() {
     private fun showInput() {
         val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         page.item(ScrollView(this).apply { addView(body) })
-        body.item(label("LUMI VPN     /     第 1 步，共 2 步", 13, accent, true), 8)
-        body.item(label("导入订阅", 28, ink, true), 14)
-        body.item(label("粘贴 HTTPS 订阅或 Clash / sing-box 配置。可导入节点与未导入节点都会列出；不支持的协议或传输会标记原因。订阅中的分流策略不导入。", 15, muted), 8)
-        val input = field("HTTPS 地址或配置原文").apply {
+        body.item(label("添加订阅", 28, ink, true), 14)
+        body.item(label("粘贴服务商给的订阅链接，或 Clash / sing-box 配置内容。", 15, muted), 8)
+        val input = field("https://…").apply {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or
                 InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS or InputType.TYPE_TEXT_VARIATION_PASSWORD
             if (Build.VERSION.SDK_INT >= 26) imeOptions = imeOptions or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
@@ -276,13 +278,26 @@ class SetupActivity : Activity() {
         }
         draft = input
         body.item(input, 20)
-        body.item(label("输入内容已遮挡，不保存草稿。确认后在应用私有目录保存兼容节点及订阅地址（明文，不参与系统自动备份），供手动更新。", 13, muted), 8)
+        body.item(CheckBox(this).apply {
+            text = "显示输入内容"
+            textSize = 14f
+            minHeight = dp(48)
+            setTextColor(muted)
+            buttonTintList = android.content.res.ColorStateList.valueOf(accent)
+            setOnCheckedChangeListener { _, shown ->
+                val cursor = input.selectionEnd
+                input.transformationMethod =
+                    if (shown) null else android.text.method.PasswordTransformationMethod.getInstance()
+                input.setSelection(cursor.coerceIn(0, input.text.length))
+            }
+        }, 4)
+        body.item(label("订阅链接等同于密码，只保存在 Lumi 的私有目录里，用来更新订阅。订阅自带的分流规则不会导入。", 13, muted), 4)
         val error = errorLabel()
         body.item(error, 10)
-        body.item(button("预览节点") {
+        body.item(button("下一步") {
             val text = input.text.toString()
             if (text.isBlank() || text.trimStart().startsWith("http://", true)) {
-                error.text = "请粘贴 HTTPS 地址或配置原文，不支持 HTTP 地址。"
+                error.text = if (text.isBlank()) "请先粘贴订阅链接或配置内容。" else "http:// 链接不安全，请使用 https:// 开头的链接。"
                 error.visibility = View.VISIBLE
             } else {
                 hideKeyboard()
@@ -290,7 +305,7 @@ class SetupActivity : Activity() {
                 session.load { text }
             }
         }, 18)
-        body.item(button("从文件导入  ·  最多 1 MiB", false) {
+        body.item(button("从文件导入", false) {
             try {
                 hideKeyboard()
                 startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
@@ -298,7 +313,7 @@ class SetupActivity : Activity() {
                     type = "*/*"
                 }, PICK)
             } catch (_: RuntimeException) {
-                error.text = "无法打开文件选择器，请改用粘贴。"
+                error.text = "无法打开文件，请改用粘贴。"
                 error.visibility = View.VISIBLE
             }
         }, 10)
@@ -316,8 +331,8 @@ class SetupActivity : Activity() {
 
     private fun showNodes(preview: Preview) {
         val header = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
-        header.addView(label("选择节点  ·  2/2", if (compact) 17 else 21, ink, true), LinearLayout.LayoutParams(0, -2, 1f))
-        header.addView(button("重新导入", false) { onBackPressed() })
+        header.addView(label("选择节点", if (compact) 17 else 21, ink, true), LinearLayout.LayoutParams(0, -2, 1f))
+        header.addView(button("返回", false) { onBackPressed() })
         page.item(header)
         val rows = preview.names.map { Row(it, "", true) } + preview.skipped.map {
             Row(it.name, listOf(it.protocol, it.reason).filter { part -> part.isNotBlank() }.joinToString(" · "), false)
@@ -345,11 +360,11 @@ class SetupActivity : Activity() {
         page.item(errorLabel(), 4)
         if (preview.warnings > 0 || preview.skipped.isNotEmpty()) {
             val parts = ArrayList<String>()
-            if (preview.skipped.isNotEmpty()) parts.add("可导入 ${preview.names.size} 个 · 未导入 ${preview.skipped.size} 个（见列表原因）")
-            if (preview.warnings > 0) parts.add("安全警告 ${preview.warnings} 项（可能关闭证书校验）")
+            if (preview.skipped.isNotEmpty()) parts.add("${preview.skipped.size} 个节点不支持，原因见列表末尾")
+            if (preview.warnings > 0) parts.add("${preview.warnings} 项安全警告，可能关闭了证书校验")
             page.item(label(parts.joinToString(" · "), 13, muted))
         }
-        val connect = button("保存配置 · 下一步确认 VPN") {
+        val connect = button(if (LumiVpnService.activeRunning) "保存并使用" else "保存并连接") {
             val name = session.selected ?: return@button
             hideKeyboard()
             session.select(filesDir.absolutePath, preview.report, name)

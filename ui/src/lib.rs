@@ -2,7 +2,10 @@ mod backend;
 mod desktop_shell;
 mod icons;
 mod pages;
+#[cfg(not(target_arch = "wasm32"))]
+mod prefs;
 mod state;
+mod widgets;
 mod windows_tun;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 mod updates;
@@ -14,6 +17,7 @@ use nsh_core::element::{desktop::window as app_window, input};
 use nsh_core::prelude::*;
 use serde_json::{Value, json};
 use state::Ui;
+pub(crate) use widgets::{choice, confirm_button, control_row, nothing, toggle};
 
 #[native_module("lumi/native")]
 fn native(registry: &mut Registry) {
@@ -34,14 +38,14 @@ const TABS: [&str; 9] = [
 
 const PAGE_SUB: [&str; 9] = [
     "实时流量、内核与网络概览",
-    "策略组选择、排序与批量测速",
-    "订阅链接导入、管理与用量概览",
-    "Tailnet 设备、出口节点与路由控制",
-    "分流规则列表与路由命中测试",
-    "当前转发连接与进程明细",
-    "内核实时日志输出",
-    "HTTP 状态与响应延迟",
-    "内核、网络栈、桌面体验与备份",
+    "点选即切换，可搜索、排序和测速",
+    "导入、切换与更新订阅",
+    "设备、出口节点与子网路由",
+    "决定哪些网站直连、走代理或拦截",
+    "正在经过 Lumi 的连接",
+    "排查问题时查看",
+    "检查常用网站能否访问",
+    "连接、网络、外观与备份",
 ];
 
 const NAV_ICONS: [Icon; 9] = [
@@ -63,11 +67,11 @@ const NAV_GROUPS: [(&str, &[usize]); 3] = [
 ];
 
 const MORE_NAV: [(usize, &str, &str, Icon); 5] = [
-    (4, "规则", "分流策略与域名匹配测试", Icon::Route),
-    (5, "连接", "实时活动连接与流量明细", Icon::Globe),
-    (6, "日志", "内核实时输出与过滤", Icon::Logs),
-    (7, "测试", "HTTP 连通性与响应延迟", Icon::Activity),
-    (8, "设置", "内核切换、TUN 与外观", Icon::Sliders),
+    (4, "规则", "哪些网站直连、走代理或拦截", Icon::Route),
+    (5, "连接", "正在经过 Lumi 的连接", Icon::Globe),
+    (6, "日志", "排查问题时查看", Icon::Logs),
+    (7, "测试", "检查常用网站能否访问", Icon::Activity),
+    (8, "设置", "网络、DNS、备份与更新", Icon::Sliders),
 ];
 
 const MOBILE_TABS: [(usize, &str, Icon); 5] = [
@@ -93,6 +97,16 @@ pub fn App() -> impl IntoElement {
         .on_open_change(move |change| window_open.set(change.open))
         .content(|| {
             let ui = Ui::new();
+            #[cfg(not(target_arch = "wasm32"))]
+            prefs::install(ui);
+            #[cfg(target_arch = "wasm32")]
+            effect(move || {
+                set_color_scheme(match ui.theme.get().as_str() {
+                    "light" => Appearance::Light,
+                    "dark" => Appearance::Dark,
+                    _ => Appearance::System,
+                })
+            });
             if is_desktop() {
                 desktop_shell::install(ui);
                 desktop_shell::load_launch_at_login(ui);
@@ -211,7 +225,7 @@ fn desktop_top_bar(ui: Ui) -> View {
                 .gap_2()
                 .child(desktop_toggles(ui))
                 .child(icon_button(Icon::Refresh, "刷新", move || ui.refresh()))
-                .child(theme_button()),
+                .child(theme_button(ui)),
         )
 }
 
@@ -268,7 +282,7 @@ fn desktop_toggles(ui: Ui) -> View {
                         } else {
                             ui.status.update(|v| v["mode"] = json!(key));
                         }
-                        ui.message.set(format!("已切换运行模式 · {label}模式"));
+                        ui.message.set(format!("已切换到{label}模式"));
                     });
                 })
                 .child(text(label).text_size(px(11.5))),
@@ -292,53 +306,7 @@ fn desktop_toggles(ui: Ui) -> View {
                 tun()
             }
         }, move || {
-            if cfg!(windows) {
-                return windows_tun::toggle(ui);
-            }
-            if tun() {
-                ui.request(
-                    "/api/v1/settings",
-                    json!({"tunMode": false}),
-                    move |settings| {
-                        if settings.is_object() {
-                            ui.status.update(|v| v["settings"] = settings);
-                        }
-                        ui.message.set("已关闭 TUN 模式".into());
-                    },
-                );
-                return;
-            }
-            let status = ui.status.get_untracked();
-            let tun_service = &status["tunService"];
-            let service_running = tun_service["running"] == true;
-            let can_one_click = tun_service["canOneClickInstall"] == true;
-            if !service_running && can_one_click {
-                ui.request_notice(
-                    "/api/v1/tun/service/install",
-                    json!({"enableTun": true}),
-                    "正在请求系统管理员授权以安装并开启 TUN...",
-                    move |data| {
-                        if data["tunService"].is_object() {
-                            ui.tun_service.set(data["tunService"].clone());
-                        }
-                        if data["status"].is_object() {
-                            ui.status.set(data["status"].clone());
-                        }
-                        ui.message.set("已安装提权服务并开启 TUN + FakeIP".into());
-                    },
-                );
-            } else {
-                ui.request(
-                    "/api/v1/settings",
-                    json!({"tunMode": true, "fakeIp": true}),
-                    move |settings| {
-                        if settings.is_object() {
-                            ui.status.update(|v| v["settings"] = settings);
-                        }
-                        ui.message.set("已开启 TUN + FakeIP".into());
-                    },
-                );
-            }
+            toggle_tun(ui);
         }))
         .child(top_chip("系统代理", proxy, move || {
             let next = !proxy();
@@ -360,6 +328,57 @@ fn desktop_toggles(ui: Ui) -> View {
                 },
             );
         }))
+}
+
+/// Turn TUN on or off, installing the background service first if needed.
+pub(crate) fn toggle_tun(ui: Ui) {
+    if cfg!(windows) {
+        return windows_tun::toggle(ui);
+    }
+    if ui.status.with(|s| s["tunActive"] == true || s["settings"]["tunMode"] == true) {
+        ui.request(
+            "/api/v1/settings",
+            json!({"tunMode": false}),
+            move |settings| {
+                if settings.is_object() {
+                    ui.status.update(|v| v["settings"] = settings);
+                }
+                ui.message.set("已关闭 TUN 模式".into());
+            },
+        );
+        return;
+    }
+    let status = ui.status.get_untracked();
+    let tun_service = &status["tunService"];
+    let service_running = tun_service["running"] == true;
+    let can_one_click = tun_service["canOneClickInstall"] == true;
+    if !service_running && can_one_click {
+        ui.request_notice(
+            "/api/v1/tun/service/install",
+            json!({"enableTun": true}),
+            "正在请求系统管理员授权以安装并开启 TUN...",
+            move |data| {
+                if data["tunService"].is_object() {
+                    ui.tun_service.set(data["tunService"].clone());
+                }
+                if data["status"].is_object() {
+                    ui.status.set(data["status"].clone());
+                }
+                ui.message.set("已安装后台服务并开启 TUN".into());
+            },
+        );
+    } else {
+        ui.request(
+            "/api/v1/settings",
+            json!({"tunMode": true, "fakeIp": true}),
+            move |settings| {
+                if settings.is_object() {
+                    ui.status.update(|v| v["settings"] = settings);
+                }
+                ui.message.set("已开启 TUN".into());
+            },
+        );
+    }
 }
 
 fn top_chip(
@@ -434,14 +453,15 @@ fn mobile_top_bar(ui: Ui) -> View {
             .child(if is_desktop() {
                 service_pill(ui, false)
             } else {
-                view().on_press(move || ui.open("lumi://vpn/setup"))
+                view().role(AccessibilityRole::Button).label("连接或断开 VPN").hit_slop(Edges::all(px(8.)))
+                    .on_press(move || pages::toggle_vpn(ui))
                     .child(dynamic(move || {
                         let s = ui.status.get();
                         let on = s["supervisor"] == "lumi-android-rust" && s["coreState"] == "running";
-                        badge("●  VPN", if on { Tone::Green } else { Tone::Slate }, false)
+                        badge(if on { "●  已连接" } else { "●  未连接" }, if on { Tone::Green } else { Tone::Slate }, false)
                     }))
             })
-            .child(theme_button()))
+            .child(theme_button(ui)))
 }
 
 fn service_pill(ui: Ui, icon_only: bool) -> View {
@@ -491,10 +511,10 @@ fn shell_hint(label: impl nsh_core::element::IntoReactive<SharedString>) -> View
         .child(text(label).text_size(px(11.)).text_color(|| theme().popover_foreground))
 }
 
-fn theme_button() -> View {
-    view().child(dynamic(|| {
-        icon_button(if dark() { Icon::Sun } else { Icon::Moon }, "切换深浅色", || {
-            set_color_scheme(if dark() { Appearance::Light } else { Appearance::Dark })
+fn theme_button(ui: Ui) -> View {
+    view().child(dynamic(move || {
+        icon_button(if dark() { Icon::Sun } else { Icon::Moon }, "切换深浅色", move || {
+            ui.theme.set(if dark() { "light" } else { "dark" }.into())
         })
     }))
 }
@@ -523,15 +543,16 @@ fn message_bar(ui: Ui) -> View {
     view().absolute().z_index(60)
         .right(px(if mobile { 14. } else { 20. }))
         .bottom(px(if mobile { 76. } else { 20. }))
-        .max_w(px(if mobile { 280. } else { 440. }))
+        .max_w(px(if mobile { 320. } else { 460. }))
         .child(dynamic(move || {
             let msg = ui.message.get();
+            let failed = ui.failure.get() == msg;
             if msg.is_empty() {
                 return view();
             }
             if !ui.busy.get() {
                 let shown = msg.clone();
-                let delay = std::time::Duration::from_millis(if mobile { 2000 } else { 2200 });
+                let delay = std::time::Duration::from_millis(if failed { 8000 } else { 2500 });
                 set_timeout(delay, move || {
                     if !ui.busy.get_untracked() && ui.message.get_untracked() == shown {
                         ui.message.set(String::new());
@@ -541,11 +562,14 @@ fn message_bar(ui: Ui) -> View {
             view().flex_row().items_center().gap(px(8.))
                 .rounded(px(9.)).px(px(14.)).py(px(9.))
                 .bg(|| theme().foreground).shadow_lg()
+                .role(if failed { AccessibilityRole::Alert } else { AccessibilityRole::Status })
                 .on_press(move || ui.message.set(String::new()))
-                .child(view().flex_shrink_0().w(px(6.)).h(px(6.)).rounded(px(3.))
-                    .bg(|| token_color("good")))
-                .child(text(msg).text_size(px(12.)).font_weight(FontWeight::MEDIUM)
-                    .text_color(|| theme().card))
+                .child(view().flex_shrink_0().size(px(8.)).rounded(px(4.))
+                    .bg(move || token_color(if failed { "bad" } else { "good" })))
+                .child(text(msg).text_size(px(if mobile { 13. } else { 12. }))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(|| theme().card).flex_shrink(1.))
+                .child(view().flex_shrink_0().child(icon(Icon::X, 12., || theme().card.opacity(0.6))))
         }))
 }
 
@@ -584,13 +608,13 @@ fn mobile_tab_bar(ui: Ui) -> View {
 fn more_page(ui: Ui) -> View {
     let mut groups = view().p(px(14.)).gap_3().child(dynamic(move || {
         let s = ui.status.get();
-        let engine = s["engine"].as_str().unwrap_or("系统 VPN");
+        let engine = s["engine"].as_str().unwrap_or("rill");
         let version = s["version"].as_str().unwrap_or("版本未知");
         let (state, tone) = match s["coreState"].as_str() {
             Some("running") => ("运行中", Tone::Green),
             Some("error") => ("异常", Tone::Red),
             Some(_) => ("未运行", Tone::Slate),
-            None => ("未连接核心", Tone::Slate),
+            None => ("正在读取…", Tone::Slate),
         };
         card().flex_row().items_center().child(brand(36.))
             .child(view().flex_1().min_w(px(0.)).gap_1()
@@ -598,10 +622,10 @@ fn more_page(ui: Ui) -> View {
                 .child(note(version)))
             .child(badge(state, tone, false))
     }));
-    for (heading, items) in [("网络与洞察", &MORE_NAV[..4]), ("系统与偏好", &MORE_NAV[4..])] {
+    for (heading, items) in [("网络", &MORE_NAV[..4]), ("应用", &MORE_NAV[4..])] {
         let mut rows = card().p(px(0.)).gap(px(0.)).overflow_hidden();
         for (idx, &(id, label, desc, glyph)) in items.iter().enumerate() {
-            let desc = if id == 8 && !is_desktop() { "连接方式、VPN、DNS 与更新" } else { desc };
+            let desc = if id == 8 && !is_desktop() { "外观、DNS、备份与更新" } else { desc };
             let mut item = view().flex_row().items_center().gap_3().px_4().py_3()
                 .active(|s| s.opacity(0.65)).on_press(move || ui.navigate(id))
                 .child(view().size(px(32.)).rounded(px(10.)).items_center().justify_center()
@@ -1045,65 +1069,6 @@ pub(crate) fn badge(label: impl Into<String>, tone: Tone, solid: bool) -> View {
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(move || if solid { tone_on(tone) } else { tone_bg(tone) }),
         )
-}
-
-pub(crate) fn section_header(
-    icon_name: Icon,
-    tone: Tone,
-    title: impl Into<String>,
-    subtitle: impl Into<String>,
-    right: Option<View>,
-) -> View {
-    let subtitle = subtitle.into();
-    let mut title_row = view()
-        .flex_row()
-        .items_center()
-        .gap_2()
-        .min_w(px(0.))
-        .flex_1()
-        .child(
-            text(title.into())
-                .text_size(px(13.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(|| theme().foreground)
-                .truncate(),
-        );
-    if !subtitle.is_empty() {
-        title_row = title_row.child(
-            text(subtitle)
-                .text_size(px(11.))
-                .text_color(|| theme().muted_foreground)
-                .truncate(),
-        );
-    }
-    let mut row = view()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap_2()
-        .child(
-            view()
-                .flex_1()
-                .min_w(px(0.))
-                .flex_row()
-                .items_center()
-                .gap_2p5()
-                .child(
-                    view()
-                        .size(px(28.))
-                        .flex_shrink_0()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(8.))
-                        .bg(|| theme().muted)
-                        .child(icon(icon_name, 14., move || tone_bg(tone))),
-                )
-                .child(title_row),
-        );
-    if let Some(right) = right {
-        row = row.child(right);
-    }
-    row
 }
 
 pub(crate) fn card() -> View {

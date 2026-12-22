@@ -540,11 +540,11 @@ pub fn download_update(dir: &Path) -> Result<Value, String> {
             let _ = fs::remove_file(&part);
         }
     }
-    if mode == "full" {
-        if let Err(err) = download_verified(&client, &full, &part, MAX_APK_BYTES) {
-            let _ = fs::remove_file(&part);
-            return Err(err);
-        }
+    if mode == "full"
+        && let Err(err) = download_verified(&client, &full, &part, MAX_APK_BYTES)
+    {
+        let _ = fs::remove_file(&part);
+        return Err(err);
     }
     fs::rename(&part, &dst).map_err(|_| {
         let _ = fs::remove_file(&part);

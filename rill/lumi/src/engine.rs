@@ -1,12 +1,11 @@
 use crate::{
-    config, logs::LogBuffer, metrics::SpeedMeter, sysproxy::SysProxyManager,
+    config, logs::LogBuffer, metrics::SpeedMeter, state, sysproxy::SysProxyManager,
     tun_service::TunServiceClient, worker::Worker,
 };
 use serde_json::{Value as V, json};
 use std::{
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
-    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -73,7 +72,7 @@ pub(crate) struct Daemon {
     pub(crate) dns_listen: Option<SocketAddr>,
 }
 impl Daemon {
-    pub(crate) fn tailscale(&self) -> Arc<crate::tailscale::TailscaleManager> {
+    pub(crate) fn tailscale(&self) -> crate::tailscale::Manager {
         crate::tailscale::manager_for(&self.dir)
     }
     pub(crate) fn public(&self) -> V {
@@ -324,22 +323,17 @@ impl Daemon {
         }
     }
     pub(crate) async fn apply(&mut self, mut next: V, activate: bool) -> Result<(), String> {
-        let switching_profile = next["activeProfileId"] != self.settings["activeProfileId"];
-        let prev_is_ts = config::active_is_tailscale(&self.settings, &self.profiles);
-        let next_is_ts = config::active_is_tailscale(&next, &self.profiles);
-        if switching_profile {
-            next["autoSwitch"] = json!(false);
-            next["directFallback"] = json!(false);
-            next["backupNode"] = json!("");
-        }
+        let was_tailscale = config::active_is_tailscale(&self.settings, &self.profiles);
+        let helper = if state::settle_switch(&self.settings, &mut next)? {
+            let is_tailscale = config::active_is_tailscale(&next, &self.profiles);
+            state::Helper::after(was_tailscale, is_tailscale)
+        } else {
+            state::Helper::Keep
+        };
         let named = self.validate_routes(&next)?;
-        // Never rebind a trusted destination to a different subscription by name.
-        if named && switching_profile {
-            return Err("Remove node routes before switching profile".into());
-        }
         self.check();
         let running = self.worker.is_some();
-        if switching_profile && next_is_ts {
+        if helper == state::Helper::Start {
             self.tailscale().ensure_enabled_and_running().await?;
         }
         if named
@@ -348,7 +342,7 @@ impl Daemon {
             || next["autoSwitch"] == true
             || next["directFallback"] == true
         {
-            let tailscale_route = if switching_profile && prev_is_ts && !next_is_ts {
+            let tailscale_route = if helper == state::Helper::Stop {
                 None
             } else {
                 self.tailscale().route_config()
@@ -358,7 +352,7 @@ impl Daemon {
         if running || activate {
             self.stop().await?;
         }
-        if switching_profile && prev_is_ts && !next_is_ts {
+        if helper == state::Helper::Stop {
             self.tailscale().disable_and_stop().await;
         }
         // A revoked permission must not come back if the replacement worker cannot start.
@@ -404,6 +398,6 @@ impl Drop for Daemon {
         let _ = self.worker.take();
         let _ = self.sysproxy.clear();
         let _ = self.tun_service.stop();
-        self.tailscale().shutdown_blocking();
+        self.tailscale().shutdown();
     }
 }

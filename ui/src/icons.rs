@@ -20,23 +20,15 @@ pub(super) enum Icon {
     Stop,
     X,
     Check,
-    Search,
     ChevronRight,
     ChevronDown,
+    ChevronUp,
     Cpu,
-    Gauge,
-    Clock,
-    Exit,
-    Terminal,
-    Copy,
     Zap,
     Sun,
     Moon,
-    Plus,
     Shield,
-    Edit,
     Trash,
-    Key,
     Download,
 }
 
@@ -84,18 +76,11 @@ fn body(name: Icon) -> &'static str {
         }
         Icon::X => "<path d=\"M18 6 6 18\"/><path d=\"m6 6 12 12\"/>",
         Icon::Check => "<path d=\"M20 6 9 17l-5-5\"/>",
-        Icon::Search => "<circle cx=\"11\" cy=\"11\" r=\"7.5\"/><path d=\"m21 21-4.3-4.3\"/>",
         Icon::ChevronRight => "<path d=\"m9 18 6-6-6-6\"/>",
         Icon::ChevronDown => "<path d=\"m6 9 6 6 6-6\"/>",
+        Icon::ChevronUp => "<polyline points=\"18 15 12 9 6 15\"/>",
         Icon::Cpu => {
             "<rect width=\"16\" height=\"16\" x=\"4\" y=\"4\" rx=\"2\"/><rect width=\"6\" height=\"6\" x=\"9\" y=\"9\" rx=\"1\"/><path d=\"M15 2v2\"/><path d=\"M15 20v2\"/><path d=\"M2 15h2\"/><path d=\"M2 9h2\"/><path d=\"M20 15h2\"/><path d=\"M20 9h2\"/><path d=\"M9 2v2\"/><path d=\"M9 20v2\"/>"
-        }
-        Icon::Gauge => "<path d=\"m12 14 4-4\"/><path d=\"M3.34 19a10 10 0 1 1 17.32 0\"/>",
-        Icon::Clock => "<circle cx=\"12\" cy=\"12\" r=\"10\"/><path d=\"M12 6v6l4 2\"/>",
-        Icon::Exit => "<path d=\"M7 7h10v10\"/><path d=\"M7 17 17 7\"/>",
-        Icon::Terminal => "<path d=\"m4 17 6-6-6-6\"/><path d=\"M12 19h8\"/>",
-        Icon::Copy => {
-            "<rect width=\"13\" height=\"13\" x=\"9\" y=\"9\" rx=\"2\"/><path d=\"M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1\"/>"
         }
         Icon::Zap => {
             "<path d=\"M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z\"/>"
@@ -104,18 +89,11 @@ fn body(name: Icon) -> &'static str {
             "<circle cx=\"12\" cy=\"12\" r=\"4\"/><path d=\"M12 2v2\"/><path d=\"M12 20v2\"/><path d=\"m4.93 4.93 1.41 1.41\"/><path d=\"m17.66 17.66 1.41 1.41\"/><path d=\"M2 12h2\"/><path d=\"M20 12h2\"/><path d=\"m6.34 17.66-1.41 1.41\"/><path d=\"m19.07 4.93-1.41 1.41\"/>"
         }
         Icon::Moon => "<path d=\"M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z\"/>",
-        Icon::Plus => "<path d=\"M5 12h14\"/><path d=\"M12 5v14\"/>",
         Icon::Shield => {
             "<path d=\"M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z\"/>"
         }
-        Icon::Edit => {
-            "<path d=\"M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7\"/><path d=\"M18.375 2.625a1 1 0 0 1 3 3l-9.013 9.014a2 2 0 0 1-.853.505l-2.873.84a.5.5 0 0 1-.62-.62l.84-2.873a2 2 0 0 1 .506-.852z\"/>"
-        }
         Icon::Trash => {
             "<path d=\"M3 6h18\"/><path d=\"M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6\"/><path d=\"M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2\"/>"
-        }
-        Icon::Key => {
-            "<circle cx=\"7.5\" cy=\"15.5\" r=\"5.5\"/><path d=\"m21 2-9.6 9.6\"/><path d=\"m15.5 7.5 3 3L22 7l-3-3\"/>"
         }
         Icon::Download => {
             "<path d=\"M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4\"/><polyline points=\"7 10 12 15 17 10\"/><line x1=\"12\" x2=\"12\" y1=\"15\" y2=\"3\"/>"

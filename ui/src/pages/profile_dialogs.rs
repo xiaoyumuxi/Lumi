@@ -89,7 +89,7 @@ pub(super) fn profile_layer(ui: Ui) -> View {
                         active,
                     ) {
                         close();
-                        ui.message.set("配置已变化，请重新选择并确认".into());
+                        ui.fail("配置已变化，请重新选择并确认");
                         return;
                     }
                     close();
@@ -178,14 +178,11 @@ pub(super) fn profile_layer(ui: Ui) -> View {
                         spawn(async move {
                             let success =
                                 !matches!(set_clipboard_text(value).await, ClipboardWrite::Failed);
-                            ui.message.set(
-                                if success {
-                                    "已复制配置摘要"
-                                } else {
-                                    "复制失败"
-                                }
-                                .into(),
-                            );
+                            ui.report(if success {
+                                Ok("已复制配置摘要")
+                            } else {
+                                Err("无法访问剪贴板")
+                            });
                         })
                     });
                 }))
@@ -211,8 +208,8 @@ pub(super) fn profile_layer(ui: Ui) -> View {
                 (
                     "粘贴配置内容",
                     "支持 Clash YAML、sing-box JSON 或节点 URI 列表",
-                    "先校验并预览，选择节点后保存配置。",
-                    "导入并预览",
+                    "下一步可以预览并选择节点，确认后才会保存。",
+                    "下一步",
                 )
             } else if remote {
                 (
@@ -298,7 +295,7 @@ pub(super) fn profile_layer(ui: Ui) -> View {
                 };
                 if target(&ui.profiles.get_untracked(), id).is_none() {
                     close();
-                    ui.message.set("配置不可用".into());
+                    ui.fail("配置不可用");
                     return;
                 }
                 let draft = move || {
@@ -325,7 +322,7 @@ pub(super) fn profile_layer(ui: Ui) -> View {
                 };
                 let submitted = draft();
                 if string(&submitted, "name").is_empty() || (!remote && string(&submitted, "rawConfig").trim().is_empty()) {
-                    ui.message.set("请填写配置名称及必要内容".into());
+                    ui.fail("请填写配置名称及必要内容");
                     return;
                 }
                 ui.patch(

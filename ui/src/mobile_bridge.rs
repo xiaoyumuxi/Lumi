@@ -102,7 +102,7 @@ pub(super) fn refresh(ui: Ui) {
             let data = match result {
                 Ok(data) => data,
                 Err(e) => {
-                    ui.message.set(e);
+                    ui.fail(e);
                     return;
                 }
             };
@@ -156,9 +156,9 @@ impl Ui {
             .set(self.revision.get_untracked().wrapping_add(1));
         req["revision"] = self.status.get_untracked()["revision"].clone();
         self.message.set(match string(&req, "op") {
-            "probe_all" => "正在并发测速全部节点…".into(),
+            "probe_all" => "正在测速全部节点…".into(),
             "probe" => "正在测速…".into(),
-            "probe_connectivity_all" => "正在并发检测连通性…".into(),
+            "probe_connectivity_all" => "正在检测连通性…".into(),
             "update_check" => "正在检查更新…".into(),
             "update_download" => "正在下载并校验更新，请稍候…".into(),
             _ => "处理中…".into(),
@@ -168,7 +168,7 @@ impl Ui {
                 let result = call(req.clone()).await;
                 self.busy.set(false);
                 match result {
-                    Err(e) => self.message.set(e),
+                    Err(e) => self.fail(e),
                     Ok(data) => match string(&req, "op") {
                         "match" => {
                             self.rule_match.set(data);
@@ -184,8 +184,8 @@ impl Ui {
                             }
                             let ok = data["okCount"].as_u64().unwrap_or(0);
                             let total = data["total"].as_u64().unwrap_or(0);
-                            self.message
-                                .set(format!("全量测速完成 · {ok}/{total} 个节点可用"));
+                            let text = format!("测速完成 · {ok}/{total} 个节点可用");
+                            self.report(if ok > 0 { Ok(text) } else { Err(text) });
                         }
                         "probe_connectivity_all" => {
                             if let Some(map) = data["results"].as_object() {
@@ -197,8 +197,8 @@ impl Ui {
                             }
                             let ok = data["okCount"].as_u64().unwrap_or(0);
                             let total = data["total"].as_u64().unwrap_or(0);
-                            self.message
-                                .set(format!("连通性检测完成 · {ok}/{total} 项可达"));
+                            let text = format!("连通性检测完成 · {ok}/{total} 项可达");
+                            self.report(if ok > 0 { Ok(text) } else { Err(text) });
                         }
                         "probe" => {
                             let mut delays = self.node_delays.get_untracked();
@@ -209,18 +209,18 @@ impl Ui {
                                 results[string(&req, "target")] = data.clone();
                                 self.conn_results.set(results);
                             }
-                            self.message.set(if data["ok"] == true {
-                                format!("{} ms · HTTP {}", data["delayMs"], data["httpStatus"])
+                            self.report(if data["ok"] == true {
+                                Ok(format!("{} ms", data["delayMs"]))
                             } else {
-                                "探测失败或超时".into()
+                                Err("连接失败或超时")
                             });
                         }
                         "tailscale_config" => {
                             set_changed(self.tail, &data);
                             self.message.set(if data["enabled"] == true {
-                                "内置 Tailscale 已更新".into()
+                                "Tailscale 设置已保存".into()
                             } else {
-                                "内置 Tailscale 已停用".into()
+                                "已关闭 Tailscale".into()
                             });
                         }
                         "tailscale_login" => {
@@ -230,7 +230,7 @@ impl Ui {
                                 self.open(auth_url);
                                 self.message.set("已打开登录页面，完成后返回 Lumi".into());
                             } else if data["loggedIn"] == true {
-                                self.message.set("已登录 Tailnet".into());
+                                self.message.set("已登录 Tailscale".into());
                             } else {
                                 self.message
                                     .set("正在等待 Tailscale 登录链接，请稍后重试".into());
@@ -241,30 +241,25 @@ impl Ui {
                             self.message.set("已退出 Tailscale 登录".into());
                         }
                         "tailscale_ping" => {
-                            self.message.set(if data["ok"] == true {
+                            self.report(if data["ok"] == true {
                                 let via = if data["direct"] == true {
                                     "直连"
                                 } else {
                                     "中继"
                                 };
-                                format!(
+                                Ok(format!(
                                     "Tailscale {via} · {:.1} ms",
                                     data["latencyMs"].as_f64().unwrap_or(0.0)
-                                )
+                                ))
                             } else {
-                                format!("Ping 失败：{}", string(&data, "error"))
+                                Err(format!("测试失败：{}", string(&data, "error")))
                             });
                         }
                         "update_check" => {
                             self.mobile_update.set(data.clone());
                             if data["hasUpdate"] == true {
                                 let ver = string(&data, "latestVersion");
-                                let mode = if string(&data, "mode") == "delta" {
-                                    "增量补丁"
-                                } else {
-                                    "完整包"
-                                };
-                                self.message.set(format!("发现新版本 v{ver}（{mode}）"));
+                                self.message.set(format!("发现新版本 v{ver}"));
                             } else {
                                 self.message.set("当前已是最新版本".into());
                             }
@@ -288,9 +283,7 @@ impl Ui {
                         }
                         "backup_export" => {
                             let raw = string(&data, "backup").to_owned();
-                            self.backup.set(raw);
-                            self.message
-                                .set("已导出配置备份，可点击「复制备份」保存".into());
+                            self.copy_text("备份", raw);
                         }
                         "backup_import" => {
                             self.backup.set(String::new());
@@ -303,9 +296,9 @@ impl Ui {
                             if op == "setImport" {
                                 self.new_ruleset_name.set(String::new());
                                 self.new_ruleset_source.set(String::new());
+                                self.new_ruleset_url.set(String::new());
                             }
                             if op == "planCreate" {
-                                self.new_rp_id.set(String::new());
                                 self.new_rp_name.set(String::new());
                             }
                             if op.starts_with("plan")
@@ -318,7 +311,7 @@ impl Ui {
                                 self.new_rule_payload.set(String::new());
                             }
                             self.message.set(if op == "add_tailscale_profile" {
-                                "已切到仅 Tailscale 模式".into()
+                                "已改为只用 Tailscale".into()
                             } else {
                                 "已保存".into()
                             });

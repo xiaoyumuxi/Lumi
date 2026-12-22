@@ -96,6 +96,14 @@ pub(super) struct Ui {
     polling: Signal<bool>,
     revision: Signal<u64>,
     pub message: Signal<String>,
+    /// The message that reports a failure; shown differently and for longer.
+    pub failure: Signal<String>,
+    /// The destructive action waiting for its second press.
+    pub confirm: Signal<Option<String>>,
+    /// "light", "dark" or "system".
+    pub theme: Signal<String>,
+    /// The shortcuts in effect: show window, connect.
+    pub shortcuts: Signal<(String, String)>,
     pub status: Signal<Value>,
     pub tail: Signal<Value>,
     pub profiles: Signal<Value>,
@@ -113,9 +121,7 @@ pub(super) struct Ui {
     pub new_ruleset_name: Signal<String>,
     pub new_ruleset_source: Signal<String>,
     pub new_ruleset_url: Signal<String>,
-    pub confirm_delete_ruleset: Signal<Option<String>>,
     pub selected_rule_profile: Signal<String>,
-    pub new_rp_id: Signal<String>,
     pub new_rp_name: Signal<String>,
     pub edit_profile_id: Signal<Option<String>>,
     pub edit_profile_name: Signal<String>,
@@ -133,17 +139,10 @@ pub(super) struct Ui {
     pub profile_epoch: Signal<u64>,
     pub draft: Signal<String>,
     pub preview: Signal<Value>,
-    pub limit: Signal<usize>,
     pub backup: Signal<String>,
     pub query: Signal<String>,
     pub devices: Signal<String>,
     pub confirm_direct: Signal<bool>,
-    pub confirm_clear: Signal<Option<Vec<Value>>>,
-    pub editing: Signal<Option<(Vec<Value>, usize)>>,
-    pub use_tail: Signal<bool>,
-    pub exit_node: Signal<String>,
-    pub exit_port: Signal<String>,
-    pub exit_rules: Signal<String>,
     pub sidebar_collapsed: Signal<bool>,
     pub more_open: Signal<bool>,
     pub status_open: Signal<bool>,
@@ -170,7 +169,6 @@ pub(super) struct Ui {
     pub node_delays_busy: Signal<bool>,
     pub connections: Signal<Value>,
     pub conn_filter: Signal<String>,
-    pub confirm_close_conns: Signal<bool>,
     pub conn_targets: Signal<Value>,
     pub conn_results: Signal<Value>,
     pub conn_custom_url: Signal<String>,
@@ -181,7 +179,6 @@ pub(super) struct Ui {
     pub logs_paused: Signal<bool>,
     /// 最近 24 组 (uploadSpeed, downloadSpeed) 采样，随 refresh 轮询追加，不额外起定时器。
     pub traffic_history: Signal<Vec<(u64, u64)>>,
-    pub confirm_ts_logout: Signal<bool>,
     pub selected_profile_id: Signal<String>,
     pub settings_tab: Signal<usize>,
     pub update_auto_check: Signal<bool>,
@@ -205,6 +202,10 @@ impl Ui {
             polling: signal(false),
             revision: signal(0),
             message: signal(String::new()),
+            failure: signal(String::new()),
+            confirm: signal(None),
+            theme: signal("system".into()),
+            shortcuts: signal(Default::default()),
             status: signal(Value::Null),
             tail: signal(Value::Null),
             profiles: signal(Value::Null),
@@ -222,9 +223,7 @@ impl Ui {
             new_ruleset_name: signal(String::new()),
             new_ruleset_source: signal(String::new()),
             new_ruleset_url: signal(String::new()),
-            confirm_delete_ruleset: signal(None),
             selected_rule_profile: signal(String::new()),
-            new_rp_id: signal(String::new()),
             new_rp_name: signal(String::new()),
             edit_profile_id: signal(None),
             edit_profile_name: signal(String::new()),
@@ -242,17 +241,10 @@ impl Ui {
             profile_epoch: signal(0),
             draft: signal(String::new()),
             preview: signal(Value::Null),
-            limit: signal(30),
             backup: signal(String::new()),
             query: signal(String::new()),
             devices: signal(String::new()),
             confirm_direct: signal(false),
-            confirm_clear: signal(None),
-            editing: signal(None),
-            use_tail: signal(false),
-            exit_node: signal(String::new()),
-            exit_port: signal(String::new()),
-            exit_rules: signal(String::new()),
             sidebar_collapsed: signal(false),
             more_open: signal(false),
             status_open: signal(false),
@@ -279,7 +271,6 @@ impl Ui {
             node_delays_busy: signal(false),
             connections: signal(Value::Null),
             conn_filter: signal(String::new()),
-            confirm_close_conns: signal(false),
             conn_targets: signal(Value::Null),
             conn_results: signal(json!({})),
             conn_custom_url: signal(String::new()),
@@ -289,7 +280,6 @@ impl Ui {
             logs_query: signal(String::new()),
             logs_paused: signal(false),
             traffic_history: signal(Vec::new()),
-            confirm_ts_logout: signal(false),
             selected_profile_id: signal(String::new()),
             settings_tab: signal(0),
             update_auto_check: signal(!is_desktop()),
@@ -310,13 +300,24 @@ impl Ui {
         ui
     }
 
+    /// Report something that did not work or needs the user's attention.
+    pub fn fail(self, message: impl Into<String>) {
+        let message = message.into();
+        self.failure.set(message.clone());
+        self.message.set(message);
+    }
+
+    pub fn report(self, result: Result<impl Into<String>, impl Into<String>>) {
+        match result {
+            Ok(done) => self.message.set(done.into()),
+            Err(problem) => self.fail(problem),
+        }
+    }
+
     pub fn navigate(self, tab: usize) {
-        self.confirm_ts_logout.set(false);
-        self.confirm_close_conns.set(false);
         self.confirm_direct.set(false);
-        self.confirm_clear.set(None);
         self.close_profile_layer();
-        self.confirm_delete_ruleset.set(None);
+        self.confirm.set(None);
         self.edit_profile_id.set(None);
         self.more_open.set(false);
         self.tun_plan_open.set(false);
@@ -589,7 +590,7 @@ impl Ui {
         };
         self.request("/api/v1/mode", json!({"mode": mode}), move |status| {
             self.status.set(status);
-            self.message.set(format!("已切换运行模式 · {label}"));
+            self.message.set(format!("已切换到{label}模式"));
         });
     }
 
@@ -603,7 +604,7 @@ impl Ui {
             json!({"name": target}),
             move |status| {
                 self.status.set(status);
-                self.message.set(format!("已热切换节点 · {name}"));
+                self.message.set(format!("已切换到 {name}"));
             },
         );
     }
@@ -672,7 +673,7 @@ impl Ui {
                         self.edit_profile_raw
                             .set(data["rawConfig"].as_str().unwrap_or_default().to_owned());
                     }
-                    _ => self.message.set("读取配置失败，请刷新后重试".into()),
+                    _ => self.fail("读取配置失败，请刷新后重试"),
                 }
             });
         });
@@ -718,7 +719,7 @@ impl Ui {
                 self.busy.set(false);
                 match result {
                     Ok(data) => done(data),
-                    Err(e) => self.message.set(format!("操作失败 · {e}")),
+                    Err(e) => self.fail(format!("操作失败 · {e}")),
                 }
                 self.refresh();
             });
@@ -848,7 +849,7 @@ impl Ui {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
         {
-            self.message.set("配置标识无效".into());
+            self.fail("配置标识无效");
             return;
         }
         self.request(
@@ -856,7 +857,7 @@ impl Ui {
             json!({}),
             move |status| {
                 self.status.set(status);
-                self.message.set("已切换当前配置".into());
+                self.message.set("已切换订阅".into());
             },
         );
     }
@@ -865,65 +866,27 @@ impl Ui {
         let url = url.into();
         self.owner.run(|| {
             spawn(async move {
-                self.message.set(
-                    if open_url(&url).await {
-                        "已交给系统处理"
-                    } else {
-                        "无法打开，请检查系统配置"
-                    }
-                    .into(),
-                );
+                if open_url(&url).await {
+                    self.message.set(String::new());
+                } else {
+                    self.fail("无法打开，请检查系统配置");
+                }
             });
         });
     }
 
     pub fn open_link(self, url: String) {
         if !(url.starts_with("https://") || url.starts_with("http://")) {
-            self.message.set("登录链接无效".into());
+            self.fail("登录链接无效");
             return;
         }
         self.owner.run(|| {
             spawn(async move {
-                self.message.set(if open_url(url).await {
-                    "已打开 Tailscale 登录页面".into()
+                self.report(if open_url(url).await {
+                    Ok("已打开 Tailscale 登录页面")
                 } else {
-                    "无法打开浏览器，请复制登录链接手动打开".into()
+                    Err("无法打开浏览器，请复制登录链接手动打开")
                 });
-            });
-        });
-    }
-
-    pub fn test_current_node_delay(self) {
-        if !is_desktop() || self.node_delay_busy.get_untracked() {
-            return;
-        }
-        self.node_delay_busy.set(true);
-        self.owner.run(|| {
-            spawn(async move {
-                let result = backend::post("/api/v1/nodes/delay", json!({})).await;
-                self.node_delay_busy.set(false);
-                match result {
-                    Ok(data) => {
-                        let ok = data["ok"] == true;
-                        let error = data["error"].as_str().unwrap_or("").to_owned();
-                        let node = data["node"].as_str().unwrap_or("").to_owned();
-                        if !node.is_empty() {
-                            self.store_node_delay(node, data.clone());
-                        }
-                        self.node_delay.set(data);
-                        if !ok {
-                            self.message.set(if error.is_empty() {
-                                "测速失败".into()
-                            } else {
-                                format!("测速失败 · {error}")
-                            });
-                        }
-                    }
-                    Err(e) => {
-                        self.node_delay.set(json!({"ok": false, "error": e}));
-                        self.message.set(format!("测速失败 · {e}"));
-                    }
-                }
             });
         });
     }
@@ -1010,7 +973,7 @@ impl Ui {
                         self.message
                             .set(format!("已完成 {count} 个节点测速 · {ok_count} 个可用"));
                     }
-                    Err(e) => self.message.set(format!("批量测速失败 · {e}")),
+                    Err(e) => self.fail(format!("批量测速失败 · {e}")),
                 }
             });
         });
@@ -1028,7 +991,7 @@ impl Ui {
                             self.connections.set(data);
                         }
                     }
-                    Err(e) => self.message.set(format!("读取连接失败 · {e}")),
+                    Err(e) => self.fail(format!("读取连接失败 · {e}")),
                 }
             });
         });
@@ -1049,7 +1012,7 @@ impl Ui {
                         }
                         self.refresh_connections();
                     }
-                    Err(e) => self.message.set(format!("断开连接失败 · {e}")),
+                    Err(e) => self.fail(format!("断开连接失败 · {e}")),
                 }
             });
         });
@@ -1064,25 +1027,10 @@ impl Ui {
                 match backend::delete("/api/v1/connections").await {
                     Ok(data) => {
                         let n = data["closed"].as_u64().unwrap_or(0);
-                        self.confirm_close_conns.set(false);
-                        self.message.set(format!("已断开 {n} 条连接"));
+                                        self.message.set(format!("已断开 {n} 条连接"));
                         self.refresh_connections();
                     }
-                    Err(e) => self.message.set(format!("断开全部连接失败 · {e}")),
-                }
-            });
-        });
-    }
-
-    pub fn refresh_logs(self) {
-        if !is_desktop() {
-            return;
-        }
-        self.owner.run(|| {
-            spawn(async move {
-                match backend::get("/api/v1/logs?limit=200").await {
-                    Ok(data) => self.logs.set(data),
-                    Err(e) => self.message.set(format!("读取日志失败 · {e}")),
+                    Err(e) => self.fail(format!("断开全部连接失败 · {e}")),
                 }
             });
         });
@@ -1173,13 +1121,10 @@ impl Ui {
     pub fn copy(self, ip: String) {
         self.owner.run(|| {
             spawn(async move {
-                self.message.set(
-                    match set_clipboard_text(ip).await {
-                        ClipboardWrite::Failed => "无法访问剪贴板",
-                        _ => "已复制内网地址",
-                    }
-                    .into(),
-                );
+                self.report(match set_clipboard_text(ip).await {
+                    ClipboardWrite::Failed => Err("无法访问剪贴板"),
+                    _ => Ok("已复制地址"),
+                });
             });
         });
     }
@@ -1187,11 +1132,10 @@ impl Ui {
     pub fn copy_text(self, label: &'static str, text: String) {
         self.owner.run(|| {
             spawn(async move {
-                let msg = match set_clipboard_text(text).await {
-                    ClipboardWrite::Failed => "无法访问剪贴板".to_owned(),
-                    _ => format!("已复制{label}"),
-                };
-                self.message.set(msg);
+                self.report(match set_clipboard_text(text).await {
+                    ClipboardWrite::Failed => Err("无法访问剪贴板"),
+                    _ => Ok(format!("已复制{label}")),
+                });
             });
         });
     }

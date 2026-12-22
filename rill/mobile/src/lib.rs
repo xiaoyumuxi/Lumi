@@ -28,17 +28,21 @@ struct Session {
     live: Arc<control::Live>,
     stop: oneshot::Sender<()>,
     task: thread::JoinHandle<()>,
+    /// Kept so a new configuration can take over without closing the tunnel.
+    fd: OwnedFd,
 }
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 
-fn start(dir: PathBuf, fd: OwnedFd) -> Result<(), String> {
-    let mut session = SESSION.lock().map_err(|_| "lock")?;
-    if session.is_some() {
-        return Err("already running".into());
-    }
+/// Run the packet path for the stored configuration on a copy of `fd`.
+/// The descriptor is handed back when that fails.
+fn launch(dir: &Path, fd: OwnedFd) -> Result<Session, OwnedFd> {
+    let Ok(copy) = fd.try_clone() else {
+        return Err(fd);
+    };
+    let dir = dir.to_owned();
     let (tx, rx) = mpsc::sync_channel(1);
     let (stop, mut stopped) = oneshot::channel();
-    let task = thread::Builder::new()
+    let spawned = thread::Builder::new()
         .name("lumi-rill".into())
         .spawn(move || {
             let Ok(rt) = tokio::runtime::Builder::new_current_thread()
@@ -49,30 +53,51 @@ fn start(dir: PathBuf, fd: OwnedFd) -> Result<(), String> {
             };
             rt.block_on(async move {
                 let Ok(db)=store::read(&dir) else{return};
-                if store::active_is_tailscale(&db) {
-                    let _ = tailscale::ensure_running(&dir);
+                let Ok(helper) = tailscale::manager(&dir) else { return };
+                if db.active_is_tailscale() {
+                    if let Err(e) = helper.ensure_enabled_and_running() {
+                        control::log("error", &e);
+                        return;
+                    }
                 } else {
-                    let _ = tailscale::ensure_running_if_enabled(&dir);
+                    helper.resume_if_enabled();
                 }
                 let Ok(pool)=store::pool(&dir,&db,None) else{return};
-                let Ok(config)=rill::dns::DnsConfig::from_value(&db["dns"]) else{return};
+                let Ok(config)=rill::dns::DnsConfig::from_value(&db.dns()) else{return};
                 let live=control::Live::new(pool);
                 tokio::select! {
                     _=&mut stopped=>(),
                     _=live.monitor()=>(),
-                    _=tun::run(fd, live.clone(), config, tx)=>control::log("error","TUN 转发已停止"),
+                    _=tun::run(copy, live.clone(), config, tx)=>control::log("error","TUN 转发已停止"),
                 }
             });
             rt.shutdown_timeout(Duration::from_secs(1));
-        })
-        .map_err(|_| "thread")?;
-    let Ok(live) = rx.recv_timeout(Duration::from_secs(12)) else {
-        let _ = stop.send(());
-        let _ = task.join();
-        return Err("startup failed".into());
+        });
+    let Ok(task) = spawned else {
+        return Err(fd);
     };
+    match rx.recv_timeout(Duration::from_secs(12)) {
+        Ok(live) => Ok(Session {
+            live,
+            stop,
+            task,
+            fd,
+        }),
+        Err(_) => {
+            let _ = stop.send(());
+            let _ = task.join();
+            Err(fd)
+        }
+    }
+}
+
+fn start(dir: PathBuf, fd: OwnedFd) -> Result<(), String> {
+    let mut session = SESSION.lock().map_err(|_| "lock")?;
+    if session.is_some() {
+        return Err("already running".into());
+    }
+    *session = Some(launch(&dir, fd).map_err(|_| "startup failed")?);
     control::log("info", "VPN 隧道已就绪");
-    *session = Some(Session { live, stop, task });
     Ok(())
 }
 fn stop() -> Result<(), String> {
@@ -83,6 +108,57 @@ fn stop() -> Result<(), String> {
         control::log("info", "VPN 隧道已停止");
     }
     Ok(())
+}
+
+/// Restart the packet path on the open tunnel. Traffic waits in the tunnel
+/// meanwhile, so nothing leaves the device unprotected.
+fn relaunch(dir: &Path, session: &mut Option<Session>) -> bool {
+    let Some(old) = session.take() else {
+        return true;
+    };
+    let _ = old.stop.send(());
+    let _ = old.task.join();
+    match launch(dir, old.fd) {
+        Ok(new) => {
+            *session = Some(new);
+            true
+        }
+        Err(fd) => {
+            // A finished task is reported as an error until the user disconnects.
+            let (stop, _) = oneshot::channel();
+            *session = Some(Session {
+                live: old.live,
+                stop,
+                task: thread::spawn(|| ()),
+                fd,
+            });
+            false
+        }
+    }
+}
+
+/// Move a running tunnel to the configuration just saved, or go back to `before`.
+fn reload(dir: &Path, session: &mut Option<Session>, before: &store::Store) -> Result<(), String> {
+    if session.is_none() {
+        return Ok(());
+    }
+    if relaunch(dir, session) {
+        control::log("info", "VPN 已应用新配置");
+        return Ok(());
+    }
+    let now = store::read(dir)?;
+    let mut old = before.clone();
+    old.revision = now.revision;
+    store::save(dir, &mut old)?;
+    if !old.active_is_tailscale() && now.active_is_tailscale() {
+        tailscale::manager(dir)?.disable_and_stop();
+    }
+    control::log("error", "新配置无法启动");
+    if relaunch(dir, session) {
+        Err("新配置无法启动，已恢复原来的配置".into())
+    } else {
+        Err("配置无法启动，请断开 VPN 后重新连接".into())
+    }
 }
 fn input(env: &mut JNIEnv<'_>, v: JString<'_>) -> Result<String, String> {
     env.get_string(&v)
@@ -124,17 +200,12 @@ extern "system" fn Java_io_github_xiaoyumuxi_lumi_Rill_selectSubscription(
     name: JString,
 ) {
     bridge(env, |e| {
-        let guard = SESSION.lock().map_err(|_| "lock")?;
-        if guard.is_some() {
-            return Err("active".into());
-        }
-        profile::import(
-            Path::new(&input(e, path)?),
-            &input(e, report)?,
-            &input(e, name)?,
-        )?;
+        let dir = PathBuf::from(input(e, path)?);
+        let mut session = SESSION.lock().map_err(|_| "lock")?;
+        let before = store::read(&dir)?;
+        profile::import(&dir, &input(e, report)?, &input(e, name)?)?;
         control::log("info", "已导入配置");
-        Ok(())
+        reload(&dir, &mut session, &before)
     })
 }
 #[unsafe(no_mangle)]

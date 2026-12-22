@@ -67,7 +67,7 @@ pub(super) fn toggle(ui: Ui) {
     match ui.status.with_untracked(toggle_action) {
         Ok(Action::Install) => confirm(ui, Action::Install),
         Ok(action) => apply(ui, action),
-        Err(message) => ui.message.set(message.into()),
+        Err(message) => ui.fail(message),
     }
 }
 
@@ -79,8 +79,7 @@ pub(super) fn uninstall(ui: Ui) {
         .status
         .with_untracked(|s| s["tunService"]["active"] == true || s["tunService"]["pending"] == true)
     {
-        ui.message
-            .set("请先关闭 TUN，等隧道停止后再卸载服务。".into());
+        ui.fail("请先关闭 TUN，等隧道停止后再卸载服务。");
         return;
     }
     confirm(ui, Action::Uninstall);
@@ -111,12 +110,12 @@ fn confirm(ui: Ui, action: Action) {
                     if action == Action::Install
                         && ui.status.with_untracked(toggle_action) != Ok(action)
                     {
-                        ui.message.set("TUN 状态已变化，请重新确认".into());
+                        ui.fail("TUN 状态已变化，请重新确认");
                     } else {
                         apply(ui, action);
                     }
                 }
-                Err(e) => ui.message.set(format!("无法确认 TUN 操作 · {e}")),
+                Err(e) => ui.fail(format!("无法确认 TUN 操作 · {e}")),
                 _ => (),
             }
         });
@@ -171,7 +170,7 @@ fn apply(ui: Ui, action: Action) {
                 format!("服务安装成功 · {}（仅 IPv4 FakeIP）", feedback(status).0)
             });
         } else {
-            ui.message.set("未确认 TUN 操作结果，请检查服务状态".into());
+            ui.fail("未确认 TUN 操作结果，请检查服务状态");
         }
     });
 }

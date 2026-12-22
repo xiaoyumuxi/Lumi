@@ -1,28 +1,14 @@
 use super::*;
 use reqwest::Url;
 use std::sync::{LazyLock, Mutex};
-use subscription::{LIMIT, USER_AGENT, allowed};
+pub(super) use subscription::agent;
+use subscription::{LIMIT, UserInfo, allowed};
 
 pub(super) fn hours(p: &V) -> u64 {
     p["intervalHours"]
         .as_u64()
         .filter(|n| matches!(n, 6 | 12 | 24))
         .unwrap_or(12)
-}
-
-pub(super) fn agent(p: &V) -> Result<&str, &'static str> {
-    let ua = match p.get("userAgent") {
-        None => USER_AGENT,
-        Some(v) => v.as_str().ok_or("invalid User-Agent")?,
-    };
-    if ua.len() > 256 || !ua.bytes().all(|b| b == b' ' || b.is_ascii_graphic()) {
-        return Err("invalid User-Agent");
-    }
-    Ok(if ua.trim().is_empty() {
-        USER_AGENT
-    } else {
-        ua.trim()
-    })
 }
 
 pub(super) fn preferences(p: &mut V, body: &V) -> Result<(), &'static str> {
@@ -188,37 +174,25 @@ pub(super) async fn install(
     id: String,
     before: V,
     payload: &str,
-    info: subscription::UserInfo,
+    info: UserInfo,
 ) -> Reply {
     let payload = subscription::decode_payload(payload).map_err(bad)?;
     let report = config::inspect_import(&payload).map_err(|_| bad(subscription::INVALID))?;
-    let nodes = &report.accepted;
-    if nodes.is_empty() {
-        return Err(bad(subscription::INVALID));
-    }
-    let mut next = before.clone();
-    next["sourceStats"] = subscription::stats(&payload);
-    next["rawConfig"] = json!(report.sanitized_payload);
-    next["format"] = json!(report.format);
-    next["nodes"] = json!(nodes.len());
-    next["updated"] = json!(now());
-    set_optional(&mut next, "used", info.used);
-    set_optional(&mut next, "total", info.total);
-    set_optional(&mut next, "expire", info.expire);
+    let names: Vec<_> = report.accepted.iter().map(|n| n.name.clone()).collect();
     let mut d = s.lock().await;
     let idx = index_of(&d, &id).ok_or_else(|| missing("profile not found"))?;
     if d.profiles[idx] != before {
         return Err(bad("subscription changed during download"));
     }
     let active = d.settings["activeProfileId"] == id;
-    if let Some(name) = before["selectedNode"].as_str()
-        && !nodes.iter().any(|n| n.name == name)
-    {
-        if active {
-            return Err(bad("selected node no longer exists in subscription"));
-        }
-        next["selectedNode"] = json!(nodes[0].name);
-    }
+    let update = state::Update {
+        payload: &report.sanitized_payload,
+        names: &names,
+        stats: subscription::stats(&payload),
+        usage: info,
+        skipped: report.skipped.len() as u64,
+    };
+    let next = state::refreshed(&before, active, update, now()).map_err(refuse)?;
     let reload = active && d.worker.is_some() && before["rawConfig"] != next["rawConfig"];
     d.profiles[idx] = next.clone();
     if active && config::selected(&d.settings, &d.profiles).is_err() {
