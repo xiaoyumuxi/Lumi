@@ -82,7 +82,7 @@ async fn measure(download: bool, flows: usize, bytes: usize) {
         futures_util::future::join_all(transfers).await;
         let elapsed = start.elapsed().as_secs_f64();
         eprintln!(
-            "rx={} tx={} {} {flows}x{bytes} verified {elapsed:.6}s {:.4} Mbit/s",
+            "rx_limit={} tx_limit={} {} {flows}x{bytes} verified {elapsed:.6}s {:.4} Mbit/s",
             tcp.recv_buffer_size,
             tcp.send_buffer_size,
             if download { "down" } else { "up" },

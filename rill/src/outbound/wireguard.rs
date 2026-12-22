@@ -235,12 +235,15 @@ impl Tunnel {
                     .next()
                     .ok_or(io::ErrorKind::AddrNotAvailable)?;
                 cfg.peers[0].endpoint = Some(SocketAddr::new(ip, target.port));
-                // At 260 ms RTT the default 64/16 KiB windows limit a flow to
-                // ~2/0.5 Mbit/s. Keep both eager allocations within 128 KiB
-                // per Rill WG stream (+48 KiB); favor downloads.
+                // These are growth limits, not eager allocations. Share credit across Rill
+                // WG interfaces, not just the streams of this tunnel.
+                use tokio_wireguard::tcp::BufferBudget;
+                static EXTRA: std::sync::LazyLock<Arc<BufferBudget>> =
+                    std::sync::LazyLock::new(|| Arc::new(BufferBudget::new(16 * 1024 * 1024)));
                 let mut options = tokio_wireguard::interface::Options::default();
-                options.tcp.recv_buffer_size = 96 * 1024;
-                options.tcp.send_buffer_size = 32 * 1024;
+                options.tcp.client_budget = Some(EXTRA.clone());
+                options.tcp.recv_buffer_size = 192 * 1024;
+                options.tcp.send_buffer_size = 64 * 1024;
                 Interface::new_with(cfg, options)
             })
             .await
@@ -410,6 +413,8 @@ impl Driver for WireGuard {
 }
 
 #[cfg(test)]
+mod demand;
+#[cfg(test)]
 mod throughput;
 
 #[cfg(test)]
@@ -475,7 +480,9 @@ mod tests {
         assert_eq!(defaults.tcp.send_buffer_size, 16 * 1024);
         assert!(options.tcp.recv_buffer_size > defaults.tcp.recv_buffer_size);
         assert!(options.tcp.send_buffer_size > defaults.tcp.send_buffer_size);
-        assert!(options.tcp.recv_buffer_size + options.tcp.send_buffer_size <= 128 * 1024);
+        assert!(options.tcp.client_budget.is_some());
+        assert_eq!(options.tcp.recv_buffer_size, 192 * 1024);
+        assert_eq!(options.tcp.send_buffer_size, 64 * 1024);
         assert_eq!(options.udp.recv_buffer_size, defaults.udp.recv_buffer_size);
         assert_eq!(options.udp.send_buffer_size, defaults.udp.send_buffer_size);
     }

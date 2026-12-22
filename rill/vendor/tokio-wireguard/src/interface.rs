@@ -75,6 +75,8 @@ pub struct TcpOptions {
     pub recv_buffer_size: usize,
     /// Size of the TCP send buffer
     pub send_buffer_size: usize,
+    /// If set, active opens start small; the sizes above become ceilings.
+    pub client_budget: Option<Arc<tcp::BufferBudget>>,
     /// Maximum number of pending connections on the listener
     pub backlog: usize,
 }
@@ -306,7 +308,12 @@ impl Interface {
                     }
                     // An expired advisory deadline can persist without progress.
                     // Only back off the timer; I/O still triggers an immediate poll.
-                    let delay = wait.unwrap_or(shared.options.poll_interval);
+                    let mut delay = wait.unwrap_or(shared.options.poll_interval);
+                    // A long retransmit/TIME-WAIT deadline on another socket
+                    // must not postpone retiring cancelled clients or idle TX.
+                    if shared.options.tcp.client_budget.is_some() {
+                        delay = delay.min(shared.options.poll_interval);
+                    }
                     poll.as_mut()
                         .reset(time::Instant::now() + delay.max(Duration::from_millis(1)));
                 }
@@ -314,6 +321,7 @@ impl Interface {
                     tunnel.update_timers().await;
                 }
             }
+            drop(sockets); // Release ring credit before notifying closed().
         });
 
         drop(scope);
@@ -472,6 +480,7 @@ impl Default for TcpOptions {
             connect_timeout: Duration::from_secs(10),
             recv_buffer_size: 64 * 1024,
             send_buffer_size: 16 * 1024,
+            client_budget: None,
             backlog: 128,
         }
     }
