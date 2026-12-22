@@ -153,7 +153,7 @@ def check_launch(app, env, ports):
 
     ra.require(ports_free(ports), 'Required loopback port already occupied')
     # An outer kill-on-close job covers even a timeout before the launcher creates its own job.
-    job = jobs.CreateJobObject(None, None)
+    job = jobs.CreateJobObject(None, '')
     info = jobs.JobObjectExtendedLimitInformation
     limits = jobs.QueryInformationJobObject(job, info)
     limits['BasicLimitInformation']['LimitFlags'] = jobs.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
