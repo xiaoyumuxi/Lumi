@@ -514,7 +514,7 @@ mod tests {
         let (_, profiles) = state();
         let parsed = subscription::nodes(RAW).unwrap();
         for (summary, (node, _)) in nodes(&profiles[0]).unwrap().iter().zip(parsed) {
-            assert_eq!(summary.protocol, rill::pool::protocol_info(&node.args).0);
+            assert_eq!(summary.protocol, node.config.protocol());
             assert!(rill::router::ROUTABLE_PROTOCOLS.contains(&summary.protocol));
         }
     }

@@ -34,8 +34,8 @@ async fn with_tun(
             "primary": "loopback-ss",
             "nodes": [{
                 "name": "loopback-ss",
-                "args": ["ss", "--server", proxy.local_addr()?.to_string(), "--cipher", CIPHER],
-                "env": {"RILL_SS_PASSWORD": PASSWORD}
+                "config": {"type": "shadowsocks", "server": proxy.local_addr()?.to_string(),
+                    "cipher": CIPHER, "password": PASSWORD}
             }],
             "routing": routing
         })

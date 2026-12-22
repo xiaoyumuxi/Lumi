@@ -24,7 +24,7 @@ use forward::udp;
 pub use inbound::{http, mixed, socks};
 #[cfg(test)]
 use outbound::vless;
-pub use outbound::{self as builtin, build_outbound, model};
+pub use outbound::{self as builtin, model};
 pub use rill_core as core;
 pub use socks::{Host, Target};
 

@@ -280,12 +280,12 @@ impl Daemon {
             self.tun_service.start(mixed, dns_port, range)?;
         }
         let worker = match Worker::start(
-            node,
+            node.name,
             mixed,
             api,
             self.ipc,
             self.logs.clone(),
-            Some(pool),
+            pool,
             allow_lan,
             dns_listen,
         )
@@ -382,7 +382,7 @@ impl Daemon {
         let tun = settings["tunMode"] == true;
         Ok(LaunchPlan {
             fixed: json!({
-                "node": [node.name, node.args, node.env],
+                "node": node.name,
                 "pool": pool,
                 "ports": [settings["mixedPort"], settings["apiPort"]],
                 "allowLan": settings["allowLan"] == true,

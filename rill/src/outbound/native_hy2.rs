@@ -1,7 +1,7 @@
-use super::{Outbound, Parameters, trust};
+use super::{Outbound, trust};
 use crate::{
     dispatch::Driver,
-    model::{Proxy, Secret},
+    model::{Secret, Server, Tls},
     socks::Target,
     udp::{self, Association, BUFFER, IDLE},
 };
@@ -20,41 +20,14 @@ use tokio::{
     time::{Instant, sleep, timeout},
 };
 
-pub(super) fn factory(p: &mut Parameters) -> Result<Outbound, &'static str> {
-    let invalid = "invalid arguments";
-    // Reject missing values before pico_args can consume another flag as a value.
-    let args = p.args.clone().finish();
-    if args.chunks(2).any(|pair| {
-        pair.len() != 2 || pair[1].is_empty() || pair[1].as_encoded_bytes().starts_with(b"--")
-    }) {
-        return Err(invalid);
-    }
-    let server = p.server()?;
-    let tls = p.tls()?;
-    let auth =
-        Secret::new(super::credential("RILL_HY2_AUTH").ok_or("missing or invalid RILL_HY2_AUTH")?);
-    let up_mbps = p
-        .args
-        .opt_value_from_str("--up-mbps")
-        .map_err(|_| invalid)?;
-    let down_mbps = p
-        .args
-        .opt_value_from_str("--down-mbps")
-        .map_err(|_| invalid)?;
-    let rest = std::mem::replace(&mut p.args, pico_args::Arguments::from_vec(Vec::new())).finish();
-    let [flag, dir] = rest.as_slice() else {
-        return Err(invalid);
-    };
-    if flag != "--module-dir" {
-        return Err(invalid);
-    }
-    let proxy = Proxy::Hy2 {
-        auth: auth.clone(),
-        up_mbps,
-        down_mbps,
-    };
-    p.remote_node(server.clone(), Some(tls.clone()), proxy)
-        .validate()?;
+pub(super) fn build(
+    server: Server,
+    tls: Tls,
+    auth: Secret<String>,
+    up_mbps: Option<u32>,
+    down_mbps: Option<u32>,
+    dir: &Path,
+) -> Result<Outbound, &'static str> {
     let (_, ca_pem) = trust(tls.ca)?;
     let rate = |mbps: Option<u32>| u64::from(mbps.unwrap_or_default()) * 125_000;
     let (initial, maximum) = rill_relay::limits_kib();
@@ -68,7 +41,7 @@ pub(super) fn factory(p: &mut Parameters) -> Result<Outbound, &'static str> {
         "rx_bps": rate(down_mbps),
     })
     .to_string();
-    let module = rill_loader::load_hy2(Path::new(dir)).map_err(|_| "cannot load HY2 module")?;
+    let module = rill_loader::load_hy2(dir).map_err(|_| "cannot load HY2 module")?;
     // SAFETY: the loaded API borrows the JSON bytes only for this call.
     let ctx = unsafe { (module.api().create)(config.as_ptr(), config.len()) };
     if ctx == 0 {

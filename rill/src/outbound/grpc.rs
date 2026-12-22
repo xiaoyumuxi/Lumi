@@ -20,28 +20,12 @@ pub(crate) struct GrpcEndpoint {
 }
 
 impl GrpcEndpoint {
-    pub(crate) fn parse(args: &mut pico_args::Arguments) -> Result<Option<Self>, &'static str> {
-        let invalid = "invalid gRPC options";
-        let service: Option<String> = args
-            .opt_value_from_str("--grpc-service")
-            .map_err(|_| invalid)?;
-        let authority: Option<String> = args
-            .opt_value_from_str("--grpc-authority")
-            .map_err(|_| invalid)?;
-        let Some(raw_service) = service else {
-            if authority.is_some() {
-                return Err("gRPC authority requires --grpc-service");
-            }
-            return Ok(None);
-        };
-        let normalized = validate_service_name(&raw_service)?;
-        if let Some(ref auth) = authority {
-            validate_authority(auth)?;
+    pub(crate) fn new(service: &str, authority: Option<String>) -> Result<Self, &'static str> {
+        let service = validate_service_name(service)?;
+        if let Some(authority) = &authority {
+            validate_authority(authority)?;
         }
-        Ok(Some(Self {
-            service: normalized,
-            authority,
-        }))
+        Ok(Self { service, authority })
     }
 
     pub(crate) async fn upgrade<S>(

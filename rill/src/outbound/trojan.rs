@@ -1,12 +1,12 @@
 //! Trojan client driver: SHA-224 password preamble over TLS (TCP and UDP).
 use super::{
-    Outbound, Parameters,
+    Outbound,
     grpc::{GrpcEndpoint, GrpcStream},
     ws::WsEndpoint,
 };
 use crate::{
     dispatch::Driver,
-    model::{Proxy, Secret, Server, Tls},
+    model::{Server, Tls, Transport},
     socks::{Host, Target},
     udp::{self, IDLE},
 };
@@ -25,70 +25,15 @@ use tokio::{
 };
 use tokio_rustls::{TlsConnector, client::TlsStream, rustls::pki_types::ServerName};
 
-pub(crate) fn factory(p: &mut Parameters) -> Result<Outbound, &'static str> {
-    let args = p.args.clone().finish();
-    for pair in args.windows(2) {
-        if matches!(
-            pair[0].to_str(),
-            Some(
-                "--module-dir"
-                    | "--server"
-                    | "--sni"
-                    | "--ca"
-                    | "--ws-host"
-                    | "--ws-path"
-                    | "--grpc-service"
-                    | "--grpc-authority",
-            )
-        ) && pair[1].as_encoded_bytes().starts_with(b"--")
-        {
-            return Err("invalid arguments");
-        }
-    }
-    let server = p.server()?;
-    let tls = p.tls()?;
-    let password = super::credential("RILL_TROJAN_PASSWORD")
-        .filter(|value| valid_password(value))
-        .ok_or("missing or invalid RILL_TROJAN_PASSWORD")?;
-    let ws = WsEndpoint::parse(&mut p.args)?;
-    let grpc = GrpcEndpoint::parse(&mut p.args)?;
-    if ws.is_some() && grpc.is_some() {
-        return Err("WS conflicts with gRPC");
-    }
-    let node = p.remote_node(
-        server.clone(),
-        Some(tls.clone()),
-        Proxy::Trojan {
-            password: Secret::new(password.clone()),
-        },
-    );
-    node.validate()?;
-    build(server, tls, password, ws, grpc)
-}
-
-fn valid_password(value: &str) -> bool {
-    !value.trim().is_empty() && !value.chars().any(char::is_control)
-}
-
 pub(crate) fn build(
     server: Server,
     tls: Tls,
     password: String,
-    ws: Option<WsEndpoint>,
-    grpc: Option<GrpcEndpoint>,
+    transport: Option<Transport>,
 ) -> Result<Outbound, &'static str> {
-    if !valid_password(&password) {
-        return Err("invalid Trojan password");
-    }
-    if ws.is_some() && grpc.is_some() {
-        return Err("WS conflicts with gRPC");
-    }
-    let Server { host, port } = server;
-    let address = if host.contains(':') {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    };
+    let (ws, grpc) = super::endpoints(transport, WsEndpoint::new)?;
+    let address = server.to_string();
+    let host = server.host;
     let authority = tls.sni.clone().unwrap_or_else(|| host.clone());
     let alpn: &[&[u8]] = if grpc.is_some() { &[b"h2"] } else { &[] };
     let (connector, peer) = super::tls_client_alpn(&tls, &host, alpn)?;

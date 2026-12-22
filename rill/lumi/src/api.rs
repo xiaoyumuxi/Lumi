@@ -817,7 +817,7 @@ async fn rules_match(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
         compiled_routing_for(&d.dir, &d.settings, &d.profiles, ts_route.as_ref()).map_err(bad)?;
     let mode = settings_mode(&d.settings).map_err(bad)?;
     let protocol = config::selected(&d.settings, &d.profiles)
-        .map(|n| rill::pool::protocol_info(&n.args).0)
+        .map(|n| n.config.protocol())
         .unwrap_or("");
     let decision = plan.evaluate_for(protocol, network, &target);
     let matched = decision.rule_index.is_some();

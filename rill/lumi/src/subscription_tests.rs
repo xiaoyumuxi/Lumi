@@ -1758,21 +1758,10 @@ async fn ss_aead_import_pool_isolation_and_public_summaries() {
 
     let node = config::selected(&settings, &profiles).unwrap();
     assert_eq!(node.name, "S");
-    assert_eq!(
-        node.args,
-        [
-            "ss",
-            "--server",
-            "192.0.2.5:8388",
-            "--cipher",
-            "aes-256-gcm"
-        ]
-    );
-    assert_eq!(
-        node.env,
-        vec![("RILL_SS_PASSWORD".to_string(), "ss-test-pass".to_string())]
-    );
-    assert!(!node.args.iter().any(|a| a.contains("ss-test-pass")));
+    let ss_config = json!({"type": "shadowsocks", "server": "192.0.2.5:8388",
+        "cipher": "aes-256-gcm", "password": "ss-test-pass"});
+    assert_eq!(json!(node.config), ss_config);
+    assert!(!format!("{node:?}").contains("ss-test-pass"));
 
     let pool = config::pool_document(&settings, &profiles, &node, dir.path()).unwrap();
     assert_eq!(pool["primary"], "S");
@@ -1780,27 +1769,9 @@ async fn ss_aead_import_pool_isolation_and_public_summaries() {
     let pool_nodes = pool["nodes"].as_array().unwrap();
     assert_eq!(pool_nodes.len(), 3);
     let ss_node = pool_nodes.iter().find(|n| n["name"] == "S").unwrap();
-    assert_eq!(
-        ss_node["args"],
-        json!([
-            "ss",
-            "--server",
-            "192.0.2.5:8388",
-            "--cipher",
-            "aes-256-gcm"
-        ])
-    );
-    assert_eq!(
-        ss_node["env"],
-        json!([["RILL_SS_PASSWORD", "ss-test-pass"]])
-    );
-    for pool_node in pool_nodes {
-        let args = pool_node["args"].to_string();
-        assert!(!args.contains("ss-test-pass"));
-        assert!(!args.contains("node-hy2-secret"));
-    }
+    assert_eq!(ss_node["config"], ss_config);
     let h = pool_nodes.iter().find(|n| n["name"] == "H").unwrap();
-    assert_eq!(h["env"], json!([["RILL_HY2_AUTH", "hy-test-pass"]]));
+    assert_eq!(h["config"]["auth"], "hy-test-pass");
     assert!(!h.to_string().contains("ss-test-pass"));
     let v = pool_nodes.iter().find(|n| n["name"] == "V").unwrap();
     assert!(!v.to_string().contains("ss-test-pass"));
@@ -1939,118 +1910,43 @@ async fn wave5b_clash_airport_all_protocols_reality_obfs_insecure() {
 
     let reality = &pairs[idx("🇭🇰 香港01 | 专线")].0;
     assert_eq!(
-        reality.args,
-        vec![
-            "vless",
-            "--server",
-            "edge.example:443",
-            "--sni",
-            "sni.example",
-            "--flow",
-            "xtls-rprx-vision",
-            "--reality-pbk",
-            pbk.as_str(),
-            "--reality-sid",
-            "01ab",
-        ]
-    );
-    assert_eq!(
-        reality.env,
-        vec![("RILL_VLESS_UUID".to_string(), uuid.to_string())]
+        json!(reality.config),
+        json!({"type": "vless", "server": "edge.example:443", "uuid": uuid,
+            "tls": {"sni": "sni.example"}, "flow": "xtls-rprx-vision",
+            "reality": {"publicKey": pbk.trim_end_matches('='), "shortId": "01ab000000000000"}})
     );
 
     let trojan = &pairs[idx("🇯🇵 Trojan WS")].0;
     assert_eq!(
-        trojan.args,
-        vec![
-            "trojan",
-            "--server",
-            "trojan.example:443",
-            "--sni",
-            "tls.example",
-            "--insecure",
-            "--ws-host",
-            "ws.example",
-            "--ws-path-env",
-        ]
-    );
-    assert_eq!(
-        trojan.env,
-        vec![
-            (
-                "RILL_TROJAN_PASSWORD".to_string(),
-                "trojan-secret-pass".to_string()
-            ),
-            ("RILL_WS_PATH".to_string(), "/ws?ed=2048".to_string()),
-        ]
+        json!(trojan.config),
+        json!({"type": "trojan", "server": "trojan.example:443", "password": "trojan-secret-pass",
+            "tls": {"sni": "tls.example", "insecure": true},
+            "transport": {"type": "ws", "host": "ws.example", "path": "/ws?ed=2048"}})
     );
 
     let vmess = &pairs[idx("🇸🇬 VMess AEAD")].0;
     assert_eq!(
-        vmess.args,
-        vec![
-            "vmess",
-            "--server",
-            "vmess.example:443",
-            "--tls",
-            "--sni",
-            "vmess.example",
-            "--cipher",
-            "auto",
-            "--ws-host",
-            "vm-ws.example",
-            "--ws-path-env",
-        ]
-    );
-    assert_eq!(
-        vmess.env,
-        vec![
-            ("RILL_VMESS_UUID".to_string(), uuid.to_string()),
-            ("RILL_WS_PATH".to_string(), "/vm".to_string()),
-        ]
+        json!(vmess.config),
+        json!({"type": "vmess", "server": "vmess.example:443", "uuid": uuid, "cipher": "auto",
+            "tls": {"sni": "vmess.example"},
+            "transport": {"type": "ws", "host": "vm-ws.example", "path": "/vm"}})
     );
 
     let hy2 = &pairs[idx("🇺🇸 HY2 Salamander")].0;
     assert_eq!(
-        hy2.args,
-        vec![
-            "hy2",
-            "--server",
-            "hy2.example:20000",
-            "--sni",
-            "hy2.example",
-            "--insecure",
-            "--obfs",
-            "salamander",
-            "--up-mbps",
-            "100",
-            "--down-mbps",
-            "250",
-        ]
-    );
-    assert_eq!(
-        hy2.env,
-        vec![
-            ("RILL_HY2_AUTH".to_string(), "hy2-secret-pass".to_string()),
-            (
-                "RILL_HY2_OBFS_PASSWORD".to_string(),
-                "obfs-pass-1234".to_string()
-            ),
-        ]
+        json!(hy2.config),
+        json!({"type": "hysteria2", "server": "hy2.example:20000", "auth": "hy2-secret-pass",
+            "tls": {"sni": "hy2.example", "insecure": true}, "obfs": "obfs-pass-1234",
+            "upMbps": 100, "downMbps": 250})
     );
     let ss = &pairs[idx("🇩🇪 SS UDP")].0;
     assert_eq!(
-        ss.args,
-        vec![
-            "ss",
-            "--server",
-            "ss.example:8388",
-            "--cipher",
-            "aes-256-gcm",
-        ]
+        json!(ss.config),
+        json!({"type": "shadowsocks", "server": "ss.example:8388", "cipher": "aes-256-gcm",
+            "password": "ss-secret-pass"})
     );
     for node in [reality, trojan, vmess, hy2, ss] {
-        let args = node.args.join(" ");
+        let shown = format!("{node:?}");
         for secret in [
             uuid,
             "trojan-secret-pass",
@@ -2058,7 +1954,7 @@ async fn wave5b_clash_airport_all_protocols_reality_obfs_insecure() {
             "obfs-pass-1234",
             "ss-secret-pass",
         ] {
-            assert!(!args.contains(secret), "{args}");
+            assert!(!shown.contains(secret), "{shown}");
         }
     }
 }
@@ -2161,80 +2057,36 @@ async fn wave5b_sing_box_all_protocols_reality_obfs_insecure() {
             .unwrap()
     };
     assert_eq!(
-        pairs[idx("S-Reality")].0.args,
-        vec![
-            "vless",
-            "--server",
-            "edge.example:443",
-            "--sni",
-            "sni.example",
-            "--flow",
-            "xtls-rprx-vision",
-            "--reality-pbk",
-            pbk.as_str(),
-            "--reality-sid",
-            "ab",
-        ]
+        json!(pairs[idx("S-Reality")].0.config),
+        json!({"type": "vless", "server": "edge.example:443", "uuid": uuid,
+            "tls": {"sni": "sni.example"}, "flow": "xtls-rprx-vision",
+            "reality": {"publicKey": pbk.replace('+', "-").replace('/', "_").trim_end_matches('='),
+                "shortId": "ab00000000000000"}})
     );
     let trojan = &pairs[idx("S-Trojan")].0;
     assert_eq!(
-        trojan.args,
-        vec![
-            "trojan",
-            "--server",
-            "trojan.example:8443",
-            "--sni",
-            "trojan-tls.example",
-            "--insecure",
-        ]
+        json!(trojan.config),
+        json!({"type": "trojan", "server": "trojan.example:8443", "password": "sing-trojan-pass",
+            "tls": {"sni": "trojan-tls.example", "insecure": true}})
     );
     let vmess = &pairs[idx("S-VMess")].0;
     assert_eq!(
-        vmess.args,
-        vec![
-            "vmess",
-            "--server",
-            "vmess.example:80",
-            "--cipher",
-            "chacha20-poly1305",
-            "--ws-host",
-            "vm-ws.example",
-            "--ws-path-env",
-        ]
+        json!(vmess.config),
+        json!({"type": "vmess", "server": "vmess.example:80", "uuid": uuid,
+            "cipher": "chacha20-poly1305",
+            "transport": {"type": "ws", "host": "vm-ws.example", "path": "/sm"}})
     );
-    assert!(!vmess.args.iter().any(|a| a == "--tls"));
     let hy2 = &pairs[idx("S-HY2")].0;
     assert_eq!(
-        hy2.args,
-        vec![
-            "hy2",
-            "--server",
-            "hy2.example:443",
-            "--sni",
-            "hy2.example",
-            "--insecure",
-            "--obfs",
-            "salamander",
-            "--up-mbps",
-            "50",
-            "--down-mbps",
-            "80",
-        ]
-    );
-    assert_eq!(
-        hy2.env,
-        vec![
-            ("RILL_HY2_AUTH".to_string(), "sing-hy2-pass".to_string()),
-            (
-                "RILL_HY2_OBFS_PASSWORD".to_string(),
-                "sing-obfs-1234".to_string()
-            ),
-        ]
+        json!(hy2.config),
+        json!({"type": "hysteria2", "server": "hy2.example:443", "auth": "sing-hy2-pass",
+            "tls": {"sni": "hy2.example", "insecure": true}, "obfs": "sing-obfs-1234",
+            "upMbps": 50, "downMbps": 80})
     );
     for node in [trojan, vmess, hy2] {
-        let args = node.args.join(" ");
+        let shown = format!("{node:?}");
         for secret in [uuid, "sing-trojan-pass", "sing-hy2-pass", "sing-obfs-1234"] {
-            assert!(!args.contains(secret), "{args}");
+            assert!(!shown.contains(secret), "{shown}");
         }
     }
 }

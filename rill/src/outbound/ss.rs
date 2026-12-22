@@ -1,16 +1,17 @@
 //! Shadowsocks AEAD driver over the generic ABI v3 stream-protocol module.
 //! Both the statically linked rlib and the signed dynamic module share the
 //! exact same descriptor/vtable validation and state-machine implementation.
-use super::{Outbound, Parameters};
+use super::Outbound;
 use crate::{
     dispatch::Driver,
+    model::{Secret, Server, SsCipher},
     socks::{Host, Target},
     udp::{self, Association, BUFFER, IDLE},
 };
 use std::{
     io,
     net::IpAddr,
-    path::Path,
+    path::PathBuf,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
@@ -27,70 +28,22 @@ const READ_OVERHEAD: usize = 0x4000 + 256;
 const MAX_WRITE_PLAIN: usize = 0x3FFF;
 const WRITE_OVERHEAD: usize = 4096;
 
-fn credential(key: &str) -> Option<String> {
-    super::CREDENTIALS
-        .try_with(|values| values.borrow_mut().remove(key))
-        .unwrap_or_else(|_| std::env::var(key).ok())
-}
-
-fn invalid() -> &'static str {
-    "invalid arguments"
-}
-
-fn validate_cipher(cipher: &str) -> Result<(), &'static str> {
-    match cipher {
-        "aes-256-gcm" | "aes-128-gcm" | "chacha20-poly1305" => Ok(()),
-        _ => Err("invalid ss cipher"),
-    }
-}
-
-fn check_option_boundaries(p: &Parameters) -> Result<(), &'static str> {
-    let args = p.args.clone().finish();
-    for pair in args.windows(2) {
-        if matches!(
-            pair[0].to_str(),
-            Some("--module-dir" | "--server" | "--cipher")
-        ) && pair[1].as_encoded_bytes().starts_with(b"--")
-        {
-            return Err(invalid());
-        }
-    }
-    Ok(())
-}
-
-fn parse_options(p: &mut Parameters) -> Result<(String, String, String), &'static str> {
-    check_option_boundaries(p)?;
-    let server = p.server()?;
-    let cipher: String = p.args.value_from_str("--cipher").map_err(|_| invalid())?;
-    validate_cipher(&cipher)?;
-    let password = credential("RILL_SS_PASSWORD")
-        .filter(|value| !value.is_empty())
-        .ok_or("missing or invalid RILL_SS_PASSWORD")?;
-    let server = if server.host.contains(':') {
-        format!("[{}]:{}", server.host, server.port)
-    } else {
-        format!("{}:{}", server.host, server.port)
-    };
-    Ok((server, cipher, password))
-}
-
 fn build_with(
-    server: String,
-    cipher: String,
-    password: String,
-    module: Result<rill_loader::StreamProtocolModule, &'static str>,
+    server: Server,
+    cipher: SsCipher,
+    password: Secret<String>,
+    module: rill_loader::StreamProtocolModule,
 ) -> Result<Outbound, &'static str> {
-    let module = module?;
     let config = serde_json::to_vec(&serde_json::json!({
-        "cipher": cipher,
-        "password": password,
+        "cipher": cipher.as_str(),
+        "password": password.expose(),
     }))
     .map_err(|_| "invalid ss configuration")?;
     let config = module
         .create_config(&config)
         .map_err(|_| "invalid ss configuration")?;
     Ok(Outbound::new(Ss {
-        server,
+        server: server.to_string(),
         config: Arc::new(config),
     }))
 }
@@ -104,23 +57,23 @@ fn static_module() -> Result<rill_loader::StreamProtocolModule, &'static str> {
         .map_err(|_| "cannot load ss module")
 }
 
-#[cfg(feature = "static-ss")]
-pub(super) fn factory(p: &mut Parameters) -> Result<Outbound, &'static str> {
-    let (server, cipher, password) = parse_options(p)?;
-    build_with(server, cipher, password, static_module())
+#[cfg(not(feature = "static-ss"))]
+fn static_module() -> Result<rill_loader::StreamProtocolModule, &'static str> {
+    Err("static Shadowsocks not compiled")
 }
 
-pub(super) fn native_factory(p: &mut Parameters) -> Result<Outbound, &'static str> {
-    let (server, cipher, password) = parse_options(p)?;
-    let rest = std::mem::replace(&mut p.args, pico_args::Arguments::from_vec(Vec::new())).finish();
-    let [flag, dir] = rest.as_slice() else {
-        return Err(invalid());
+pub(super) fn build(
+    server: Server,
+    cipher: SsCipher,
+    password: Secret<String>,
+    module_dir: Option<PathBuf>,
+) -> Result<Outbound, &'static str> {
+    let module = match module_dir {
+        Some(dir) => {
+            rill_loader::load_stream_protocol("ss", &dir).map_err(|_| "cannot load ss module")?
+        }
+        None => static_module()?,
     };
-    if flag != "--module-dir" || dir.is_empty() || dir.as_encoded_bytes().starts_with(b"--") {
-        return Err(invalid());
-    }
-    let module = rill_loader::load_stream_protocol("ss", Path::new(dir))
-        .map_err(|_| "cannot load ss module");
     build_with(server, cipher, password, module)
 }
 

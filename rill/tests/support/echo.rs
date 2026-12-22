@@ -8,25 +8,13 @@ use tokio::{
 pub const UUID: &str = "11111111-1111-1111-1111-111111111111";
 
 // Use the always-available loopback SOCKS5 driver on module-only builds.
-pub fn args(addr: SocketAddr) -> Vec<String> {
-    if cfg!(feature = "static-vless") {
-        vec![
-            "vless".into(),
-            "--server".into(),
-            addr.to_string(),
-            "--plain".into(),
-        ]
-    } else {
-        vec!["socks5".into(), "--server".into(), addr.to_string()]
-    }
-}
-
 pub fn node(name: &str, addr: SocketAddr) -> Value {
-    let mut node = json!({"name": name, "args": args(addr)});
-    if cfg!(feature = "static-vless") {
-        node["env"] = json!([["RILL_VLESS_UUID", UUID]]);
-    }
-    node
+    let config = if cfg!(feature = "static-vless") {
+        json!({"type": "vless", "server": addr.to_string(), "uuid": UUID})
+    } else {
+        json!({"type": "socks5", "server": addr.to_string()})
+    };
+    json!({"name": name, "config": config})
 }
 
 pub async fn spawn() -> (SocketAddr, tokio::task::JoinHandle<()>) {

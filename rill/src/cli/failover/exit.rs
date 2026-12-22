@@ -73,7 +73,10 @@ impl Driver for Socks {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Attempt, Fallbacks, Plan, tests::Probe};
+    use super::super::{
+        Attempt, Fallbacks,
+        tests::{Probe, plan},
+    };
     use super::*;
     use rill::builtin::Outbound;
     use serde_json::json;
@@ -91,14 +94,14 @@ mod tests {
         let mut raw = json!({
             "autoSwitch":false,"directFallback":false,"backup":null,"direct":null
         });
-        assert!(Plan::parse(&raw.to_string(), "A").is_err());
+        assert!(plan(&raw, "A").is_err());
         for invalid in [
             json!(null),
             json!({}),
             json!({"port":0,"rules":["example.com"]}),
         ] {
             raw["exitRoute"] = invalid;
-            assert!(Plan::parse(&raw.to_string(), "A").is_err());
+            assert!(plan(&raw, "A").is_err());
         }
     }
 
@@ -110,47 +113,47 @@ mod tests {
                 {"port":1055,"rules":["example.org"]},
                 {"node":"B","rules":["example.net"]}
             ],
-            "routeNodes":[{"name":"B","args":["vless","--server","127.0.0.1:1234","--plain"],
-                "env":[["RILL_VLESS_UUID","11111111-2222-4333-8444-555555555555"]]}]
+            "routeNodes":[{"name":"B","config":{"type":"vless","server":"127.0.0.1:1234",
+                "uuid":"11111111-2222-4333-8444-555555555555"}}]
         })
     }
 
     #[test]
     fn route_nodes_must_match_exactly() {
-        let mut plan = node_plan();
-        let node = plan["routeNodes"][0].clone();
-        assert!(Plan::parse(&plan.to_string(), "B").is_ok());
-        let mut with_backup = plan.clone();
+        let socks = json!({"type":"socks5","server":"127.0.0.1:1"});
+        let mut doc = node_plan();
+        let node = doc["routeNodes"][0].clone();
+        assert!(plan(&doc, "B").is_ok());
+        let mut with_backup = doc.clone();
         with_backup["autoSwitch"] = json!(true);
         with_backup["backup"] = node.clone();
-        assert!(Plan::parse(&with_backup.to_string(), "B").is_err());
-        assert!(Plan::parse(&with_backup.to_string(), "A").is_ok());
-        plan.as_object_mut().unwrap().remove("routeNodes");
-        assert!(Plan::parse(&plan.to_string(), "A").is_err());
+        assert!(plan(&with_backup, "B").is_err());
+        assert!(plan(&with_backup, "A").is_ok());
+        doc.as_object_mut().unwrap().remove("routeNodes");
+        assert!(plan(&doc, "A").is_err());
         for nodes in [
             json!([]),
             json!([node, node]),
-            json!([node,{"name":"C","args":["hy2"],"env":[]}]),
-            json!([{"name":"b","args":["hy2"],"env":[]}]),
-            json!([{"name":"B","args":["direct"],"env":[]}]),
-            json!([{"name":"B","args":["native-direct"],"env":[]}]),
-            json!([{"name":"B","args":["hy2"],"env":[],"extra":true}]),
+            json!([node,{"name":"C","config":socks}]),
+            json!([{"name":"b","config":socks}]),
+            json!([{"name":"B","config":{"type":"direct"}}]),
+            json!([{"name":"B","config":{"type":"direct","moduleDir":"/modules"}}]),
+            json!([{"name":"B","config":socks,"extra":true}]),
         ] {
-            plan["routeNodes"] = nodes;
-            assert!(Plan::parse(&plan.to_string(), "A").is_err());
+            doc["routeNodes"] = nodes;
+            assert!(plan(&doc, "A").is_err());
         }
     }
 
     #[cfg(feature = "static-vless")]
     #[tokio::test]
     async fn node_reuse_exclusive_failure_and_telemetry() {
-        let build = |raw: serde_json::Value| {
-            Plan::parse(&raw.to_string(), "A")
-                .unwrap()
-                .build(Duration::from_secs(1))
-        };
+        let build = |raw: serde_json::Value| plan(&raw, "A")?.build();
         let mut invalid = node_plan();
-        invalid["routeNodes"][0]["env"] = json!([]);
+        invalid["routeNodes"][0]["config"]
+            .as_object_mut()
+            .unwrap()
+            .remove("uuid");
         assert!(build(invalid).is_err());
         let mut f = build(node_plan()).unwrap();
         assert!(f.drivers.is_empty());
@@ -193,10 +196,7 @@ mod tests {
         raw["backup"] = raw["routeNodes"][0].clone();
         raw["backup"]["name"] = json!("C");
         let deadline = Duration::from_secs(1);
-        let mut f = Plan::parse(&raw.to_string(), "B")
-            .unwrap()
-            .build(deadline)
-            .unwrap();
+        let mut f = plan(&raw, "B").unwrap().build().unwrap();
         let opens = Arc::new(AtomicUsize::new(0));
         let primary = Arc::new(Outbound::new(Probe {
             failure: None,
@@ -230,10 +230,7 @@ mod tests {
             "autoSwitch":false,"directFallback":false,"backup":null,"direct":null,
             "exitRoute":{"port":port,"rules":["example.com","192.0.2.0/24"]}
         });
-        Plan::parse(&raw.to_string(), "A")
-            .unwrap()
-            .build(Duration::from_secs(1))
-            .unwrap()
+        plan(&raw, "A").unwrap().build().unwrap()
     }
 
     #[tokio::test]

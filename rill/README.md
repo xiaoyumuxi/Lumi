@@ -98,7 +98,7 @@ cargo run --locked -- --preset presets/socks5-hy2.json --server node.example:443
 
 [预设示例](presets/http-direct.json) 只含 `name` 和 `modules`，限 64 KiB，必须恰好选择一个 `inbound.*` 和一个 `outbound.*`。不接受额外字段、凭据字段、模块路径或下载地址；不与 `--inbound`、出站模式名混用。仅装配已注册的模块，不下载或执行外部代码。
 
-[独立核心](core/src/lib.rs) 只依赖标准库。`Registry::plan` 检查所选依赖，`start` 只运行所需工厂；使用 `Dependencies::get` 取得已声明的实例。失败时倒序回收已启动模块。入口捕获 Ctrl+C，停止监听、取消并回收连接任务后逆序关闭。独立验证：`cargo test --locked -p rill-core`。宿主通过 `rill::builtin::Registry::register` 注册出站名、别名和构造工厂，不需要修改公共转发逻辑。
+[独立核心](core/src/lib.rs) 只依赖标准库。`Registry::plan` 检查所选依赖，`start` 只运行所需工厂；使用 `Dependencies::get` 取得已声明的实例。失败时倒序回收已启动模块。入口捕获 Ctrl+C，停止监听、取消并回收连接任务后逆序关闭。独立验证：`cargo test --locked -p rill-core`。出站只有一种描述：可序列化的 `rill::model::NodeConfig`（含 Shadowsocks 与 WireGuard）。订阅、`--lumi-pool-stdin` 文档和命令行参数都先转成它，再由 `NodeConfig::build` 校验并构造驱动。新增协议时加一个枚举成员和对应驱动，不需要修改公共转发逻辑。它序列化后含凭据，不要写入日志。
 
 ## 使用已有节点
 

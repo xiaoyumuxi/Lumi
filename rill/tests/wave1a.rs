@@ -46,6 +46,18 @@ impl Drop for Running {
     }
 }
 
+fn node_args(addr: SocketAddr) -> Vec<String> {
+    let mode: &[&str] = if cfg!(feature = "static-vless") {
+        &["vless", "--plain", "--server"]
+    } else {
+        &["socks5", "--server"]
+    };
+    mode.iter()
+        .map(|arg| arg.to_string())
+        .chain([addr.to_string()])
+        .collect()
+}
+
 async fn spawn_lumi(
     node_args: Vec<String>,
     extra: Vec<String>,
@@ -190,7 +202,7 @@ async fn shards_track_exact_tcp_bytes_and_graceful_shutdown() {
     timeout(Duration::from_secs(15), async {
         let (echo_addr, echo_server) = echo::spawn().await;
         let mut running = spawn_lumi(
-            echo::args(echo_addr),
+            node_args(echo_addr),
             vec!["--shards".into(), "4".into()],
             None,
         )
@@ -373,7 +385,7 @@ async fn ipc_security_validation_api_parity_and_cli_guards() {
     timeout(Duration::from_secs(15), async {
         let (echo_addr, echo_server) = echo::spawn().await;
         let mut running = spawn_lumi(
-            echo::args(echo_addr),
+            node_args(echo_addr),
             vec!["--shards".into(), "auto".into()],
             None,
         )

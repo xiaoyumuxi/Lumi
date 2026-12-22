@@ -1,8 +1,11 @@
-use rill::{
-    builtin::{Outbound, Registry},
-    model::DEFAULT_TIMEOUT,
+//! The command line is one way to write a [`NodeConfig`]; nothing past this
+//! file knows about flags or credential environment variables.
+use pico_args::Arguments;
+use rill::model::{
+    DEFAULT_TIMEOUT, NodeConfig, Reality, Secret, Server, Tls, Transport, VmessCipher,
+    validate_common,
 };
-use std::{net::SocketAddr, time::Duration};
+use std::{net::SocketAddr, path::PathBuf, str::FromStr, time::Duration};
 pub const USAGE: &str = "rill [--listen IP:PORT] [--name NAME] [--timeout-ms MS] MODE
   direct (only with static-direct)
   native-direct | native-vless | native-hy2 | native-ss --module-dir DIR (signed; add protocol options below)
@@ -27,46 +30,25 @@ Set RILL_VLESS_UUID, RILL_HY2_AUTH, RILL_SS_PASSWORD, RILL_TROJAN_PASSWORD or RI
 Rates are positive integer Mbit/s. --plain requires a loopback server IP and excludes --ca and --sni.
 --insecure skips certificate verification only when explicitly given and excludes --ca.";
 
-#[allow(dead_code)]
+const INVALID: &str = "invalid arguments";
+
+pub struct Parsed {
+    pub listen: SocketAddr,
+    pub timeout: Duration,
+    pub node: Option<NodeConfig>,
+}
+
+/// `with_node` is false when the nodes arrive through `--lumi-pool-stdin`;
+/// describing one here as well is then an error.
 pub fn parse(
-    args: pico_args::Arguments,
-) -> Result<(SocketAddr, Outbound, Duration, super::lumi::Protocol), &'static str> {
-    parse_with_lan(args, &Registry::builtins(), false)
-}
-
-pub fn parse_lan(
-    args: pico_args::Arguments,
+    mut args: Arguments,
     allow_lan: bool,
-) -> Result<(SocketAddr, Outbound, Duration, super::lumi::Protocol), &'static str> {
-    parse_with_lan(args, &Registry::builtins(), allow_lan)
-}
-
-#[allow(dead_code)]
-pub fn parse_with(
-    args: pico_args::Arguments,
-    registry: &Registry,
-) -> Result<(SocketAddr, Outbound, Duration, super::lumi::Protocol), &'static str> {
-    parse_with_lan(args, registry, false)
-}
-
-pub fn parse_with_lan(
-    mut args: pico_args::Arguments,
-    registry: &Registry,
-    allow_lan: bool,
-) -> Result<(SocketAddr, Outbound, Duration, super::lumi::Protocol), &'static str> {
-    let invalid = "invalid arguments";
-    // pico-args otherwise accepts the next flag as a missing string value.
-    for pair in args.clone().finish().windows(2) {
-        if pair[0].to_str().is_some_and(|s| s == "--name")
-            && pair[1].to_str().is_some_and(|s| s.starts_with("--"))
-        {
-            return Err(invalid);
-        }
-    }
-    let listen: SocketAddr = args
-        .opt_value_from_str("--listen")
-        .map_err(|_| invalid)?
-        .unwrap_or(([127, 0, 0, 1], 1080).into());
+    with_node: bool,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<Parsed, &'static str> {
+    reject_flags_as_values(&args)?;
+    let listen: SocketAddr =
+        option(&mut args, "--listen")?.unwrap_or(([127, 0, 0, 1], 1080).into());
     if !rill::bind_ip_allowed(listen.ip(), allow_lan) {
         return Err(if allow_lan {
             "listen IP must be loopback or private LAN"
@@ -74,113 +56,315 @@ pub fn parse_with_lan(
             "listen IP must be loopback"
         });
     }
-    let name = args.opt_value_from_str("--name").map_err(|_| invalid)?;
-    let timeout = args
-        .opt_value_from_str("--timeout-ms")
-        .map_err(|_| invalid)?
+    let name: Option<String> = option(&mut args, "--name")?;
+    let timeout = option(&mut args, "--timeout-ms")?
         .map(Duration::from_millis)
         .unwrap_or(DEFAULT_TIMEOUT);
-    let mode = args.subcommand().map_err(|_| invalid)?.ok_or(invalid)?;
-    let protocol = match mode.as_str() {
-        "vless" | "native-vless" => super::lumi::Protocol {
-            name: "VLESS",
-            udp: !args.clone().contains("--ws-host"),
-        },
-        "hysteria2" | "hy2" | "native-hy2" => super::lumi::Protocol {
-            name: "Hysteria2",
-            udp: true,
-        },
-        "ss" | "shadowsocks" | "native-ss" => super::lumi::Protocol {
-            name: "Shadowsocks",
-            udp: true,
-        },
-        "wireguard" => super::lumi::Protocol {
-            name: "WireGuard",
-            udp: true,
-        },
-        "trojan" => super::lumi::Protocol {
-            name: "Trojan",
-            udp: !args.clone().contains("--ws-host"),
-        },
-        "vmess" => super::lumi::Protocol {
-            name: "VMess",
-            udp: !args.clone().contains("--ws-host"),
-        },
-        "socks5" | "tailscale" => super::lumi::Protocol {
-            name: "Tailscale",
-            udp: false,
-        },
-        "direct" | "native-direct" => super::lumi::Protocol {
-            name: "Other",
-            udp: true,
-        },
-        _ => super::lumi::Protocol {
-            name: "Other",
-            udp: false,
-        },
+    validate_common(name.as_deref().unwrap_or("default"), timeout)?;
+    let node = if with_node {
+        let mode = args.subcommand().map_err(|_| INVALID)?.ok_or(INVALID)?;
+        Some(node(&mode, &mut args, env)?)
+    } else {
+        None
     };
-    let driver = registry.build(&mode, name, timeout, args)?;
-    Ok((listen, driver, timeout, protocol))
+    if !args.finish().is_empty() {
+        return Err(INVALID);
+    }
+    Ok(Parsed {
+        listen,
+        timeout,
+        node,
+    })
+}
+
+/// pico-args otherwise accepts the next flag as a missing value.
+fn reject_flags_as_values(args: &Arguments) -> Result<(), &'static str> {
+    const WITH_VALUE: [&str; 18] = [
+        "--name",
+        "--module-dir",
+        "--server",
+        "--sni",
+        "--ca",
+        "--ws-host",
+        "--ws-path",
+        "--grpc-service",
+        "--grpc-authority",
+        "--reality-pbk",
+        "--reality-sid",
+        "--flow",
+        "--obfs",
+        "--up-mbps",
+        "--down-mbps",
+        "--cipher",
+        "--listen",
+        "--timeout-ms",
+    ];
+    if args.clone().finish().windows(2).any(|pair| {
+        pair[0].to_str().is_some_and(|s| WITH_VALUE.contains(&s))
+            && pair[1].as_encoded_bytes().starts_with(b"--")
+    }) {
+        return Err(INVALID);
+    }
+    Ok(())
+}
+
+fn option<T: FromStr>(args: &mut Arguments, key: &'static str) -> Result<Option<T>, &'static str> {
+    match args
+        .opt_value_from_str::<_, String>(key)
+        .map_err(|_| INVALID)?
+    {
+        None => Ok(None),
+        Some(raw) => raw.parse().map(Some).map_err(|_| INVALID),
+    }
+}
+
+fn tls(args: &mut Arguments) -> Result<Tls, &'static str> {
+    Ok(Tls {
+        insecure: args.contains("--insecure"),
+        sni: option(args, "--sni")?,
+        ca: option(args, "--ca")?,
+    })
+}
+
+fn transport(
+    args: &mut Arguments,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<Option<Transport>, &'static str> {
+    let from_env = args.contains("--ws-path-env");
+    let host: Option<String> = option(args, "--ws-host")?;
+    let path: Option<String> = option(args, "--ws-path")?;
+    let service: Option<String> = option(args, "--grpc-service")?;
+    let authority: Option<String> = option(args, "--grpc-authority")?;
+    let path = match (path, from_env) {
+        (None, false) if host.is_none() => None,
+        (Some(path), false) => Some(path),
+        (None, true) => Some(env("RILL_WS_PATH").ok_or("missing or invalid RILL_WS_PATH")?),
+        _ => return Err("provide exactly one of --ws-path or --ws-path-env"),
+    };
+    match (path, service) {
+        (Some(_), Some(_)) => Err("WS conflicts with gRPC"),
+        (Some(path), None) => Ok(Some(Transport::Ws {
+            host: host.ok_or("WSS requires --ws-host")?,
+            path: Secret::new(path),
+        })),
+        (None, Some(service)) => Ok(Some(Transport::Grpc { service, authority })),
+        (None, None) if authority.is_some() => Err("gRPC authority requires --grpc-service"),
+        (None, None) => Ok(None),
+    }
+}
+
+/// `native-*` loads a signed module. So can the plain name, in a build that
+/// does not link the driver.
+fn module_dir(
+    args: &mut Arguments,
+    native: bool,
+    linked: bool,
+) -> Result<Option<PathBuf>, &'static str> {
+    if !native && linked {
+        return Ok(None);
+    }
+    match option::<PathBuf>(args, "--module-dir")? {
+        Some(dir) if dir.as_os_str().is_empty() => Err(INVALID),
+        None if native => Err(INVALID),
+        dir => Ok(dir),
+    }
+}
+
+fn node(
+    mode: &str,
+    args: &mut Arguments,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<NodeConfig, &'static str> {
+    let (protocol, native) = match mode.strip_prefix("native-") {
+        Some(name @ ("direct" | "vless" | "hy2" | "ss")) => (name, true),
+        Some(_) => return Err("unsupported protocol"),
+        None => (mode, false),
+    };
+    if protocol == "direct" {
+        if !native && !cfg!(feature = "static-direct") {
+            return Err("unsupported protocol");
+        }
+        return Ok(NodeConfig::Direct {
+            module_dir: module_dir(args, native, true)?,
+        });
+    }
+    let server = |args: &mut Arguments| option::<Server>(args, "--server")?.ok_or(INVALID);
+    let uuid = |key: &str| env(key).and_then(|v| v.parse().ok()).map(Secret::new);
+    match protocol {
+        "vless" => {
+            let module_dir = module_dir(args, native, cfg!(feature = "static-vless"))?;
+            let tls = if args.contains("--plain") {
+                None
+            } else {
+                Some(tls(args)?)
+            };
+            let key: Option<String> = option(args, "--reality-pbk")?;
+            let short_id: Option<String> = option(args, "--reality-sid")?;
+            let reality = match (key, short_id) {
+                (Some(key), id) => Some(Reality::parse(&key, id.as_deref().unwrap_or(""))?),
+                (None, Some(_)) => return Err("reality-sid requires reality-pbk"),
+                (None, None) => None,
+            };
+            Ok(NodeConfig::Vless {
+                server: server(args)?,
+                uuid: uuid("RILL_VLESS_UUID").ok_or("missing or invalid RILL_VLESS_UUID")?,
+                tls,
+                reality,
+                flow: option(args, "--flow")?,
+                transport: transport(args, env)?,
+                module_dir,
+            })
+        }
+        "hy2" | "hysteria2" => Ok(NodeConfig::Hysteria2 {
+            module_dir: module_dir(args, native, cfg!(feature = "static-hy2"))?,
+            server: server(args)?,
+            tls: tls(args)?,
+            auth: env("RILL_HY2_AUTH")
+                .map(Secret::new)
+                .ok_or("missing or invalid RILL_HY2_AUTH")?,
+            obfs: match option::<String>(args, "--obfs")?.as_deref() {
+                None => None,
+                Some("salamander") => Some(
+                    env("RILL_HY2_OBFS_PASSWORD")
+                        .map(Secret::new)
+                        .ok_or("missing or invalid RILL_HY2_OBFS_PASSWORD")?,
+                ),
+                Some(_) => return Err("unsupported HY2 obfuscation"),
+            },
+            up_mbps: option(args, "--up-mbps")?,
+            down_mbps: option(args, "--down-mbps")?,
+        }),
+        "ss" | "shadowsocks" => Ok(NodeConfig::Shadowsocks {
+            module_dir: module_dir(args, native, cfg!(feature = "static-ss"))?,
+            server: server(args)?,
+            cipher: option::<String>(args, "--cipher")?
+                .ok_or(INVALID)?
+                .parse()?,
+            password: env("RILL_SS_PASSWORD")
+                .map(Secret::new)
+                .ok_or("missing or invalid RILL_SS_PASSWORD")?,
+        }),
+        "trojan" => Ok(NodeConfig::Trojan {
+            server: server(args)?,
+            tls: tls(args)?,
+            password: env("RILL_TROJAN_PASSWORD")
+                .map(Secret::new)
+                .ok_or("missing or invalid RILL_TROJAN_PASSWORD")?,
+            transport: transport(args, env)?,
+        }),
+        "vmess" => Ok(NodeConfig::Vmess {
+            server: server(args)?,
+            // Without --tls the TLS options stay behind and are rejected.
+            tls: if args.contains("--tls") {
+                Some(tls(args)?)
+            } else {
+                None
+            },
+            uuid: uuid("RILL_VMESS_UUID").ok_or("missing or invalid RILL_VMESS_UUID")?,
+            cipher: match option::<String>(args, "--cipher")? {
+                Some(raw) => raw.parse()?,
+                None => VmessCipher::Auto,
+            },
+            transport: transport(args, env)?,
+        }),
+        "wireguard" => Ok(NodeConfig::Wireguard {
+            server: server(args)?,
+            options: env("RILL_WG_CONFIG")
+                .and_then(|raw| serde_json::from_str(&raw).ok())
+                .ok_or("invalid WireGuard configuration")?,
+        }),
+        "socks5" | "tailscale" => Ok(NodeConfig::Socks5 {
+            server: server(args)?,
+        }),
+        _ => Err("unsupported protocol"),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rill::{Target, builtin::Parameters, dispatch::Driver};
-    use tokio::{
-        io::{self, AsyncReadExt, AsyncWriteExt, DuplexStream},
-        net::{TcpListener, TcpStream},
-        time::timeout,
-    };
+    use serde_json::{Value, json};
 
-    struct Synthetic(u8);
-    impl Driver for Synthetic {
-        type Connection = DuplexStream;
-        async fn open(&self, _: &Target) -> io::Result<DuplexStream> {
-            let (mut peer, stream) = io::duplex(1);
-            peer.write_u8(self.0).await?;
-            Ok(stream)
-        }
-        async fn relay(&self, mut local: TcpStream, mut remote: DuplexStream) -> io::Result<()> {
-            local.write_u8(remote.read_u8().await? + 1).await
-        }
-    }
-    fn factory(p: &mut Parameters) -> Result<Outbound, &'static str> {
-        assert_eq!(p.name, "synthetic");
-        let byte = p
-            .args
-            .value_from_str("--byte")
-            .map_err(|_| "invalid byte")?;
-        Ok(Outbound::new(Synthetic(byte)))
-    }
-    fn args(s: &str) -> pico_args::Arguments {
-        pico_args::Arguments::from_vec(s.split_whitespace().map(Into::into).collect())
-    }
+    const ID: &str = "11111111-2222-4333-8444-555555555555";
 
-    #[tokio::test]
-    async fn registered_alias_uses_custom_open_and_relay() {
-        let mut registry = Registry::builtins();
-        assert!(
-            registry
-                .register("synthetic", &["syn", "hysteria2"], factory)
-                .is_err()
-        );
-        registry.register("synthetic", &["syn"], factory).unwrap();
-        assert!(parse_with(args("synthetic --byte 1 --extra"), &registry).is_err());
-        assert!(parse_with(args("syn --timeout-ms 0 --byte 1"), &registry).is_err());
-        let (_, driver, limit, _) =
-            parse_with(args("syn --timeout-ms 3000 --byte 41"), &registry).unwrap();
-        assert_eq!(limit, Duration::from_secs(3));
-        timeout(limit, async {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let target = listener.local_addr().unwrap();
-            let mut peer = TcpStream::connect(target).await.unwrap();
-            let (local, _) = listener.accept().await.unwrap();
-            let remote = driver.open(&Target::from(target)).await.unwrap();
-            driver.relay(local, remote).await.unwrap();
-            assert_eq!(peer.read_u8().await.unwrap(), 42);
+    fn run(line: &str, with_node: bool) -> Result<Parsed, &'static str> {
+        let args = Arguments::from_vec(line.split_whitespace().map(Into::into).collect());
+        parse(args, false, with_node, &|key| match key {
+            "RILL_VLESS_UUID" | "RILL_VMESS_UUID" => Some(ID.into()),
+            "RILL_WS_PATH" => Some("/private".into()),
+            "RILL_TROJAN_PASSWORD" | "RILL_SS_PASSWORD" | "RILL_HY2_AUTH" => Some("secret".into()),
+            _ => None,
         })
-        .await
-        .unwrap();
+    }
+
+    fn config(line: &str) -> Value {
+        serde_json::to_value(run(line, true).unwrap().node.unwrap()).unwrap()
+    }
+
+    #[test]
+    fn arguments_become_the_same_config_as_the_pool_document() {
+        assert_eq!(
+            config(
+                "trojan --server edge.example:443 --sni a.example --ws-host b.example --ws-path-env"
+            ),
+            json!({"type":"trojan","server":"edge.example:443","password":"secret",
+                "tls":{"sni":"a.example"},"transport":{"type":"ws","host":"b.example","path":"/private"}})
+        );
+        assert_eq!(
+            config("vmess --server edge.example:80 --grpc-service gun"),
+            json!({"type":"vmess","server":"edge.example:80","uuid":ID,"cipher":"auto",
+                "transport":{"type":"grpc","service":"gun"}})
+        );
+        assert_eq!(
+            config("tailscale --server 127.0.0.1:1055"),
+            json!({"type":"socks5","server":"127.0.0.1:1055"})
+        );
+        for (mode, kind) in [
+            ("vless", "vless"),
+            ("hy2", "hysteria2"),
+            ("ss", "shadowsocks"),
+        ] {
+            let cipher = if mode == "ss" {
+                "--cipher aes-256-gcm"
+            } else {
+                ""
+            };
+            let config = config(&format!(
+                "native-{mode} --module-dir /modules --server 127.0.0.1:443 {cipher}"
+            ));
+            assert_eq!(
+                (&config["type"], &config["moduleDir"]),
+                (&json!(kind), &json!("/modules"))
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_arguments_are_rejected() {
+        for bad in [
+            "",
+            "unknown",
+            "native-trojan --module-dir /modules --server 127.0.0.1:443",
+            "native-direct",
+            "native-direct --module-dir",
+            "native-direct --module-dir --other",
+            "native-direct --module-dir /modules extra",
+            "native-direct --module-dir /modules --module-dir /modules",
+            "trojan --server --sni a.example",
+            "trojan --server 127.0.0.1:443 --sni --insecure",
+            "trojan --server 127.0.0.1:443 --ws-host a.example",
+            "trojan --server 127.0.0.1:443 --grpc-authority a.example",
+            "trojan --server 127.0.0.1:443 --ws-host a --ws-path / --grpc-service gun",
+            "vmess --server 127.0.0.1:443 --sni a.example",
+            "vmess --server 127.0.0.1:443 --insecure",
+            "socks5 --server 127.0.0.1:443 --sni a.example",
+            "--timeout-ms 0 socks5 --server 127.0.0.1:443",
+            "--listen 0.0.0.0:1080 socks5 --server 127.0.0.1:443",
+            "wireguard --server 127.0.0.1:443",
+        ] {
+            assert!(run(bad, true).is_err(), "{bad}");
+        }
+        assert!(run("--listen 127.0.0.1:0", false).unwrap().node.is_none());
+        assert!(run("socks5 --server 127.0.0.1:443", false).is_err());
     }
 }

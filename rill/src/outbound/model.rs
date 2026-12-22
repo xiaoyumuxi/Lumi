@@ -1,7 +1,9 @@
+use super::{vless::reality, wireguard::Options as WireGuardOptions};
+use serde::{Deserialize, Serialize};
 use std::{
     fmt,
     net::{IpAddr, SocketAddr},
-    path::PathBuf,
+    path::{Path, PathBuf},
     str::FromStr,
     time::Duration,
 };
@@ -10,57 +12,10 @@ use uuid::Uuid;
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum BuiltinProtocol {
-    Direct,
-    Vless,
-    Hy2,
-    Trojan,
-    Vmess,
-    Socks5,
-}
-
-impl BuiltinProtocol {
-    pub(crate) const ALL: [Self; 6] = [
-        Self::Direct,
-        Self::Vless,
-        Self::Hy2,
-        Self::Trojan,
-        Self::Vmess,
-        Self::Socks5,
-    ];
-    pub(crate) fn aliases(self) -> &'static [&'static str] {
-        match self {
-            Self::Hy2 => &["hysteria2"],
-            Self::Socks5 => &["tailscale"],
-            _ => &[],
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Direct => "direct",
-            Self::Vless => "vless",
-            Self::Hy2 => "hy2",
-            Self::Trojan => "trojan",
-            Self::Vmess => "vmess",
-            Self::Socks5 => "socks5",
-        }
-    }
-}
-
-impl FromStr for BuiltinProtocol {
-    type Err = &'static str;
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Self::ALL
-            .into_iter()
-            .find(|p| p.as_str() == value || p.aliases().contains(&value))
-            .ok_or("unsupported protocol")
-    }
-}
-
 /// Prevent accidental credential disclosure when debugging a configuration.
-#[derive(Clone)]
+/// Serializing writes the value: a serialized node is a credential, never log it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct Secret<T>(T);
 
 impl<T> Secret<T> {
@@ -81,7 +36,9 @@ impl<T> fmt::Debug for Secret<T> {
     }
 }
 
-#[derive(Clone, Debug)]
+/// Written as `host:port`, with brackets around an IPv6 literal.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub struct Server {
     /// DNS name or literal IP without IPv6 brackets.
     pub host: String,
@@ -109,7 +66,53 @@ impl FromStr for Server {
     }
 }
 
+impl fmt::Display for Server {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.host.contains(':') {
+            write!(f, "[{}]:{}", self.host, self.port)
+        } else {
+            write!(f, "{}:{}", self.host, self.port)
+        }
+    }
+}
+
+impl TryFrom<String> for Server {
+    type Error = &'static str;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        value.parse()
+    }
+}
+
+impl From<Server> for String {
+    fn from(server: Server) -> Self {
+        server.to_string()
+    }
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
+impl Tls {
+    fn validate(&self) -> Result<(), &'static str> {
+        if let Some(sni) = &self.sni {
+            ServerName::try_from(sni.as_str()).map_err(|_| "invalid server name")?;
+        }
+        if self.ca.as_ref().is_some_and(|p| p.as_os_str().is_empty()) {
+            return Err("invalid CA file");
+        }
+        if self.insecure && self.ca.is_some() {
+            return Err("insecure conflicts with --ca");
+        }
+        Ok(())
+    }
+}
+
 impl Server {
+    pub(crate) fn is_loopback(&self) -> bool {
+        self.host.parse::<IpAddr>().is_ok_and(crate::is_loopback_ip)
+    }
+
     fn validate(&self) -> Result<(), &'static str> {
         if self.port == 0 || ServerName::try_from(self.host.as_str()).is_err() {
             return Err("invalid server");
@@ -118,21 +121,30 @@ impl Server {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Tls {
     /// Defaults to the server host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sni: Option<String>,
     /// Extra PEM trust anchors; file contents are checked during runtime setup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ca: Option<PathBuf>,
     /// Explicitly skip certificate verification. Never enabled by default.
+    #[serde(default, skip_serializing_if = "is_false")]
     pub insecure: bool,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub enum VmessCipher {
+    #[default]
+    #[serde(rename = "auto")]
     Auto,
+    #[serde(rename = "aes-128-gcm")]
     Aes128Gcm,
+    #[serde(rename = "chacha20-poly1305")]
     Chacha20Poly1305,
+    #[serde(rename = "none")]
     None,
 }
 
@@ -160,8 +172,42 @@ impl FromStr for VmessCipher {
     }
 }
 
+/// The AEAD ciphers Shadowsocks nodes may use.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SsCipher {
+    #[serde(rename = "aes-256-gcm")]
+    Aes256Gcm,
+    #[serde(rename = "aes-128-gcm")]
+    Aes128Gcm,
+    #[serde(rename = "chacha20-poly1305")]
+    Chacha20Poly1305,
+}
+
+impl SsCipher {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Aes256Gcm => "aes-256-gcm",
+            Self::Aes128Gcm => "aes-128-gcm",
+            Self::Chacha20Poly1305 => "chacha20-poly1305",
+        }
+    }
+}
+
+impl FromStr for SsCipher {
+    type Err = &'static str;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "aes-256-gcm" => Ok(Self::Aes256Gcm),
+            "aes-128-gcm" => Ok(Self::Aes128Gcm),
+            "chacha20-poly1305" => Ok(Self::Chacha20Poly1305),
+            _ => Err("invalid ss cipher"),
+        }
+    }
+}
+
 /// REALITY authentication parameters for VLESS.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RealityText", into = "RealityText")]
 pub struct Reality {
     /// Server X25519 public key.
     pub public_key: [u8; 32],
@@ -169,161 +215,253 @@ pub struct Reality {
     pub short_id: [u8; 8],
 }
 
+/// How REALITY parameters are written: a base64 key and a hexadecimal id.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RealityText {
+    public_key: String,
+    #[serde(default)]
+    short_id: String,
+}
+
+impl Reality {
+    pub fn parse(public_key: &str, short_id: &str) -> Result<Self, &'static str> {
+        Ok(Self {
+            public_key: reality::parse_public_key(public_key)
+                .ok_or("invalid REALITY public key")?,
+            short_id: reality::parse_short_id(short_id).ok_or("invalid REALITY short id")?,
+        })
+    }
+}
+
+impl TryFrom<RealityText> for Reality {
+    type Error = &'static str;
+    fn try_from(text: RealityText) -> Result<Self, Self::Error> {
+        Self::parse(&text.public_key, &text.short_id)
+    }
+}
+
+impl From<Reality> for RealityText {
+    fn from(value: Reality) -> Self {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        Self {
+            public_key: URL_SAFE_NO_PAD.encode(value.public_key),
+            short_id: value.short_id.iter().map(|b| format!("{b:02x}")).collect(),
+        }
+    }
+}
+
 pub const VISION_FLOW: &str = "xtls-rprx-vision";
 
-#[derive(Clone, Debug)]
-pub enum Proxy {
+/// Framing between the proxy protocol and its TLS or TCP connection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum Transport {
+    Ws {
+        host: String,
+        /// May carry an access token.
+        path: Secret<String>,
+    },
+    Grpc {
+        service: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        authority: Option<String>,
+    },
+}
+
+/// Everything needed to reach one outbound, credentials included. This is the
+/// only description of a node Rill accepts: subscriptions, the pool document
+/// and the command line all produce it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum NodeConfig {
+    Direct {
+        /// Load the driver from this signed module directory.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        module_dir: Option<PathBuf>,
+    },
     Vless {
+        server: Server,
         uuid: Secret<Uuid>,
+        /// Absent means plaintext, accepted for a loopback server only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tls: Option<Tls>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         reality: Option<Reality>,
         /// Only `xtls-rprx-vision` is accepted.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         flow: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transport: Option<Transport>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        module_dir: Option<PathBuf>,
     },
-    Hy2 {
+    Hysteria2 {
+        server: Server,
         auth: Secret<String>,
+        tls: Tls,
+        /// Salamander obfuscation password.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        obfs: Option<Secret<String>>,
         /// Decimal megabits per second. None keeps automatic congestion control.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         up_mbps: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         down_mbps: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        module_dir: Option<PathBuf>,
+    },
+    Shadowsocks {
+        server: Server,
+        cipher: SsCipher,
+        password: Secret<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        module_dir: Option<PathBuf>,
     },
     Trojan {
+        server: Server,
         password: Secret<String>,
+        tls: Tls,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transport: Option<Transport>,
     },
     Vmess {
-        uuid: Secret<Uuid>,
-        cipher: VmessCipher,
-    },
-    Socks5,
-}
-
-/// Implement this for a typed remote protocol without changing the built-in set.
-/// Return a canonical identifier and never include credentials in errors or Debug.
-pub trait Protocol {
-    fn name(&self) -> &'static str;
-    fn validate(&self, server: &Server, tls: Option<&Tls>) -> Result<(), &'static str>;
-}
-
-#[derive(Clone, Debug)]
-pub enum Route<E = Proxy> {
-    Direct,
-    Remote {
         server: Server,
-        /// None requests plaintext, subject to protocol-specific validation.
+        uuid: Secret<Uuid>,
+        #[serde(default)]
+        cipher: VmessCipher,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         tls: Option<Tls>,
-        proxy: E,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transport: Option<Transport>,
     },
+    Wireguard {
+        server: Server,
+        options: WireGuardOptions,
+    },
+    /// Loopback SOCKS5 without authentication, for the embedded Tailscale helper.
+    Socks5 { server: Server },
 }
 
-#[derive(Clone, Debug)]
-pub struct Node<E = Proxy> {
-    pub name: String,
-    pub timeout: Duration,
-    pub route: Route<E>,
-}
-
-pub(crate) fn validate_common(name: &str, timeout: Duration) -> Result<(), &'static str> {
-    if !valid_text(name) {
-        return Err("invalid node name");
-    }
-    if timeout.is_zero() || timeout > Duration::from_secs(86400) {
-        return Err("timeout must be positive and at most 24 hours");
-    }
-    Ok(())
-}
-
-pub(crate) fn valid_protocol_name(name: &str) -> bool {
-    name.starts_with(|c: char| c.is_ascii_lowercase())
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-}
-
-impl<E: Protocol> Node<E> {
+impl NodeConfig {
+    /// Display label, also matched by protocol routing rules.
     pub fn protocol(&self) -> &'static str {
-        match &self.route {
-            Route::Direct => BuiltinProtocol::Direct.as_str(),
-            Route::Remote { proxy, .. } => proxy.name(),
+        match self {
+            Self::Direct { .. } => "Other",
+            Self::Vless { .. } => "VLESS",
+            Self::Hysteria2 { .. } => "Hysteria2",
+            Self::Shadowsocks { .. } => "Shadowsocks",
+            Self::Trojan { .. } => "Trojan",
+            Self::Vmess { .. } => "VMess",
+            Self::Wireguard { .. } => "WireGuard",
+            Self::Socks5 { .. } => "Tailscale",
         }
     }
 
-    /// Validate before use, including for configurations built without the CLI.
+    pub fn udp(&self) -> bool {
+        !matches!(self, Self::Socks5 { .. }) && self.transport().is_none()
+    }
+
+    pub fn server(&self) -> Option<&Server> {
+        match self {
+            Self::Direct { .. } => None,
+            Self::Vless { server, .. }
+            | Self::Hysteria2 { server, .. }
+            | Self::Shadowsocks { server, .. }
+            | Self::Trojan { server, .. }
+            | Self::Vmess { server, .. }
+            | Self::Wireguard { server, .. }
+            | Self::Socks5 { server } => Some(server),
+        }
+    }
+
+    pub fn tls(&self) -> Option<&Tls> {
+        match self {
+            Self::Vless { tls, .. } | Self::Vmess { tls, .. } => tls.as_ref(),
+            Self::Hysteria2 { tls, .. } | Self::Trojan { tls, .. } => Some(tls),
+            _ => None,
+        }
+    }
+
+    pub fn transport(&self) -> Option<&Transport> {
+        match self {
+            Self::Vless { transport, .. }
+            | Self::Trojan { transport, .. }
+            | Self::Vmess { transport, .. } => transport.as_ref(),
+            _ => None,
+        }
+    }
+
+    pub fn module_dir(&self) -> Option<&Path> {
+        match self {
+            Self::Direct { module_dir }
+            | Self::Vless { module_dir, .. }
+            | Self::Hysteria2 { module_dir, .. }
+            | Self::Shadowsocks { module_dir, .. } => module_dir.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Checked before any driver is built, wherever the node came from.
     pub fn validate(&self) -> Result<(), &'static str> {
-        validate_common(&self.name, self.timeout)?;
-        let Route::Remote { server, tls, proxy } = &self.route else {
-            return Ok(());
-        };
-        server.validate()?;
-        if let Some(tls) = tls {
-            if let Some(sni) = &tls.sni {
-                ServerName::try_from(sni.as_str()).map_err(|_| "invalid server name")?;
-            }
-            if tls
-                .ca
-                .as_ref()
-                .is_some_and(|path| path.as_os_str().is_empty())
-            {
-                return Err("invalid CA file");
-            }
-            if tls.insecure && tls.ca.is_some() {
-                return Err("insecure conflicts with --ca");
-            }
+        if let Some(server) = self.server() {
+            server.validate()?;
         }
-        let name = proxy.name();
-        if name == BuiltinProtocol::Direct.as_str()
-            || BuiltinProtocol::ALL
-                .iter()
-                .any(|p| p.aliases().contains(&name))
-            || !valid_protocol_name(name)
+        if let Some(tls) = self.tls() {
+            tls.validate()?;
+        }
+        if self
+            .module_dir()
+            .is_some_and(|dir| dir.as_os_str().is_empty())
         {
-            return Err("invalid remote protocol name");
-        }
-        proxy.validate(server, tls.as_ref())
-    }
-}
-
-impl Protocol for Proxy {
-    fn name(&self) -> &'static str {
-        match self {
-            Self::Vless { .. } => BuiltinProtocol::Vless.as_str(),
-            Self::Hy2 { .. } => BuiltinProtocol::Hy2.as_str(),
-            Self::Trojan { .. } => BuiltinProtocol::Trojan.as_str(),
-            Self::Vmess { .. } => BuiltinProtocol::Vmess.as_str(),
-            Self::Socks5 => BuiltinProtocol::Socks5.as_str(),
-        }
-    }
-    fn validate(&self, server: &Server, tls: Option<&Tls>) -> Result<(), &'static str> {
-        let loopback = server
-            .host
-            .parse::<IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback());
-        let plaintext_ok = match self {
-            Proxy::Vless { .. } | Proxy::Socks5 => loopback,
-            Proxy::Vmess { .. } => true,
-            _ => false,
-        };
-        if tls.is_none() && !plaintext_ok {
-            return Err("plaintext requires VLESS, VMess, or a loopback IP");
+            return Err("invalid module directory");
         }
         match self {
-            Proxy::Vless {
+            Self::Direct { .. } => Ok(()),
+            Self::Wireguard { options, .. } => {
+                if !options.valid() {
+                    return Err("invalid WireGuard configuration");
+                }
+                Ok(())
+            }
+            Self::Vless {
+                server,
                 uuid,
+                tls,
                 reality,
                 flow,
+                transport,
+                ..
             } => {
                 if uuid.expose().is_nil() {
                     return Err("invalid VLESS UUID");
                 }
+                if tls.is_none() && !server.is_loopback() {
+                    return Err("plaintext requires VMess or a loopback IP");
+                }
                 if let Some(reality) = reality {
-                    let Some(tls) = tls else {
-                        return Err("REALITY requires TLS");
-                    };
+                    let tls = tls.as_ref().ok_or("REALITY requires TLS")?;
                     if tls.sni.is_none() {
                         return Err("REALITY requires --sni");
                     }
                     if tls.ca.is_some() {
                         return Err("REALITY conflicts with --ca");
                     }
-                    if reality.public_key.iter().all(|b| *b == 0) {
+                    if reality.public_key == [0; 32] {
                         return Err("invalid REALITY public key");
+                    }
+                    if matches!(transport, Some(Transport::Ws { .. })) {
+                        return Err("REALITY does not support WebSocket");
                     }
                 }
                 if let Some(flow) = flow {
@@ -333,45 +471,73 @@ impl Protocol for Proxy {
                     if tls.is_none() {
                         return Err("VLESS flow requires TLS");
                     }
+                    if transport.is_some() {
+                        return Err("VLESS flow does not support WebSocket or gRPC");
+                    }
                 }
+                Ok(())
             }
-            Proxy::Hy2 {
+            Self::Hysteria2 {
                 auth,
+                obfs,
                 up_mbps,
                 down_mbps,
+                ..
             } => {
                 if !valid_text(auth.expose()) {
                     return Err("invalid HY2 auth");
                 }
+                if obfs
+                    .as_ref()
+                    .is_some_and(|p| !valid_password(p.expose()) || p.expose().len() < 4)
+                {
+                    return Err("invalid HY2 obfuscation password");
+                }
                 if *up_mbps == Some(0) || *down_mbps == Some(0) {
                     return Err("HY2 bandwidth must be positive");
                 }
+                Ok(())
             }
-            Proxy::Trojan { password } => {
-                if tls.is_none() {
-                    return Err("Trojan requires TLS");
+            Self::Shadowsocks { password, .. } => {
+                if password.expose().is_empty() || password.expose().contains('\0') {
+                    return Err("invalid Shadowsocks password");
                 }
-                let value = password.expose();
-                if value.trim().is_empty() || value.chars().any(char::is_control) {
+                Ok(())
+            }
+            Self::Trojan { password, .. } => {
+                if !valid_password(password.expose()) {
                     return Err("invalid Trojan password");
                 }
+                Ok(())
             }
-            Proxy::Vmess { uuid, .. } => {
+            Self::Vmess { uuid, .. } => {
                 if uuid.expose().is_nil() {
                     return Err("invalid VMess UUID");
                 }
+                Ok(())
             }
-            Proxy::Socks5 => {
-                if tls.is_some() {
-                    return Err("SOCKS5 does not support TLS");
-                }
-                if !loopback {
+            Self::Socks5 { server } => {
+                if !server.is_loopback() {
                     return Err("SOCKS5 server must be a loopback IP");
                 }
+                Ok(())
             }
         }
-        Ok(())
     }
+}
+
+pub fn validate_common(name: &str, timeout: Duration) -> Result<(), &'static str> {
+    if !valid_text(name) {
+        return Err("invalid node name");
+    }
+    if timeout.is_zero() || timeout > Duration::from_secs(86400) {
+        return Err("timeout must be positive and at most 24 hours");
+    }
+    Ok(())
+}
+
+fn valid_password(value: &str) -> bool {
+    !value.trim().is_empty() && !value.chars().any(char::is_control)
 }
 
 fn valid_text(value: &str) -> bool {
@@ -381,81 +547,77 @@ fn valid_text(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    const SECRET_KEY: &str = "CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk=";
+    const ID: &str = "11111111-2222-4333-8444-555555555555";
+
+    fn check(config: serde_json::Value) -> Result<(), String> {
+        serde_json::from_value::<NodeConfig>(config)
+            .map_err(|e| e.to_string())?
+            .validate()
+            .map_err(Into::into)
+    }
 
     #[test]
-    fn external_protocol_reuses_common_validation() {
-        #[derive(Debug)]
-        struct Synthetic {
-            channel: u8,
-        }
-        impl Protocol for Synthetic {
-            fn name(&self) -> &'static str {
-                "synthetic"
+    fn every_protocol_survives_a_round_trip_without_debug_disclosure() {
+        let key = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=";
+        for (config, label, udp) in [
+            (json!({"type":"direct"}), "Other", true),
+            (
+                json!({"type":"vless","server":"edge.example:443","uuid":ID,"tls":{"sni":"tls.example"},
+                    "reality":{"publicKey":key.trim_end_matches('='),"shortId":"01ab000000000000"},"flow":VISION_FLOW}),
+                "VLESS",
+                true,
+            ),
+            (
+                json!({"type":"hysteria2","server":"[::1]:443","auth":"private-value","tls":{"insecure":true},
+                    "obfs":"private-value","upMbps":10}),
+                "Hysteria2",
+                true,
+            ),
+            (
+                json!({"type":"shadowsocks","server":"192.0.2.1:8388","cipher":"aes-256-gcm","password":"private-value"}),
+                "Shadowsocks",
+                true,
+            ),
+            (
+                json!({"type":"trojan","server":"edge.example:443","password":"private-value","tls":{},
+                    "transport":{"type":"ws","host":"ws.example","path":"/private-value"}}),
+                "Trojan",
+                false,
+            ),
+            (
+                json!({"type":"vmess","server":"edge.example:80","uuid":ID,"cipher":"auto",
+                    "transport":{"type":"grpc","service":"gun"}}),
+                "VMess",
+                false,
+            ),
+            (
+                json!({"type":"wireguard","server":"edge.example:51820","options":{"ip":"10.0.0.2",
+                    "private-key":SECRET_KEY,"public-key":key}}),
+                "WireGuard",
+                true,
+            ),
+            (
+                json!({"type":"socks5","server":"127.0.0.1:1080"}),
+                "Tailscale",
+                false,
+            ),
+        ] {
+            let node: NodeConfig = serde_json::from_value(config.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&node).unwrap(), config);
+            assert_eq!((node.protocol(), node.udp()), (label, udp));
+            assert_eq!(node.validate(), Ok(()), "{label}");
+            let shown = format!("{node:#?}");
+            for secret in ["private-value", ID, SECRET_KEY] {
+                assert!(!shown.contains(secret), "{shown}");
             }
-            fn validate(&self, _: &Server, _: Option<&Tls>) -> Result<(), &'static str> {
-                if self.channel == 0 {
-                    Err("invalid channel")
-                } else {
-                    Ok(())
-                }
-            }
-        }
-        let mut n = Node {
-            name: "example".into(),
-            timeout: DEFAULT_TIMEOUT,
-            route: Route::Remote {
-                server: "example.org:443".parse().unwrap(),
-                tls: Some(Tls::default()),
-                proxy: Synthetic { channel: 1 },
-            },
-        };
-        assert_eq!(n.protocol(), "synthetic");
-        assert!(n.validate().is_ok());
-        if let Route::Remote { proxy, .. } = &mut n.route {
-            proxy.channel = 0;
-        }
-        assert_eq!(n.validate(), Err("invalid channel"));
-        n.timeout = Duration::ZERO;
-        assert_ne!(n.validate().unwrap_err(), "invalid channel");
-    }
-
-    fn node(proxy: Proxy) -> Node {
-        Node {
-            name: "test".into(),
-            timeout: DEFAULT_TIMEOUT,
-            route: Route::Remote {
-                server: "[::1]:443".parse().unwrap(),
-                tls: Some(Tls::default()),
-                proxy,
-            },
         }
     }
 
     #[test]
-    fn canonical_names_and_direct() {
-        for name in ["direct", "vless", "hy2", "trojan", "vmess", "socks5"] {
-            assert_eq!(name.parse::<BuiltinProtocol>().unwrap().as_str(), name);
-        }
-        assert_eq!(
-            "hysteria2".parse::<BuiltinProtocol>().unwrap().as_str(),
-            "hy2"
-        );
-        assert!("unknown".parse::<BuiltinProtocol>().is_err());
-        let mut direct: Node = Node {
-            name: "local".into(),
-            timeout: DEFAULT_TIMEOUT,
-            route: Route::Direct,
-        };
-        assert!(direct.validate().is_ok());
-        direct.timeout = Duration::ZERO;
-        assert!(direct.validate().is_err());
-        direct.timeout = DEFAULT_TIMEOUT;
-        direct.name = "bad\nname".into();
-        assert!(direct.validate().is_err());
-    }
-
-    #[test]
-    fn server_and_plaintext_limits() {
+    fn servers_and_plaintext_limits() {
         for bad in [
             "host:0",
             "::1:443",
@@ -465,51 +627,69 @@ mod tests {
         ] {
             assert!(bad.parse::<Server>().is_err());
         }
-        let uuid = Uuid::from_u128(1);
-        let mut n = node(Proxy::Vless {
-            uuid: Secret::new(uuid),
-            reality: None,
-            flow: None,
-        });
-        assert!(!format!("{n:#?}").contains(&uuid.to_string()));
-        if let Route::Remote { tls, .. } = &mut n.route {
-            *tls = None;
+        let vless =
+            |server: &str, id: &str| check(json!({"type":"vless","server":server,"uuid":id}));
+        assert!(vless("[::1]:443", ID).is_ok());
+        assert!(vless("localhost:443", ID).is_err());
+        assert!(vless("[::1]:443", &Uuid::nil().to_string()).is_err());
+        let socks = |server: &str| check(json!({"type":"socks5","server":server}));
+        for ok in ["127.0.0.1", "127.8.9.10", "[::1]", "[::ffff:127.0.0.1]"] {
+            assert!(socks(&format!("{ok}:1080")).is_ok(), "{ok}");
         }
-        assert!(n.validate().is_ok());
-        if let Route::Remote { server, .. } = &mut n.route {
-            server.host = "localhost".into();
+        for bad in [
+            "0.0.0.0",
+            "100.64.0.1",
+            "10.0.0.1",
+            "example.com",
+            "localhost",
+        ] {
+            assert!(socks(&format!("{bad}:1080")).is_err(), "{bad}");
         }
-        assert!(n.validate().is_err());
-        assert!(
-            node(Proxy::Vless {
-                uuid: Secret::new(Uuid::nil()),
-                reality: None,
-                flow: None,
-            })
-            .validate()
-            .is_err()
-        );
     }
 
     #[test]
-    fn hy2_credentials_tls_and_rates() {
-        let make = |auth: &str, up| {
-            node(Proxy::Hy2 {
-                auth: Secret::new(auth.into()),
-                up_mbps: up,
-                down_mbps: None,
-            })
+    fn unsafe_or_unknown_options_are_rejected() {
+        let hy2 = |extra: serde_json::Value| {
+            let mut config =
+                json!({"type":"hysteria2","server":"[::1]:443","auth":"valid","tls":{}});
+            config
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            check(config)
         };
-        let mut n = make("private-value", Some(10));
-        assert!(n.validate().is_ok());
-        assert!(!format!("{n:?}").contains("private-value"));
-        if let Route::Remote { tls, .. } = &mut n.route {
-            *tls = None;
+        assert!(hy2(json!({"upMbps":10})).is_ok());
+        for bad in [
+            json!({"upMbps":0}),
+            json!({"auth":""}),
+            json!({"auth":" padded"}),
+            json!({"auth":"bad\nvalue"}),
+            json!({"obfs":"abc"}),
+            json!({"tls":null}),
+            json!({"tls":{"insecure":true,"ca":"/ca.pem"}}),
+            json!({"moduleDir":""}),
+            json!({"unknown":true}),
+        ] {
+            assert!(hy2(bad.clone()).is_err(), "{bad}");
         }
-        assert!(n.validate().is_err());
-        assert!(make("valid", Some(0)).validate().is_err());
-        for auth in ["", " padded", "bad\nvalue"] {
-            assert!(make(auth, None).validate().is_err());
+        let vless = |extra: serde_json::Value| {
+            let mut config = json!({"type":"vless","server":"[::1]:443","uuid":ID,"tls":{}});
+            config
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            check(config)
+        };
+        let ws = json!({"type":"ws","host":"ws.example","path":"/"});
+        assert!(vless(json!({"flow":VISION_FLOW})).is_ok());
+        for bad in [
+            json!({"flow":"other"}),
+            json!({"flow":VISION_FLOW,"tls":null}),
+            json!({"flow":VISION_FLOW,"transport":ws}),
+            json!({"reality":{"publicKey":"short"}}),
+            json!({"reality":{"publicKey":"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc"}}),
+        ] {
+            assert!(vless(bad.clone()).is_err(), "{bad}");
         }
     }
 }

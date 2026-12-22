@@ -1,20 +1,10 @@
-use super::{Outbound, Parameters};
+use super::Outbound;
 use crate::{dispatch::Driver, socks::Target};
 use std::{io, net, path::Path, sync::Arc, time::Duration};
 use tokio::net::{TcpStream, UdpSocket, lookup_host};
 
-pub(super) fn factory(params: &mut Parameters) -> Result<Outbound, &'static str> {
-    // Validate the entire argument list before executing any module code.
-    let args =
-        std::mem::replace(&mut params.args, pico_args::Arguments::from_vec(Vec::new())).finish();
-    let [flag, dir] = args.as_slice() else {
-        return Err("invalid arguments");
-    };
-    if flag != "--module-dir" || dir.is_empty() || dir.as_encoded_bytes().starts_with(b"--") {
-        return Err("invalid arguments");
-    }
-    let module =
-        rill_loader::load_direct(Path::new(dir)).map_err(|_| "cannot load direct module")?;
+pub(super) fn build(dir: &Path) -> Result<Outbound, &'static str> {
+    let module = rill_loader::load_direct(dir).map_err(|_| "cannot load direct module")?;
     Ok(Outbound::new(Native(Arc::new(module))))
 }
 
@@ -77,31 +67,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn validates_before_loading_and_never_falls_back() {
-        let missing = tempfile::tempdir().unwrap();
-        let dir = missing.path().to_str().unwrap();
-        let build = |args: &[&str]| {
-            factory(&mut Parameters {
-                name: "direct".into(),
-                timeout: Duration::from_secs(1),
-                args: pico_args::Arguments::from_vec(args.iter().map(Into::into).collect()),
-            })
-            .err()
-        };
-        for args in [
-            &[][..],
-            &["--module-dir"],
-            &["--module-dir", ""],
-            &["--module-dir", "--other"],
-            &["--module-dir", dir, "extra"],
-            &["--module-dir", dir, "--module-dir", dir],
-        ] {
-            assert_eq!(build(args), Some("invalid arguments"));
-        }
-        assert_eq!(
-            build(&["--module-dir", dir]),
-            Some("cannot load direct module")
-        );
+    fn missing_module_never_falls_back() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(build(dir.path()).err(), Some("cannot load direct module"));
     }
 
     #[tokio::test]

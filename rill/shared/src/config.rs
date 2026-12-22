@@ -1,17 +1,17 @@
+use rill::{
+    builtin::wireguard::Options as WireGuardOptions,
+    model::{NodeConfig, Reality, Secret, Server, SsCipher, Tls, Transport},
+    pool::Failover,
+};
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
     env, fs, io,
     net::{IpAddr, SocketAddr},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
-// Do not derive Debug: env contains credentials and possibly a private WS URL.
-pub struct Node {
-    pub name: String,
-    pub args: Vec<String>,
-    pub env: Vec<(String, String)>,
-}
+pub use rill::pool::Node;
 
 /// Live details of the embedded `lumi-tailscale` (tsnet) helper used to inject
 /// the reserved `TAILSCALE` outbound and high-priority split rules into Rill.
@@ -676,45 +676,51 @@ pub fn selected(settings: &Value, profiles: &[Value]) -> Result<Node, String> {
         None => environment("LUMI_RILL_NODE")?,
     };
     let dir = environment("LUMI_RILL_MODULE_DIR")?;
-    let mut primary = select(settings, profiles, name.as_deref(), dir.as_deref())?;
-    let (switch, direct, backup) = policy(settings)?;
-    if !switch && !direct && settings["exitRoute"].is_null() {
-        return Ok(primary);
+    let primary = select(settings, profiles, name.as_deref(), dir.as_deref())?;
+    failover(settings, profiles, &primary, dir.as_deref())?;
+    Ok(primary)
+}
+
+/// Fallback policy handed to Rill next to the nodes it refers to.
+fn failover(
+    settings: &Value,
+    profiles: &[Value],
+    primary: &Node,
+    dir: Option<&str>,
+) -> Result<Option<Failover>, String> {
+    let (auto_switch, direct_fallback, backup) = policy(settings)?;
+    if !auto_switch && !direct_fallback && settings["exitRoute"].is_null() {
+        return Ok(None);
     }
-    let alternate = if switch {
+    let backup = if auto_switch {
         if primary.name == backup {
             return Err("backup must differ from primary".into());
         }
-        let n = select(settings, profiles, Some(backup), dir.as_deref())?;
-        Some(json!({"name":n.name,"args":n.args,"env":n.env}))
+        Some(select(settings, profiles, Some(backup), dir)?)
     } else {
         None
     };
-    let fallback = direct.then(|| match dir.as_deref() {
-        Some(path) => json!(["native-direct", "--module-dir", path]),
-        None => json!(["direct"]),
-    });
     // Resolve references only from the active profile. The UI never supplies
-    // executable driver arguments, module paths, or alternate credentials.
+    // module paths or alternate credentials.
     let mut names = HashSet::new();
-    let mut routes = Vec::new();
+    let mut route_nodes = Vec::new();
     for route in rill::exit_route::parse_routes(&settings["exitRoute"])? {
         if let Some(name) = route.node
             && names.insert(name.clone())
         {
-            let n = select(settings, profiles, Some(&name), dir.as_deref())?;
-            routes.push(json!({"name":n.name,"args":n.args,"env":n.env}));
+            route_nodes.push(select(settings, profiles, Some(&name), dir)?);
         }
     }
-    let plan =
-        json!({"routeNodes":routes,"autoSwitch":switch,"directFallback":direct,"backup":alternate,"direct":fallback,"exitRoute":settings["exitRoute"]})
-            .to_string();
-    if plan.len() > 16384 {
-        return Err("failover configuration too large".into());
-    }
-    primary.args.push("--lumi-failover".into());
-    primary.env.push(("RILL_LUMI_PLAN".into(), plan));
-    Ok(primary)
+    Ok(Some(Failover {
+        auto_switch,
+        direct_fallback,
+        backup,
+        direct: direct_fallback.then(|| NodeConfig::Direct {
+            module_dir: dir.map(Into::into),
+        }),
+        exit_route: settings["exitRoute"].clone(),
+        route_nodes,
+    }))
 }
 
 /// Build the bounded multi-node outbound pool document handed to Rill through
@@ -771,28 +777,16 @@ pub fn pool_nodes(settings: &Value, profiles: &[Value], primary: &Node) -> Resul
         let Some(node) = parse_node(item, name, sing, dir.as_deref()) else {
             continue;
         };
-        if node.name == primary.name {
-            present = true;
-        }
-        nodes.push(json!({"name":node.name,"args":node.args,"env":node.env}));
+        present |= node.name == primary.name;
+        nodes.push(node);
     }
     if !present {
-        // `selected` already validated the primary; re-parse its own entry so
-        // failover-only arguments never leak into the pool document.
-        let found = items
-            .iter()
-            .find(|item| item[key].as_str() == Some(primary.name.as_str()))
-            .and_then(|item| parse_node(item, &primary.name, sing, dir.as_deref()));
-        match found {
-            Some(node) => {
-                present = true;
-                nodes.push(json!({"name":node.name,"args":node.args,"env":node.env}));
-            }
-            None => return Err(NODE.into()),
-        }
+        return Err(NODE.into());
     }
-    debug_assert!(present);
-    let pool = json!({"primary": primary.name, "nodes": nodes});
+    let mut pool = json!({"primary": primary.name, "nodes": nodes});
+    if let Some(failover) = failover(settings, profiles, primary, dir.as_deref())? {
+        pool["failover"] = json!(failover);
+    }
     if pool.to_string().len() > POOL_LIMIT {
         return Err("Rill pool configuration too large".into());
     }
@@ -834,11 +828,7 @@ pub fn pool_document_with_tailscale(
             return Err("Rill: invalid Tailscale route configuration".into());
         }
         let mut nodes = nodes.clone();
-        nodes.push(json!({
-            "name": TAILSCALE_OUTBOUND,
-            "args": ["socks5", "--server", ts.socks_addr],
-            "env": [],
-        }));
+        nodes.push(json!(tailscale_node(ts)?));
         pool["nodes"] = Value::Array(nodes);
     }
     let resolved_settings = settings_with_resolved_rules(settings, profiles);
@@ -853,6 +843,16 @@ pub fn pool_document_with_tailscale(
         return Err("Rill pool configuration too large".into());
     }
     Ok(pool)
+}
+
+/// The embedded helper's loopback proxy as an outbound.
+pub fn tailscale_node(route: &TailscaleRouteConfig) -> Result<Node, String> {
+    Ok(Node {
+        name: TAILSCALE_OUTBOUND.into(),
+        config: NodeConfig::Socks5 {
+            server: route.socks_addr.parse()?,
+        },
+    })
 }
 
 pub const TAILSCALE_PROFILE_FORMAT: &str = "Tailscale";
@@ -950,19 +950,11 @@ pub fn tailscale_only_plan(
     // Rill rejects an unknown primary protocol, so the loopback Tailscale
     // outbound is the primary. `GLOBAL` routes therefore resolve to the
     // `TAILSCALE` outbound (and through the exit node when one is set).
-    let node = Node {
-        name: TAILSCALE_OUTBOUND.into(),
-        args: vec![
-            "socks5".into(),
-            "--server".into(),
-            tailscale_route.socks_addr.clone(),
-        ],
-        env: Vec::new(),
-    };
+    let node = tailscale_node(tailscale_route)?;
     let routing = tailscale_only_routing(settings, data_dir, tailscale_route)?;
     let mut pool = json!({
         "primary": &node.name,
-        "nodes": [{"name": &node.name, "args": &node.args, "env": &node.env}],
+        "nodes": [&node],
         "routing": routing,
     });
     if let Some(dns) = pool_dns(settings) {
@@ -1077,17 +1069,7 @@ pub fn dns_document(settings: &Value, fake_ip: bool) -> Value {
     Value::Object(out)
 }
 
-fn endpoint_host(endpoint: &str) -> &str {
-    if let Some(rest) = endpoint.strip_prefix('[') {
-        return rest.split(']').next().unwrap_or(rest);
-    }
-    match endpoint.rsplit_once(':') {
-        Some((host, port)) if port.parse::<u16>().is_ok() => host,
-        _ => endpoint,
-    }
-}
-
-/// Proxy server hostnames (non-IP `--server` endpoints) of every node in the
+/// Proxy server hostnames (not IP addresses) of every node in the
 /// generated pool. These must bypass FakeIP so a proxy is never dialed by a
 /// placeholder address.
 fn proxy_server_domains(pool: &Value) -> Vec<String> {
@@ -1097,39 +1079,30 @@ fn proxy_server_domains(pool: &Value) -> Vec<String> {
         return out;
     };
     for node in nodes {
-        let Some(args) = node["args"].as_array() else {
+        let Some(server) = node["config"]["server"]
+            .as_str()
+            .and_then(|raw| raw.parse::<rill::model::Server>().ok())
+        else {
             continue;
         };
-        let mut iter = args.iter().filter_map(Value::as_str);
-        while let Some(arg) = iter.next() {
-            if arg != "--server" {
-                continue;
-            }
-            let Some(endpoint) = iter.next() else {
-                continue;
-            };
-            let host = endpoint_host(endpoint)
-                .trim_matches(['[', ']'])
-                .trim_end_matches('.')
-                .to_ascii_lowercase();
-            if host.is_empty()
-                || host.len() > 253
-                || host.parse::<IpAddr>().is_ok()
-                || host.contains(':')
-                || host.split('.').any(|label| {
-                    label.is_empty()
-                        || label.starts_with('-')
-                        || label.ends_with('-')
-                        || !label
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-                })
-            {
-                continue;
-            }
-            if seen.insert(host.clone()) {
-                out.push(host);
-            }
+        let host = server.host.trim_end_matches('.').to_ascii_lowercase();
+        if host.is_empty()
+            || host.len() > 253
+            || host.parse::<IpAddr>().is_ok()
+            || host.contains(':')
+            || host.split('.').any(|label| {
+                label.is_empty()
+                    || label.starts_with('-')
+                    || label.ends_with('-')
+                    || !label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            })
+        {
+            continue;
+        }
+        if seen.insert(host.clone()) {
+            out.push(host);
         }
     }
     out
@@ -2409,13 +2382,9 @@ fn vmess_options<'a>(m: &'a Value, server: &'a str, sing: bool) -> Option<VmessO
     }
 }
 
-fn append_transport_args(
-    args: &mut Vec<String>,
-    env: &mut Vec<(String, String)>,
-    transport: TransportOpt<'_>,
-) -> Option<()> {
-    match transport {
-        TransportOpt::None => Some(()),
+fn transport(options: TransportOpt<'_>) -> Option<Option<Transport>> {
+    Some(match options {
+        TransportOpt::None => None,
         TransportOpt::Ws(ws) => {
             let headers = &ws["headers"];
             let h = headers["Host"].as_str()?;
@@ -2423,33 +2392,29 @@ fn append_transport_args(
             if !only(headers, &["Host"]) || !host(h) || h.contains(':') || !ws_path(path) {
                 return None;
             }
-            args.extend(["--ws-host".into(), h.into(), "--ws-path-env".into()]);
-            env.push(("RILL_WS_PATH".into(), path.into()));
-            Some(())
+            Some(Transport::Ws {
+                host: h.into(),
+                path: Secret::new(path.into()),
+            })
         }
-        TransportOpt::Grpc { service } => {
-            args.extend(["--grpc-service".into(), service.into()]);
-            Some(())
-        }
-    }
+        TransportOpt::Grpc { service } => Some(Transport::Grpc {
+            service: service.into(),
+            authority: None,
+        }),
+    })
 }
 
 fn parse_node(m: &Value, name: &str, sing: bool, dir: Option<&str>) -> Option<Node> {
     parse_node_info(m, name, sing, dir).map(|(node, _)| node)
 }
 
-const SS_CIPHERS: [&str; 3] = ["aes-256-gcm", "aes-128-gcm", "chacha20-poly1305"];
-
-fn ss_cipher(m: &Value, sing: bool) -> Option<String> {
+fn ss_cipher(m: &Value, sing: bool) -> Option<SsCipher> {
     let raw = m[if sing { "method" } else { "cipher" }].as_str()?;
-    let normalized = match raw.to_ascii_lowercase().as_str() {
+    match raw.to_ascii_lowercase().as_str() {
         // Clash Meta/sing-box name for the same ChaCha20-Poly1305 AEAD cipher.
-        "chacha20-ietf-poly1305" => "chacha20-poly1305".to_owned(),
-        other => other.to_owned(),
-    };
-    SS_CIPHERS
-        .contains(&normalized.as_str())
-        .then_some(normalized)
+        "chacha20-ietf-poly1305" => Some(SsCipher::Chacha20Poly1305),
+        other => other.parse().ok(),
+    }
 }
 
 fn ss_has_plugin(m: &Value) -> bool {
@@ -2470,11 +2435,11 @@ fn parse_node_info(
 ) -> Option<(Node, NodeSummary)> {
     let server = m["server"].as_str().filter(|s| host(s))?;
     let port = endpoint_port(m, sing)?;
-    let endpoint = if server.contains(':') {
-        format!("[{server}]:{port}")
-    } else {
-        format!("{server}:{port}")
+    let endpoint = Server {
+        host: server.into(),
+        port,
     };
+    let module_dir = dir.map(PathBuf::from);
     let ty = m["type"].as_str()?;
     if ty == "wireguard" {
         let keys = [
@@ -2497,27 +2462,17 @@ fn parse_node_info(
                 return None;
             }
         }
-        let raw = Value::Object(opts).to_string();
-        if sing
-            || opt_bool(m, "udp")? == Some(false)
-            || !rill::builtin::wireguard::valid_options(&raw)
-        {
+        let options: WireGuardOptions = serde_json::from_value(Value::Object(opts)).ok()?;
+        if sing || opt_bool(m, "udp")? == Some(false) || !options.valid() {
             return None;
         }
-        return Some((
-            Node {
-                name: name.into(),
-                args: vec!["wireguard".into(), "--server".into(), endpoint],
-                env: vec![("RILL_WG_CONFIG".into(), raw)],
+        return named(
+            name,
+            NodeConfig::Wireguard {
+                server: endpoint,
+                options,
             },
-            NodeSummary {
-                name: name.into(),
-                protocol: "WireGuard",
-                udp: true,
-                tls: false,
-                ws: false,
-            },
-        ));
+        );
     }
     if matches!(ty, "ss" | "shadowsocks") {
         let cipher = ss_cipher(m, sing)?;
@@ -2548,176 +2503,108 @@ fn parse_node_info(
         if !allowed(m, allowed_keys) || ss_has_plugin(m) {
             return None;
         }
-        let mut args = match dir {
-            Some(d) => vec!["native-ss".to_string(), "--module-dir".into(), d.into()],
-            None => vec!["ss".to_string()],
-        };
-        args.extend(["--server".into(), endpoint, "--cipher".into(), cipher]);
-        return Some((
-            Node {
-                name: name.into(),
-                args,
-                env: vec![("RILL_SS_PASSWORD".into(), password.into())],
+        return named(
+            name,
+            NodeConfig::Shadowsocks {
+                server: endpoint,
+                cipher,
+                password: Secret::new(password.into()),
+                module_dir,
             },
-            NodeSummary {
-                name: name.into(),
-                protocol: "Shadowsocks",
-                udp: true,
-                tls: false,
-                ws: false,
-            },
-        ));
+        );
     }
-    match ty {
+    let config = match ty {
         "vless" => {
             let uuid = parse_uuid(m["uuid"].as_str()?)?;
             let opts = vless_options(m, server, sing)?;
-            let mut args = match dir {
-                Some(d) => vec!["native-vless".to_string(), "--module-dir".into(), d.into()],
-                None => vec!["vless".to_string()],
-            };
-            args.extend(["--server".into(), endpoint]);
-            if opts.tls {
-                args.extend(["--sni".into(), opts.tls_info.sni.into()]);
-                if opts.tls_info.insecure {
-                    args.push("--insecure".into());
-                }
-            } else {
-                if !server.parse::<IpAddr>().ok()?.is_loopback() {
-                    return None;
-                }
-                args.push("--plain".into());
+            if !opts.tls && !server.parse::<IpAddr>().ok()?.is_loopback() {
+                return None;
             }
-            if let Some(flow) = opts.flow {
-                args.extend(["--flow".into(), flow.into()]);
-            }
-            if let Some(reality) = opts.tls_info.reality {
-                args.extend(["--reality-pbk".into(), reality.public_key.into()]);
-                if !reality.short_id.is_empty() {
-                    args.extend(["--reality-sid".into(), reality.short_id.into()]);
-                }
-            }
-            let mut env = vec![("RILL_VLESS_UUID".into(), uuid.into())];
-            append_transport_args(&mut args, &mut env, opts.transport)?;
-            let summary = NodeSummary {
-                name: name.into(),
-                protocol: "VLESS",
-                udp: !opts.transport.is_some(),
-                tls: opts.tls,
-                ws: opts.transport.is_ws(),
-            };
-            Some((
-                Node {
-                    name: name.into(),
-                    args,
-                    env,
+            NodeConfig::Vless {
+                server: endpoint,
+                uuid: Secret::new(uuid.parse().ok()?),
+                tls: opts
+                    .tls
+                    .then(|| tls(opts.tls_info.sni, opts.tls_info.insecure)),
+                reality: match opts.tls_info.reality {
+                    Some(r) => Some(Reality::parse(r.public_key, r.short_id).ok()?),
+                    None => None,
                 },
-                summary,
-            ))
+                flow: opts.flow.map(Into::into),
+                transport: transport(opts.transport)?,
+                module_dir,
+            }
         }
         "hy2" | "hysteria2" => {
             let auth = hy2_password(m)?;
             let opts = hy2_options(m, server, sing)?;
-            let mut args = match dir {
-                Some(d) => vec!["native-hy2".to_string(), "--module-dir".into(), d.into()],
-                None => vec!["hy2".to_string()],
-            };
-            args.extend(["--server".into(), endpoint, "--sni".into(), opts.sni.into()]);
-            if opts.insecure {
-                args.push("--insecure".into());
+            NodeConfig::Hysteria2 {
+                server: endpoint,
+                auth: Secret::new(auth.into()),
+                tls: tls(opts.sni, opts.insecure),
+                obfs: opts.obfs.map(|password| Secret::new(password.into())),
+                up_mbps: opts.up_mbps,
+                down_mbps: opts.down_mbps,
+                module_dir,
             }
-            if let Some(obfs) = opts.obfs {
-                args.extend(["--obfs".into(), "salamander".into()]);
-                let _ = obfs;
-            }
-            if let Some(up) = opts.up_mbps {
-                args.extend(["--up-mbps".into(), up.to_string()]);
-            }
-            if let Some(down) = opts.down_mbps {
-                args.extend(["--down-mbps".into(), down.to_string()]);
-            }
-            let mut env = vec![("RILL_HY2_AUTH".into(), auth.into())];
-            if let Some(password) = opts.obfs {
-                env.push(("RILL_HY2_OBFS_PASSWORD".into(), password.into()));
-            }
-            let summary = NodeSummary {
-                name: name.into(),
-                protocol: "Hysteria2",
-                udp: true,
-                tls: true,
-                ws: false,
-            };
-            Some((
-                Node {
-                    name: name.into(),
-                    args,
-                    env,
-                },
-                summary,
-            ))
         }
         "trojan" => {
             let password = m["password"].as_str().filter(|s| text(s))?;
             let opts = trojan_options(m, server, sing)?;
-            let mut args = vec!["trojan".to_string()];
-            args.extend(["--server".into(), endpoint, "--sni".into(), opts.sni.into()]);
-            if opts.insecure {
-                args.push("--insecure".into());
+            NodeConfig::Trojan {
+                server: endpoint,
+                password: Secret::new(password.into()),
+                tls: tls(opts.sni, opts.insecure),
+                transport: transport(opts.transport)?,
             }
-            let mut env = vec![("RILL_TROJAN_PASSWORD".into(), password.into())];
-            append_transport_args(&mut args, &mut env, opts.transport)?;
-            let summary = NodeSummary {
-                name: name.into(),
-                protocol: "Trojan",
-                udp: !opts.transport.is_some(),
-                tls: true,
-                ws: opts.transport.is_ws(),
-            };
-            Some((
-                Node {
-                    name: name.into(),
-                    args,
-                    env,
-                },
-                summary,
-            ))
         }
         "vmess" => {
             let uuid = parse_uuid(m["uuid"].as_str()?)?;
             let opts = vmess_options(m, server, sing)?;
-            let mut args = vec!["vmess".to_string(), "--server".into(), endpoint];
-            if let Some(tls) = &opts.tls {
-                args.push("--tls".into());
-                args.extend(["--sni".into(), tls.sni.into()]);
-                if tls.insecure {
-                    args.push("--insecure".into());
-                }
+            NodeConfig::Vmess {
+                server: endpoint,
+                uuid: Secret::new(uuid.parse().ok()?),
+                cipher: opts.cipher.parse().ok()?,
+                tls: opts.tls.map(|t| tls(t.sni, t.insecure)),
+                transport: transport(opts.transport)?,
             }
-            args.extend(["--cipher".into(), opts.cipher.into()]);
-            let mut env = vec![("RILL_VMESS_UUID".into(), uuid.into())];
-            append_transport_args(&mut args, &mut env, opts.transport)?;
-            let summary = NodeSummary {
-                name: name.into(),
-                protocol: "VMess",
-                udp: !opts.transport.is_some(),
-                tls: opts.tls.is_some(),
-                ws: opts.transport.is_ws(),
-            };
-            Some((
-                Node {
-                    name: name.into(),
-                    args,
-                    env,
-                },
-                summary,
-            ))
         }
-        _ => None,
+        _ => return None,
+    };
+    named(name, config)
+}
+
+fn tls(sni: &str, insecure: bool) -> Tls {
+    Tls {
+        sni: Some(sni.into()),
+        ca: None,
+        insecure,
     }
+}
+
+fn named(name: &str, config: NodeConfig) -> Option<(Node, NodeSummary)> {
+    let summary = NodeSummary {
+        name: name.into(),
+        protocol: config.protocol(),
+        udp: config.udp(),
+        tls: config.tls().is_some(),
+        ws: matches!(config.transport(), Some(Transport::Ws { .. })),
+    };
+    Some((
+        Node {
+            name: name.into(),
+            config,
+        },
+        summary,
+    ))
 }
 
 #[cfg(test)]
 mod tests {
+    fn view(node: &Node) -> Value {
+        json!(node.config)
+    }
+
     #[test]
     fn wireguard_import_and_build() {
         use base64::{Engine, engine::general_purpose::STANDARD};
@@ -2743,16 +2630,14 @@ mod tests {
             assert_eq!(report.accepted[0].protocol, "WireGuard");
             let nodes = super::subscription(raw).unwrap();
             let node = &nodes[0].0;
-            assert!(!node.args.join(" ").contains(&private));
-            assert!(!node.args.join(" ").contains(&psk));
+            let shown = format!("{node:?}");
+            assert!(!shown.contains(&private) && !shown.contains(&psk));
             if raw.contains(&psk) {
-                assert!(
-                    node.env
-                        .iter()
-                        .any(|(_, v)| v.contains(&psk) && v.contains("10.0.0.1"))
-                );
+                let options = &view(node)["options"];
+                assert_eq!(options["pre-shared-key"], json!(psk));
+                assert!(options["dns"].to_string().contains("10.0.0.1"));
             }
-            assert!(rill::pool::build_node(&node.args, &node.env).is_ok());
+            assert!(node.config.clone().build().is_ok());
         }
         assert!(super::inspect_import(&format!("{conf}\n[Peer]")).is_err());
         assert!(
@@ -2955,24 +2840,14 @@ mod tests {
         assert!(select(&s, &profiles, None, None).is_err());
         let n = select(&s, &profiles, Some("demo"), None).unwrap();
         assert_eq!(n.name, "demo");
-        assert!(
-            n.args
-                == [
-                    "vless",
-                    "--server",
-                    "edge.example:8443",
-                    "--sni",
-                    "tls.example",
-                    "--ws-host",
-                    "ws.example",
-                    "--ws-path-env"
-                ]
-        );
-        assert!(
-            n.env.len() == 2
-                && n.env[0].0 == "RILL_VLESS_UUID"
-                && n.env[1].0 == "RILL_WS_PATH"
-                && n.env[1].1 == "/private?t=abc%20d"
+        assert_eq!(
+            view(&n),
+            json!({
+                "type": "vless", "server": "edge.example:8443",
+                "uuid": "11111111-2222-4333-8444-555555555555",
+                "tls": {"sni": "tls.example"},
+                "transport": {"type": "ws", "host": "ws.example", "path": "/private?t=abc%20d"}
+            })
         );
         for name in ["", "Demo", "ignored", "DIRECT", "constructor"] {
             assert!(pick(WS, Some(name)).is_err());
@@ -2990,9 +2865,9 @@ mod tests {
 
     #[test]
     fn plain_and_signed_hy2() {
-        assert!(
-            pick(PLAIN, Some("demo")).unwrap().args
-                == ["vless", "--server", "127.0.0.1:443", "--plain"]
+        assert_eq!(
+            view(&pick(PLAIN, Some("demo")).unwrap()),
+            json!({"type": "vless", "server": "127.0.0.1:443", "uuid": "11111111-2222-4333-8444-555555555555"})
         );
         let s = json!({"activeProfileId":"p"});
         let profiles = [profile(HY)];
@@ -3002,23 +2877,20 @@ mod tests {
             "/modules"
         };
         let n = select(&s, &profiles, Some("demo"), Some(dir)).unwrap();
-        assert!(
-            n.args
-                == [
-                    "native-hy2",
-                    "--module-dir",
-                    dir,
-                    "--server",
-                    "[::1]:443",
-                    "--sni",
-                    "tls.example"
-                ]
-        );
-        assert!(
-            n.env.len() == 1 && n.env[0].0 == "RILL_HY2_AUTH" && n.env[0].1 == "synthetic-auth"
+        assert_eq!(
+            view(&n),
+            json!({
+                "type": "hysteria2", "server": "[::1]:443", "auth": "synthetic-auth",
+                "tls": {"sni": "tls.example"}, "moduleDir": dir
+            })
         );
         assert!(select(&s, &profiles, None, Some("relative")).is_err());
-        assert!(pick("proxies: [{name: demo, type: hy2, server: edge.example, port: 443, password: example}]", None).unwrap().args == ["hy2", "--server", "edge.example:443", "--sni", "edge.example"]);
+        let hy2 = pick("proxies: [{name: demo, type: hy2, server: edge.example, port: 443, password: example}]", None).unwrap();
+        assert_eq!(
+            view(&hy2),
+            json!({"type": "hysteria2", "server": "edge.example:443", "auth": "example",
+                "tls": {"sni": "edge.example"}})
+        );
     }
 
     #[test]
@@ -3097,36 +2969,20 @@ mod tests {
             assert_eq!(nodes.len(), 3);
             let unsafe_node = nodes.iter().find(|n| n["name"] == "Unsafe").unwrap();
             assert_eq!(
-                unsafe_node["args"],
-                json!([
-                    "vless",
-                    "--server",
-                    "edge.example:443",
-                    "--sni",
-                    "tls.example",
-                    "--insecure"
-                ])
+                unsafe_node["config"],
+                json!({"type": "vless", "server": "edge.example:443", "uuid": "11111111-2222-4333-8444-555555555555",
+                    "tls": {"sni": "tls.example", "insecure": true}})
             );
             let a = nodes.iter().find(|n| n["name"] == "A").unwrap();
             assert_eq!(
-                a["args"],
-                json!(["vless", "--server", "127.0.0.1:443", "--plain"])
-            );
-            assert_eq!(
-                a["env"],
-                json!([["RILL_VLESS_UUID", "11111111-2222-4333-8444-555555555555"]])
+                a["config"],
+                json!({"type": "vless", "server": "127.0.0.1:443", "uuid": "11111111-2222-4333-8444-555555555555"})
             );
             let b = nodes.iter().find(|n| n["name"] == "B").unwrap();
-            assert_eq!(b["env"], json!([["RILL_HY2_AUTH", "node-b-auth"]]));
             assert_eq!(
-                b["args"],
-                json!([
-                    "hy2",
-                    "--server",
-                    "edge.example:8443",
-                    "--sni",
-                    "tls.example"
-                ])
+                b["config"],
+                json!({"type": "hysteria2", "server": "edge.example:8443", "auth": "node-b-auth",
+                    "tls": {"sni": "tls.example"}})
             );
             // Each node only carries its own credentials.
             assert!(!a.to_string().contains("node-b-auth"));
@@ -3230,15 +3086,9 @@ proxy-groups: []";
         let pairs = subscription(&report.sanitized_payload).unwrap();
         assert_eq!(pairs.len(), 3);
         let bad_tls = pairs.iter().find(|(n, _)| n.name == "BadTLS").unwrap();
-        assert!(bad_tls.0.args.iter().any(|a| a == "--insecure"));
+        assert!(bad_tls.0.config.tls().unwrap().insecure);
         let vision = pairs.iter().find(|(n, _)| n.name == "Vision").unwrap();
-        assert!(
-            vision
-                .0
-                .args
-                .windows(2)
-                .any(|w| w[0] == "--flow" && w[1] == "xtls-rprx-vision")
-        );
+        assert_eq!(view(&vision.0)["flow"], "xtls-rprx-vision");
         assert!(
             list_nodes(&json!({"format":"Clash","rawConfig":report.sanitized_payload})).is_ok()
         );
@@ -3254,19 +3104,11 @@ proxy-groups: []";
         assert_eq!(report.accepted.len(), 3);
         let pairs = subscription(&report.sanitized_payload).unwrap();
         let flow = pairs.iter().find(|(n, _)| n.name == "EmptyFlow").unwrap();
-        assert!(!flow.0.args.iter().any(|a| a == "--flow"));
+        assert!(view(&flow.0).get("flow").is_none());
         let ss = pairs.iter().find(|(n, _)| n.name == "ChaCha").unwrap();
-        assert!(
-            ss.0.args
-                .windows(2)
-                .any(|w| w[0] == "--cipher" && w[1] == "chacha20-poly1305")
-        );
+        assert_eq!(view(&ss.0)["cipher"], "chacha20-poly1305");
         let hy = pairs.iter().find(|(n, _)| n.name == "Hopping").unwrap();
-        assert!(
-            hy.0.args
-                .windows(2)
-                .any(|w| w[0] == "--server" && w[1] == "edge.example:50000")
-        );
+        assert_eq!(view(&hy.0)["server"], "edge.example:50000");
     }
 
     #[test]
@@ -3314,7 +3156,7 @@ proxy-groups: []";
         assert_eq!(pairs.len(), 2);
         assert!(pairs[0].1.get("outbounds").is_some());
         let insecure = pairs.iter().find(|(n, _)| n.name == "insecure").unwrap();
-        assert!(insecure.0.args.iter().any(|a| a == "--insecure"));
+        assert!(insecure.0.config.tls().unwrap().insecure);
     }
 
     #[test]
@@ -3349,14 +3191,11 @@ proxy-groups: []";
             );
             let node = pick(&raw, Some("ss1")).unwrap();
             assert_eq!(
-                node.args,
-                ["ss", "--server", "192.0.2.5:8388", "--cipher", normalized]
+                view(&node),
+                json!({"type": "shadowsocks", "server": "192.0.2.5:8388", "cipher": normalized,
+                    "password": "ss-test-pass"})
             );
-            assert_eq!(
-                node.env,
-                vec![("RILL_SS_PASSWORD".to_string(), "ss-test-pass".to_string())]
-            );
-            assert!(!node.args.iter().any(|a| a.contains("ss-test-pass")));
+            assert!(!format!("{node:?}").contains("ss-test-pass"));
             let nodes = list_nodes(&profile(&raw)).unwrap();
             assert_eq!(
                 nodes,
@@ -3385,31 +3224,17 @@ proxy-groups: []";
         };
         let node = select(&s, &profiles, Some("ss1"), Some(dir)).unwrap();
         assert_eq!(
-            node.args,
-            [
-                "native-ss",
-                "--module-dir",
-                dir,
-                "--server",
-                "edge.example:8388",
-                "--cipher",
-                "aes-256-gcm"
-            ]
-        );
-        assert_eq!(
-            node.env,
-            vec![("RILL_SS_PASSWORD".to_string(), "ss-test-pass".to_string())]
+            view(&node),
+            json!({"type": "shadowsocks", "server": "edge.example:8388", "cipher": "aes-256-gcm",
+                    "password": "ss-test-pass", "moduleDir": dir})
         );
 
         let sing = r#"{"outbounds":[{"tag":"ss1","type":"shadowsocks","server":"::1","server_port":8388,"method":"aes-128-gcm","password":"ss-test-pass"}]}"#;
         let node = pick(sing, Some("ss1")).unwrap();
         assert_eq!(
-            node.args,
-            ["ss", "--server", "[::1]:8388", "--cipher", "aes-128-gcm"]
-        );
-        assert_eq!(
-            node.env,
-            vec![("RILL_SS_PASSWORD".to_string(), "ss-test-pass".to_string())]
+            view(&node),
+            json!({"type": "shadowsocks", "server": "[::1]:8388", "cipher": "aes-128-gcm",
+                    "password": "ss-test-pass"})
         );
         assert_eq!(
             list_nodes(&profile(sing)).unwrap()[0],
@@ -3498,18 +3323,9 @@ proxy-groups: []";
         assert_eq!(pairs.len(), 1);
         assert_eq!(pairs[0].0.name, "GoodSS");
         assert_eq!(
-            pairs[0].0.args,
-            [
-                "ss",
-                "--server",
-                "192.0.2.5:8388",
-                "--cipher",
-                "aes-256-gcm"
-            ]
-        );
-        assert_eq!(
-            pairs[0].0.env,
-            vec![("RILL_SS_PASSWORD".to_string(), "ss-test-pass".to_string())]
+            view(&pairs[0].0),
+            json!({"type": "shadowsocks", "server": "192.0.2.5:8388", "cipher": "aes-256-gcm",
+                    "password": "ss-test-pass"})
         );
 
         let sing = json!({
@@ -3539,14 +3355,9 @@ proxy-groups: []";
         let pairs = subscription(&report.sanitized_payload).unwrap();
         assert_eq!(pairs.len(), 1);
         assert_eq!(
-            pairs[0].0.args,
-            [
-                "ss",
-                "--server",
-                "192.0.2.5:8388",
-                "--cipher",
-                "aes-128-gcm"
-            ]
+            view(&pairs[0].0),
+            json!({"type": "shadowsocks", "server": "192.0.2.5:8388", "cipher": "aes-128-gcm",
+                    "password": "ss-test-pass"})
         );
     }
 
@@ -3575,18 +3386,9 @@ proxy-groups: []";
         let pairs = subscription(&report.sanitized_payload).unwrap();
         assert_eq!(pairs.len(), 3);
         assert_eq!(
-            pairs[2].0.args,
-            [
-                "ss",
-                "--server",
-                "192.0.2.5:8388",
-                "--cipher",
-                "chacha20-poly1305"
-            ]
-        );
-        assert_eq!(
-            pairs[2].0.env,
-            vec![("RILL_SS_PASSWORD".to_string(), "ss-test-pass".to_string())]
+            view(&pairs[2].0),
+            json!({"type": "shadowsocks", "server": "192.0.2.5:8388", "cipher": "chacha20-poly1305",
+                    "password": "ss-test-pass"})
         );
         assert_eq!(
             list_nodes(&json!({"format":"Clash","rawConfig":report.sanitized_payload}))
@@ -3697,10 +3499,9 @@ proxy-groups: []";
             .find(|n| n["name"] == "TAILSCALE")
             .expect("TAILSCALE outbound injected");
         assert_eq!(
-            tailscale["args"],
-            json!(["socks5", "--server", "127.0.0.1:41000"])
+            tailscale["config"],
+            json!({"type": "socks5", "server": "127.0.0.1:41000"})
         );
-        assert_eq!(tailscale["env"], json!([]));
         assert_eq!(pool["routing"]["mode"], "rule");
         let rules = pool["routing"]["rules"].as_array().unwrap();
         assert_eq!(rules.len(), 7);
@@ -3836,7 +3637,10 @@ proxy-groups: []";
         });
         let (node, pool) = worker_plan(&settings, &[], dir.path(), Some(&ts)).unwrap();
         assert_eq!(node.name, "TAILSCALE");
-        assert_eq!(node.args, ["socks5", "--server", "127.0.0.1:63294"]);
+        assert_eq!(
+            view(&node),
+            json!({"type": "socks5", "server": "127.0.0.1:63294"})
+        );
         assert_eq!(pool["primary"], "TAILSCALE");
         let names: Vec<_> = pool["nodes"]
             .as_array()
@@ -4036,15 +3840,9 @@ proxies:
         for (item, expected_svc) in proxies.iter().zip(["GunService", "vm/gun", "vless-svc"]) {
             let name = item["name"].as_str().unwrap();
             let node = parse_node(item, name, false, None).unwrap();
-            assert!(
-                node.args
-                    .windows(2)
-                    .any(|w| w == ["--grpc-service", expected_svc]),
-                "{:?}",
-                node.args
-            );
+            assert_eq!(view(&node)["transport"]["service"], expected_svc);
             if item["type"] != "vless" {
-                rill::pool::build_node(&node.args, &node.env).unwrap();
+                node.config.build().unwrap();
             }
         }
 
@@ -4073,12 +3871,7 @@ proxies:
         assert!(sb_report.skipped.is_empty(), "{:?}", sb_report.skipped);
         let sb_doc: Value = serde_json::from_str(&sb_report.sanitized_payload).unwrap();
         let sb_node = parse_node(&sb_doc["outbounds"][0], "SB-TJ-GRPC", true, None).unwrap();
-        assert!(
-            sb_node
-                .args
-                .windows(2)
-                .any(|w| w == ["--grpc-service", "GunService"])
-        );
-        rill::pool::build_node(&sb_node.args, &sb_node.env).unwrap();
+        assert_eq!(view(&sb_node)["transport"]["service"], "GunService");
+        sb_node.config.build().unwrap();
     }
 }

@@ -3,7 +3,8 @@ use netstack_smoltcp::smoltcp::wire::{IpProtocol, Ipv4Packet, Ipv4Repr, UdpPacke
 use rill::{
     dispatch::RestoreDriver,
     dns::{DnsConfig, DnsResolver as RillDns},
-    pool::{OutboundPool, build_node},
+    model::NodeConfig,
+    pool::OutboundPool,
     router::{RoutedDriver, RoutingMode},
     tracker::Tracker,
 };
@@ -69,20 +70,24 @@ impl Route {
         let server = builder.build().await?;
         let ss = server.udp_server().unwrap().local_addr()?;
         // GLOBAL uses a different key: silently bypassing the rule cannot work.
-        let pool = OutboundPool::from_json(&json!({
-            "primary": "other-ss",
-            "nodes": [
-                {"name": "other-ss", "args": ["ss", "--server", ss.to_string(), "--cipher", "aes-256-gcm"],
-                 "env": {"RILL_SS_PASSWORD": "not-the-rule-key"}},
-                {"name": "rule-ss", "args": ["ss", "--server", ss.to_string(), "--cipher", "aes-256-gcm"],
-                 "env": {"RILL_SS_PASSWORD": PASSWORD}}
-            ],
-            "routing": {"mode": "rule", "rules": [
-                {"type": "DOMAIN", "payload": "lumi.invalid", "target": "rule-ss"},
-                {"type": "DST-PORT", "payload": dst.port().to_string(), "target": "rule-ss"},
-                {"type": "MATCH", "target": "REJECT"}
-            ]}
-        }).to_string()).unwrap();
+        let pool = OutboundPool::from_json(
+            &json!({
+                "primary": "other-ss",
+                "nodes": [
+                    {"name": "other-ss", "config": {"type": "shadowsocks", "server": ss.to_string(),
+                        "cipher": "aes-256-gcm", "password": "not-the-rule-key"}},
+                    {"name": "rule-ss", "config": {"type": "shadowsocks", "server": ss.to_string(),
+                        "cipher": "aes-256-gcm", "password": PASSWORD}}
+                ],
+                "routing": {"mode": "rule", "rules": [
+                    {"type": "DOMAIN", "payload": "lumi.invalid", "target": "rule-ss"},
+                    {"type": "DST-PORT", "payload": dst.port().to_string(), "target": "rule-ss"},
+                    {"type": "MATCH", "target": "REJECT"}
+                ]}
+            })
+            .to_string(),
+        )
+        .unwrap();
         assert_eq!(pool.router().mode(), RoutingMode::Rule);
         assert!(pool.resolve("rule-ss").is_some());
         let dns = Arc::new(
@@ -140,7 +145,7 @@ impl Route {
             let driver = RoutedDriver::new(
                 self.pool.router(),
                 self.pool,
-                Arc::new(build_node(&["direct".into()], &[]).unwrap()),
+                Arc::new(NodeConfig::Direct { module_dir: None }.build().unwrap()),
                 endpoint.tracker.clone(),
                 0,
                 peer.to_string(),

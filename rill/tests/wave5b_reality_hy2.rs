@@ -52,7 +52,8 @@ async fn start(args: &[&str]) -> Option<(Child, SocketAddr)> {
         let (code, stderr) = run_output(args, None, None).await;
         assert_eq!(code, 2, "{stderr}");
         assert!(
-            stderr.starts_with("failed to start outbound: invalid arguments"),
+            stderr.starts_with("failed to start outbound: static ")
+                && stderr.contains("not compiled"),
             "{stderr}"
         );
         None
@@ -1349,15 +1350,6 @@ fn salamander_standard_vector_and_roundtrip() {
 #[tokio::test]
 async fn hy2_obfs_and_insecure_cli_validation() {
     timeout(LIMIT, async {
-        // The native factory rejects unsupported static options before
-        // parsing obfuscation credentials or TLS flags.
-        let expected_error = |static_error| {
-            if cfg!(feature = "static-hy2") {
-                static_error
-            } else {
-                "failed to start outbound: invalid arguments"
-            }
-        };
         // --insecure conflicts with --ca.
         let (code, stderr) = run_output(
             &[
@@ -1375,10 +1367,7 @@ async fn hy2_obfs_and_insecure_cli_validation() {
         )
         .await;
         assert_eq!(code, 2);
-        assert!(
-            stderr.contains(expected_error("insecure conflicts with --ca")),
-            "{stderr}"
-        );
+        assert!(stderr.contains("insecure conflicts with --ca"), "{stderr}");
 
         // Salamander password is only read from the environment.
         let (code, stderr) = run_output(
@@ -1388,10 +1377,7 @@ async fn hy2_obfs_and_insecure_cli_validation() {
         )
         .await;
         assert_eq!(code, 2);
-        assert!(
-            stderr.contains(expected_error("RILL_HY2_OBFS_PASSWORD")),
-            "{stderr}"
-        );
+        assert!(stderr.contains("RILL_HY2_OBFS_PASSWORD"), "{stderr}");
 
         // Too short (< 4 bytes) is rejected.
         let (code, stderr) = run_output(
@@ -1401,7 +1387,7 @@ async fn hy2_obfs_and_insecure_cli_validation() {
         )
         .await;
         assert_eq!(code, 2);
-        assert!(stderr.contains(expected_error("obfs")), "{stderr}");
+        assert!(stderr.contains("obfs"), "{stderr}");
 
         // Unknown obfuscation mode is rejected.
         let (code, _) = run_output(

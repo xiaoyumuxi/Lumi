@@ -961,19 +961,6 @@ async fn cli_rejects_missing_password_and_bad_options() {
 #[tokio::test]
 async fn outbound_pool_direct_probe_goes_through_ss_node() {
     timeout(LIMIT, async {
-        assert_eq!(
-            rill::pool::protocol_info(&["ss".into()]),
-            ("Shadowsocks", true)
-        );
-        assert_eq!(
-            rill::pool::protocol_info(&["shadowsocks".into()]),
-            ("Shadowsocks", true)
-        );
-        assert_eq!(
-            rill::pool::protocol_info(&["native-ss".into()]),
-            ("Shadowsocks", true)
-        );
-
         let (tls_cfg, ca) = certificate("probe.test");
         let https_addr = spawn_probe_https(tls_cfg).await;
         let server = spawn_ss_server(AES128, "pool-secret", Some(https_addr), false).await;
@@ -982,8 +969,8 @@ async fn outbound_pool_direct_probe_goes_through_ss_node() {
             "primary": "SS",
             "nodes": [{
                 "name": "SS",
-                "args": ["ss", "--server", server.addr.to_string(), "--cipher", "aes-128-gcm"],
-                "env": [["RILL_SS_PASSWORD", "pool-secret"]]
+                "config": {"type": "shadowsocks", "server": server.addr.to_string(),
+                    "cipher": "aes-128-gcm", "password": "pool-secret"}
             }]
         });
         let pool: Arc<OutboundPool> =

@@ -1,4 +1,4 @@
-//! Startup-time protocol selection and typed model compatibility.
+//! Outbound drivers and the typed node configuration that builds them.
 mod direct;
 mod erased;
 pub(crate) mod grpc;
@@ -13,9 +13,9 @@ pub(crate) mod trojan;
 pub(crate) mod vless;
 pub(crate) mod vmess;
 pub mod wireguard;
-use self::model::{BuiltinProtocol, Node, Proxy, Route, Server, Tls};
+use self::model::{NodeConfig, Tls};
 pub use erased::{Outbound, Stream};
-use std::{collections::HashMap, fs, path::PathBuf, sync::Arc, time::Duration};
+use std::{fs, path::PathBuf, sync::Arc};
 use tokio_rustls::{
     TlsConnector,
     rustls::{
@@ -26,55 +26,106 @@ use tokio_rustls::{
     },
 };
 
-/// Validate and construct a built-in driver without using the CLI.
-pub fn build_outbound(node: Node) -> Result<Outbound, &'static str> {
-    build_node(node, None, None)
-}
-
-fn build_node(
-    node: Node,
-    ws: Option<vless::WsEndpoint>,
-    grpc: Option<grpc::GrpcEndpoint>,
-) -> Result<Outbound, &'static str> {
-    node.validate()?;
-    let Route::Remote { server, tls, proxy } = node.route else {
-        #[cfg(feature = "static-direct")]
-        return Ok(Outbound::new(direct::Direct));
-        #[cfg(not(feature = "static-direct"))]
-        return Err("static Direct not compiled");
-    };
-    match proxy {
-        Proxy::Vless {
-            uuid,
-            reality,
-            flow,
-        } => vless::build(server, tls, uuid.into_inner(), ws, grpc, reality, flow),
-        #[cfg(not(feature = "static-hy2"))]
-        Proxy::Hy2 { .. } => Err("static HY2 not compiled"),
-        #[cfg(feature = "static-hy2")]
-        Proxy::Hy2 {
-            auth,
-            up_mbps,
-            down_mbps,
-        } => hy2::build(
-            server,
-            tls.ok_or("HY2 requires TLS")?,
-            auth.into_inner(),
-            up_mbps,
-            down_mbps,
-            None,
-        ),
-        Proxy::Trojan { password } => trojan::build(
-            server,
-            tls.ok_or("Trojan requires TLS")?,
-            password.into_inner(),
-            None,
-            grpc,
-        ),
-        Proxy::Vmess { uuid, cipher } => {
-            vmess::build(server, tls, uuid.into_inner(), cipher, None, grpc)
+impl NodeConfig {
+    /// Validate the node and construct its driver.
+    pub fn build(self) -> Result<Outbound, &'static str> {
+        self.validate()?;
+        match self {
+            Self::Direct {
+                module_dir: Some(dir),
+            } => native::build(&dir),
+            #[cfg(feature = "static-direct")]
+            Self::Direct { module_dir: None } => Ok(Outbound::new(direct::Direct)),
+            #[cfg(not(feature = "static-direct"))]
+            Self::Direct { module_dir: None } => Err("static Direct not compiled"),
+            Self::Vless {
+                server,
+                uuid,
+                tls,
+                reality,
+                flow,
+                transport,
+                module_dir,
+            } => vless::build(
+                server,
+                tls,
+                uuid.into_inner(),
+                transport,
+                reality,
+                flow,
+                module_dir,
+            ),
+            Self::Hysteria2 {
+                server,
+                auth,
+                tls,
+                obfs,
+                up_mbps,
+                down_mbps,
+                module_dir: Some(dir),
+            } => {
+                if obfs.is_some() || tls.insecure {
+                    return Err("HY2 module does not support obfuscation or insecure TLS");
+                }
+                native_hy2::build(server, tls, auth, up_mbps, down_mbps, &dir)
+            }
+            #[cfg(feature = "static-hy2")]
+            Self::Hysteria2 {
+                server,
+                auth,
+                tls,
+                obfs,
+                up_mbps,
+                down_mbps,
+                module_dir: None,
+            } => hy2::build(
+                server,
+                tls,
+                auth.into_inner(),
+                up_mbps,
+                down_mbps,
+                obfs.map(model::Secret::into_inner),
+            ),
+            #[cfg(not(feature = "static-hy2"))]
+            Self::Hysteria2 {
+                module_dir: None, ..
+            } => Err("static HY2 not compiled"),
+            Self::Shadowsocks {
+                server,
+                cipher,
+                password,
+                module_dir,
+            } => ss::build(server, cipher, password, module_dir),
+            Self::Trojan {
+                server,
+                password,
+                tls,
+                transport,
+            } => trojan::build(server, tls, password.into_inner(), transport),
+            Self::Vmess {
+                server,
+                uuid,
+                cipher,
+                tls,
+                transport,
+            } => vmess::build(server, tls, uuid.into_inner(), cipher, transport),
+            Self::Wireguard { server, options } => wireguard::build(server, &options),
+            Self::Socks5 { server } => socks5::build(server),
         }
-        Proxy::Socks5 => socks5::build(server),
+    }
+
+    /// Drivers linked into the test binary even when the build leaves them to
+    /// modules, so pool and flow tests run under every feature set.
+    #[cfg(test)]
+    pub(crate) fn build_in_process(self) -> Result<Outbound, &'static str> {
+        self.validate()?;
+        match self {
+            Self::Direct { .. } => Ok(Outbound::new(direct::Direct)),
+            Self::Vless {
+                server, uuid, tls, ..
+            } => vless::build_in_process(server, tls, uuid.into_inner()),
+            other => other.build(),
+        }
     }
 }
 
@@ -180,205 +231,20 @@ impl ServerCertVerifier for NoCertificateVerification {
     }
 }
 
-/// Common fields are validated before calling a factory. Consume protocol
-/// options from args; the registry rejects any unconsumed arguments.
-pub struct Parameters {
-    pub name: String,
-    pub timeout: Duration,
-    pub args: pico_args::Arguments,
-}
+/// The checked forms of a node's transport; at most one is present.
+type Endpoints<W> = (Option<W>, Option<grpc::GrpcEndpoint>);
 
-tokio::task_local! {
-    static CREDENTIALS: std::cell::RefCell<HashMap<String, String>>;
-}
-
-fn credential(key: &str) -> Option<String> {
-    CREDENTIALS
-        .try_with(|values| values.borrow_mut().remove(key))
-        .unwrap_or_else(|_| std::env::var(key).ok())
-}
-
-impl Parameters {
-    pub fn server(&mut self) -> Result<Server, &'static str> {
-        self.args
-            .value_from_str("--server")
-            .map_err(|_| "invalid arguments")
-    }
-    pub fn tls(&mut self) -> Result<Tls, &'static str> {
-        if self.args.clone().finish().windows(2).any(|pair| {
-            matches!(pair[0].to_str(), Some("--ca" | "--sni"))
-                && pair[1].to_str().is_some_and(|s| s.starts_with("--"))
-        }) {
-            return Err("invalid arguments");
+fn endpoints<W>(
+    transport: Option<model::Transport>,
+    ws: impl FnOnce(&str, &str) -> Result<W, &'static str>,
+) -> Result<Endpoints<W>, &'static str> {
+    Ok(match transport {
+        None => (None, None),
+        Some(model::Transport::Ws { host, path }) => (Some(ws(&host, path.expose())?), None),
+        Some(model::Transport::Grpc { service, authority }) => {
+            (None, Some(grpc::GrpcEndpoint::new(&service, authority)?))
         }
-        let insecure = self.args.contains("--insecure");
-        let sni = self
-            .args
-            .opt_value_from_str("--sni")
-            .map_err(|_| "invalid arguments")?;
-        let ca = self
-            .args
-            .opt_value_from_str("--ca")
-            .map_err(|_| "invalid arguments")?;
-        if insecure && ca.is_some() {
-            return Err("insecure conflicts with --ca");
-        }
-        Ok(Tls { sni, ca, insecure })
-    }
-    #[allow(dead_code)]
-    pub(crate) fn remote(
-        &self,
-        server: Server,
-        tls: Option<Tls>,
-        proxy: Proxy,
-    ) -> Result<Outbound, &'static str> {
-        build_outbound(self.remote_node(server, tls, proxy))
-    }
-    fn remote_node(&self, server: Server, tls: Option<Tls>, proxy: Proxy) -> Node {
-        Node {
-            name: self.name.clone(),
-            timeout: self.timeout,
-            route: Route::Remote { server, tls, proxy },
-        }
-    }
-}
-
-pub type Factory = fn(&mut Parameters) -> Result<Outbound, &'static str>;
-
-/// Local to startup, with no global state or lookup on the traffic path.
-#[derive(Default)]
-pub struct Registry {
-    entries: HashMap<&'static str, (&'static str, Factory)>,
-}
-impl Registry {
-    pub fn builtins() -> Self {
-        let mut registry = Self::default();
-        registry
-            .register("wireguard", &[], wireguard::factory)
-            .expect("WireGuard");
-        registry
-            .register("native-direct", &[], native::factory)
-            .expect("native Direct name");
-        registry
-            .register("native-vless", &[], vless::native_factory)
-            .expect("VLESS module");
-        registry
-            .register("native-hy2", &[], native_hy2::factory)
-            .expect("HY2 module");
-        registry
-            .register("native-ss", &[], ss::native_factory)
-            .expect("SS module");
-        #[cfg(feature = "static-ss")]
-        registry
-            .register("ss", &["shadowsocks"], ss::factory)
-            .expect("SS module");
-        #[cfg(not(feature = "static-ss"))]
-        registry
-            .register("ss", &["shadowsocks"], ss::native_factory)
-            .expect("SS module");
-        let factories: &[(BuiltinProtocol, Factory)] = &[
-            #[cfg(feature = "static-direct")]
-            (BuiltinProtocol::Direct, |_| {
-                Ok(Outbound::new(direct::Direct))
-            }),
-            #[cfg(feature = "static-vless")]
-            (BuiltinProtocol::Vless, vless::factory),
-            #[cfg(not(feature = "static-vless"))]
-            (BuiltinProtocol::Vless, vless::native_factory),
-            #[cfg(feature = "static-hy2")]
-            (BuiltinProtocol::Hy2, hy2::factory),
-            #[cfg(not(feature = "static-hy2"))]
-            (BuiltinProtocol::Hy2, native_hy2::factory),
-            (BuiltinProtocol::Trojan, trojan::factory),
-            (BuiltinProtocol::Vmess, vmess::factory),
-            (BuiltinProtocol::Socks5, socks5::factory),
-        ];
-        for &(mode, factory) in factories {
-            registry
-                .register(mode.as_str(), mode.aliases(), factory)
-                .expect("unique built-in names");
-        }
-        registry
-    }
-
-    // Only pool fixtures opt into in-process drivers. Keep builtins() and
-    // typed construction feature-accurate even in unit tests.
-    #[cfg(test)]
-    pub(crate) fn for_pool_tests() -> Self {
-        let mut registry = Self::default();
-        registry
-            .register("direct", &[], |_| Ok(Outbound::new(direct::Direct)))
-            .unwrap();
-        #[cfg(feature = "static-vless")]
-        let vless = vless::factory;
-        #[cfg(not(feature = "static-vless"))]
-        let vless = vless::test_factory;
-        registry.register("vless", &[], vless).unwrap();
-        registry
-    }
-
-    /// Reject the whole registration on any invalid or conflicting spelling.
-    pub fn register(
-        &mut self,
-        name: &'static str,
-        aliases: &[&'static str],
-        factory: Factory,
-    ) -> Result<(), &'static str> {
-        let keys = std::iter::once(name).chain(aliases.iter().copied());
-        let mut seen = std::collections::HashSet::new();
-        for key in keys {
-            if !model::valid_protocol_name(key)
-                || self.entries.contains_key(key)
-                || !seen.insert(key)
-            {
-                return Err("invalid or duplicate protocol name");
-            }
-        }
-        for key in seen {
-            self.entries.insert(key, (name, factory));
-        }
-        Ok(())
-    }
-
-    /// Isolate a synchronous factory call, including on error or unwind.
-    /// Missing credentials never fall through to the primary's environment.
-    pub fn build_with_credentials(
-        &self,
-        mode: &str,
-        timeout: Duration,
-        args: pico_args::Arguments,
-        credentials: HashMap<String, String>,
-    ) -> Result<Outbound, &'static str> {
-        CREDENTIALS.sync_scope(credentials.into(), || {
-            let driver = self.build(mode, None, timeout, args)?;
-            if CREDENTIALS.with(|values| !values.borrow().is_empty()) {
-                return Err("unused credentials");
-            }
-            Ok(driver)
-        })
-    }
-
-    pub fn build(
-        &self,
-        mode: &str,
-        name: Option<String>,
-        timeout: Duration,
-        args: pico_args::Arguments,
-    ) -> Result<Outbound, &'static str> {
-        let &(canonical, factory) = self.entries.get(mode).ok_or("unsupported protocol")?;
-        let name = name.unwrap_or_else(|| canonical.into());
-        model::validate_common(&name, timeout)?;
-        let mut params = Parameters {
-            name,
-            timeout,
-            args,
-        };
-        let driver = factory(&mut params)?;
-        if !params.args.finish().is_empty() {
-            return Err("invalid arguments");
-        }
-        Ok(driver)
-    }
+    })
 }
 
 /// Shared WebSocket transport used by Trojan (WSS) and VMess (WS/WSS).
@@ -399,6 +265,43 @@ pub(crate) mod ws {
         },
     };
 
+    /// Check a WebSocket host and path and join them into a `wss` address.
+    pub(crate) fn endpoint(host: &str, path: &str) -> Result<Uri, &'static str> {
+        let invalid = "invalid WSS options";
+        let authority: Authority = host.parse().map_err(|_| invalid)?;
+        let name = authority.host();
+        let valid_name = if name.starts_with('[') {
+            name.strip_prefix('[')
+                .and_then(|n| n.strip_suffix(']'))
+                .is_some_and(|n| n.parse::<std::net::Ipv6Addr>().is_ok())
+        } else {
+            ServerName::try_from(name).is_ok()
+        };
+        if !valid_name
+            || host.contains('@')
+            || (host != name && !matches!(authority.port_u16(), Some(1..)))
+        {
+            return Err("invalid WSS host");
+        }
+        if !path.starts_with('/')
+            || path.bytes().enumerate().any(|(i, b)| match b {
+                b'%' => !path
+                    .as_bytes()
+                    .get(i + 1..i + 3)
+                    .is_some_and(|s| s.iter().all(u8::is_ascii_hexdigit)),
+                _ => !b.is_ascii_alphanumeric() && !b"-._~!$&'()*+,;=:@/?".contains(&b),
+            })
+        {
+            return Err("invalid WSS path");
+        }
+        Uri::builder()
+            .scheme("wss")
+            .authority(authority)
+            .path_and_query(path)
+            .build()
+            .map_err(|_| invalid)
+    }
+
     #[derive(Clone)]
     pub(crate) struct WsEndpoint {
         authority: Authority,
@@ -406,54 +309,12 @@ pub(crate) mod ws {
     }
 
     impl WsEndpoint {
-        pub(crate) fn parse(args: &mut pico_args::Arguments) -> Result<Option<Self>, &'static str> {
-            let invalid = "invalid WSS options";
-            let from_env = args.contains("--ws-path-env");
-            let host: Option<String> = args.opt_value_from_str("--ws-host").map_err(|_| invalid)?;
-            let path: Option<String> = args.opt_value_from_str("--ws-path").map_err(|_| invalid)?;
-            let path = match (path, from_env) {
-                (None, false) if host.is_none() => return Ok(None),
-                (Some(path), false) => path,
-                (None, true) => {
-                    super::credential("RILL_WS_PATH").ok_or("missing or invalid RILL_WS_PATH")?
-                }
-                _ => return Err("provide exactly one of --ws-path or --ws-path-env"),
-            };
-            let host = host.ok_or("WSS requires --ws-host")?;
-            let authority: Authority = host.parse().map_err(|_| invalid)?;
-            let name = authority.host();
-            let valid_name = if name.starts_with('[') {
-                name.strip_prefix('[')
-                    .and_then(|n| n.strip_suffix(']'))
-                    .is_some_and(|n| n.parse::<std::net::Ipv6Addr>().is_ok())
-            } else {
-                ServerName::try_from(name).is_ok()
-            };
-            if !valid_name
-                || host.contains('@')
-                || (host != name && !matches!(authority.port_u16(), Some(1..)))
-            {
-                return Err("invalid WSS host");
-            }
-            if !path.starts_with('/')
-                || path.bytes().enumerate().any(|(i, b)| match b {
-                    b'%' => !path
-                        .as_bytes()
-                        .get(i + 1..i + 3)
-                        .is_some_and(|s| s.iter().all(u8::is_ascii_hexdigit)),
-                    _ => !b.is_ascii_alphanumeric() && !b"-._~!$&'()*+,;=:@/?".contains(&b),
-                })
-            {
-                return Err("invalid WSS path");
-            }
-            // Validate the components before returning the endpoint.
-            Uri::builder()
-                .scheme("wss")
-                .authority(authority.clone())
-                .path_and_query(path.clone())
-                .build()
-                .map_err(|_| invalid)?;
-            Ok(Some(Self { authority, path }))
+        pub(crate) fn new(host: &str, path: &str) -> Result<Self, &'static str> {
+            let uri = endpoint(host, path)?;
+            Ok(Self {
+                authority: uri.authority().ok_or("invalid WSS options")?.clone(),
+                path: path.to_owned(),
+            })
         }
 
         pub(crate) async fn upgrade<S: AsyncRead + AsyncWrite + Unpin>(
