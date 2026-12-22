@@ -103,6 +103,8 @@ stage_ui() {
     ui/Cargo.toml
     ui/Cargo.lock
     ui/src/lib.rs
+    rill/types/Cargo.toml
+    rill/types/src/lib.rs
   )
   for rel in "${fixed_inputs[@]}"; do
     [[ -f "$root_dir/$rel" && ! -L "$root_dir/$rel" ]] || {

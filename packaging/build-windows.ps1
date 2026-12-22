@@ -102,7 +102,8 @@ try {
     $fixedInputs = @(
         'nsh.json', 'theme.json',
         'assets/mark.png', 'assets/lumi.png', 'assets/lumi-mac.png', 'assets/lumi.svg',
-        'ui/Cargo.toml', 'ui/Cargo.lock', 'ui/src/lib.rs'
+        'ui/Cargo.toml', 'ui/Cargo.lock', 'ui/src/lib.rs',
+        'rill/types/Cargo.toml', 'rill/types/src/lib.rs'
     )
     $rsFiles = Get-ChildItem -Path (Join-Path $rootDir 'ui/src') -Recurse -File -Filter '*.rs' |
         ForEach-Object { [System.IO.Path]::GetRelativePath($rootDir, $_.FullName).Replace('\', '/') }

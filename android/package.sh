@@ -46,6 +46,8 @@ java -cp "$r8" com.android.tools.r8.R8 --release --classfile \
 mkdir "$stage/ui"
 cp "$aar" ../theme.json "$stage/"
 cp -R ../ui/src ../ui/Cargo.toml ../ui/Cargo.lock "$stage/ui/"
+mkdir -p "$stage/rill/types"
+cp -R ../rill/types/src ../rill/types/Cargo.toml "$stage/rill/types/"
 cp -R ../assets "$stage/"
 python3 - "$stage/nsh.json" <<'PY'
 import json, pathlib, sys
