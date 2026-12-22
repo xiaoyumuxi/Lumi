@@ -15,8 +15,9 @@ use nsh_base::theme;
 use nsh_core::Checked;
 use nsh_core::element::{desktop::window as app_window, input};
 use nsh_core::prelude::*;
+use lumi_types::{CoreState, Profile, Profiles, Settings, Status, TunService, pick, read};
 use serde_json::{Value, json};
-use state::Ui;
+use state::{Core, Ui};
 pub(crate) use widgets::{choice, confirm_button, control_row, nothing, toggle};
 
 #[native_module("lumi/native")]
@@ -230,8 +231,8 @@ fn desktop_top_bar(ui: Ui) -> View {
 }
 
 fn desktop_toggles(ui: Ui) -> View {
-    let tun = move || ui.status.with(|s| s["tunActive"] == true || s["settings"]["tunMode"] == true);
-    let proxy = move || ui.status.with(|s| s["systemProxyActive"] == true || s["settings"]["systemProxy"] == true);
+    let tun = move || ui.status.with(|s| s.tun_active == Some(true) || s.settings().tun_mode == Some(true));
+    let proxy = move || ui.status.with(|s| s.system_proxy_active == Some(true) || s.settings().system_proxy == Some(true));
     let mut mode_seg = view()
         .flex_row()
         .items_center()
@@ -240,10 +241,7 @@ fn desktop_toggles(ui: Ui) -> View {
         .bg(|| token_color("surface"))
         .p(px(2.5));
     for (key, label) in [("rule", "规则"), ("global", "全局"), ("direct", "直连")] {
-        let active = move || ui.status.with(|s| {
-            s["mode"].as_str().filter(|mode| !mode.is_empty())
-                .or_else(|| s["settings"]["mode"].as_str()) == Some(key)
-        });
+        let active = move || ui.status.with(|s| s.mode() == key);
         mode_seg = mode_seg.child(
             view()
                 .role(AccessibilityRole::Tab)
@@ -274,14 +272,8 @@ fn desktop_toggles(ui: Ui) -> View {
                 .active(|s| s.opacity(0.7))
                 .on_press(move || {
                     ui.request("/api/v1/settings", json!({"mode": key}), move |settings| {
-                        if settings.is_object() {
-                            ui.status.update(|v| {
-                                v["settings"] = settings;
-                                v["mode"] = json!(key);
-                            });
-                        } else {
-                            ui.status.update(|v| v["mode"] = json!(key));
-                        }
+                        ui.set_settings(settings);
+                        ui.status.update(|core| core.mode = Some(key.into()));
                         ui.message.set(format!("已切换到{label}模式"));
                     });
                 })
@@ -314,9 +306,7 @@ fn desktop_toggles(ui: Ui) -> View {
                 "/api/v1/settings",
                 json!({"systemProxy": next}),
                 move |settings| {
-                    if settings.is_object() {
-                        ui.status.update(|v| v["settings"] = settings);
-                    }
+                    ui.set_settings(settings);
                     ui.message.set(
                         if next {
                             "已开启系统代理"
@@ -335,35 +325,29 @@ pub(crate) fn toggle_tun(ui: Ui) {
     if cfg!(windows) {
         return windows_tun::toggle(ui);
     }
-    if ui.status.with(|s| s["tunActive"] == true || s["settings"]["tunMode"] == true) {
+    if ui.status.with(|s| s.tun_active == Some(true) || s.settings().tun_mode == Some(true)) {
         ui.request(
             "/api/v1/settings",
             json!({"tunMode": false}),
             move |settings| {
-                if settings.is_object() {
-                    ui.status.update(|v| v["settings"] = settings);
-                }
+                ui.set_settings(settings);
                 ui.message.set("已关闭 TUN 模式".into());
             },
         );
         return;
     }
     let status = ui.status.get_untracked();
-    let tun_service = &status["tunService"];
-    let service_running = tun_service["running"] == true;
-    let can_one_click = tun_service["canOneClickInstall"] == true;
+    let tun_service = status.tun();
+    let service_running = tun_service.running == Some(true);
+    let can_one_click = tun_service.can_one_click_install == Some(true);
     if !service_running && can_one_click {
         ui.request_notice(
             "/api/v1/tun/service/install",
             json!({"enableTun": true}),
             "正在请求系统管理员授权以安装并开启 TUN...",
             move |data| {
-                if data["tunService"].is_object() {
-                    ui.tun_service.set(data["tunService"].clone());
-                }
-                if data["status"].is_object() {
-                    ui.status.set(data["status"].clone());
-                }
+                ui.tun_service.set(read(data["tunService"].clone()));
+                ui.set_status(data["status"].clone());
                 ui.message.set("已安装后台服务并开启 TUN".into());
             },
         );
@@ -372,9 +356,7 @@ pub(crate) fn toggle_tun(ui: Ui) {
             "/api/v1/settings",
             json!({"tunMode": true, "fakeIp": true}),
             move |settings| {
-                if settings.is_object() {
-                    ui.status.update(|v| v["settings"] = settings);
-                }
+                ui.set_settings(settings);
                 ui.message.set("已开启 TUN".into());
             },
         );
@@ -457,7 +439,7 @@ fn mobile_top_bar(ui: Ui) -> View {
                     .on_press(move || pages::toggle_vpn(ui))
                     .child(dynamic(move || {
                         let s = ui.status.get();
-                        let on = s["supervisor"] == "lumi-android-rust" && s["coreState"] == "running";
+                        let on = s.supervisor == "lumi-android-rust" && s.running();
                         badge(if on { "●  已连接" } else { "●  未连接" }, if on { Tone::Green } else { Tone::Slate }, false)
                     }))
             })
@@ -465,9 +447,9 @@ fn mobile_top_bar(ui: Ui) -> View {
 }
 
 fn service_pill(ui: Ui, icon_only: bool) -> View {
-    let state = move || ui.status.with(|s| match s["coreState"].as_str() {
-        Some("running") => ("运行中", Tone::Green),
-        Some("restarting") => ("重启中…", Tone::Amber),
+    let state = move || ui.status.with(|s| match s.core_state {
+        CoreState::Running => ("运行中", Tone::Green),
+        CoreState::Restarting => ("重启中…", Tone::Amber),
         _ => ("未运行", Tone::Slate),
     });
     let pill = view()
@@ -608,13 +590,13 @@ fn mobile_tab_bar(ui: Ui) -> View {
 fn more_page(ui: Ui) -> View {
     let mut groups = view().p(px(14.)).gap_3().child(dynamic(move || {
         let s = ui.status.get();
-        let engine = s["engine"].as_str().unwrap_or("rill");
-        let version = s["version"].as_str().unwrap_or("版本未知");
-        let (state, tone) = match s["coreState"].as_str() {
-            Some("running") => ("运行中", Tone::Green),
-            Some("error") => ("异常", Tone::Red),
-            Some(_) => ("未运行", Tone::Slate),
-            None => ("正在读取…", Tone::Slate),
+        let engine = or(&s.engine, "rill").to_owned();
+        let version = or(&s.version, "版本未知").to_owned();
+        let (state, tone) = match s.core_state {
+            CoreState::Running => ("运行中", Tone::Green),
+            CoreState::Error => ("异常", Tone::Red),
+            CoreState::Unknown => ("正在读取…", Tone::Slate),
+            _ => ("未运行", Tone::Slate),
         };
         card().flex_row().items_center().child(brand(36.))
             .child(view().flex_1().min_w(px(0.)).gap_1()
@@ -820,7 +802,7 @@ fn nav_item(ui: Ui, id: usize, collapsed: bool) -> View {
                         })
                     } else {
                         ui.status
-                            .with(|s| s["activeConnections"].as_u64().map(|n| n.to_string()))
+                            .with(|s| s.active_connections.map(|n| n.to_string()))
                     }
                     .unwrap_or_else(|| "—".into())
                 })
@@ -879,19 +861,18 @@ fn sidebar_footer(ui: Ui) -> View {
 fn sidebar_footer_body(ui: Ui) -> View {
     let status = ui.status.get();
     let profiles = ui.profiles.get();
-    let active_id = status["activeProfileId"]
-        .as_str()
+    let active_id = status.active_profile_id.as_deref()
         .filter(|s| !s.is_empty())
-        .or_else(|| profiles["activeProfileId"].as_str())
+        .or_else(|| profiles.active_profile_id.as_deref())
         .unwrap_or("");
     let profile = active_profile(&profiles, active_id);
-    let live = !status.is_null() && status.get("readError").is_none();
-    let connected = live && status["coreState"] == "running";
+    let live = !status.loading() && status.read_error.is_none();
+    let connected = live && status.running();
     let name = profile
-        .and_then(|p| p["name"].as_str())
+        .map(|p| p.name.as_str())
         .filter(|s| !s.is_empty())
-        .unwrap_or(if status["tailscaleOnly"] == true {
-            if status["tailscaleExitNode"] == true {
+        .unwrap_or(if status.tailscale_only {
+            if status.tailscale_exit_node {
                 "仅 Tailscale · 出口节点"
             } else {
                 "仅 Tailscale · 直连"
@@ -901,10 +882,10 @@ fn sidebar_footer_body(ui: Ui) -> View {
         } else {
             "配置摘要不可用"
         });
-    let nodes = profile.and_then(|p| p["nodes"].as_u64()).unwrap_or(0);
-    let used = profile.and_then(|p| p["used"].as_u64()).unwrap_or(0);
-    let total = profile.and_then(|p| p["total"].as_u64()).unwrap_or(0);
-    let expire = profile.and_then(|p| p["expire"].as_u64()).unwrap_or(0);
+    let nodes = profile.and_then(|p| p.nodes).unwrap_or(0);
+    let used = profile.and_then(|p| p.used).unwrap_or(0);
+    let total = profile.and_then(|p| p.total).unwrap_or(0);
+    let expire = profile.and_then(|p| p.expire).unwrap_or(0);
     let now = nsh_core::time::unix_ms().max(0.) as u64;
     let remaining = match expire {
         0 => String::new(),
@@ -1026,14 +1007,22 @@ fn ink() -> AdaptiveColor {
     theme().primary
 }
 
-pub(crate) fn active_profile<'a>(profiles: &'a Value, active: &str) -> Option<&'a Value> {
+pub(crate) fn text_of(value: &Option<String>) -> &str {
+    value.as_deref().unwrap_or_default()
+}
+
+/// `text`, or `fallback` when it is empty.
+pub(crate) fn or<'a>(text: &'a str, fallback: &'a str) -> &'a str {
+    if text.is_empty() { fallback } else { text }
+}
+
+pub(crate) fn active_profile<'a>(profiles: &'a Profiles, active: &str) -> Option<&'a Profile> {
     if active.is_empty() {
         return None;
     }
-    profiles["profiles"]
-        .as_array()?
+    profiles.profiles.as_ref()?
         .iter()
-        .find(|p| p["id"].as_str() == Some(active))
+        .find(|p| p.id == active)
 }
 
 pub(crate) fn fmt_bytes(n: u64) -> String {

@@ -7,41 +7,40 @@ pub(crate) fn valid_profile_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
 }
 
-fn target<'a>(profiles: &'a Value, id: &str) -> Option<&'a Value> {
+fn target<'a>(profiles: &'a Profiles, id: &str) -> Option<&'a Profile> {
     if !valid_profile_id(id) {
         return None;
     }
-    let mut matches = profiles["profiles"]
-        .as_array()?
+    let mut matches = profiles.profiles.as_ref()?
         .iter()
-        .filter(|p| string(p, "id") == id);
+        .filter(|p| p.id.as_str() == id);
     let p = matches.next()?;
     matches.next().is_none().then_some(p)
 }
 
-fn can_delete(profiles: &Value, status: &Value, id: &str, name: &str, active: bool) -> bool {
+fn can_delete(profiles: &Profiles, status: &Core, id: &str, name: &str, active: bool) -> bool {
     let Some(p) = target(profiles, id) else {
         return false;
     };
-    let cached = profiles["activeProfileId"].as_str();
-    let live = status["activeProfileId"].as_str();
+    let cached = profiles.active_profile_id.as_deref();
+    let live = status.active_profile_id.as_deref();
     if cached.zip(live).is_some_and(|(a, b)| a != b) {
         return false;
     }
     let Some(current) = live.or(cached) else {
         return false;
     };
-    string(p, "name") == name && (current == id) == active
+    p.name.as_str() == name && (current == id) == active
 }
 
-fn injection_status(p: &Value, status: &Value) -> &'static str {
-    if status["activeProfileId"] != p["id"] {
+fn injection_status(p: &Profile, status: &Core) -> &'static str {
+    if status.active_profile_id.as_deref() != Some(&p.id) {
         "非当前配置"
-    } else if status["coreState"] != "running" {
+    } else if !status.running() {
         "内核未运行"
-    } else if status["tailscaleState"] != "Running" {
+    } else if status.tailscale_state != "Running" {
         "内置 tsnet 未运行"
-    } else if status["tailscaleExitNode"] == true {
+    } else if status.tailscale_exit_node {
         "出口节点优先 · 保留分流"
     } else if injection_choice(p) == Some(false) {
         "不注入 · 使用普通规则"
@@ -125,12 +124,12 @@ pub(super) fn profile_layer(ui: Ui) -> View {
                 );
             };
             // Only copy allowlisted metadata, never the raw document or source URL.
-            let format = match string(p, "format") {
+            let format = match p.format.as_str() {
                 "Clash" => "Clash YAML",
                 "sing-box" => "sing-box JSON",
                 _ => "未提供",
             };
-            let count = p["nodes"].as_u64().unwrap_or_default();
+            let count = p.nodes.unwrap_or_default();
             let inject = injection_label(p);
             let preview = "100.64.0.0/10、fd7a:115c:a1e0::/48、*.ts.net 和已接受的子网 → 内置 tsnet（SOCKS5）";
             let status = ui.status.get();
@@ -149,7 +148,7 @@ pub(super) fn profile_layer(ui: Ui) -> View {
             if string(&nodes, "id") == id
                 && nodes["nodes"].as_array().is_some_and(|a| !a.is_empty())
             {
-                let delays = if profiles["activeProfileId"] == id { ui.node_delays.get() } else { Value::Null };
+                let delays = if profiles.active_profile_id.as_deref() == Some(&id) { ui.node_delays.get() } else { Value::Null };
                 let safe = string(&nodes, "config");
                 summary.push('\n');
                 summary.push_str(safe);
@@ -188,7 +187,7 @@ pub(super) fn profile_layer(ui: Ui) -> View {
                 }))
                 .child(button("关闭", true, close));
             dialog_layer(
-                string(p, "name"),
+                p.name.as_str(),
                 format!("只读配置预览 · {format} · {count} 个节点"),
                 true,
                 420.,
@@ -201,7 +200,7 @@ pub(super) fn profile_layer(ui: Ui) -> View {
         ProfileLayer::Paste | ProfileLayer::Edit(_) => {
             let paste = matches!(layer, ProfileLayer::Paste);
             let remote = match &layer {
-                ProfileLayer::Edit(id) => target(&ui.profiles.get_untracked(), id).is_some_and(|p| p["hasUrl"] == true),
+                ProfileLayer::Edit(id) => target(&ui.profiles.get_untracked(), id).is_some_and(|p| p.has_url),
                 _ => false,
             };
             let (title, sub, hint, submit) = if paste {
@@ -335,7 +334,7 @@ pub(super) fn profile_layer(ui: Ui) -> View {
                                 ui.message.set("配置已保存".into());
                             } else {
                                 if submitted.get("injectTailscale").is_some() {
-                                    ui.loaded_injection.set(injection_choice(&saved));
+                                    ui.loaded_injection.set(injection_choice(&pick(&saved)));
                                 }
                                 ui.message.set("已保存提交的版本，后续修改尚未保存".into());
                             }
@@ -357,43 +356,48 @@ pub(super) fn profile_layer(ui: Ui) -> View {
     }
 }
 
+#[cfg(test)]
+fn core(status: &Value) -> Core {
+    pick::<Status>(status).into()
+}
+
 #[test]
 fn subscription_injection_distinguishes_legacy_and_effective_state() {
     let mut p = json!({"id":"p", "injectTailscale":false});
     let mut status = json!({"activeProfileId":"p", "coreState":"running", "tailscaleState":"Running"});
-    assert_eq!(injection_choice(&p), None);
-    assert_eq!(injection_status(&p, &status), "已启用 tsnet 分流");
+    assert_eq!(injection_choice(&pick(&p)), None);
+    assert_eq!(injection_status(&pick(&p), &core(&status)), "已启用 tsnet 分流");
     p["injectTailscaleOverride"] = json!(true);
-    assert_eq!(injection_choice(&p), Some(false));
-    assert_eq!(injection_status(&p, &status), "不注入 · 使用普通规则");
+    assert_eq!(injection_choice(&pick(&p)), Some(false));
+    assert_eq!(injection_status(&pick(&p), &core(&status)), "不注入 · 使用普通规则");
     status["tailscaleExitNode"] = json!(true);
-    assert_eq!(injection_status(&p, &status), "出口节点优先 · 保留分流");
+    assert_eq!(injection_status(&pick(&p), &core(&status)), "出口节点优先 · 保留分流");
     p["injectTailscale"] = json!(true);
     status["tailscaleState"] = json!("Stopped");
-    assert_eq!(injection_status(&p, &status), "内置 tsnet 未运行");
+    assert_eq!(injection_status(&pick(&p), &core(&status)), "内置 tsnet 未运行");
 }
 
 #[test]
 fn subscription_counts_distinguish_missing_data_from_zero() {
-    assert_eq!(source_counts(&json!({})), "未记录源统计");
+    assert_eq!(source_counts(&Profile::default()), "未记录源统计");
     let p = json!({"sourceStats":{"groups":0,"ruleSets":2,"rules":5}});
-    assert_eq!(source_counts(&p), "0 个策略组 · 2 个规则集 · 5 条规则");
+    assert_eq!(source_counts(&pick(&p)), "0 个策略组 · 2 个规则集 · 5 条规则");
 }
 
 #[test]
 fn deletion_requires_unique_unchanged_target() {
     let mut profiles = json!({"profiles":[{"id":"a","name":"same"},{"id":"b","name":"same"}]});
     let status = json!({"activeProfileId":"b"});
-    assert!(can_delete(&profiles, &status, "a", "same", false));
-    assert!(!can_delete(&profiles, &Value::Null, "a", "same", false));
+    assert!(can_delete(&pick(&profiles), &core(&status), "a", "same", false));
+    assert!(!can_delete(&pick(&profiles), &Core::default(), "a", "same", false));
     profiles["activeProfileId"] = json!("a");
-    assert!(!can_delete(&profiles, &status, "a", "same", false));
+    assert!(!can_delete(&pick(&profiles), &core(&status), "a", "same", false));
     profiles["activeProfileId"] = json!("b");
-    assert!(!can_delete(&profiles, &status, "b", "same", false));
-    assert!(!can_delete(&profiles, &status, "a", "old", false));
-    assert!(!can_delete(&profiles, &status, "gone", "same", false));
+    assert!(!can_delete(&pick(&profiles), &core(&status), "b", "same", false));
+    assert!(!can_delete(&pick(&profiles), &core(&status), "a", "old", false));
+    assert!(!can_delete(&pick(&profiles), &core(&status), "gone", "same", false));
     profiles["profiles"][1]["id"] = json!("a");
-    assert!(!can_delete(&profiles, &status, "a", "same", false));
+    assert!(!can_delete(&pick(&profiles), &core(&status), "a", "same", false));
     for id in ["", ".", "..", "a/b", "a?x"] {
         assert!(!valid_profile_id(id));
     }

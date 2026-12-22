@@ -1,8 +1,8 @@
 //! Loopback SOCKS5 outbound (used to reach a local Tailscale/tsnet SOCKS proxy).
-use super::{Outbound, Parameters};
+use super::Outbound;
 use crate::{
     dispatch::Driver,
-    model::{Proxy, Server},
+    model::Server,
     socks::{Host, Target},
 };
 use std::{
@@ -14,37 +14,7 @@ use tokio::{
     net::TcpStream,
 };
 
-pub(crate) fn factory(p: &mut Parameters) -> Result<Outbound, &'static str> {
-    let args = p.args.clone().finish();
-    for pair in args.windows(2) {
-        if matches!(pair[0].to_str(), Some("--module-dir" | "--server"))
-            && pair[1].as_encoded_bytes().starts_with(b"--")
-        {
-            return Err("invalid arguments");
-        }
-    }
-    let server = p.server()?;
-    if !loopback(&server.host) {
-        return Err("SOCKS5 server must be a loopback IP");
-    }
-    let node = p.remote_node(server, None, Proxy::Socks5);
-    node.validate()?;
-    build(match node.route {
-        crate::model::Route::Remote { server, .. } => server,
-        crate::model::Route::Direct => return Err("invalid arguments"),
-    })
-}
-
-fn loopback(host: &str) -> bool {
-    host.parse::<IpAddr>()
-        .ok()
-        .is_some_and(|ip| ip.is_loopback() || matches!(ip, IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())))
-}
-
 pub(crate) fn build(server: Server) -> Result<Outbound, &'static str> {
-    if !loopback(&server.host) {
-        return Err("SOCKS5 server must be a loopback IP");
-    }
     let address = SocketAddr::new(
         server.host.parse().map_err(|_| "invalid server")?,
         server.port,
@@ -144,47 +114,4 @@ fn reply_error(code: u8) -> io::Error {
         _ => io::ErrorKind::Other,
     };
     io::Error::new(kind, format!("SOCKS5 request failed: {code}"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn loopback_only() {
-        for ok in ["127.0.0.1", "127.8.9.10", "::1", "::ffff:127.0.0.1"] {
-            assert!(loopback(ok), "{ok}");
-        }
-        for bad in [
-            "0.0.0.0",
-            "100.64.0.1",
-            "10.0.0.1",
-            "example.com",
-            "localhost",
-        ] {
-            assert!(!loopback(bad), "{bad}");
-        }
-    }
-
-    #[test]
-    fn rejects_non_loopback_server() {
-        let mut p = Parameters {
-            name: "socks".into(),
-            timeout: std::time::Duration::from_secs(1),
-            args: pico_args::Arguments::from_vec(
-                ["socks5", "--server", "100.64.0.1:1080"]
-                    .iter()
-                    .map(Into::into)
-                    .collect(),
-            ),
-        };
-        // The mode name is consumed by the registry, not the factory.
-        let mut args = p.args.clone().finish();
-        args.remove(0);
-        p.args = pico_args::Arguments::from_vec(args);
-        assert_eq!(
-            factory(&mut p).err(),
-            Some("SOCKS5 server must be a loopback IP")
-        );
-    }
 }

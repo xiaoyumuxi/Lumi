@@ -1,5 +1,5 @@
 //! Single-peer userspace WireGuard. Never fall back to a direct data socket.
-use super::{Outbound, Parameters, direct::resolve_ips};
+use super::{Outbound, direct::resolve_ips, model::Secret};
 use crate::{
     dispatch::Driver,
     socks::Target,
@@ -7,7 +7,7 @@ use crate::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{StreamExt, stream::FuturesUnordered};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     io,
@@ -25,36 +25,44 @@ use tokio_wireguard::{
     x25519::{PublicKey, StaticSecret},
 };
 
-#[derive(Deserialize)]
+/// Tunnel settings, spelled as in Clash Meta profiles.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
-struct Options {
+pub struct Options {
+    #[serde(skip_serializing_if = "Option::is_none")]
     ip: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     ipv6: Option<String>,
-    private_key: String,
-    pre_shared_key: Option<String>,
+    private_key: Secret<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pre_shared_key: Option<Secret<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     dns: Option<Vec<IpAddr>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     remote_dns_resolve: Option<bool>,
     public_key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     allowed_ips: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     mtu: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     persistent_keepalive: Option<u16>,
 }
 fn key(s: &str) -> Option<[u8; 32]> {
     let bytes = STANDARD.decode(s).ok()?.try_into().ok()?;
     (bytes != [0; 32]).then_some(bytes)
 }
-fn parse(raw: &str) -> Option<(Config, Vec<IpAddr>)> {
-    let o: Options = serde_json::from_str(raw).ok()?;
+fn parse(o: &Options) -> Option<(Config, Vec<IpAddr>)> {
     let mut addresses = Vec::new();
     let mut defaults = Vec::new();
-    for (s, v4) in [(o.ip, true), (o.ipv6, false)] {
+    for (s, v4) in [(&o.ip, true), (&o.ipv6, false)] {
         let Some(s) = s else { continue };
         let ip: IpAddr = s.split('/').next()?.parse().ok()?;
         if ip.is_ipv4() != v4 || ip.is_unspecified() || s.contains(',') {
             return None;
         }
         addresses.push(if s.contains('/') {
-            s
+            s.clone()
         } else {
             format!("{ip}/{}", if v4 { 32 } else { 128 })
         });
@@ -64,7 +72,7 @@ fn parse(raw: &str) -> Option<(Config, Vec<IpAddr>)> {
             "::/0".to_owned()
         });
     }
-    let allowed = o.allowed_ips.unwrap_or(defaults);
+    let allowed = o.allowed_ips.clone().unwrap_or(defaults);
     if addresses.is_empty()
         || allowed.is_empty()
         || allowed.len() > 256
@@ -72,12 +80,12 @@ fn parse(raw: &str) -> Option<(Config, Vec<IpAddr>)> {
     {
         return None;
     }
-    let private_key = StaticSecret::from(key(&o.private_key)?);
+    let private_key = StaticSecret::from(key(o.private_key.expose())?);
     let public_key = PublicKey::from(key(&o.public_key)?);
     if public_key == PublicKey::from(&private_key) {
         return None;
     }
-    let dns = o.dns.unwrap_or_default();
+    let dns = o.dns.clone().unwrap_or_default();
     let remote = o.remote_dns_resolve.unwrap_or(!dns.is_empty());
     let config = Config {
         interface: config::Interface {
@@ -88,8 +96,8 @@ fn parse(raw: &str) -> Option<(Config, Vec<IpAddr>)> {
         },
         peers: vec![config::Peer {
             endpoint: None,
-            preshared_key: match o.pre_shared_key {
-                Some(s) => Some(key(&s)?),
+            preshared_key: match &o.pre_shared_key {
+                Some(s) => Some(key(s.expose())?),
                 None => None,
             },
             public_key,
@@ -122,14 +130,16 @@ fn allowed_target(cfg: &Config, ip: IpAddr) -> bool {
             .any(|local| local.is_ipv4() == ip.is_ipv4())
         && cfg.peers[0].allowed_ips.iter().any(|net| net.contains(&ip))
 }
-pub fn valid_options(raw: &str) -> bool {
-    parse(raw).is_some()
+impl Options {
+    pub fn valid(&self) -> bool {
+        parse(self).is_some()
+    }
 }
-pub(super) fn factory(p: &mut Parameters) -> Result<Outbound, &'static str> {
-    let server = p.server()?;
-    let (config, dns) = super::credential("RILL_WG_CONFIG")
-        .and_then(|s| parse(&s))
-        .ok_or("invalid WireGuard configuration")?;
+pub(super) fn build(
+    server: crate::model::Server,
+    options: &Options,
+) -> Result<Outbound, &'static str> {
+    let (config, dns) = parse(options).ok_or("invalid WireGuard configuration")?;
     Ok(Outbound::new(WireGuard(Arc::new(Tunnel {
         server,
         dns,
@@ -438,11 +448,11 @@ mod tests {
         let (b, bp) = tokio_wireguard::x25519::keypair();
         let psk = STANDARD.encode([19u8; 32]);
         let (mut remote, _) = parse(
-            &serde_json::json!({
+            &serde_json::from_value(serde_json::json!({
                 "ip": "10.12.0.1", "pre-shared-key": psk,
                 "private-key": STANDARD.encode(b.to_bytes()), "public-key": STANDARD.encode(ap.as_bytes())
             })
-            .to_string(),
+            ).unwrap(),
         )
         .unwrap();
         // Let the system choose: a port picked beforehand could be taken by a
@@ -451,12 +461,12 @@ mod tests {
         let peer = Interface::new_with(remote, options).unwrap();
         let port = peer.listen_port();
         let (config, dns) = parse(
-            &serde_json::json!({
+            &serde_json::from_value(serde_json::json!({
                 "ip": "10.12.0.2", "pre-shared-key": psk, "dns": ["10.12.0.1"],
                 "remote-dns-resolve": true, "allowed-ips": ["10.12.0.1/32"],
                 "private-key": STANDARD.encode(a.to_bytes()), "public-key": STANDARD.encode(bp.as_bytes())
             })
-            .to_string(),
+            ).unwrap(),
         )
         .unwrap();
         let driver = WireGuard(Arc::new(Tunnel {

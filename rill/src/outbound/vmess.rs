@@ -1,12 +1,12 @@
 //! VMess AEAD client driver (AEAD header, AES-128-GCM / ChaCha20-Poly1305 / none).
 use super::{
-    Outbound, Parameters,
+    Outbound,
     grpc::{GrpcEndpoint, GrpcStream},
     ws::WsEndpoint,
 };
 use crate::{
     dispatch::Driver,
-    model::{Proxy, Secret, Server, Tls, VmessCipher},
+    model::{Server, Tls, Transport, VmessCipher},
     socks::{Host, Target},
     udp::{self, IDLE},
 };
@@ -43,88 +43,16 @@ const SEC_NONE: u8 = 5;
 const CIPHER_OVERHEAD: usize = 16;
 const MAX_WRITE_CHUNK: usize = 15000;
 
-pub(crate) fn factory(p: &mut Parameters) -> Result<Outbound, &'static str> {
-    let args = p.args.clone().finish();
-    for pair in args.windows(2) {
-        if matches!(
-            pair[0].to_str(),
-            Some(
-                "--module-dir"
-                    | "--server"
-                    | "--sni"
-                    | "--ca"
-                    | "--cipher"
-                    | "--ws-host"
-                    | "--ws-path"
-                    | "--grpc-service"
-                    | "--grpc-authority"
-            )
-        ) && pair[1].as_encoded_bytes().starts_with(b"--")
-        {
-            return Err("invalid arguments");
-        }
-    }
-    let server = p.server()?;
-    let use_tls = p.args.contains("--tls");
-    if !use_tls
-        && p.args
-            .clone()
-            .finish()
-            .iter()
-            .any(|a| matches!(a.to_str(), Some("--sni" | "--ca" | "--insecure")))
-    {
-        return Err("TLS options require --tls");
-    }
-    let tls = if use_tls { Some(p.tls()?) } else { None };
-    let uuid = super::credential("RILL_VMESS_UUID")
-        .and_then(|value| Uuid::parse_str(&value).ok())
-        .filter(|uuid| !uuid.is_nil())
-        .ok_or("missing or invalid RILL_VMESS_UUID")?;
-    let cipher = match p
-        .args
-        .opt_value_from_str::<_, String>("--cipher")
-        .map_err(|_| "invalid arguments")?
-    {
-        Some(value) => value.parse::<VmessCipher>()?,
-        None => VmessCipher::Auto,
-    };
-    let ws = WsEndpoint::parse(&mut p.args)?;
-    let grpc = GrpcEndpoint::parse(&mut p.args)?;
-    if ws.is_some() && grpc.is_some() {
-        return Err("WS conflicts with gRPC");
-    }
-    let node = p.remote_node(
-        server.clone(),
-        tls.clone(),
-        Proxy::Vmess {
-            uuid: Secret::new(uuid),
-            cipher,
-        },
-    );
-    node.validate()?;
-    build(server, tls, uuid, cipher, ws, grpc)
-}
-
 pub(crate) fn build(
     server: Server,
     tls: Option<Tls>,
     uuid: Uuid,
     cipher: VmessCipher,
-    ws: Option<WsEndpoint>,
-    grpc: Option<GrpcEndpoint>,
+    transport: Option<Transport>,
 ) -> Result<Outbound, &'static str> {
-    if uuid.is_nil() {
-        return Err("invalid VMess UUID");
-    }
-    if ws.is_some() && grpc.is_some() {
-        return Err("WS conflicts with gRPC");
-    }
-    let Server { host, port } = server;
-    let address = if host.contains(':') {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    };
+    let (ws, grpc) = super::endpoints(transport, WsEndpoint::new)?;
+    let address = server.to_string();
+    let host = server.host;
     let authority = tls
         .as_ref()
         .and_then(|t| t.sni.clone())

@@ -3,6 +3,7 @@ use futures_util::{SinkExt, StreamExt};
 use netstack_smoltcp::{StackBuilder, udp::UdpMsg};
 use rill::{
     dns::{DnsConfig, DnsResolver},
+    model::NodeConfig,
     tun::TunEngine,
 };
 use std::sync::atomic::Ordering::Relaxed;
@@ -49,7 +50,7 @@ pub async fn run(
     let pool = live.pool.clone();
     let router = pool.router();
     let direct =
-        Arc::new(rill::pool::build_node(&["direct".into()], &[]).map_err(io::Error::other)?);
+        Arc::new(NodeConfig::Direct { module_dir: None }.build().map_err(io::Error::other)?);
     // The process-wide direct resolver must not retain a stopped VPN's proxy
     // drivers, credentials or FakeIP history.
     let direct_pool = rill::pool::OutboundPool::new("local".into(), "Direct", true, direct.clone());

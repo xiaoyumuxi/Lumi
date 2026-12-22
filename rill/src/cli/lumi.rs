@@ -1,5 +1,5 @@
 //! Opt-in Lumi development bridge. One request per socket, no routing changes.
-use super::failover::{LastExit, Plan};
+use super::failover::LastExit;
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use rill::{
     pool::{DEFAULT_DELAY_TIMEOUT_MS, DEFAULT_DELAY_URL, OutboundPool},
@@ -33,7 +33,6 @@ const VERSION: &str = concat!("rill/", env!("CARGO_PKG_VERSION"));
 #[derive(Clone, Copy)]
 pub(crate) struct Protocol {
     pub name: &'static str,
-    pub udp: bool,
 }
 
 pub(crate) struct Control {
@@ -41,8 +40,7 @@ pub(crate) struct Control {
     api: SocketAddr,
     #[allow(dead_code)]
     node: String,
-    pub(crate) plan: Option<Plan>,
-    last: Option<Arc<LastExit>>,
+    pub(crate) last: Option<Arc<LastExit>>,
 }
 
 fn local(addr: SocketAddr) -> bool {
@@ -92,12 +90,8 @@ impl Control {
         let api = args
             .opt_value_from_str::<_, SocketAddr>("--lumi-api")
             .map_err(|_| invalid)?;
-        let enabled = args.contains("--lumi-failover");
-        if enabled && args.contains("--lumi-failover") {
-            return Err("duplicate --lumi-failover");
-        }
         let (ipc, api) = match (ipc, api) {
-            (None, None) if !enabled => return Ok(None),
+            (None, None) => return Ok(None),
             (Some(i), Some(a))
                 if local(i)
                     && local(a)
@@ -113,19 +107,11 @@ impl Control {
             .ok()
             .filter(|n| valid_node(n))
             .ok_or("missing or unsafe RILL_LUMI_NODE")?;
-        let plan = if enabled {
-            let raw = std::env::var("RILL_LUMI_PLAN").map_err(|_| "missing RILL_LUMI_PLAN")?;
-            Some(Plan::parse(&raw, &node)?)
-        } else {
-            None
-        };
-        let last = plan.as_ref().map(Plan::last);
         Ok(Some(Self {
             ipc,
             api,
             node,
-            plan,
-            last,
+            last: None,
         }))
     }
 
@@ -988,17 +974,13 @@ mod tests {
             ipc: "127.0.0.1:8080".parse().unwrap(),
             api: "127.0.0.1:8081".parse().unwrap(),
             node: "test".into(),
-            plan: None,
             last: None,
         };
         let err = control
             .run(
                 "127.0.0.2:1080".parse().unwrap(),
                 Arc::new(AtomicUsize::new(0)),
-                Protocol {
-                    name: "VLESS",
-                    udp: true,
-                },
+                Protocol { name: "VLESS" },
                 Tracker::new(1),
                 test_pool(),
                 1,

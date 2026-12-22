@@ -10,10 +10,9 @@ mod tailscale;
 mod tun_service;
 mod worker;
 use api::app;
-use engine::Daemon;
+use engine::{Core, Daemon};
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
-use tokio::sync::Mutex;
-type Shared = Arc<Mutex<Daemon>>;
+type Shared = Arc<Core>;
 async fn quit() {
     #[cfg(unix)]
     {
@@ -116,7 +115,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let _ = d.start().await;
     }
-    let shared = Arc::new(Mutex::new(d));
+    let shared = Arc::new(Core::new(d));
     let server = axum::serve(listener, app(shared.clone(), listen)).into_future();
     let shutdown = async {
         #[cfg(windows)]

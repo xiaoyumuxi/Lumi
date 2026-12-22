@@ -1,12 +1,12 @@
 use super::grpc::GrpcEndpoint;
 use crate::{
-    builtin::{Outbound, Parameters, Stream},
+    builtin::{Outbound, Stream},
     dispatch::Driver,
-    model::{Node, Proxy, Reality, Route, Secret, Server, Tls, VISION_FLOW},
+    model::{Reality, Server, Tls, Transport},
     socks::{Host, Target},
     udp::{self, IDLE},
 };
-use std::{io, net::IpAddr, sync::Arc, time::Duration};
+use std::{io, net::IpAddr, path::PathBuf, sync::Arc, time::Duration};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, split};
 use tokio::{
     net::TcpStream,
@@ -14,203 +14,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
-#[cfg(feature = "static-vless")]
-pub(crate) fn factory(p: &mut Parameters) -> Result<Outbound, &'static str> {
-    let (node, ws, grpc) = parse(p)?;
-    super::build_node(node, ws, grpc)
-}
-
-#[cfg(all(test, not(feature = "static-vless")))]
-pub(crate) fn test_factory(p: &mut Parameters) -> Result<Outbound, &'static str> {
-    let (node, ws, grpc) = parse(p)?;
-    let Route::Remote {
-        server,
-        tls,
-        proxy: Proxy::Vless {
-            uuid,
-            reality,
-            flow,
-        },
-    } = node.route
-    else {
-        return Err("invalid VLESS node");
-    };
-    build_with(
-        server,
-        tls,
-        uuid.into_inner(),
-        ws,
-        grpc,
-        reality,
-        flow,
-        || Ok(Codec::Static),
-    )
-}
-
-pub(super) fn native_factory(p: &mut Parameters) -> Result<Outbound, &'static str> {
-    // Check option boundaries before pico_args removes flags out of order.
-    let args = p.args.clone().finish();
-    for pair in args.windows(2) {
-        if matches!(
-            pair[0].to_str(),
-            Some(
-                "--module-dir"
-                    | "--server"
-                    | "--sni"
-                    | "--ca"
-                    | "--ws-host"
-                    | "--ws-path"
-                    | "--grpc-service"
-                    | "--grpc-authority"
-            )
-        ) && pair[1].as_encoded_bytes().starts_with(b"--")
-        {
-            return Err("invalid arguments");
-        }
-    }
-    let (node, ws, grpc) = parse(p)?;
-    let rest = std::mem::replace(&mut p.args, pico_args::Arguments::from_vec(Vec::new())).finish();
-    let [flag, dir] = rest.as_slice() else {
-        return Err("invalid arguments");
-    };
-    if flag != "--module-dir" || dir.is_empty() || dir.as_encoded_bytes().starts_with(b"--") {
-        return Err("invalid arguments");
-    }
-    node.validate()?;
-    let Route::Remote {
-        server,
-        tls,
-        proxy: Proxy::Vless {
-            uuid,
-            reality,
-            flow,
-        },
-    } = node.route
-    else {
-        return Err("invalid VLESS node");
-    };
-    if flow.is_some() {
-        return Err("VLESS flow requires static VLESS");
-    }
-    build_with(
-        server,
-        tls,
-        uuid.into_inner(),
-        ws,
-        grpc,
-        reality,
-        flow,
-        || {
-            let module = rill_loader::load_vless(std::path::Path::new(dir))
-                .map_err(|_| "cannot load vless module")?;
-            Ok(Codec::Native(Arc::new(module)))
-        },
-    )
-}
-
-fn parse(
-    p: &mut Parameters,
-) -> Result<(Node, Option<WsEndpoint>, Option<GrpcEndpoint>), &'static str> {
-    let raw_args = p.args.clone().finish();
-    for pair in raw_args.windows(2) {
-        if matches!(
-            pair[0].to_str(),
-            Some(
-                "--server"
-                    | "--sni"
-                    | "--ca"
-                    | "--ws-host"
-                    | "--ws-path"
-                    | "--grpc-service"
-                    | "--grpc-authority"
-                    | "--reality-pbk"
-                    | "--reality-sid"
-                    | "--flow"
-            )
-        ) && pair[1].as_encoded_bytes().starts_with(b"--")
-        {
-            return Err("invalid arguments");
-        }
-    }
-    let server = p.server()?;
-    let plain = p.args.contains("--plain");
-    let tls = if plain { None } else { Some(p.tls()?) };
-    let reality_pbk: Option<String> = p
-        .args
-        .opt_value_from_str("--reality-pbk")
-        .map_err(|_| "invalid arguments")?;
-    let reality_sid: Option<String> = p
-        .args
-        .opt_value_from_str("--reality-sid")
-        .map_err(|_| "invalid arguments")?;
-    let raw_flow: Option<String> = p
-        .args
-        .opt_value_from_str("--flow")
-        .map_err(|_| "invalid arguments")?;
-    let reality = match reality_pbk {
-        Some(pbk) => {
-            if plain {
-                return Err("reality conflicts with --plain");
-            }
-            let Some(tls) = tls.as_ref() else {
-                return Err("REALITY requires TLS");
-            };
-            if tls.ca.is_some() {
-                return Err("reality conflicts with --ca");
-            }
-            if tls.sni.is_none() {
-                return Err("REALITY requires --sni");
-            }
-            let public_key = reality::parse_public_key(&pbk).ok_or("invalid REALITY public key")?;
-            let short_id = match reality_sid.as_deref() {
-                Some(sid) => reality::parse_short_id(sid).ok_or("invalid REALITY short id")?,
-                None => [0u8; 8],
-            };
-            Some(Reality {
-                public_key,
-                short_id,
-            })
-        }
-        None => {
-            if reality_sid.is_some() {
-                return Err("reality-sid requires reality-pbk");
-            }
-            None
-        }
-    };
-    let flow = match raw_flow {
-        Some(value) if value == VISION_FLOW => Some(value),
-        Some(_) => return Err("invalid VLESS flow"),
-        None => None,
-    };
-    if flow.is_some() && tls.is_none() {
-        return Err("VLESS flow requires TLS");
-    }
-    let uuid = super::credential("RILL_VLESS_UUID")
-        .and_then(|v| Uuid::parse_str(&v).ok())
-        .ok_or("missing or invalid RILL_VLESS_UUID")?;
-    let ws = WsEndpoint::parse(&mut p.args)?;
-    let grpc = GrpcEndpoint::parse(&mut p.args)?;
-    if ws.is_some() && grpc.is_some() {
-        return Err("WS conflicts with gRPC");
-    }
-    if reality.is_some() && ws.is_some() {
-        return Err("REALITY does not support WebSocket");
-    }
-    if flow.is_some() && (ws.is_some() || grpc.is_some()) {
-        return Err("VLESS flow does not support WebSocket or gRPC");
-    }
-    let proxy = Proxy::Vless {
-        uuid: Secret::new(uuid),
-        reality,
-        flow,
-    };
-    let node = p.remote_node(server, tls, proxy);
-    node.validate()?;
-    Ok((node, ws, grpc))
-}
-
-mod reality;
+pub(super) mod reality;
 mod ws;
 pub(super) use ws::WsEndpoint;
 #[derive(Clone)]
@@ -226,20 +30,36 @@ pub(super) fn build(
     server: Server,
     tls: Option<Tls>,
     id: Uuid,
-    ws: Option<WsEndpoint>,
-    grpc: Option<GrpcEndpoint>,
+    transport: Option<Transport>,
     reality: Option<Reality>,
     flow: Option<String>,
+    module_dir: Option<PathBuf>,
 ) -> Result<Outbound, &'static str> {
-    #[cfg(feature = "static-vless")]
-    return build_with(server, tls, id, ws, grpc, reality, flow, || {
-        Ok(Codec::Static)
-    });
-    #[cfg(not(feature = "static-vless"))]
-    {
-        let _ = (server, tls, id, ws, grpc, reality, flow);
-        Err("static VLESS not compiled")
+    if flow.is_some() && module_dir.is_some() {
+        return Err("VLESS flow requires static VLESS");
     }
+    let (ws, grpc) = super::endpoints(transport, WsEndpoint::new)?;
+    let load = || match module_dir {
+        Some(dir) => rill_loader::load_vless(&dir)
+            .map(|module| Codec::Native(Arc::new(module)))
+            .map_err(|_| "cannot load vless module"),
+        #[cfg(feature = "static-vless")]
+        None => Ok(Codec::Static),
+        #[cfg(not(feature = "static-vless"))]
+        None => Err("static VLESS not compiled"),
+    };
+    build_with(server, tls, id, ws, grpc, reality, flow, load)
+}
+
+#[cfg(test)]
+pub(super) fn build_in_process(
+    server: Server,
+    tls: Option<Tls>,
+    id: Uuid,
+) -> Result<Outbound, &'static str> {
+    build_with(server, tls, id, None, None, None, None, || {
+        Ok(Codec::Static)
+    })
 }
 
 // Loading executes module code, so defer it until transport validation succeeds.
@@ -624,13 +444,7 @@ mod tests {
         let server = || "127.0.0.1:443".parse().unwrap();
         let id = Uuid::from_u128(1);
         let load = || panic!("module loaded before transport validation");
-        let mut args = pico_args::Arguments::from_vec(
-            ["--ws-host", "example.test", "--ws-path", "/"]
-                .into_iter()
-                .map(Into::into)
-                .collect(),
-        );
-        let ws = WsEndpoint::parse(&mut args).unwrap();
+        let ws = Some(WsEndpoint::new("example.test", "/").unwrap());
         assert!(matches!(
             build_with(server(), None, id, ws, None, None, None, load),
             Err("WSS requires TLS")

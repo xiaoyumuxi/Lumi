@@ -1,7 +1,7 @@
 #![allow(clippy::too_many_arguments)]
 
 use futures_util::{Sink, Stream};
-use rill::pool::{OutboundPool, protocol_info};
+use rill::pool::OutboundPool;
 use ring::{
     aead::{AES_128_GCM, Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey},
     digest::{SHA256, digest},
@@ -1410,18 +1410,6 @@ async fn trojan_vmess_socks5_cli_validation() {
                 Some(2)
             );
         }
-        assert_eq!(protocol_info(&["trojan".into()]), ("Trojan", true));
-        assert_eq!(
-            protocol_info(&["trojan".into(), "--ws-host".into(), "edge.test".into()]),
-            ("Trojan", false)
-        );
-        assert_eq!(protocol_info(&["vmess".into()]), ("VMess", true));
-        assert_eq!(
-            protocol_info(&["vmess".into(), "--ws-host".into(), "edge.test".into()]),
-            ("VMess", false)
-        );
-        assert_eq!(protocol_info(&["socks5".into()]), ("Tailscale", false));
-        assert_eq!(protocol_info(&["tailscale".into()]), ("Tailscale", false));
     })
     .await
     .unwrap();
@@ -1614,13 +1602,12 @@ async fn outbound_pool_direct_probe_goes_through_trojan() {
             "primary": "Trojan",
             "nodes": [{
                 "name": "Trojan",
-                "args": [
-                    "trojan",
-                    "--server", server.to_string(),
-                    "--sni", "localhost",
-                    "--ca", ca_path
-                ],
-                "env": [["RILL_TROJAN_PASSWORD", TROJAN_PASSWORD]]
+                "config": {
+                    "type": "trojan",
+                    "server": server.to_string(),
+                    "tls": {"sni": "localhost", "ca": ca_path},
+                    "password": TROJAN_PASSWORD
+                }
             }]
         });
         let pool: Arc<OutboundPool> =

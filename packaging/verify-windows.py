@@ -40,7 +40,8 @@ def build_probe(work):
     # Reuse the UI dependency graph and lockfile, not a floating updater or a mock.
     ui = ROOT / 'ui'
     manifest = (ui / 'Cargo.toml').read_text().replace(
-        '[lib]\npath = "src/lib.rs"', '[[bin]]\nname = "handoff"\npath = "handoff.rs"')
+        '[lib]\npath = "src/lib.rs"', '[[bin]]\nname = "handoff"\npath = "handoff.rs"').replace(
+        '../rill/types', (ROOT / 'rill/types').as_posix())
     (work / 'Cargo.toml').write_text(manifest)
     shutil.copyfile(ui / 'Cargo.lock', work / 'Cargo.lock')
     # Bind the probe explicitly to the launcher, not NSH's in-process UI restart target.

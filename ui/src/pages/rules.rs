@@ -269,7 +269,7 @@ fn plan_controls(ui: Ui, creating: Signal<bool>) -> View {
             .and_then(|a| a.iter().find(|p| p["isDefault"] == true))
             .map(|p| string(p, "id"))
             .unwrap_or("global");
-        if !profile.is_empty() && ui.status.get()["tailscaleOnly"] != true {
+        if !profile.is_empty() && !ui.status.get().tailscale_only {
             let mut items = vec![(String::new(), "跟随默认方案".to_owned())];
             items.extend(plan_items(&data));
             body = body.child(note("当前订阅使用的方案")).child(choice(
@@ -325,7 +325,7 @@ fn new_plan_form(ui: Ui, creating: Signal<bool>) -> View {
 
 fn mode_notice(ui: Ui) -> View {
     let status = ui.status.get();
-    let mode = status_mode(&status);
+    let mode = status.mode();
     if !matches!(mode, "global" | "direct") {
         return nothing();
     }
@@ -853,7 +853,7 @@ fn match_result(ui: Ui) -> View {
         (target_label(string(&result, "action")), string(&result, "rule").to_owned())
     };
     let status = ui.status.get();
-    let reason = match status_mode(&status) {
+    let reason = match status.mode() {
         "global" => "全局模式下不看规则".to_owned(),
         "direct" => "直连模式下不看规则".to_owned(),
         _ if rule.is_empty() || rule == "MATCH" => "没有命中具体规则，按默认处理".to_owned(),

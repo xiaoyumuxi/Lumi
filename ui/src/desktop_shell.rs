@@ -15,6 +15,7 @@ mod native {
         set_tray, tray, unregister_all_global_shortcuts,
     };
     use nsh_core::element::{effect, signal, spawn};
+    use lumi_types::CoreState;
     use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
     use nsh_core::notifications::Notification;
     use nsh_core::prelude::{blocking, data_dir, pick_paths, pick_save_path, show_notification};
@@ -176,8 +177,8 @@ mod native {
 
         effect(move || {
             let status = ui.status.get();
-            let running = status["coreState"] == "running";
-            let node = status["selectedNode"].as_str().unwrap_or("").trim().to_owned();
+            let running = status.running();
+            let node = status.selected_node.trim().to_owned();
             let changed = LAST_TRAY.with(|cell| {
                 let mut last = cell.borrow_mut();
                 if last.as_ref() == Some(&(running, node.clone())) {
@@ -226,26 +227,28 @@ mod native {
         });
 
         // Core state transitions can surface a native notification.
-        let last_state = signal(String::new());
+        let last_state = signal(None);
         effect(move || {
             let status = ui.status.get();
-            let core_state = status["coreState"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .unwrap_or("stopped")
-                .to_owned();
+            if status.loading() {
+                return;
+            }
+            let core_state = match status.core_state {
+                CoreState::Unknown => CoreState::Stopped,
+                state => state,
+            };
             let notify_enabled = ui.notify_enabled.get();
             let previous = last_state.get_untracked();
-            if notify_enabled && !previous.is_empty() && previous != core_state {
-                let body = match core_state.as_str() {
-                    "running" => "内核已启动",
-                    _ if previous == "running" => "内核已停止",
+            if notify_enabled && previous.is_some_and(|previous| previous != core_state) {
+                let body = match core_state {
+                    CoreState::Running => "内核已启动",
+                    _ if previous == Some(CoreState::Running) => "内核已停止",
                     _ => "内核状态已变化",
                 };
                 notify_impl("lumi-core", "Lumi", body);
             }
-            if previous != core_state {
-                last_state.set(core_state);
+            if previous != Some(core_state) {
+                last_state.set(Some(core_state));
             }
         });
     }
@@ -478,7 +481,7 @@ mod native {
                         };
                         ui.request("/api/v1/backup/import", parsed, move |data| {
                             if data["status"].is_object() {
-                                ui.status.set(data["status"].clone());
+                                ui.set_status(data["status"].clone());
                                 ui.reset_settings_draft();
                             }
                             let restored = data["restoredProfiles"].as_u64().unwrap_or(0);

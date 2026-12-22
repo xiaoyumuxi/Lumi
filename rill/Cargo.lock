@@ -1369,6 +1369,7 @@ dependencies = [
  "base64 0.22.1",
  "lumi-shared",
  "lumi-tun-helper",
+ "lumi-types",
  "pico-args",
  "reqwest",
  "rill",
@@ -1405,6 +1406,14 @@ dependencies = [
  "shadowsocks-service",
  "tokio",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "lumi-types"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -2955,6 +2964,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
 dependencies = [
  "js-sys",
+ "serde_core",
  "wasm-bindgen",
 ]
 

@@ -404,14 +404,14 @@ async fn dns_exchange(socket: &UdpSocket, addr: SocketAddr, query: &[u8]) -> Vec
 
 #[tokio::test]
 async fn dns_listen_udp_serves_hosts_fakeip_and_reject() {
-    let args = if cfg!(feature = "static-direct") {
-        json!(["direct"])
+    let config = if cfg!(feature = "static-direct") {
+        json!({"type": "direct"})
     } else {
-        json!(["socks5", "--server", "127.0.0.1:1"])
+        json!({"type": "socks5", "server": "127.0.0.1:1"})
     };
     let pool = json!({
         "primary": "A",
-        "nodes": [{"name": "A", "args": args, "env": []}],
+        "nodes": [{"name": "A", "config": config}],
         "groups": [],
         "dns": {
             "fakeIp": true,
@@ -612,11 +612,10 @@ async fn allow_lan_configs_health_and_loopback_only_control() {
     let node = if cfg!(feature = "static-vless") {
         json!({
             "name": "A",
-            "args": ["vless", "--server", "127.0.0.1:1", "--plain"],
-            "env": [["RILL_VLESS_UUID", UUID]]
+            "config": {"type": "vless", "server": "127.0.0.1:1", "uuid": UUID}
         })
     } else {
-        json!({"name": "A", "args": ["socks5", "--server", "127.0.0.1:1"]})
+        json!({"name": "A", "config": {"type": "socks5", "server": "127.0.0.1:1"}})
     };
     let pool = json!({
         "primary": "A",

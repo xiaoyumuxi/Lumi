@@ -2,12 +2,12 @@
 //! groups, and direct per-node delay probes.
 use crate::{
     dispatch::Driver,
-    outbound::Outbound,
+    outbound::{Outbound, model::NodeConfig},
     socks::{Host, Target},
     tracker::now_ms,
 };
 use futures_util::{StreamExt, stream::FuturesUnordered};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::{
     collections::{HashMap, VecDeque},
@@ -140,232 +140,110 @@ pub fn valid_node_name(name: &str) -> bool {
         )
 }
 
-/// Derive display protocol metadata from a node's CLI-style arguments.
-pub fn protocol_info(args: &[String]) -> (&'static str, bool) {
-    let has_framed_transport = args.iter().any(|a| {
-        a == "--ws-host"
-            || a.starts_with("--ws-host=")
-            || a == "--grpc-service"
-            || a.starts_with("--grpc-service=")
-    });
-    match args.first().map(String::as_str) {
-        Some("direct" | "native-direct") => ("Other", true),
-        Some("vless" | "native-vless") => ("VLESS", !has_framed_transport),
-        Some("hysteria2" | "hy2" | "native-hy2") => ("Hysteria2", true),
-        Some("ss" | "shadowsocks" | "native-ss") => ("Shadowsocks", true),
-        Some("wireguard") => ("WireGuard", true),
-        Some("trojan") => ("Trojan", !has_framed_transport),
-        Some("vmess") => ("VMess", !has_framed_transport),
-        Some("socks5" | "tailscale") => ("Tailscale", false),
-        _ => ("Other", false),
-    }
+/// A named outbound.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Node {
+    pub name: String,
+    pub config: NodeConfig,
 }
 
-/// Build one outbound from a node descriptor using an isolated credential set.
-pub fn build_node(args: &[String], env: &[(String, String)]) -> Result<Outbound, &'static str> {
-    build_node_with(&crate::builtin::Registry::builtins(), args, env)
+/// What to try when the selected node cannot be reached, and destinations
+/// pinned to another exit. Nodes carry credentials.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Failover {
+    pub auto_switch: bool,
+    pub direct_fallback: bool,
+    #[serde(default)]
+    pub backup: Option<Node>,
+    #[serde(default)]
+    pub direct: Option<NodeConfig>,
+    #[serde(default)]
+    pub exit_route: Value,
+    #[serde(default)]
+    pub route_nodes: Vec<Node>,
 }
 
-fn build_node_with(
-    registry: &crate::builtin::Registry,
-    args: &[String],
-    env: &[(String, String)],
-) -> Result<Outbound, &'static str> {
-    let mut credentials = HashMap::new();
-    for (key, value) in env {
-        if key.is_empty()
-            || value.contains('\0')
-            || credentials.insert(key.clone(), value.clone()).is_some()
-        {
-            return Err("invalid node credentials");
-        }
-    }
-    let mut iter = args.iter().cloned();
-    let mode = iter.next().ok_or("missing node mode")?;
-    let mut pargs = pico_args::Arguments::from_vec(iter.map(Into::into).collect());
-    let timeout_ms: Option<u64> = pargs
-        .opt_value_from_str("--timeout-ms")
-        .map_err(|_| "invalid arguments")?;
-    let timeout = timeout_ms
-        .map(Duration::from_millis)
-        .unwrap_or(crate::model::DEFAULT_TIMEOUT);
-    registry.build_with_credentials(&mode, timeout, pargs, credentials)
-}
-
-struct PoolSpec {
+/// The bounded startup document read through `--lumi-pool-stdin`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PoolDocument {
     primary: String,
     nodes: Vec<NodeSpec>,
+    #[serde(default)]
     groups: Vec<GroupSpec>,
-    routing: Option<Value>,
+    #[serde(default)]
+    routing: Option<Map<String, Value>>,
+    #[serde(default)]
+    pub failover: Option<Failover>,
+    /// Read separately by the resolver.
+    #[serde(default)]
+    #[allow(dead_code)]
+    dns: serde::de::IgnoredAny,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct NodeSpec {
     name: String,
-    args: Vec<String>,
-    env: Vec<(String, String)>,
+    /// Decoded per node, so that one bad node does not take the others down.
+    config: Value,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct GroupSpec {
     name: String,
     kind: String,
     all: Vec<String>,
+    #[serde(default)]
     now: Option<String>,
 }
 
-impl<'de> Deserialize<'de> for PoolSpec {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let value = Value::deserialize(d)?;
-        let object = value
-            .as_object()
-            .ok_or_else(|| serde::de::Error::custom("pool must be an object"))?;
-        for key in object.keys() {
-            if !matches!(
-                key.as_str(),
-                "primary" | "nodes" | "groups" | "routing" | "dns"
-            ) {
-                return Err(serde::de::Error::custom("unknown pool field"));
+impl PoolDocument {
+    pub fn parse(raw: &str) -> Result<Self, &'static str> {
+        if raw.len() > MAX_POOL_JSON {
+            return Err("pool document too large");
+        }
+        let doc: Self = serde_json::from_str(raw).map_err(|_| "invalid pool JSON")?;
+        if doc.nodes.is_empty() || !valid_node_name(&doc.primary) {
+            return Err("invalid pool primary");
+        }
+        let mut seen = std::collections::HashSet::new();
+        for node in &doc.nodes {
+            if !valid_node_name(&node.name) {
+                return Err("invalid node name");
+            }
+            if !seen.insert(node.name.as_str()) {
+                return Err("duplicate pool node");
             }
         }
-        let primary = object
-            .get("primary")
-            .and_then(Value::as_str)
-            .ok_or_else(|| serde::de::Error::custom("missing primary"))?
-            .to_string();
-        let nodes_value = object
-            .get("nodes")
-            .and_then(Value::as_array)
-            .ok_or_else(|| serde::de::Error::custom("missing nodes"))?;
-        let mut nodes = Vec::with_capacity(nodes_value.len());
-        for node in nodes_value {
-            nodes.push(parse_node_spec(node).map_err(serde::de::Error::custom)?);
+        if !seen.contains(doc.primary.as_str()) {
+            return Err("primary node not in pool");
         }
-        let mut groups = Vec::new();
-        if let Some(groups_value) = object.get("groups") {
-            let groups_array = groups_value
-                .as_array()
-                .ok_or_else(|| serde::de::Error::custom("groups must be an array"))?;
-            for group in groups_array {
-                groups.push(parse_group_spec(group).map_err(serde::de::Error::custom)?);
+        for group in &doc.groups {
+            if !valid_node_name(&group.name) {
+                return Err("invalid group name");
             }
+            GroupKind::parse(&group.kind)?;
         }
-        let routing = match object.get("routing") {
-            None | Some(Value::Null) => None,
-            Some(value) if value.is_object() => Some(value.clone()),
-            Some(_) => return Err(serde::de::Error::custom("invalid routing")),
-        };
-        Ok(Self {
-            primary,
-            nodes,
-            groups,
-            routing,
-        })
+        Ok(doc)
     }
-}
 
-fn parse_env(value: Option<&Value>) -> Result<Vec<(String, String)>, &'static str> {
-    let Some(value) = value else {
-        return Ok(Vec::new());
-    };
-    match value {
-        Value::Null => Ok(Vec::new()),
-        Value::Array(items) => {
-            let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                let pair = item
-                    .as_array()
-                    .filter(|p| p.len() == 2)
-                    .ok_or("invalid env")?;
-                let key = pair[0].as_str().ok_or("invalid env")?;
-                let value = pair[1].as_str().ok_or("invalid env")?;
-                out.push((key.to_string(), value.to_string()));
-            }
-            Ok(out)
-        }
-        Value::Object(map) => {
-            let mut out = Vec::with_capacity(map.len());
-            for (key, value) in map {
-                let value = value.as_str().ok_or("invalid env")?;
-                out.push((key.clone(), value.to_string()));
-            }
-            Ok(out)
-        }
-        _ => Err("invalid env"),
+    pub fn primary(&self) -> &str {
+        &self.primary
     }
-}
 
-fn parse_node_spec(value: &Value) -> Result<NodeSpec, &'static str> {
-    let object = value.as_object().ok_or("invalid node")?;
-    for key in object.keys() {
-        if !matches!(key.as_str(), "name" | "args" | "env") {
-            return Err("unknown node field");
-        }
+    /// Configuration of the primary node, when it is well formed.
+    pub fn primary_config(&self) -> Option<NodeConfig> {
+        let node = self.nodes.iter().find(|n| n.name == self.primary)?;
+        serde_json::from_value(node.config.clone()).ok()
     }
-    let name = object
-        .get("name")
-        .and_then(Value::as_str)
-        .ok_or("invalid node name")?
-        .to_string();
-    if !valid_node_name(&name) {
-        return Err("invalid node name");
-    }
-    let args = object
-        .get("args")
-        .and_then(Value::as_array)
-        .ok_or("invalid node args")?
-        .iter()
-        .map(|arg| arg.as_str().map(str::to_string).ok_or("invalid node args"))
-        .collect::<Result<Vec<_>, _>>()?;
-    if args.is_empty() {
-        return Err("invalid node args");
-    }
-    let env = parse_env(object.get("env"))?;
-    Ok(NodeSpec { name, args, env })
-}
 
-fn parse_group_spec(value: &Value) -> Result<GroupSpec, &'static str> {
-    let object = value.as_object().ok_or("invalid group")?;
-    for key in object.keys() {
-        if !matches!(key.as_str(), "name" | "kind" | "all" | "now") {
-            return Err("unknown group field");
-        }
+    pub fn build(self) -> Result<Arc<OutboundPool>, &'static str> {
+        OutboundPool::from_document(self, NodeConfig::build)
     }
-    let name = object
-        .get("name")
-        .and_then(Value::as_str)
-        .ok_or("invalid group name")?
-        .to_string();
-    if !valid_node_name(&name) {
-        return Err("invalid group name");
-    }
-    let kind = object
-        .get("kind")
-        .and_then(Value::as_str)
-        .ok_or("invalid group kind")?
-        .to_string();
-    GroupKind::parse(&kind)?;
-    let all = object
-        .get("all")
-        .and_then(Value::as_array)
-        .ok_or("invalid group members")?
-        .iter()
-        .map(|member| {
-            member
-                .as_str()
-                .map(str::to_string)
-                .ok_or("invalid group members")
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let now = match object.get("now") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(name)) => Some(name.clone()),
-        _ => return Err("invalid group now"),
-    };
-    Ok(GroupSpec {
-        name,
-        kind,
-        all,
-        now,
-    })
 }
 
 pub struct OutboundPool {
@@ -425,37 +303,24 @@ impl OutboundPool {
 
     /// Construct a pool from the bounded `--lumi-pool-stdin` document.
     pub fn from_json(raw: &str) -> Result<Arc<Self>, &'static str> {
-        Self::from_json_with(raw, &crate::builtin::Registry::builtins())
+        PoolDocument::parse(raw)?.build()
     }
 
-    fn from_json_with(
-        raw: &str,
-        registry: &crate::builtin::Registry,
+    fn from_document(
+        spec: PoolDocument,
+        build: fn(NodeConfig) -> Result<Outbound, &'static str>,
     ) -> Result<Arc<Self>, &'static str> {
-        if raw.len() > MAX_POOL_JSON {
-            return Err("pool document too large");
-        }
-        let spec: PoolSpec = serde_json::from_str(raw).map_err(|_| "invalid pool JSON")?;
-        if spec.nodes.is_empty() || !valid_node_name(&spec.primary) {
-            return Err("invalid pool primary");
-        }
-        let mut seen = std::collections::HashSet::new();
-        for node in &spec.nodes {
-            if !seen.insert(node.name.clone()) {
-                return Err("duplicate pool node");
-            }
-        }
-        if !seen.contains(&spec.primary) {
-            return Err("primary node not in pool");
-        }
-
         let mut built: Vec<(String, &'static str, bool, Arc<Outbound>)> = Vec::new();
         let mut primary_built = false;
         for node in &spec.nodes {
             let is_primary = node.name == spec.primary;
-            match build_node_with(registry, &node.args, &node.env) {
-                Ok(driver) => {
-                    let (protocol, udp) = protocol_info(&node.args);
+            let node_config = serde_json::from_value::<NodeConfig>(node.config.clone())
+                .map_err(|_| "invalid node configuration");
+            match node_config.and_then(|config| {
+                let (protocol, udp) = (config.protocol(), config.udp());
+                Ok((protocol, udp, build(config)?))
+            }) {
+                Ok((protocol, udp, driver)) => {
                     if is_primary {
                         primary_built = true;
                     }
@@ -538,7 +403,7 @@ impl OutboundPool {
         }
         if let Some(routing) = spec.routing {
             let plan = crate::router::compile_routing_value(
-                &routing,
+                &Value::Object(routing),
                 crate::router::RoutingMode::Global,
                 false,
             )
@@ -1367,29 +1232,22 @@ mod tests {
     use tokio_rustls::rustls::pki_types::PrivatePkcs8KeyDer;
 
     fn test_pool_from_json(raw: &str) -> Result<Arc<OutboundPool>, &'static str> {
-        if cfg!(all(feature = "static-direct", feature = "static-vless")) {
-            OutboundPool::from_json(raw)
-        } else {
-            OutboundPool::from_json_with(raw, &crate::builtin::Registry::for_pool_tests())
-        }
+        OutboundPool::from_document(PoolDocument::parse(raw)?, NodeConfig::build_in_process)
+    }
+
+    fn vless(server: impl std::fmt::Display) -> Value {
+        json!({"type": "vless", "server": server.to_string(),
+            "uuid": "11111111-1111-1111-1111-111111111111"})
     }
 
     #[test]
     fn production_pool_respects_static_features() {
-        for (args, env, available) in [
-            (
-                json!(["direct"]),
-                json!([]),
-                cfg!(feature = "static-direct"),
-            ),
-            (
-                json!(["vless", "--server", "127.0.0.1:1", "--plain"]),
-                json!([["RILL_VLESS_UUID", "11111111-1111-1111-1111-111111111111"]]),
-                cfg!(feature = "static-vless"),
-            ),
+        for (config, available) in [
+            (json!({"type": "direct"}), cfg!(feature = "static-direct")),
+            (vless("127.0.0.1:1"), cfg!(feature = "static-vless")),
         ] {
-            let raw = json!({"primary": "A", "nodes": [{"name": "A", "args": args, "env": env}]})
-                .to_string();
+            let raw =
+                json!({"primary": "A", "nodes": [{"name": "A", "config": config}]}).to_string();
             let pool = OutboundPool::from_json(&raw);
             if available {
                 assert_eq!(pool.unwrap().size(), 1);
@@ -1400,13 +1258,8 @@ mod tests {
     }
 
     fn direct_driver() -> Arc<Outbound> {
-        let driver = crate::builtin::Registry::for_pool_tests()
-            .build(
-                "direct",
-                None,
-                Duration::from_secs(1),
-                pico_args::Arguments::from_vec(vec![]),
-            )
+        let driver = NodeConfig::Direct { module_dir: None }
+            .build_in_process()
             .unwrap();
         Arc::new(driver)
     }
@@ -1578,9 +1431,9 @@ mod tests {
         let raw = json!({
             "primary": "A",
             "nodes": [
-                {"name": "A", "args": ["direct"], "env": []},
-                {"name": "B", "args": ["direct"]},
-                {"name": "Broken", "args": ["vless", "--server", "bad"]}
+                {"name": "A", "config": {"type": "direct"}},
+                {"name": "B", "config": {"type": "direct"}},
+                {"name": "Broken", "config": {"type": "vless", "server": "bad"}}
             ],
             "groups": [
                 {"name": "Auto", "kind": "UrlTest", "all": ["A", "B"]},
@@ -1602,21 +1455,21 @@ mod tests {
 
         let bad_primary = json!({
             "primary": "A",
-            "nodes": [{"name": "A", "args": ["vless", "--server", "bad"]}]
+            "nodes": [{"name": "A", "config": {"type": "vless", "server": "bad"}}]
         })
         .to_string();
         assert!(test_pool_from_json(&bad_primary).is_err());
         let missing_primary = json!({
             "primary": "C",
-            "nodes": [{"name": "A", "args": ["direct"]}]
+            "nodes": [{"name": "A", "config": {"type": "direct"}}]
         })
         .to_string();
         assert!(test_pool_from_json(&missing_primary).is_err());
         let duplicate = json!({
             "primary": "A",
             "nodes": [
-                {"name": "A", "args": ["direct"]},
-                {"name": "A", "args": ["direct"]}
+                {"name": "A", "config": {"type": "direct"}},
+                {"name": "A", "config": {"type": "direct"}}
             ]
         })
         .to_string();
@@ -1736,12 +1589,11 @@ mod tests {
         let raw = json!({
             "primary": "A",
             "nodes": [
-                {"name": "A", "args": ["direct"]},
-                {"name": "B", "args": ["direct"]},
+                {"name": "A", "config": {"type": "direct"}},
+                {"name": "B", "config": {"type": "direct"}},
                 {
                     "name": "Dead",
-                    "args": ["vless", "--server", format!("127.0.0.1:{closed_port}"), "--plain"],
-                    "env": [["RILL_VLESS_UUID", "11111111-1111-1111-1111-111111111111"]]
+                    "config": vless(format!("127.0.0.1:{closed_port}"))
                 }
             ],
             "groups": [
@@ -1795,18 +1647,9 @@ mod tests {
     async fn vless_probe_strips_response_header_before_tls() {
         let (https_addr, ca, server) = spawn_tls_http("204 No Content", Duration::ZERO).await;
         let (vless_addr, validated, forwarder) = spawn_vless_forwarder(https_addr).await;
-        let mut credentials = HashMap::new();
-        credentials.insert(
-            "RILL_VLESS_UUID".to_string(),
-            "11111111-1111-1111-1111-111111111111".to_string(),
-        );
-        let args = pico_args::Arguments::from_vec(vec![
-            std::ffi::OsString::from("--server"),
-            vless_addr.to_string().into(),
-            "--plain".into(),
-        ]);
-        let driver = crate::builtin::Registry::for_pool_tests()
-            .build_with_credentials("vless", Duration::from_secs(2), args, credentials)
+        let driver = serde_json::from_value::<NodeConfig>(vless(vless_addr))
+            .unwrap()
+            .build_in_process()
             .unwrap();
         let pool = OutboundPool::new("V".into(), "VLESS", true, Arc::new(driver));
         let url = format!("https://localhost:{}/probe", https_addr.port());

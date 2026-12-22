@@ -39,6 +39,7 @@ class DesktopTests(unittest.TestCase):
         for name in ('theme.json', 'assets/mark.png', 'assets/lumi.png', 'assets/lumi-mac.png',
                      'assets/lumi.svg',
                      'ui/Cargo.toml', 'ui/Cargo.lock', 'ui/src/lib.rs', 'ui/src/pages/log.rs',
+                     'rill/types/Cargo.toml', 'rill/types/src/lib.rs',
                      'ui/target/tmp.rs', 'ui/.env', 'ui/src/settings.json', 'App.tsx'):
             path = root / name
             path.parent.mkdir(parents=True, exist_ok=True)

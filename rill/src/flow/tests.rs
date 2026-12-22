@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     dns::DnsConfig,
-    outbound::{Registry, vless},
+    outbound::{model::NodeConfig, vless},
     router::{RoutingMode, RuleSpec},
     tun::TunEngine,
 };
@@ -19,32 +19,23 @@ const CLIENT: SocketAddr = SocketAddr::new(
 
 // The test registry also exposes the real in-process drivers when the
 // module-only binary deliberately does not link them into its CLI registry.
-fn driver(protocol: &str, proxy: Option<SocketAddr>) -> Arc<Outbound> {
-    let mut args = vec![];
-    let mut credentials = HashMap::new();
-    if let Some(addr) = proxy {
-        args.extend(["--plain".into(), "--server".into(), addr.to_string().into()]);
-        credentials.insert(
-            "RILL_VLESS_UUID".into(),
-            "11111111-1111-1111-1111-111111111111".into(),
-        );
-    }
-    Arc::new(
-        Registry::for_pool_tests()
-            .build_with_credentials(
-                protocol,
-                WAIT,
-                pico_args::Arguments::from_vec(args),
-                credentials,
-            )
-            .unwrap(),
-    )
+fn driver(proxy: Option<SocketAddr>) -> Arc<Outbound> {
+    let config = match proxy {
+        None => NodeConfig::Direct { module_dir: None },
+        Some(addr) => serde_json::from_value(serde_json::json!({
+            "type": "vless",
+            "server": addr.to_string(),
+            "uuid": "11111111-1111-1111-1111-111111111111",
+        }))
+        .unwrap(),
+    };
+    Arc::new(config.build_in_process().unwrap())
 }
 
 fn engine(proxy: Option<SocketAddr>) -> TunEngine {
-    let direct = driver("direct", None);
+    let direct = driver(None);
     let pool = if proxy.is_some() {
-        OutboundPool::new("A".into(), "VLESS", true, driver("vless", proxy))
+        OutboundPool::new("A".into(), "VLESS", true, driver(proxy))
     } else {
         OutboundPool::new("local".into(), "Other", true, direct.clone())
     };
@@ -215,12 +206,7 @@ async fn tun_proxy_fakeip_reuse_switch_and_reject() -> io::Result<()> {
     let engine = engine(Some(a.local_addr()?));
     engine
         .pool()
-        .add_node(
-            "B".into(),
-            driver("vless", Some(b.local_addr()?)),
-            "VLESS",
-            true,
-        )
+        .add_node("B".into(), driver(Some(b.local_addr()?)), "VLESS", true)
         .unwrap();
     let fake = SocketAddr::new(
         engine.dns().fake_ip().allocate_v4("demo.invalid").into(),
@@ -323,14 +309,10 @@ async fn legacy_udp_returns_real_proxy_reply_and_fails_closed() -> io::Result<()
     })
     .await??;
     assert_eq!(result.unwrap(), (fake, b"real".to_vec()));
-    let tcp_only = crate::pool::build_node(
-        &[
-            "socks5".into(),
-            "--server".into(),
-            listener.local_addr()?.to_string(),
-        ],
-        &[],
-    )
+    let tcp_only = NodeConfig::Socks5 {
+        server: listener.local_addr()?.to_string().parse().unwrap(),
+    }
+    .build()
     .unwrap();
     engine
         .pool()

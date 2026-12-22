@@ -1,4 +1,4 @@
-use crate::{config::Node, logs::LogBuffer};
+use crate::logs::LogBuffer;
 use serde_json::Value;
 use std::{
     env, io,
@@ -31,12 +31,12 @@ pub struct Worker {
 impl Worker {
     #[allow(clippy::too_many_arguments)]
     pub async fn start(
-        node: Node,
+        selected_node: String,
         mixed: u16,
         api: u16,
         ipc: SocketAddr,
         logs: LogBuffer,
-        pool_json: Option<Value>,
+        pool: Value,
         allow_lan: bool,
         dns_listen: Option<SocketAddr>,
     ) -> Result<Self, String> {
@@ -48,27 +48,12 @@ impl Worker {
         {
             return Err("Rill requires a distinct loopback --dns-listen address".into());
         }
-        let selected_node = node.name.clone();
-        let pool_bytes = match pool_json {
-            Some(pool) => {
-                let bytes =
-                    serde_json::to_vec(&pool).map_err(|_| "invalid pool JSON".to_owned())?;
-                if bytes.len() > POOL_STDIN_LIMIT {
-                    return Err("Rill pool document too large".into());
-                }
-                Some(bytes)
-            }
-            None => None,
-        };
-        let mut command = command(
-            node,
-            mixed,
-            api,
-            ipc,
-            pool_bytes.is_some(),
-            allow_lan,
-            dns_listen,
-        )?;
+        // Nodes and their credentials travel only through this document.
+        let pool = serde_json::to_vec(&pool).map_err(|_| "invalid pool JSON".to_owned())?;
+        if pool.len() > POOL_STDIN_LIMIT {
+            return Err("Rill pool document too large".into());
+        }
+        let mut command = command(&selected_node, mixed, api, ipc, allow_lan, dns_listen)?;
         // Avoid even probing an unrelated listener. Rill's own binds remain authoritative.
         for addr in [mixed, api, ipc] {
             TcpListener::bind(addr)
@@ -78,18 +63,15 @@ impl Worker {
         let mut child = command.spawn().map_err(|e| format!("start Rill: {e}"))?;
         // Feed the bounded pool document and close stdin immediately so the
         // child never blocks waiting for EOF on a full pipe.
-        if let Some(bytes) = pool_bytes {
-            if let Some(mut stdin) = child.stdin.take() {
-                tokio::spawn(async move {
-                    if stdin.write_all(&bytes).await.is_ok() {
-                        let _ = stdin.shutdown().await;
-                    }
-                });
-            } else {
-                terminate(&mut child).await?;
-                return Err("Rill stdin unavailable".into());
+        let Some(mut stdin) = child.stdin.take() else {
+            terminate(&mut child).await?;
+            return Err("Rill stdin unavailable".into());
+        };
+        tokio::spawn(async move {
+            if stdin.write_all(&pool).await.is_ok() {
+                let _ = stdin.shutdown().await;
             }
-        }
+        });
         // Stream worker stderr into the control-plane log buffer. The task ends
         // on pipe EOF when the child exits, so it never holds the runtime awake.
         if let Some(stderr) = child.stderr.take() {
@@ -398,34 +380,14 @@ fn endpoints(
     Ok(((mixed_ip, mixed).into(), (local, api).into()))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn command(
-    node: Node,
+    selected_node: &str,
     mixed: SocketAddr,
     api: SocketAddr,
     ipc: SocketAddr,
-    pool_stdin: bool,
     allow_lan: bool,
     dns_listen: Option<SocketAddr>,
 ) -> Result<Command, String> {
-    if node.args.iter().any(|arg| {
-        matches!(
-            arg.split('=').next(),
-            Some(
-                "--listen"
-                    | "--inbound"
-                    | "--lumi-ipc"
-                    | "--lumi-api"
-                    | "--preset"
-                    | "--shards"
-                    | "--lumi-pool-stdin"
-                    | "--allow-lan"
-                    | "--dns-listen"
-            )
-        )
-    }) {
-        return Err("outbound arguments override Rill listeners".into());
-    }
     let bin = match env::var_os("LUMI_RILL_BIN").map(PathBuf::from) {
         Some(path) if path.is_absolute() => path,
         Some(_) => return Err("LUMI_RILL_BIN must be an absolute path".into()),
@@ -439,8 +401,7 @@ fn command(
     if let Some(root) = env::var_os("SystemRoot") {
         cmd.env("SystemRoot", root);
     }
-    cmd.envs(node.env)
-        .env("RILL_LUMI_NODE", node.name)
+    cmd.env("RILL_LUMI_NODE", selected_node)
         .arg("--listen")
         .arg(mixed.to_string())
         .args(["--inbound", "mixed"])
@@ -455,13 +416,8 @@ fn command(
     if let Some(addr) = dns_listen {
         cmd.arg("--dns-listen").arg(addr.to_string());
     }
-    if pool_stdin {
-        cmd.arg("--lumi-pool-stdin").stdin(Stdio::piped());
-    } else {
-        cmd.stdin(Stdio::null());
-    }
-    cmd.args(node.args)
-        .stdout(Stdio::null())
+    cmd.arg("--lumi-pool-stdin").stdin(Stdio::piped());
+    cmd.stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     Ok(cmd)
@@ -683,37 +639,6 @@ mod tests {
         })
         .await
         .unwrap();
-    }
-
-    #[test]
-    fn reject_arguments_that_override_worker_flags() {
-        for arg in [
-            "--shards",
-            "--shards=auto",
-            "--lumi-pool-stdin",
-            "--allow-lan",
-            "--dns-listen",
-            "--dns-listen=127.0.0.1:53",
-        ] {
-            let node = Node {
-                name: "A".into(),
-                args: vec!["vless".into(), arg.into()],
-                env: vec![],
-            };
-            assert!(
-                command(
-                    node,
-                    "127.0.0.1:1".parse().unwrap(),
-                    "127.0.0.1:2".parse().unwrap(),
-                    "127.0.0.1:3".parse().unwrap(),
-                    false,
-                    false,
-                    None,
-                )
-                .is_err(),
-                "{arg}"
-            );
-        }
     }
 
     #[test]

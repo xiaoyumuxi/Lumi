@@ -420,7 +420,18 @@ def check_network_stack(control, mixed, ipc, clash, dns_port):
         require(plan2.get('commands') == plan.get('commands'), 'tun plan endpoint mismatch')
 
     # 2. allowLan keeps IPC/API loopback-only while mixed listens on all interfaces.
+    # Settings the running core does not read, and routing, keep its connections.
+    pid = call(control, '/api/v1/status')['workerPid']
+    kept = call(control, '/api/v1/settings')
+    call(control, '/api/v1/settings', 'PATCH', {
+        'delayTestUrl': 'https://example.com/generate_204', 'delayTestTimeout': 4000,
+        'logLevel': 'warn', 'mode': 'direct', 'dns': {'directServer': '192.0.2.53:53'}})
+    now = call(control, '/api/v1/status')
+    require(now['workerPid'] == pid and now['mode'] == 'direct', 'saving preferences restarted worker')
+    call(control, '/api/v1/settings', 'PATCH', {key: kept[key] for key in
+         ('delayTestUrl', 'delayTestTimeout', 'logLevel', 'mode', 'dns') if key in kept})
     call(control, '/api/v1/settings', 'PATCH', {'allowLan': True})
+    require(call(control, '/api/v1/status')['workerPid'] != pid, 'allowLan did not restart worker')
     status = call(control, '/api/v1/status')
     require(status.get('allowLan') is True, 'allowLan not active')
     configs = call(control, '/api/v1/configs')
@@ -436,10 +447,12 @@ def check_network_stack(control, mixed, ipc, clash, dns_port):
 
     # 3. System proxy apply/revert through dry-run state machine.
     if desktop:
+        pid = call(control, '/api/v1/status')['workerPid']
         patched = call(control, '/api/v1/settings', 'PATCH', {'systemProxy': True})
         require(patched.get('systemProxy') is True, 'systemProxy not saved')
         status = call(control, '/api/v1/status')
         require(status.get('systemProxyActive') is True, 'system proxy not active')
+        require(status['workerPid'] == pid, 'system proxy restarted worker')
         call(control, '/api/v1/settings', 'PATCH', {'systemProxy': False})
     else:
         call(control, '/api/v1/settings', 'PATCH', {'systemProxy': True}, 400)

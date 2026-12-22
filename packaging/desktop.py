@@ -77,7 +77,8 @@ def stage_ui(src):
     # Stage only reviewed build inputs: never .nsh, target, user state or TSX.
     inputs = ['nsh.json', 'theme.json', 'assets/mark.png', 'assets/lumi.png',
               'assets/lumi-mac.png', 'assets/lumi.svg',
-              'ui/Cargo.toml', 'ui/Cargo.lock', 'ui/src/lib.rs']
+              'ui/Cargo.toml', 'ui/Cargo.lock', 'ui/src/lib.rs',
+              'rill/types/Cargo.toml', 'rill/types/src/lib.rs']
     inputs.extend(p.relative_to(ROOT).as_posix() for p in (ROOT / 'ui/src').rglob('*.rs'))
     for name in sorted(set(inputs)):
         source = ROOT / name

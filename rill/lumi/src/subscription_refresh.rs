@@ -57,14 +57,13 @@ pub(super) fn preferences(p: &mut V, body: &V) -> Result<(), &'static str> {
     Ok(())
 }
 
-pub(super) fn public_stats(v: &V) -> V {
-    let mut out = json!({});
-    for key in ["groups", "ruleSets", "rules"] {
-        if let Some(n) = v[key].as_u64().filter(|n| *n <= LIMIT as u64) {
-            out[key] = json!(n);
-        }
+pub(super) fn public_stats(v: &V) -> lumi_types::SourceStats {
+    let count = |key: &str| v[key].as_u64().filter(|n| *n <= LIMIT as u64);
+    lumi_types::SourceStats {
+        groups: count("groups"),
+        rule_sets: count("ruleSets"),
+        rules: count("rules"),
     }
-    out
 }
 
 // A manual refresh and a scheduled one must share the same reservation.
@@ -225,5 +224,5 @@ pub(super) async fn install(
             return Err(bad("subscription reload failed"));
         }
     }
-    Ok(Json(summary(&next)))
+    Ok(Json(json!(summary(&next))))
 }

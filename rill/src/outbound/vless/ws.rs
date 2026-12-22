@@ -5,65 +5,18 @@ use std::{
     task::{Context, Poll, ready},
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio_rustls::{client::TlsStream, rustls::pki_types::ServerName};
+use tokio_rustls::client::TlsStream;
 use tokio_tungstenite::{
     WebSocketStream, client_async,
-    tungstenite::{
-        Bytes, Error, Message,
-        http::{Uri, uri::Authority},
-    },
+    tungstenite::{Bytes, Error, Message, http::Uri},
 };
 
 #[derive(Clone)]
 pub(crate) struct WsEndpoint(Uri);
 
 impl WsEndpoint {
-    pub(super) fn parse(args: &mut pico_args::Arguments) -> Result<Option<Self>, &'static str> {
-        let invalid = "invalid WSS options";
-        let from_env = args.contains("--ws-path-env");
-        let host: Option<String> = args.opt_value_from_str("--ws-host").map_err(|_| invalid)?;
-        let path: Option<String> = args.opt_value_from_str("--ws-path").map_err(|_| invalid)?;
-        let path = match (path, from_env) {
-            (None, false) if host.is_none() => return Ok(None),
-            (Some(path), false) => path,
-            (None, true) => crate::outbound::credential("RILL_WS_PATH")
-                .ok_or("missing or invalid RILL_WS_PATH")?,
-            _ => return Err("provide exactly one of --ws-path or --ws-path-env"),
-        };
-        let host = host.ok_or("WSS requires --ws-host")?;
-        let authority: Authority = host.parse().map_err(|_| invalid)?;
-        let name = authority.host();
-        let valid_name = if name.starts_with('[') {
-            name.strip_prefix('[')
-                .and_then(|n| n.strip_suffix(']'))
-                .is_some_and(|n| n.parse::<std::net::Ipv6Addr>().is_ok())
-        } else {
-            ServerName::try_from(name).is_ok()
-        };
-        if !valid_name
-            || host.contains('@')
-            || (host != name && !matches!(authority.port_u16(), Some(1..)))
-        {
-            return Err("invalid WSS host");
-        }
-        if !path.starts_with('/')
-            || path.bytes().enumerate().any(|(i, b)| match b {
-                b'%' => !path
-                    .as_bytes()
-                    .get(i + 1..i + 3)
-                    .is_some_and(|s| s.iter().all(u8::is_ascii_hexdigit)),
-                _ => !b.is_ascii_alphanumeric() && !b"-._~!$&'()*+,;=:@/?".contains(&b),
-            })
-        {
-            return Err("invalid WSS path");
-        }
-        let uri = Uri::builder()
-            .scheme("wss")
-            .authority(authority)
-            .path_and_query(path)
-            .build()
-            .map_err(|_| invalid)?;
-        Ok(Some(Self(uri)))
+    pub(super) fn new(host: &str, path: &str) -> Result<Self, &'static str> {
+        crate::outbound::ws::endpoint(host, path).map(Self)
     }
 
     pub(super) async fn upgrade<S: AsyncRead + AsyncWrite + Unpin>(

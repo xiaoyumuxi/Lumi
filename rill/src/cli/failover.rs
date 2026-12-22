@@ -2,16 +2,16 @@
 mod exit;
 
 use super::lumi::valid_node;
-use pico_args::Arguments;
 use rill::exit_route::{Route, first_match, parse_routes};
 use rill::{
     Target,
-    builtin::{Outbound, Registry},
+    builtin::Outbound,
     dispatch::{self, Driver},
     http,
+    model::NodeConfig,
+    pool::Failover,
     tracker::{ConnGuard, CountedStream, TrackContext},
 };
-use serde::{Deserialize, Deserializer};
 use std::{
     collections::{HashMap, HashSet},
     io::{self, ErrorKind},
@@ -26,43 +26,15 @@ use tokio::{
     time::{Instant, timeout},
 };
 
-const INVALID: &str = "invalid RILL_LUMI_PLAN";
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct Policy {
-    auto_switch: bool,
-    direct_fallback: bool,
-    #[serde(deserialize_with = "nullable")]
-    backup: Option<Backup>,
-    #[serde(deserialize_with = "nullable")]
-    direct: Option<Vec<String>>,
-    #[serde(default)]
-    exit_route: serde_json::Value,
-    #[serde(default)]
-    route_nodes: Vec<Backup>,
-}
-
-// Both keys must be present even when their value is null.
-fn nullable<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
-    Option::deserialize(d)
-}
-
-#[derive(Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-struct Backup {
-    name: String,
-    args: Vec<String>,
-    env: Vec<(String, String)>,
-}
+const INVALID: &str = "invalid failover policy";
 
 pub(crate) struct Plan {
-    policy: Policy,
+    policy: Failover,
     routes: Vec<Route>,
     last: Arc<LastExit>,
 }
 
-pub(super) struct LastExit {
+pub(crate) struct LastExit {
     names: Vec<String>,
     index: AtomicUsize,
 }
@@ -74,11 +46,7 @@ impl LastExit {
 }
 
 impl Plan {
-    pub(super) fn parse(raw: &str, primary: &str) -> Result<Self, &'static str> {
-        if !raw.trim_start().starts_with('{') {
-            return Err(INVALID);
-        }
-        let mut policy: Policy = serde_json::from_str(raw).map_err(|_| INVALID)?;
+    pub(crate) fn new(mut policy: Failover, primary: &str) -> Result<Self, &'static str> {
         let routes = parse_routes(&std::mem::take(&mut policy.exit_route))?;
         if policy.auto_switch != policy.backup.is_some()
             || policy.direct_fallback != policy.direct.is_some()
@@ -97,14 +65,7 @@ impl Plan {
         // A route may explicitly pin the primary name. Its supplied descriptor
         // builds a standalone driver, never the primary's fallback chain.
         for node in policy.backup.iter().chain(&policy.route_nodes) {
-            if !valid_node(&node.name)
-                || !matches!(
-                    node.args.first().map(String::as_str),
-                    Some("vless" | "native-vless" | "hy2" | "hysteria2" | "native-hy2")
-                        | Some("ss" | "shadowsocks" | "native-ss")
-                        | Some("trojan" | "vmess" | "socks5" | "tailscale" | "wireguard")
-                )
-            {
+            if !valid_node(&node.name) || matches!(node.config, NodeConfig::Direct { .. }) {
                 return Err(INVALID);
             }
         }
@@ -125,16 +86,9 @@ impl Plan {
         if let Some(node) = &policy.backup {
             names.push(node.name.clone());
         }
-        if let Some(args) = &policy.direct {
-            match args.as_slice() {
-                [mode] if mode == "direct" => (),
-                [mode, flag, dir]
-                    if mode == "native-direct"
-                        && flag == "--module-dir"
-                        && !dir.trim().is_empty()
-                        && !dir.starts_with("--")
-                        && !dir.contains('\0') => {}
-                _ => return Err(INVALID),
+        if let Some(config) = &policy.direct {
+            if !matches!(config, NodeConfig::Direct { .. }) {
+                return Err(INVALID);
             }
             names.push("DIRECT".into());
         }
@@ -153,51 +107,25 @@ impl Plan {
         })
     }
 
-    pub(super) fn last(&self) -> Arc<LastExit> {
+    pub(crate) fn last(&self) -> Arc<LastExit> {
         self.last.clone()
     }
 
-    #[allow(clippy::type_complexity)]
-    pub(crate) fn pool_nodes(&self) -> Vec<(String, Vec<String>, Vec<(String, String)>)> {
-        let mut nodes: Vec<(String, Vec<String>, Vec<(String, String)>)> = Vec::new();
-        for node in self.policy.backup.iter().chain(&self.policy.route_nodes) {
-            if !nodes.iter().any(|(name, ..)| name == &node.name) {
-                nodes.push((node.name.clone(), node.args.clone(), node.env.clone()));
-            }
-        }
-        nodes
-    }
-
-    pub(crate) fn build(self, deadline: Duration) -> Result<Fallbacks, &'static str> {
-        let registry = Registry::builtins();
+    pub(crate) fn build(self) -> Result<Fallbacks, &'static str> {
         let mut drivers = Vec::new();
-        let build = |args: Vec<String>, env: Vec<(String, String)>| {
-            let mut credentials = HashMap::new();
-            for (key, value) in env {
-                if value.contains('\0') || credentials.insert(key, value).is_some() {
-                    return Err(INVALID);
-                }
-            }
-            let mut args = args.into_iter();
-            let mode = args.next().ok_or(INVALID)?;
-            let args = Arguments::from_vec(args.map(Into::into).collect());
-            registry
-                .build_with_credentials(&mode, deadline, args, credentials)
-                .map(Arc::new)
-                .map_err(|_| INVALID)
-        };
+        let build = |config: NodeConfig| config.build().map(Arc::new).map_err(|_| INVALID);
         let mut nodes = HashMap::new();
         if let Some(node) = self.policy.backup {
-            let driver = build(node.args, node.env)?;
+            let driver = build(node.config)?;
             nodes.insert(node.name, driver.clone());
             drivers.push(driver);
         }
-        if let Some(args) = self.policy.direct {
-            drivers.push(build(args, vec![])?);
+        if let Some(config) = self.policy.direct {
+            drivers.push(build(config)?);
         }
         for node in self.policy.route_nodes {
             if let std::collections::hash_map::Entry::Vacant(entry) = nodes.entry(node.name) {
-                entry.insert(build(node.args, node.env)?);
+                entry.insert(build(node.config)?);
             }
         }
         let mut routes = Vec::new();
@@ -465,42 +393,45 @@ mod tests {
 
     #[test]
     fn rejects_implicit_or_mismatched_permissions() {
-        let mut args = Arguments::from_vec(vec!["--lumi-failover".into()]);
-        assert!(super::super::lumi::Control::parse(&mut args).is_err());
-        let direct =
-            json!({"autoSwitch":false,"directFallback":true,"backup":null,"direct":["direct"]});
-        assert!(Plan::parse(&direct.to_string(), "A").is_ok());
+        let direct = json!({"autoSwitch":false,"directFallback":true,"backup":null,"direct":{"type":"direct"}});
+        assert!(plan(&direct, "A").is_ok());
         for (key, value) in [
             ("autoSwitch", json!(true)),
             ("directFallback", json!(false)),
             ("unknown", json!(true)),
-            ("direct", json!(["direct", "extra"])),
+            ("direct", json!({"type":"direct","extra":1})),
+            ("direct", json!({"type":"socks5","server":"127.0.0.1:1"})),
             ("direct", json!(null)),
         ] {
-            let mut plan = direct.clone();
-            plan[key] = value;
-            assert!(Plan::parse(&plan.to_string(), "A").is_err());
+            let mut changed = direct.clone();
+            changed[key] = value;
+            assert!(plan(&changed, "A").is_err());
         }
-        for mode in ["direct", "native-direct"] {
-            let plan = json!({"autoSwitch":true,"directFallback":false,"backup":{"name":"B","args":[mode],"env":[]},"direct":null});
-            assert!(Plan::parse(&plan.to_string(), "A").is_err());
-        }
+        let backup = json!({"autoSwitch":true,"directFallback":false,"backup":{"name":"B","config":{"type":"direct"}}});
+        assert!(plan(&backup, "A").is_err());
     }
 
-    #[cfg(feature = "static-vless")]
     #[test]
-    fn isolated_backup_credentials() {
-        let uuid = json!(["RILL_VLESS_UUID", "11111111-2222-4333-8444-555555555555"]);
-        let build = |env| {
-            let plan = json!({"autoSwitch":true,"directFallback":false,"backup":{"name":"B","args":["vless","--server","127.0.0.1:1234","--plain"],"env":env},"direct":null});
-            Plan::parse(&plan.to_string(), "A")
-                .unwrap()
-                .build(Duration::from_secs(1))
+    fn a_node_without_its_own_credential_is_rejected() {
+        let build = |mut config: serde_json::Value, uuid: Option<&str>| {
+            if let Some(uuid) = uuid {
+                config["uuid"] = json!(uuid);
+            }
+            plan(
+                &json!({"autoSwitch":true,"directFallback":false,"backup":{"name":"B","config":config}}),
+                "A",
+            )
         };
-        assert!(build(json!([uuid])).is_ok());
-        assert!(build(json!([])).is_err());
-        assert!(build(json!([uuid, uuid])).is_err());
-        assert!(build(json!([uuid, ["OTHER", "unused"]])).is_err());
+        let vless = json!({"type":"vless","server":"127.0.0.1:1234"});
+        assert!(build(vless.clone(), Some("11111111-2222-4333-8444-555555555555")).is_ok());
+        assert!(build(vless, None).is_err());
+    }
+
+    pub(super) fn plan(raw: &serde_json::Value, primary: &str) -> Result<Plan, &'static str> {
+        Plan::new(
+            serde_json::from_value(raw.clone()).map_err(|_| INVALID)?,
+            primary,
+        )
     }
 
     pub(super) struct Probe {

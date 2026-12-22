@@ -81,9 +81,9 @@ fn string<'a>(v: &'a Value, key: &str) -> &'a str {
     v[key].as_str().unwrap_or_default()
 }
 
-fn set_changed(signal: Signal<Value>, value: &Value) {
-    if signal.get_untracked() != *value {
-        signal.set(value.clone());
+fn set_changed<T: Clone + PartialEq + 'static>(signal: Signal<T>, value: T) {
+    if signal.get_untracked() != value {
+        signal.set(value);
     }
 }
 
@@ -106,9 +106,9 @@ pub(super) fn refresh(ui: Ui) {
                     return;
                 }
             };
-            let status = &data["status"];
+            let status = Core::from(pick::<Status>(&data["status"]));
             let old = ui.status.get_untracked();
-            if old["revision"] != status["revision"] {
+            if old.revision != status.revision {
                 if tab != 4 {
                     ui.rules.set(Value::Null);
                 }
@@ -119,16 +119,14 @@ pub(super) fn refresh(ui: Ui) {
                 ui.conn_results.set(json!({}));
                 ui.rule_match.set(Value::Null);
             }
-            if !ui.dns_synced.get_untracked() || old["settings"]["dns"] != status["settings"]["dns"]
-            {
-                let dns = &status["settings"]["dns"];
-                ui.dns_direct.set(string(dns, "directServer").into());
-                ui.dns_remote.set(string(dns, "remoteServer").into());
-                ui.dns_fake_range.set(string(dns, "fakeIpRange").into());
+            let dns = status.settings().dns.clone().unwrap_or_default();
+            if !ui.dns_synced.get_untracked() || old.settings().dns.as_ref() != Some(&dns) {
+                ui.dns_direct.set(text_of(&dns.direct_server).into());
+                ui.dns_remote.set(text_of(&dns.remote_server).into());
+                ui.dns_fake_range.set(text_of(&dns.fake_ip_range).into());
                 ui.dns_synced.set(true);
             }
             for (key, signal) in [
-                ("profiles", ui.profiles),
                 ("nodes", ui.nodes),
                 ("rules", ui.rules),
                 ("logs", ui.logs),
@@ -137,9 +135,10 @@ pub(super) fn refresh(ui: Ui) {
                 ("tailscale", ui.tail),
             ] {
                 if let Some(v) = data.get(key) {
-                    set_changed(signal, v);
+                    set_changed(signal, v.clone());
                 }
             }
+            set_changed(ui.profiles, pick(&data["profiles"]));
             set_changed(ui.status, status);
         })
     });
@@ -154,7 +153,7 @@ impl Ui {
         self.busy.set(true);
         self.revision
             .set(self.revision.get_untracked().wrapping_add(1));
-        req["revision"] = self.status.get_untracked()["revision"].clone();
+        req["revision"] = json!(self.status.get_untracked().revision);
         self.message.set(match string(&req, "op") {
             "probe_all" => "正在测速全部节点…".into(),
             "probe" => "正在测速…".into(),
@@ -216,7 +215,7 @@ impl Ui {
                             });
                         }
                         "tailscale_config" => {
-                            set_changed(self.tail, &data);
+                            set_changed(self.tail, data.clone());
                             self.message.set(if data["enabled"] == true {
                                 "Tailscale 设置已保存".into()
                             } else {
@@ -224,7 +223,7 @@ impl Ui {
                             });
                         }
                         "tailscale_login" => {
-                            set_changed(self.tail, &data);
+                            set_changed(self.tail, data.clone());
                             let auth_url = string(&data, "authUrl");
                             if !auth_url.is_empty() {
                                 self.open(auth_url);
@@ -237,7 +236,7 @@ impl Ui {
                             }
                         }
                         "tailscale_logout" => {
-                            set_changed(self.tail, &data);
+                            set_changed(self.tail, data.clone());
                             self.message.set("已退出 Tailscale 登录".into());
                         }
                         "tailscale_ping" => {

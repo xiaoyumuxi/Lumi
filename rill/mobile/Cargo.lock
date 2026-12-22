@@ -1021,6 +1021,7 @@ dependencies = [
  "jni",
  "libc",
  "lumi-shared",
+ "lumi-types",
  "netstack-smoltcp",
  "pico-args",
  "reqwest",
@@ -1046,6 +1047,14 @@ dependencies = [
  "serde_yaml_ng",
  "tempfile",
  "uuid",
+]
+
+[[package]]
+name = "lumi-types"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -2196,6 +2205,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
 dependencies = [
  "js-sys",
+ "serde_core",
  "wasm-bindgen",
 ]
 

@@ -13,6 +13,7 @@ use axum::{
     routing::{delete, get, patch as method_patch, post, put},
 };
 use base64::Engine;
+use lumi_types::{Profile, Status, TunService, pick};
 use serde_json::{Value as V, json};
 use std::{
     collections::HashSet,
@@ -58,34 +59,18 @@ fn set_injection(profile: &mut V, body: &V) -> Result<(), (StatusCode, Json<V>)>
     Ok(())
 }
 
-fn summary(p: &V) -> V {
-    let mut v = json!({"rawConfig":""});
-    for key in [
-        "id",
-        "kind",
-        "name",
-        "updated",
-        "nodes",
-        "format",
-        "injectTailscale",
-        "used",
-        "total",
-        "expire",
-        "selectedNode",
-        "ruleProfileId",
-    ] {
-        if !p[key].is_null() {
-            v[key] = p[key].clone()
-        }
+fn summary(p: &V) -> Profile {
+    let has_url = p["url"].as_str().is_some_and(|u| !u.is_empty());
+    let refresh = has_url && p["kind"] == "remote";
+    Profile {
+        has_url,
+        auto_update: refresh.then(|| p["autoUpdate"] == true),
+        interval_hours: refresh.then(|| subscription_refresh::hours(p)),
+        inject_tailscale_override: Some(config::injection_override(p).ok().flatten().is_some()),
+        source_stats: Some(subscription_refresh::public_stats(&p["sourceStats"])),
+        items: None,
+        ..pick(p)
     }
-    v["injectTailscaleOverride"] = json!(config::injection_override(p).ok().flatten().is_some());
-    v["hasUrl"] = json!(p["url"].as_str().is_some_and(|u| !u.is_empty()));
-    if p["kind"] == "remote" && v["hasUrl"] == true {
-        v["autoUpdate"] = json!(p["autoUpdate"] == true);
-        v["intervalHours"] = json!(subscription_refresh::hours(p));
-    }
-    v["sourceStats"] = subscription_refresh::public_stats(&p["sourceStats"]);
-    v
 }
 fn index_of(d: &Daemon, id: &str) -> Option<usize> {
     state::position(&d.profiles, id)
@@ -158,7 +143,7 @@ async fn import(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
     if let Some(name) = selected {
         p["selectedNode"] = json!(name);
     }
-    let mut result = summary(&p);
+    let mut result = json!(summary(&p));
     result["skippedCount"] = json!(skipped_count);
     result["warnings"] = json!(warnings);
     store(&mut d, p, body["activate"] == true).await?;
@@ -200,7 +185,7 @@ async fn select(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
         node: name,
         name: text("profileName", "invalid profileName")?,
         url: text("url", "invalid url")?,
-        stats: subscription_refresh::public_stats(&body["sourceStats"]),
+        stats: json!(subscription_refresh::public_stats(&body["sourceStats"])),
         usage: subscription::UserInfo::from_report(&body),
         skipped: body["skipped"].as_array().map_or(0, Vec::len) as u64,
     };
@@ -208,7 +193,7 @@ async fn select(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
     let mut p = state::subscription_profile(&d.profiles, source, now()).map_err(refuse)?;
     set_injection(&mut p, &body)?;
     store(&mut d, p, true).await?;
-    Ok(Json(d.status()))
+    Ok(Json(json!(d.status())))
 }
 
 async fn update_profile(State(s): State<Shared>, RoutePath(id): RoutePath<String>) -> Reply {
@@ -249,7 +234,8 @@ async fn profile_editor(State(s): State<Shared>, RoutePath(id): RoutePath<String
     let d = s.lock().await;
     let idx = index_of(&d, &id).ok_or_else(|| missing("profile not found"))?;
     let p = &d.profiles[idx];
-    let mut data = summary(p);
+    let mut data = json!(summary(p));
+    data["rawConfig"] = json!("");
     if data["hasUrl"] == true {
         data["userAgent"] = json!(subscription_refresh::agent(p).unwrap_or_default());
     } else {
@@ -410,7 +396,7 @@ async fn patch_profile(
             return Err(bad(e));
         }
     }
-    Ok(Json(summary(&next)))
+    Ok(Json(json!(summary(&next))))
 }
 
 async fn delete_profile(State(s): State<Shared>, RoutePath(id): RoutePath<String>) -> Reply {
@@ -479,12 +465,7 @@ async fn add_tailscale_profile(State(s): State<Shared>, body: Option<Json<V>>) -
             return Err(bad(e));
         }
     }
-    let profile_summary = d
-        .profiles
-        .iter()
-        .find(|p| p["id"] == id)
-        .map(summary)
-        .unwrap_or(V::Null);
+    let profile_summary = d.profiles.iter().find(|p| p["id"] == id).map(summary);
     Ok(Json(json!({
         "profile": profile_summary,
         "status": d.status(),
@@ -584,7 +565,7 @@ async fn nodes_select(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
                 }
                 d.logs
                     .push("info", "daemon", &format!("热切换节点: {name}"));
-                return Ok(Json(d.status()));
+                return Ok(Json(json!(d.status())));
             }
             Err(e) => {
                 d.logs
@@ -605,7 +586,7 @@ async fn nodes_select(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
         let _ = save(&d.dir.join("settings.json"), &d.settings);
         return Err(bad(e));
     }
-    Ok(Json(d.status()))
+    Ok(Json(json!(d.status())))
 }
 
 fn rule_type(rule: &str) -> &'static str {
@@ -817,7 +798,7 @@ async fn rules_match(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
         compiled_routing_for(&d.dir, &d.settings, &d.profiles, ts_route.as_ref()).map_err(bad)?;
     let mode = settings_mode(&d.settings).map_err(bad)?;
     let protocol = config::selected(&d.settings, &d.profiles)
-        .map(|n| rill::pool::protocol_info(&n.args).0)
+        .map(|n| n.config.protocol())
         .unwrap_or("");
     let decision = plan.evaluate_for(protocol, network, &target);
     let matched = decision.rule_index.is_some();
@@ -947,7 +928,7 @@ async fn set_mode(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
             }
             d.logs
                 .push("info", "daemon", &format!("切换运行模式: {mode}"));
-            return Ok(Json(d.status()));
+            return Ok(Json(json!(d.status())));
         }
         let result = d.worker.as_ref().unwrap().set_mode(mode).await;
         if let Err(e) = result {
@@ -964,12 +945,12 @@ async fn set_mode(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
         }
         d.logs
             .push("info", "daemon", &format!("切换运行模式: {mode}"));
-        return Ok(Json(d.status()));
+        return Ok(Json(json!(d.status())));
     }
     d.apply(next, false).await.map_err(bad)?;
     d.logs
         .push("info", "daemon", &format!("切换运行模式: {mode}"));
-    Ok(Json(d.status()))
+    Ok(Json(json!(d.status())))
 }
 
 async fn rulesets_list(State(s): State<Shared>) -> Json<V> {
@@ -1396,25 +1377,33 @@ async fn manage(State(s): State<Shared>, RoutePath(action): RoutePath<String>) -
         _ => return Err(bad("unknown command")),
     }
     .map_err(bad)?;
-    Ok(Json(d.status()))
+    Ok(Json(json!(d.status())))
 }
 // Native Windows health lives in the helper, not in the client. Keep the
 // synchronous pipe exchange off the daemon's single-threaded runtime and
 // outside its mutex. Dry-run and macOS use the original client's local state.
-async fn windows_health_snapshot(s: &Shared) -> Option<V> {
-    if !cfg!(windows) || s.lock().await.tun_service.is_dry_run() {
+async fn windows_health_snapshot(s: &Shared) -> Option<TunService> {
+    if !cfg!(windows) {
         return None;
+    }
+    match s.lock_or_status().await {
+        Ok(d) if !d.tun_service.is_dry_run() => {}
+        _ => return None,
     }
     Some(
         tokio::task::spawn_blocking(|| {
             crate::tun_service::TunServiceClient::with_dry_run(false).status()
         })
         .await
-        .unwrap_or_else(|e| json!({"platform":"windows","error":e.to_string()})),
+        .unwrap_or_else(|e| TunService {
+            platform: Some("windows".into()),
+            error: Some(e.to_string()),
+            ..Default::default()
+        }),
     )
 }
 
-async fn tun_service_status(State(s): State<Shared>) -> Json<V> {
+async fn tun_service_status(State(s): State<Shared>) -> Json<TunService> {
     if let Some(service) = windows_health_snapshot(&s).await {
         return Json(service);
     }
@@ -1471,7 +1460,7 @@ async fn tun_service_result(s: &Shared) -> Reply {
     d.check();
     let status = d.status_with_tun(health.unwrap_or_else(|| d.tun_service.status()));
     Ok(Json(
-        json!({"ok":true, "tunService":status["tunService"], "status":status}),
+        json!({"ok":true, "tunService":status.tun_service, "status":status}),
     ))
 }
 
@@ -1559,10 +1548,13 @@ fn query_value<'a>(query: &'a str, key: &str) -> Option<&'a str> {
         .map(|(_, value)| value)
 }
 
-async fn status(State(s): State<Shared>) -> Json<V> {
+async fn status(State(s): State<Shared>) -> Json<Status> {
     let tun = windows_health_snapshot(&s).await;
     let (mut st, active, pid) = {
-        let mut d = s.lock().await;
+        let mut d = match s.lock_or_status().await {
+            Ok(d) => d,
+            Err(last) => return Json(*last),
+        };
         d.check();
         let mut st = d.status_with_tun(tun.unwrap_or_else(|| d.tun_service.status()));
         let health = match d.worker.as_ref() {
@@ -1575,32 +1567,18 @@ async fn status(State(s): State<Shared>) -> Json<V> {
                 let upload = health["uploadTotal"].as_u64().unwrap_or(0);
                 let download = health["downloadTotal"].as_u64().unwrap_or(0);
                 let (upload_speed, download_speed) = d.speed.update(upload, download);
-                st["uploadTotal"] = json!(upload);
-                st["downloadTotal"] = json!(download);
-                st["uploadSpeed"] = json!(upload_speed);
-                st["downloadSpeed"] = json!(download_speed);
-                st["activeConnections"] = json!(
-                    health["activeConnections"]
-                        .as_u64()
-                        .unwrap_or(0)
-                        .min(usize::MAX as u64) as usize
-                );
-                st["shards"] = json!(
-                    health["shards"]
-                        .as_u64()
-                        .unwrap_or(0)
-                        .min(usize::MAX as u64) as usize
-                );
-                st["poolSize"] = json!(
-                    health["poolSize"]
-                        .as_u64()
-                        .unwrap_or(0)
-                        .min(usize::MAX as u64) as usize
-                );
-                for key in ["allowLan", "dnsListen"] {
-                    if let Some(value) = health.get(key) {
-                        st[key] = value.clone();
-                    }
+                st.upload_total = Some(upload);
+                st.download_total = Some(download);
+                st.upload_speed = Some(upload_speed);
+                st.download_speed = Some(download_speed);
+                st.active_connections = Some(health["activeConnections"].as_u64().unwrap_or(0));
+                st.shards = Some(health["shards"].as_u64().unwrap_or(0));
+                st.pool_size = Some(health["poolSize"].as_u64().unwrap_or(0));
+                if let Some(value) = health.get("allowLan") {
+                    st.allow_lan = value.as_bool();
+                }
+                if let Some(value) = health.get("dnsListen") {
+                    st.dns_listen = value.as_str().map(str::to_owned);
                 }
                 (active, pid)
             }
@@ -1618,9 +1596,10 @@ async fn status(State(s): State<Shared>) -> Json<V> {
     let memory = tokio::task::spawn_blocking(move || metrics::cached_total_memory_bytes(pid))
         .await
         .unwrap_or(0);
-    st["activeInboundTasks"] = json!(active);
-    st["goroutines"] = json!(active);
-    st["memoryBytes"] = json!(memory);
+    st.active_inbound_tasks = Some(active);
+    st.goroutines = Some(active);
+    st.memory_bytes = Some(memory);
+    s.publish(&st);
     Json(st)
 }
 
@@ -2097,7 +2076,7 @@ mod tun_service_api_tests {
         save(&dir.join("settings.json"), &settings).unwrap();
         let listen: SocketAddr = "127.0.0.1:29091".parse().unwrap();
         let ipc: SocketAddr = "127.0.0.1:29092".parse().unwrap();
-        Shared::new(tokio::sync::Mutex::new(Daemon {
+        Shared::new(crate::Core::new(Daemon {
             dir: dir.to_owned(),
             listen,
             ipc,
@@ -2127,12 +2106,29 @@ mod tun_service_api_tests {
         ] {
             let service =
                 json!({"platform":"windows", "pending":pending,"active":active,"error":error});
-            let st = d.status_with_tun(service.clone());
-            assert_eq!(st["tunService"], service);
+            let st = json!(d.status_with_tun(pick(&service)));
+            assert_eq!(pick::<TunService>(&st["tunService"]), pick(&service));
             assert_eq!(st["tunActive"], active);
             assert_eq!(st["tunPending"], pending);
             assert_eq!(st["tunError"], json!(error));
         }
+    }
+
+    #[tokio::test]
+    async fn status_answers_while_a_command_holds_the_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = fixture(dir.path(), false);
+        let Json(before) = status(State(s.clone())).await;
+        assert!(!before.busy);
+        let command = s.lock().await;
+        let Json(during) = tokio::time::timeout(Duration::from_secs(2), status(State(s.clone())))
+            .await
+            .expect("status waited for the command");
+        assert!(during.busy);
+        assert_eq!(during.core_state, before.core_state);
+        drop(command);
+        let Json(after) = status(State(s.clone())).await;
+        assert!(!after.busy);
     }
 
     #[tokio::test]

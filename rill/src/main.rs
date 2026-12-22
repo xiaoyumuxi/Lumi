@@ -3,7 +3,7 @@ mod cli {
     pub(crate) mod failover;
     pub(crate) mod lumi;
     pub(super) mod preset;
-    pub(super) use args::{USAGE, parse_lan};
+    pub(super) use args::{USAGE, parse};
 }
 use cli::preset;
 
@@ -12,12 +12,13 @@ use rill::{
     dispatch,
     dns::{DnsConfig, DnsResolver},
     http,
-    pool::OutboundPool,
+    model::NodeConfig,
+    pool::{OutboundPool, PoolDocument},
     reactor::{ConnHandler, ShardPool},
     router::{RoutedDriver, RoutingMode},
     tracker::{TrackContext, TrackedOutbound, Tracker},
 };
-use std::{io, net::SocketAddr, pin::Pin, sync::Arc, time::Duration};
+use std::{io, net::SocketAddr, path::PathBuf, pin::Pin, sync::Arc, time::Duration};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
 const OPTIONS: &str = "Select --inbound socks5|http|mixed (default socks5), or replace MODE and --inbound with --preset FILE.json.
@@ -28,8 +29,7 @@ const OPTIONS: &str = "Select --inbound socks5|http|mixed (default socks5), or r
 --lumi-pool-stdin    Read bounded outbound pool JSON from stdin at startup
 --allow-lan          Allow private LAN clients (loopback + RFC1918/ULA/link-local); rejects public IPs
 --dns-listen ADDR    Serve built-in DNS/FakeIP UDP listener (loopback, or private LAN with --allow-lan)
---lumi-ipc ADDR --lumi-api ADDR  Local Lumi control (mixed only; set RILL_LUMI_NODE)
---lumi-failover     Enable explicit TCP fallback policy from RILL_LUMI_PLAN (Lumi only)";
+--lumi-ipc ADDR --lumi-api ADDR  Local Lumi control (mixed only; set RILL_LUMI_NODE)";
 
 fn limits(args: &mut pico_args::Arguments) -> Result<usize, &'static str> {
     let mut number = |key: &'static str, default: usize| {
@@ -145,14 +145,10 @@ impl dispatch::Driver for NoDirect {
     }
 }
 
-fn build_shared_direct(module_dir: Option<String>) -> (Arc<rill::outbound::Outbound>, bool) {
-    // Explicit DIRECT rules are independent of the failover policy. In a
-    // module-only worker, load Direct through the same registry as the primary.
-    let args = match module_dir {
-        Some(dir) => vec!["native-direct".into(), "--module-dir".into(), dir],
-        None => vec!["direct".into()],
-    };
-    match rill::pool::build_node(&args, &[]) {
+fn build_shared_direct(module_dir: Option<PathBuf>) -> (Arc<rill::outbound::Outbound>, bool) {
+    // Explicit DIRECT rules are independent of the failover policy. A
+    // module-only worker loads Direct from the primary's module directory.
+    match (NodeConfig::Direct { module_dir }).build() {
         Ok(driver) => (Arc::new(driver), true),
         Err(_) => (Arc::new(rill::builtin::Outbound::new(NoDirect)), false),
     }
@@ -180,46 +176,10 @@ fn tracked_for(stream: &TcpStream, route: &Route, shard: usize) -> TrackedOutbou
     )
 }
 
-fn stdin_route_args(
-    args: &pico_args::Arguments,
-    pool: &OutboundPool,
-    allow_lan: bool,
-) -> Result<(SocketAddr, Duration, cli::lumi::Protocol), &'static str> {
-    let mut copy = args.clone();
-    let listen: SocketAddr = copy
-        .opt_value_from_str("--listen")
-        .map_err(|_| "invalid arguments")?
-        .unwrap_or(([127, 0, 0, 1], 1080).into());
-    if !rill::bind_ip_allowed(listen.ip(), allow_lan) {
-        return Err(if allow_lan {
-            "listen IP must be loopback or private LAN"
-        } else {
-            "listen IP must be loopback"
-        });
-    }
-    let timeout_ms: Option<u64> = copy
-        .opt_value_from_str("--timeout-ms")
-        .map_err(|_| "invalid arguments")?;
-    let deadline = timeout_ms
-        .map(Duration::from_millis)
-        .unwrap_or(rill::model::DEFAULT_TIMEOUT);
-    if deadline.is_zero() || deadline > Duration::from_secs(86400) {
-        return Err("invalid timeout");
-    }
-    Ok((
-        listen,
-        deadline,
-        cli::lumi::Protocol {
-            name: pool.primary_protocol(),
-            udp: pool.primary_udp(),
-        },
-    ))
-}
-
 fn assemble(
     args: pico_args::Arguments,
     plan: Option<cli::failover::Plan>,
-    pool_raw: Option<String>,
+    document: Option<PoolDocument>,
     shards: usize,
     allow_lan: bool,
     dns_config: DnsConfig,
@@ -231,53 +191,36 @@ fn assemble(
     }
     let mut graph = Registry::new();
     graph.register("outbound", &[], move |_| {
-        let plan_nodes = plan.as_ref().map(|p| p.pool_nodes()).unwrap_or_default();
         let tracker = Tracker::new(shards);
-        let module_dir = if pool_raw.is_some() && !cfg!(feature = "static-direct") {
-            args.clone()
-                .opt_value_from_str("--module-dir")
-                .map_err(|_| "invalid module directory")?
-        } else {
-            None
+        let parsed = cli::parse(args, allow_lan, document.is_none(), &|key| {
+            std::env::var(key).ok()
+        })?;
+        let (pool, module_dir) = match document {
+            Some(document) => {
+                let module_dir = document
+                    .primary_config()
+                    .and_then(|config| config.module_dir().map(PathBuf::from))
+                    .filter(|_| !cfg!(feature = "static-direct"));
+                (document.build()?, module_dir)
+            }
+            None => {
+                let node = parsed.node.ok_or("invalid arguments")?;
+                let (protocol, udp) = (node.protocol(), node.udp());
+                let name = std::env::var("RILL_LUMI_NODE")
+                    .ok()
+                    .filter(|name| rill::pool::valid_node_name(name))
+                    .unwrap_or_else(|| protocol.to_string());
+                let driver = Arc::new(node.build()?);
+                (OutboundPool::new(name, protocol, udp, driver), None)
+            }
         };
-        let (listen, deadline, protocol, pool) = if let Some(raw) = pool_raw {
-            let pool = OutboundPool::from_json(&raw)?;
-            let (listen, deadline, protocol) = match cli::parse_lan(args.clone(), allow_lan) {
-                Ok((listen, _driver, deadline, protocol)) => (listen, deadline, protocol),
-                Err(_) => stdin_route_args(&args, &pool, allow_lan)?,
-            };
-            if enabled && protocol.name == "Other" {
-                return Err("invalid Lumi primary".into());
-            }
-            (listen, deadline, protocol, pool)
-        } else {
-            let cli_name: Option<String> = args.clone().opt_value_from_str("--name").ok().flatten();
-            let (listen, driver, deadline, protocol) = cli::parse_lan(args, allow_lan)?;
-            if enabled && protocol.name == "Other" {
-                return Err("invalid Lumi primary".into());
-            }
-            let name = std::env::var("RILL_LUMI_NODE")
-                .ok()
-                .filter(|name| rill::pool::valid_node_name(name))
-                .or_else(|| cli_name.filter(|name| rill::pool::valid_node_name(name)))
-                .unwrap_or_else(|| protocol.name.to_string());
-            let pool = OutboundPool::new(name, protocol.name, protocol.udp, Arc::new(driver));
-            for (node_name, node_args, node_env) in plan_nodes {
-                match rill::pool::build_node(&node_args, &node_env) {
-                    Ok(driver) => {
-                        let (protocol, udp) = rill::pool::protocol_info(&node_args);
-                        if let Err(error) =
-                            pool.add_node(node_name, Arc::new(driver), protocol, udp)
-                        {
-                            eprintln!("pool node skipped: {error}");
-                        }
-                    }
-                    Err(error) => eprintln!("pool node skipped: {error}"),
-                }
-            }
-            (listen, deadline, protocol, pool)
+        let protocol = cli::lumi::Protocol {
+            name: pool.primary_protocol(),
         };
-        let fallbacks = plan.map(|p| p.build(deadline)).transpose()?;
+        if enabled && protocol.name == "Other" {
+            return Err("invalid Lumi primary".into());
+        }
+        let fallbacks = plan.map(|p| p.build()).transpose()?;
         let (direct, direct_available) = build_shared_direct(module_dir);
         let dns = DnsResolver::new(
             dns_config.clone(),
@@ -291,11 +234,11 @@ fn assemble(
         // listener) and refuses to connect to any FakeIP.
         rill::dns::install_direct_resolver(dns.clone());
         Ok(Arc::new(Route {
-            listen,
+            listen: parsed.listen,
             pool,
             fallbacks,
             protocol,
-            deadline,
+            deadline: parsed.timeout,
             tracker,
             shards,
             direct,
@@ -601,8 +544,24 @@ async fn main() -> io::Result<()> {
         }),
         None => DnsConfig::default(),
     };
-    let plan = control.as_mut().and_then(|c| c.plan.take());
-    let (runtime, root) = assemble(args, plan, pool_raw, shards, allow_lan, dns_config)
+    let mut document = pool_raw.map(|raw| {
+        PoolDocument::parse(&raw).unwrap_or_else(|err| {
+            eprintln!("{err}");
+            std::process::exit(2)
+        })
+    });
+    let plan = document.as_mut().and_then(|doc| {
+        let policy = doc.failover.take()?;
+        let plan = cli::failover::Plan::new(policy, doc.primary());
+        Some(plan.unwrap_or_else(|err| {
+            eprintln!("{err}");
+            std::process::exit(2)
+        }))
+    });
+    if let Some(control) = &mut control {
+        control.last = plan.as_ref().map(cli::failover::Plan::last);
+    }
+    let (runtime, root) = assemble(args, plan, document, shards, allow_lan, dns_config)
         .unwrap_or_else(|err| {
             eprintln!("{err}\n{}\n{OPTIONS}", cli::USAGE);
             std::process::exit(2)
