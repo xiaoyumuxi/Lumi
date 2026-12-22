@@ -1,6 +1,6 @@
 mod api;
 mod backup;
-use lumi_shared::{config, rulesets, subscription};
+use lumi_shared::{config, rulesets, state, subscription};
 mod connectivity;
 mod engine;
 mod logs;

@@ -14,8 +14,12 @@ pub fn preview(input: &str) -> Result<String, String> {
 pub fn import(dir: &Path, preview: &str, name: &str) -> Result<(), String> {
     let report: Value = serde_json::from_str(preview).map_err(|_| subscription::INVALID)?;
     let mut db = store::read(dir)?;
-    store::insert(&mut db, &report, name, None)?;
-    store::save(dir, &mut db)
+    let helper = store::insert(&mut db, &report, name)?;
+    store::save(dir, &mut db)?;
+    if helper == lumi_shared::state::Helper::Stop {
+        crate::tailscale::manager(dir)?.disable_and_stop();
+    }
+    Ok(())
 }
 
 #[cfg(test)]

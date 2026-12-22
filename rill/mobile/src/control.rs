@@ -1,4 +1,5 @@
 use super::*;
+use lumi_shared::{config, state};
 use rill::{
     Target,
     dns::DnsConfig,
@@ -12,7 +13,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering::Relaxed},
     time::Instant,
 };
-use store::text;
+use store::{Store, text};
 
 #[cfg(test)]
 #[path = "control_tests.rs"]
@@ -71,7 +72,7 @@ impl Live {
 }
 
 static LOG: Mutex<VecDeque<Value>> = Mutex::new(VecDeque::new());
-pub fn log(level: &'static str, message: &'static str) {
+pub fn log(level: &'static str, message: &str) {
     let mut entries = LOG.lock().unwrap();
     if entries.len() == 200 {
         entries.pop_front();
@@ -79,26 +80,40 @@ pub fn log(level: &'static str, message: &'static str) {
     entries.push_back(json!({"ts":now_ms(),"source":"Rill","level":level,"message":message}));
 }
 
+/// Names and protocols only: no endpoint or credential crosses the ABI.
 fn public_nodes(profile: &Value) -> Value {
-    Value::Array(
-        profile["items"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|n| json!({"name":n["name"].as_str(),"protocol":n["protocol"].as_str()}))
+    if config::is_tailscale_profile(profile) {
+        return json!([{"name": state::TAILSCALE_NODE, "protocol": "Tailscale"}]);
+    }
+    match state::nodes(profile) {
+        Ok(nodes) => nodes
+            .iter()
+            .map(|n| json!({"name": n.name, "protocol": n.protocol}))
             .collect(),
-    )
+        Err(_) => json!([]),
+    }
 }
 
-fn snapshot(dir: &Path, db: &Value, session: Option<&Session>, tab: u64) -> Value {
-    let active = store::active(db).unwrap_or(&Value::Null);
-    let active_is_ts = active != &Value::Null && store::is_tailscale_profile(active);
-    let ts_route = tailscale::active_route();
+fn snapshot(dir: &Path, db: &Store, session: Option<&Session>, tab: u64) -> Value {
+    let active = db.active().unwrap_or(&Value::Null);
     let ts_status = if tab == 3 || tab == 0 {
-        Some(tailscale::status_json(dir))
+        tailscale::manager(dir).ok().map(|m| m.status_snapshot())
     } else {
         None
     };
+    let ts_route = tailscale::active_route(dir);
+    // The helper learns subnet routes some time after it starts.
+    if let (Some((_, true)), Some(s)) = (&ts_status, session)
+        && s.live
+            .pool
+            .node_names()
+            .iter()
+            .any(|n| n == state::TAILSCALE_NODE)
+        && let Ok(plan) = store::plan(dir, db, ts_route.as_ref())
+    {
+        s.live.pool.router().replace_plan(plan);
+    }
+    let ts_status = ts_status.map(|(status, _)| status);
     let ts_state = ts_status
         .as_ref()
         .and_then(|v| v["backendState"].as_str())
@@ -107,13 +122,13 @@ fn snapshot(dir: &Path, db: &Value, session: Option<&Session>, tab: u64) -> Valu
         } else {
             "Stopped"
         });
-    let tailscale_only = active_is_ts || (active == &Value::Null && ts_route.is_some());
+    let tailscale_only = db.active_is_tailscale() || (active == &Value::Null && ts_route.is_some());
     let tailscale_exit_node = ts_route.as_ref().is_some_and(|r| r.exit_node)
         || ts_status
             .as_ref()
             .and_then(|v| v["exitNode"].as_str())
             .is_some_and(|s| !s.is_empty());
-    let mut status = json!({"supervisor":"lumi-android-rust","engine":"rill","version":updater::current_version(),"coreState":"stopped","activeProfileId":db["active"],"selectedNode":active["selected"],"tailscaleState":ts_state,"tailscaleOnly":tailscale_only,"tailscaleExitNode":tailscale_exit_node,"settings":{"mode":db["routing"]["mode"],"dns":db["dns"]},"revision":db["revision"]});
+    let mut status = json!({"supervisor":"lumi-android-rust","engine":"rill","version":updater::current_version(),"coreState":"stopped","activeProfileId":db.settings["activeProfileId"],"selectedNode":active["selectedNode"],"tailscaleState":ts_state,"tailscaleOnly":tailscale_only,"tailscaleExitNode":tailscale_exit_node,"settings":{"mode":db.settings["mode"],"dns":db.dns()},"revision":db.revision});
     let mut connections = json!({"connections":[]});
     if let Some(s) = session {
         let live = &s.live;
@@ -137,16 +152,17 @@ fn snapshot(dir: &Path, db: &Value, session: Option<&Session>, tab: u64) -> Valu
         }
     }
     // Allow-list metadata. No raw subscription, server credentials or refresh URL cross the ABI.
-    let profiles:Vec<_>=db["profiles"].as_array().into_iter().flatten().map(|p|{
-        let mut item=json!({"id":p["id"].as_str(),"name":p["name"].as_str(),"format":p["format"].as_str(),"hasUrl":p["hasUrl"].as_bool()});
-        for key in ["nodes","used","total","expire","skipped"]{item[key]=json!(p[key].as_u64());}
+    let profiles:Vec<_>=db.profiles.iter().map(|p|{
+        let mut item=json!({"id":p["id"].as_str(),"name":p["name"].as_str(),"format":p["format"].as_str(),"selectedNode":p["selectedNode"].as_str(),"hasUrl":p["url"].as_str().is_some_and(|u|!u.is_empty())});
+        for key in ["nodes","used","total","expire","skipped","updated"]{item[key]=json!(p[key].as_u64());}
         if tab==2 {item["items"]=public_nodes(p);}
         item
     }).collect();
-    let mut out = json!({"status":status,"profiles":{"profiles":profiles,"activeProfileId":db["active"]},"connections":connections});
+    let mut out = json!({"status":status,"profiles":{"profiles":profiles,"activeProfileId":db.settings["activeProfileId"]},"connections":connections});
     match tab {
         0..=2 => {
-            out["nodes"] = json!({"nodes":public_nodes(active),"selectedNode":active["selected"]});
+            out["nodes"] =
+                json!({"nodes":public_nodes(active),"selectedNode":active["selectedNode"]});
             if let Some(ts) = ts_status {
                 out["tailscale"] = ts;
             }
@@ -168,7 +184,7 @@ fn snapshot(dir: &Path, db: &Value, session: Option<&Session>, tab: u64) -> Valu
 
 fn mutate(
     dir: &Path,
-    db: &mut Value,
+    db: &mut Store,
     q: &Value,
     live: Option<&Live>,
     report: Option<Value>,
@@ -177,88 +193,84 @@ fn mutate(
     if live.is_some() && !matches!(op, "select" | "mode" | "rules" | "protocolRouting") {
         return Err(STOP.into());
     }
-    let prev_active_ts = store::active_is_tailscale(db);
-    let mut start_ts = false;
-    let mut stop_ts = false;
+    // Edit a copy: a rejected change must leave the caller's state alone.
+    let mut next = db.clone();
+    let Store {
+        settings, profiles, ..
+    } = &mut next;
+    let mut helper = state::Helper::Keep;
     match op {
         "select" => {
-            let i = store::index(db, &db["active"])?;
             let name = text(q, "name")?;
-            if !db["profiles"][i]["items"]
-                .as_array()
-                .ok_or(INVALID)?
-                .iter()
-                .any(|n| n["name"] == name)
-                || live.is_some_and(|s| !s.pool.node_names().iter().any(|n| n == name))
-            {
+            if live.is_some_and(|s| !s.pool.node_names().iter().any(|n| n == name)) {
                 return Err(INVALID.into());
             }
-            db["profiles"][i]["selected"] = json!(name);
+            state::select_node(settings, profiles, name)?;
         }
         "add_tailscale_profile" => {
-            store::add_tailscale_profile(db)?;
-            start_ts = true;
+            let (id, _) = state::ensure_tailscale(profiles, now_ms());
+            helper = state::activate(settings, profiles, &id)?;
         }
-        "activate" | "delete" | "update" => {
-            let i = store::index(db, &q["id"])?;
-            match op {
-                "activate" => {
-                    let target_is_ts = store::is_tailscale_profile(&db["profiles"][i]);
-                    db["active"] = q["id"].clone();
-                    if target_is_ts {
-                        start_ts = true;
-                    } else if prev_active_ts {
-                        stop_ts = true;
-                    }
-                }
-                "delete" => {
-                    let deleting_active_ts =
-                        db["active"] == q["id"] && store::is_tailscale_profile(&db["profiles"][i]);
-                    db["profiles"].as_array_mut().ok_or(INVALID)?.remove(i);
-                    if db["active"] == q["id"] {
-                        db["active"] = json!("");
-                    }
-                    if deleting_active_ts {
-                        stop_ts = true;
-                    }
-                }
-                _ => {
-                    let selected = text(&db["profiles"][i], "selected")?.to_owned();
-                    store::insert(db, &report.ok_or(INVALID)?, &selected, Some(text(q, "id")?))?;
-                }
-            }
+        "activate" => helper = state::activate(settings, profiles, text(q, "id")?)?,
+        "delete" => helper = state::remove(settings, profiles, text(q, "id")?)?,
+        "update" => {
+            let id = text(q, "id")?;
+            let i = state::position(profiles, id).ok_or("请选择有效配置")?;
+            let report = report.ok_or(INVALID)?;
+            let names: Vec<_> = report["names"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|n| n.as_str().map(str::to_owned))
+                .collect();
+            let update = state::Update {
+                payload: text(&report, "payload")?,
+                names: &names,
+                stats: report["sourceStats"].clone(),
+                usage: profile::subscription::UserInfo::from_report(&report),
+                skipped: report["skipped"].as_array().map_or(0, Vec::len) as u64,
+            };
+            let active = settings["activeProfileId"] == id;
+            profiles[i] = state::refreshed(&profiles[i], active, update, now_ms())?;
         }
-        "rules" => routing::edit_rules(db, &q["rules"])?,
+        "rules" => routing::edit_rules(&mut next, &q["rules"])?,
         "protocolRouting" | "mode" => {
             let patch = match op {
                 "protocolRouting" => json!({"protocolRouting":q}),
                 "mode" => json!({"mode":text(q,"mode")?}),
                 _ => json!({"rules":q["rules"]}),
             };
-            lumi_shared::runtime::patch_routing(&mut db["routing"], &patch)?;
+            lumi_shared::runtime::patch_routing(settings, &patch)?;
         }
         "dns" => {
             let dns = &q["dns"];
-            let config =
+            let parsed =
                 DnsConfig::from_value(dns).map_err(|_| "DNS 参数无效，请检查地址与端口")?;
-            if config.remote_server.port() == 0 || config.direct_server.port() == 0 {
+            if parsed.remote_server.port() == 0 || parsed.direct_server.port() == 0 {
                 return Err(INVALID.into());
             }
-            db["dns"] = dns.clone();
+            settings["fakeIp"] = json!(parsed.fake_ip);
+            for key in ["fakeIpRange", "directServer", "remoteServer"] {
+                if let Some(value) = dns.get(key) {
+                    settings["dns"][key] = value.clone();
+                }
+            }
+            config::validate_portable(settings).map_err(|_| "DNS 参数无效，请检查地址与端口")?;
         }
         _ => return Err(INVALID.into()),
     }
-    let plan = store::plan_with_tailscale(
-        dir,
-        db,
-        tailscale::active_route().as_ref(),
-        store::is_tailscale_only(db),
-    )?;
-    store::save(dir, db)?;
-    if start_ts {
-        let _ = tailscale::ensure_running(dir);
-    } else if stop_ts {
-        tailscale::stop_and_disable(dir);
+    let plan = store::plan(dir, &next, tailscale::active_route(dir).as_ref())?;
+    store::save(dir, &mut next)?;
+    *db = next;
+    match helper {
+        // The card stays selected and shows the reason when this fails.
+        state::Helper::Start => {
+            if let Err(e) = tailscale::manager(dir)?.ensure_enabled_and_running() {
+                log("error", &e);
+            }
+        }
+        state::Helper::Stop => tailscale::manager(dir)?.disable_and_stop(),
+        state::Helper::Keep => (),
     }
     if let Some(live) = live {
         // The session lock serializes all mutations. Membership was checked before commit.
@@ -300,7 +312,7 @@ fn probe_runtime() -> Result<&'static tokio::runtime::Runtime, String> {
 
 fn probe_pool(
     dir: &Path,
-    db: &Value,
+    db: &Store,
     live_pool: Option<Arc<OutboundPool>>,
     name: Option<&str>,
 ) -> Result<Arc<OutboundPool>, String> {
@@ -330,12 +342,7 @@ pub fn request(dir: &Path, q: &Value) -> Result<Value, String> {
             drop(guard);
             let res = tailscale::apply_config(dir, q)?;
             if let Some(live) = live
-                && let Ok(plan) = store::plan_with_tailscale(
-                    dir,
-                    &db,
-                    tailscale::active_route().as_ref(),
-                    store::is_tailscale_only(&db),
-                )
+                && let Ok(plan) = store::plan(dir, &db, tailscale::active_route(dir).as_ref())
             {
                 live.pool.router().replace_plan(plan);
             }
@@ -344,19 +351,19 @@ pub fn request(dir: &Path, q: &Value) -> Result<Value, String> {
         }
         "tailscale_login" => {
             drop(guard);
-            let res = tailscale::login(dir)?;
+            let (res, _) = tailscale::manager(dir)?.login()?;
             log("info", "已发起内置 Tailscale 登录");
             return Ok(res);
         }
         "tailscale_logout" => {
             drop(guard);
-            let res = tailscale::logout(dir)?;
+            let (res, _) = tailscale::manager(dir)?.logout()?;
             log("info", "已退出内置 Tailscale");
             return Ok(res);
         }
         "tailscale_ping" => {
             drop(guard);
-            return tailscale::ping(text(q, "ip")?);
+            return tailscale::manager(dir)?.ping(text(q, "ip")?);
         }
         "update_check" => {
             drop(guard);
@@ -373,7 +380,7 @@ pub fn request(dir: &Path, q: &Value) -> Result<Value, String> {
             return Ok(res);
         }
         "backup_export" => {
-            let raw = routing::export(dir, db)?;
+            let raw = routing::export(dir, &db)?;
             drop(guard);
             log("info", "已导出移动端配置备份");
             return Ok(json!({"backup": raw}));
@@ -386,17 +393,20 @@ pub fn request(dir: &Path, q: &Value) -> Result<Value, String> {
             if raw.is_empty() {
                 return Err("请先粘贴备份 JSON".into());
             }
-            let mut incoming: Value =
+            let incoming: Value =
                 serde_json::from_str(raw).map_err(|_| "备份格式无效，请检查 JSON 内容")?;
-            let next_rev = db["revision"].as_u64().unwrap_or(0);
-            incoming["revision"] = json!(next_rev);
-            routing::restore(dir, &mut incoming)?;
+            let was_tailscale = db.active_is_tailscale();
+            routing::restore(dir, &mut db, &incoming)?;
+            if state::Helper::after(was_tailscale, db.active_is_tailscale()) == state::Helper::Stop
+            {
+                tailscale::manager(dir)?.disable_and_stop();
+            }
             log("info", "已从备份恢复移动端配置");
             return Ok(json!({"restored": true}));
         }
         _ => {}
     }
-    if q["revision"] != db["revision"] {
+    if q["revision"] != db.revision {
         return Err("配置已变化，请刷新后重试".into());
     }
     if routing::handles(op) {
@@ -409,23 +419,12 @@ pub fn request(dir: &Path, q: &Value) -> Result<Value, String> {
             return Err("请输入域名或 IPv4 地址".into());
         }
         let target = Target::from_address(&format!("{host}:443")).ok_or(INVALID)?;
-        let active = store::active(&db).ok();
-        let protocol = active
-            .and_then(|p| {
-                p["items"]
-                    .as_array()?
-                    .iter()
-                    .find(|item| item["name"] == p["selected"])?["protocol"]
-                    .as_str()
-            })
-            .unwrap_or("");
-        let decision = store::plan_with_tailscale(
-            dir,
-            &db,
-            tailscale::active_route().as_ref(),
-            store::is_tailscale_only(&db),
-        )?
-        .evaluate_for(protocol, NetProto::Tcp, &target);
+        let protocol = state::selected_protocol(&db.settings, &db.profiles);
+        let decision = store::plan(dir, &db, tailscale::active_route(dir).as_ref())?.evaluate_for(
+            protocol,
+            NetProto::Tcp,
+            &target,
+        );
         return Ok(json!({"action":decision.action.label(),"rule":decision.rule_label}));
     }
     if op == "probe_all" {
@@ -478,9 +477,8 @@ pub fn request(dir: &Path, q: &Value) -> Result<Value, String> {
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
             .or_else(|| {
-                store::active(&db)
-                    .ok()
-                    .and_then(|p| p["selected"].as_str())
+                db.active()
+                    .and_then(|p| p["selectedNode"].as_str())
                     .map(ToOwned::to_owned)
             })
             .ok_or_else(|| "请先激活配置并选择节点".to_owned())?;
@@ -554,16 +552,18 @@ pub fn request(dir: &Path, q: &Value) -> Result<Value, String> {
         if guard.is_some() {
             return Err(STOP.into());
         }
-        let p = &db["profiles"][store::index(&db, &q["id"])?];
-        let url = text(p, "source").map_err(|_| "本地配置请重新导入")?;
+        let i = state::position(&db.profiles, text(q, "id")?).ok_or("请选择有效配置")?;
+        let p = db.profiles[i].clone();
+        text(&p, "url").map_err(|_| "本地配置请重新导入")?;
         drop(guard);
-        let new = profile::report(url).map_err(|_| "订阅更新失败，已保留原配置")?;
+        let new = profile::subscription::refresh_for_pool(&p)
+            .map_err(|_| "订阅更新失败，已保留原配置")?;
         if new["warnings"].as_array().is_some_and(|a| !a.is_empty()) {
             return Err("更新包含安全警告，请手动重新导入并确认".into());
         }
         report = Some(new);
         guard = SESSION.lock().map_err(|_| INVALID)?;
-        if store::read(dir)?["revision"] != db["revision"] {
+        if store::read(dir)?.revision != db.revision {
             return Err("配置已变化，请重试".into());
         }
     }

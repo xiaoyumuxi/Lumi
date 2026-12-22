@@ -49,13 +49,17 @@ fn start(dir: PathBuf, fd: OwnedFd) -> Result<(), String> {
             };
             rt.block_on(async move {
                 let Ok(db)=store::read(&dir) else{return};
-                if store::active_is_tailscale(&db) {
-                    let _ = tailscale::ensure_running(&dir);
+                let Ok(helper) = tailscale::manager(&dir) else { return };
+                if db.active_is_tailscale() {
+                    if let Err(e) = helper.ensure_enabled_and_running() {
+                        control::log("error", &e);
+                        return;
+                    }
                 } else {
-                    let _ = tailscale::ensure_running_if_enabled(&dir);
+                    helper.resume_if_enabled();
                 }
                 let Ok(pool)=store::pool(&dir,&db,None) else{return};
-                let Ok(config)=rill::dns::DnsConfig::from_value(&db["dns"]) else{return};
+                let Ok(config)=rill::dns::DnsConfig::from_value(&db.dns()) else{return};
                 let live=control::Live::new(pool);
                 tokio::select! {
                     _=&mut stopped=>(),

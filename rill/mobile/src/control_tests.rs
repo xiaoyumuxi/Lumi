@@ -4,11 +4,14 @@ const RAW: &str = "proxies:
   - {name: A, type: hy2, server: hidden.invalid, port: 443, password: test-marker}
   - {name: B, type: hy2, server: hidden.invalid, port: 443, password: test-marker}";
 
-fn import(dir: &Path) {
+/// Import the sample subscription and return its id.
+fn import(dir: &Path) -> String {
     let mut report: Value = serde_json::from_str(&profile::preview(RAW).unwrap()).unwrap();
     report["sourceUrl"] = json!("https://example.invalid/sub?key=private-marker");
     report["used"] = json!(123);
     profile::import(dir, &report.to_string(), "A").unwrap();
+    let db = store::read(dir).unwrap();
+    db.settings["activeProfileId"].as_str().unwrap().to_owned()
 }
 
 #[test]
@@ -16,9 +19,9 @@ fn mobile_rrs_survives_rotation_and_restarts() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = &tmp.path().join("files");
     std::fs::create_dir(dir).unwrap();
-    import(dir);
+    let first = import(dir);
     let send = |mut v: Value| {
-        v["revision"] = store::read(dir).unwrap()["revision"].clone();
+        v["revision"] = json!(store::read(dir).unwrap().revision);
         request(dir, &v)
     };
     send(json!({"op":"setImport","name":"work","source":"DOMAIN-SUFFIX,internal.example"}))
@@ -26,7 +29,7 @@ fn mobile_rrs_survives_rotation_and_restarts() {
     let file = tmp.path().join("no_backup/rulesets/work.rrs");
     assert!(file.is_file());
     send(json!({"op":"planCreate","id":"office","name":"工作"})).unwrap();
-    send(json!({"op":"planBind","profile":"m1","id":"office"})).unwrap();
+    send(json!({"op":"planBind","profile":first,"id":"office"})).unwrap();
     send(json!({"op":"rules","rules":[{"type":"RULE-SET","payload":"work","target":"REJECT"}]}))
         .unwrap();
     send(json!({"op":"mode","mode":"rule"})).unwrap();
@@ -58,13 +61,13 @@ fn mobile_rrs_survives_rotation_and_restarts() {
     assert_eq!(
         request(
             restored.path(),
-            &json!({"op":"match","host":"a.internal.example","revision":restored_db["revision"]})
+            &json!({"op":"match","host":"a.internal.example","revision":restored_db.revision})
         )
         .unwrap()["action"],
         "REJECT"
     );
     let mut corrupt: Value = serde_json::from_str(backup["backup"].as_str().unwrap()).unwrap();
-    corrupt["routing"]["defaultRuleProfile"] = json!("missing");
+    corrupt["settings"]["defaultRuleProfile"] = json!("missing");
     let clean = tempfile::tempdir().unwrap();
     assert!(
         request(
@@ -86,7 +89,7 @@ fn mobile_rrs_survives_rotation_and_restarts() {
     mutate(
         dir,
         &mut db,
-        &json!({"op":"update","id":"m1"}),
+        &json!({"op":"update","id":first}),
         None,
         Some(profile::report(RAW).unwrap()),
     )
@@ -97,9 +100,9 @@ fn mobile_rrs_survives_rotation_and_restarts() {
     send(json!({"op":"planDefault","id":"office"})).unwrap();
     assert_eq!(check(), "REJECT");
     send(json!({"op":"planDefault","id":"global"})).unwrap();
-    send(json!({"op":"activate","id":"m1"})).unwrap();
+    send(json!({"op":"activate","id":first})).unwrap();
     assert_eq!(check(), "REJECT");
-    send(json!({"op":"planBind","profile":"m1","id":""})).unwrap();
+    send(json!({"op":"planBind","profile":first,"id":""})).unwrap();
     assert!(send(json!({"op":"setDelete","name":"work"})).is_err());
     send(json!({"op":"planDelete","id":"office"})).unwrap();
     send(json!({"op":"setDelete","name":"work"})).unwrap();
@@ -112,7 +115,7 @@ fn protocol_routing_reload_and_preview() {
     let dir = tmp.path();
     import(dir);
     let send = |mut v: Value| {
-        v["revision"] = store::read(dir).unwrap()["revision"].clone();
+        v["revision"] = json!(store::read(dir).unwrap().revision);
         request(dir, &v).unwrap()
     };
     send(json!({"op":"rules","rules":[{"type":"MATCH","target":"REJECT"}]}));
@@ -131,7 +134,7 @@ fn abi_snapshots_are_public_and_revision_checked() {
     }
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
-    import(dir);
+    let id = import(dir);
     let invoke = |bytes: &[u8]| -> Value {
         let mut out = Vec::<u8>::new();
         unsafe {
@@ -147,8 +150,8 @@ fn abi_snapshots_are_public_and_revision_checked() {
             "private-marker",
             "test-marker",
             "hidden.invalid",
-            "payload",
-            "sourceUrl",
+            "rawConfig",
+            "example.invalid/sub",
         ] {
             assert!(!s.contains(marker));
         }
@@ -168,9 +171,9 @@ fn abi_snapshots_are_public_and_revision_checked() {
     request(dir, &q).unwrap();
     assert!(request(dir, &q).is_err());
     let db = store::read(dir).unwrap();
-    assert_eq!(store::active(&db).unwrap()["selected"], "B");
-    request(dir, &json!({"op":"delete","id":"m1","revision":2})).unwrap();
-    assert!(store::active(&store::read(dir).unwrap()).is_err());
+    assert_eq!(db.active().unwrap()["selectedNode"], "B");
+    request(dir, &json!({"op":"delete","id":id,"revision":2})).unwrap();
+    assert!(store::read(dir).unwrap().active().is_none());
 }
 
 #[test]
@@ -183,7 +186,7 @@ fn migration_and_delete_do_not_resurrect_credentials() {
     let old = profile::subscription::nodes(RAW).unwrap().remove(0).1;
     fs::write(&legacy, old.to_string()).unwrap();
     let db = store::read(&dir).unwrap();
-    assert_eq!(store::active(&db).unwrap()["selected"], "A");
+    assert_eq!(db.active().unwrap()["selectedNode"], "A");
     assert!(!legacy.exists());
     let path = tmp.path().join("no_backup/rill-mobile-v2.json");
     let v2 = dir.join("rill-mobile-v2.json");
@@ -192,11 +195,11 @@ fn migration_and_delete_do_not_resurrect_credentials() {
     assert!(!v2.exists());
     request(
         &dir,
-        &json!({"op":"delete","id":"m1","revision":db["revision"]}),
+        &json!({"op":"delete","id":db.settings["activeProfileId"],"revision":db.revision}),
     )
     .unwrap();
     assert!(!fs::read_to_string(&path).unwrap().contains("test-marker"));
-    assert_eq!(store::read(&dir).unwrap()["profiles"], json!([]));
+    assert_eq!(store::read(&dir).unwrap().profiles, Vec::<Value>::new());
     fs::write(&path, r#"{"profiles":[],"routing":{"rules":[]}}"#).unwrap();
     assert!(store::read(&dir).is_err());
 }
@@ -255,7 +258,7 @@ fn dns_and_rules_fail_closed() {
     let dns = json!({"fakeIp":true,"fakeIpRange":"198.18.0.0/16","directServer":"192.0.2.1:5353","remoteServer":"192.0.2.2:53"});
     request(dir, &json!({"op":"dns","dns":dns,"revision":0})).unwrap();
     let db = store::read(dir).unwrap();
-    assert_eq!(db["dns"], dns);
+    assert_eq!(db.dns(), dns);
     for mut q in [
         json!({"op":"dns","dns":{"fakeIpRange":"bad"}}),
         json!({"op":"dns","dns":{"remoteServer":"192.0.2.2:0"}}),
@@ -271,24 +274,35 @@ fn dns_and_rules_fail_closed() {
 }
 
 #[tokio::test]
-async fn offline_refresh_preserves_selection_and_other_profiles() {
+async fn offline_refresh_preserves_active_selection_and_other_profiles() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
-    import(dir);
-    import(dir);
-    let q = json!({"op":"update","id":"m1"});
+    let first = import(dir);
+    let second = import(dir);
+    assert_ne!(first, second);
+    let q = |id: &str| json!({"op":"update","id":id});
+    let missing = || Some(profile::report(&RAW.replace("name: A", "name: C")).unwrap());
     let mut db = store::read(dir).unwrap();
     let report = profile::report(&RAW.replace("name: B", "name: X/Y")).unwrap();
     assert_eq!(report["names"], json!(["A"]));
-    mutate(dir, &mut db, &q, None, Some(report)).unwrap();
-    assert_eq!(db["active"], "m2");
+    mutate(dir, &mut db, &q(&first), None, Some(report)).unwrap();
+    assert_eq!(db.settings["activeProfileId"], second);
+    // The active profile keeps its node or nothing changes at all.
     let before = db.clone();
-    let missing = profile::report(&RAW.replace("name: A", "name: C")).unwrap();
-    assert!(mutate(dir, &mut db, &q, None, Some(missing)).is_err());
+    assert!(mutate(dir, &mut db, &q(&second), None, missing()).is_err());
+    assert_eq!(db, before);
     assert_eq!(store::read(dir).unwrap(), before);
-    request(dir, &json!({"op":"activate","id":"m1","revision":3})).unwrap();
+    // An inactive one falls back to the first node, as on desktop.
+    mutate(dir, &mut db, &q(&first), None, missing()).unwrap();
+    assert_eq!(db.profiles[0]["selectedNode"], "C");
+    assert_eq!(db.profiles[1], before.profiles[1]);
+    request(
+        dir,
+        &json!({"op":"activate","id":first,"revision":db.revision}),
+    )
+    .unwrap();
     let pool = store::pool(dir, &store::read(dir).unwrap(), None).unwrap();
-    assert_eq!(pool.node_names(), vec!["A"]);
+    assert_eq!(pool.active_name(), "C");
 }
 
 #[tokio::test]
@@ -344,11 +358,15 @@ async fn hot_changes_commit_before_switching() {
 fn tailscale_profile_card_switches_and_disables_helper() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
-    import(dir);
+    let first = import(dir);
+    let enabled = || {
+        let status = tailscale::manager(dir).unwrap().status_snapshot().0;
+        status["enabled"] == true
+    };
 
     let db = store::read(dir).unwrap();
-    assert!(!store::active_is_tailscale(&db));
-    let rev = db["revision"].as_u64().unwrap();
+    assert!(!db.active_is_tailscale());
+    let rev = db.revision;
 
     // Add Tailscale profile card and activate it.
     request(
@@ -357,25 +375,25 @@ fn tailscale_profile_card_switches_and_disables_helper() {
     )
     .unwrap();
     let db = store::read(dir).unwrap();
-    assert!(store::active_is_tailscale(&db));
-    assert_eq!(db["profiles"].as_array().unwrap().len(), 2);
-    let ts_id = db["active"].as_str().unwrap().to_owned();
+    assert!(db.active_is_tailscale());
+    assert_eq!(db.profiles.len(), 2);
+    let ts_id = db.settings["activeProfileId"].as_str().unwrap().to_owned();
     assert_eq!(
-        store::active(&db).unwrap()["format"],
-        store::TAILSCALE_FORMAT
+        db.active().unwrap()["format"],
+        config::TAILSCALE_PROFILE_FORMAT
     );
-    assert!(tailscale::load_config(dir).enabled);
+    assert!(enabled());
 
     // Calling add_tailscale_profile again reuses the existing card.
-    let rev = db["revision"].as_u64().unwrap();
+    let rev = db.revision;
     request(
         dir,
         &json!({"op": "add_tailscale_profile", "revision": rev}),
     )
     .unwrap();
     let db = store::read(dir).unwrap();
-    assert_eq!(db["profiles"].as_array().unwrap().len(), 2);
-    assert_eq!(db["active"], ts_id);
+    assert_eq!(db.profiles.len(), 2);
+    assert_eq!(db.settings["activeProfileId"], ts_id);
 
     // Snapshot reports tailscaleOnly = true.
     let snap = request(dir, &json!({"op": "snapshot", "tab": 0})).unwrap();
@@ -383,9 +401,9 @@ fn tailscale_profile_card_switches_and_disables_helper() {
     assert_eq!(snap["status"]["activeProfileId"], ts_id);
 
     // Verify rule routing with/without Exit Node in Tailscale-only mode.
-    let rev = db["revision"].as_u64().unwrap();
+    let rev = db.revision;
     request(dir, &json!({"op": "mode", "mode": "rule", "revision": rev})).unwrap();
-    let rev = store::read(dir).unwrap()["revision"].as_u64().unwrap();
+    let rev = store::read(dir).unwrap().revision;
     request(
         dir,
         &json!({
@@ -396,16 +414,17 @@ fn tailscale_profile_card_switches_and_disables_helper() {
     )
     .unwrap();
     let db = store::read(dir).unwrap();
-    let ts_no_exit = tailscale::TailscaleRoute {
+    let ts_no_exit = config::TailscaleRouteConfig {
         socks_addr: "127.0.0.1:1055".into(),
-        accept_routes: true,
         exit_node: false,
-        advertised_subnets: vec![],
+        subnets: vec![],
     };
     // Global/direct must not bypass higher priority tailnet rules.
     for (mode, fallback) in [("global", "GLOBAL"), ("direct", "DIRECT")] {
-        let settings = json!({"routing":{"mode":mode,"rules":[]}});
-        let plan = store::plan_with_tailscale(dir, &settings, Some(&ts_no_exit), false).unwrap();
+        let mut proxy = db.clone();
+        proxy.settings["activeProfileId"] = json!(first);
+        proxy.settings["mode"] = json!(mode);
+        let plan = store::plan(dir, &proxy, Some(&ts_no_exit)).unwrap();
         for (host, expected) in [
             ("box.tail.ts.net:443", "TAILSCALE"),
             ("example.org:443", fallback),
@@ -418,7 +437,7 @@ fn tailscale_profile_card_switches_and_disables_helper() {
             );
         }
     }
-    let plan_no_exit = store::plan_with_tailscale(dir, &db, Some(&ts_no_exit), true).unwrap();
+    let plan_no_exit = store::plan(dir, &db, Some(&ts_no_exit)).unwrap();
     assert_eq!(
         plan_no_exit
             .evaluate(
@@ -440,11 +459,11 @@ fn tailscale_profile_card_switches_and_disables_helper() {
         "TAILSCALE"
     );
 
-    let ts_with_exit = tailscale::TailscaleRoute {
+    let ts_with_exit = config::TailscaleRouteConfig {
         exit_node: true,
         ..ts_no_exit
     };
-    let plan_with_exit = store::plan_with_tailscale(dir, &db, Some(&ts_with_exit), true).unwrap();
+    let plan_with_exit = store::plan(dir, &db, Some(&ts_with_exit)).unwrap();
     assert_eq!(
         plan_with_exit
             .evaluate(
@@ -467,26 +486,83 @@ fn tailscale_profile_card_switches_and_disables_helper() {
     );
 
     // Switching back to normal subscription disables Tailscale helper automatically.
-    let rev = db["revision"].as_u64().unwrap();
-    request(dir, &json!({"op": "activate", "id": "m1", "revision": rev})).unwrap();
+    let rev = db.revision;
+    request(
+        dir,
+        &json!({"op": "activate", "id": first, "revision": rev}),
+    )
+    .unwrap();
     let db = store::read(dir).unwrap();
-    assert!(!store::active_is_tailscale(&db));
-    assert!(!tailscale::load_config(dir).enabled);
+    assert!(!db.active_is_tailscale());
+    assert!(!enabled());
     let snap = request(dir, &json!({"op": "snapshot", "tab": 0})).unwrap();
     assert_eq!(snap["status"]["tailscaleOnly"], false);
 
     // Re-activating then deleting the Tailscale card cleans up and disables helper.
-    let rev = db["revision"].as_u64().unwrap();
+    let rev = db.revision;
     request(
         dir,
         &json!({"op": "activate", "id": ts_id, "revision": rev}),
     )
     .unwrap();
-    assert!(tailscale::load_config(dir).enabled);
-    let rev = store::read(dir).unwrap()["revision"].as_u64().unwrap();
+    assert!(enabled());
+    let rev = store::read(dir).unwrap().revision;
     request(dir, &json!({"op": "delete", "id": ts_id, "revision": rev})).unwrap();
     let db = store::read(dir).unwrap();
-    assert_eq!(db["profiles"].as_array().unwrap().len(), 1);
-    assert_eq!(db["active"], "");
-    assert!(!tailscale::load_config(dir).enabled);
+    assert_eq!(db.profiles.len(), 1);
+    assert_eq!(db.settings["activeProfileId"], "");
+    assert!(!enabled());
+}
+
+/// A document written by the previous release opens unchanged, keeps working
+/// after its first edit, and its backups can still be restored.
+#[test]
+fn previous_release_documents_are_migrated() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let payload = profile::report(RAW).unwrap()["payload"].clone();
+    let nodes = json!([{"name":"A","protocol":"Hysteria2"},{"name":"B","protocol":"Hysteria2"}]);
+    let old = json!({
+        "profiles": [{"id":"m4","name":"m4 · B","format":"Clash","payload":payload,
+            "source":"https://example.invalid/sub?key=private-marker","hasUrl":true,"nodes":2,
+            "items":nodes,"selected":"B","expire":null,"total":100,"used":123,"skipped":1,
+            "ruleProfileId":"office"}],
+        "active":"m4","next":5,"revision":41,
+        "routing":{"mode":"rule","rules":[],"protocolRouting":{"VLESS":false},
+            "ruleProfiles":[{"id":"office","name":"工作",
+                "rules":[{"type":"MATCH","target":"REJECT"}]}]},
+        "dns":{"fakeIp":true,"fakeIpRange":"198.18.0.0/16",
+            "directServer":"192.0.2.1:53","remoteServer":"192.0.2.2:53"}
+    });
+    let file = dir.join("rill-mobile-v2.json");
+    std::fs::write(&file, old.to_string()).unwrap();
+    let db = store::read(dir).unwrap();
+    assert_eq!(db.revision, 41);
+    assert_eq!(db.dns(), old["dns"]);
+    // Reading alone does not rewrite the file.
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), old.to_string());
+    let snap = request(dir, &json!({"op":"snapshot","tab":2})).unwrap();
+    let card = &snap["profiles"]["profiles"][0];
+    assert_eq!(card["items"], nodes);
+    assert_eq!(card["hasUrl"], true);
+    assert_eq!(card["used"], 123);
+    assert_eq!(snap["nodes"]["selectedNode"], "B");
+    assert!(!snap.to_string().contains("private-marker"));
+    let check = json!({"op":"match","host":"example.org","revision":41});
+    assert_eq!(request(dir, &check).unwrap()["action"], "REJECT");
+
+    request(dir, &json!({"op":"select","name":"A","revision":41})).unwrap();
+    let db = store::read(dir).unwrap();
+    assert_eq!(db.revision, 42);
+    assert_eq!(db.active().unwrap()["selectedNode"], "A");
+    assert_eq!(db.settings["protocolRouting"], json!({"VLESS":false}));
+
+    let other = tempfile::tempdir().unwrap();
+    request(
+        other.path(),
+        &json!({"op":"backup_import","raw":old.to_string()}),
+    )
+    .unwrap();
+    let restored = store::read(other.path()).unwrap();
+    assert_eq!(restored.active().unwrap()["selectedNode"], "B");
 }

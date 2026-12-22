@@ -1,4 +1,6 @@
+//! Android persistence around the settings/profiles model shared with desktop.
 use super::*;
+use lumi_shared::{backup, config, state};
 use rill::{
     dns::DnsConfig,
     pool::{OutboundPool, build_node, protocol_info},
@@ -8,63 +10,72 @@ use serde_json::Value;
 use std::fs;
 
 const STORE: &str = "rill-mobile-v2.json";
+const LEGACY: &str = "rill-mobile-node.json";
+/// The old document had no `schema`; it is converted when read and replaced by
+/// the first change, so an unchanged file still opens in the previous release.
+const SCHEMA: u64 = 3;
 const LIMIT: usize = 16 << 20;
 const INVALID: &str = "移动配置无效";
 const SAVE: &str = "无法保存移动配置";
-pub const TAILSCALE_FORMAT: &str = "Tailscale";
 
-pub fn is_tailscale_profile(p: &Value) -> bool {
-    p["format"] == TAILSCALE_FORMAT
+#[derive(Clone, PartialEq)]
+#[cfg_attr(test, derive(Debug))]
+pub struct Store {
+    pub revision: u64,
+    pub settings: Value,
+    pub profiles: Vec<Value>,
 }
 
-pub fn active_is_tailscale(db: &Value) -> bool {
-    active(db).is_ok_and(is_tailscale_profile)
-}
-
-pub fn is_tailscale_only(db: &Value) -> bool {
-    active(db).map_or(true, is_tailscale_profile)
-}
-
-pub fn add_tailscale_profile(db: &mut Value) -> Result<String, String> {
-    if let Some(existing) = db["profiles"]
-        .as_array()
-        .ok_or(INVALID)?
-        .iter()
-        .find(|p| is_tailscale_profile(p))
-        .and_then(|p| p["id"].as_str())
-    {
-        let id = existing.to_owned();
-        db["active"] = json!(id);
-        return Ok(id);
+impl Default for Store {
+    fn default() -> Self {
+        let dns = DnsConfig::default();
+        Self {
+            revision: 0,
+            settings: json!({
+                "mode": "global", "rules": [], "activeProfileId": "", "fakeIp": dns.fake_ip,
+                "dns": {
+                    "fakeIpRange": dns.fake_ip_v4_cidr,
+                    "directServer": dns.direct_server.to_string(),
+                    "remoteServer": dns.remote_server.to_string(),
+                },
+            }),
+            profiles: Vec::new(),
+        }
     }
-    let next = db["next"].as_u64().ok_or(INVALID)?;
-    db["next"] = json!(next.checked_add(1).ok_or(INVALID)?);
-    let id = format!("m{next}");
-    let item = json!({
-        "id": id,
-        "name": "Tailscale",
-        "format": TAILSCALE_FORMAT,
-        "payload": "",
-        "source": null,
-        "hasUrl": false,
-        "nodes": 1,
-        "items": [{"name": "TAILSCALE", "protocol": "Tailscale"}],
-        "selected": "TAILSCALE",
-        "expire": null,
-        "total": null,
-        "used": null,
-        "skipped": 0
-    });
-    db["profiles"].as_array_mut().ok_or(INVALID)?.push(item);
-    db["active"] = json!(id);
-    Ok(id)
+}
+
+impl Store {
+    pub fn active(&self) -> Option<&Value> {
+        state::active(&self.settings, &self.profiles)
+    }
+    pub fn active_is_tailscale(&self) -> bool {
+        config::active_is_tailscale(&self.settings, &self.profiles)
+    }
+    pub fn dns(&self) -> Value {
+        config::dns_document(&self.settings, self.settings["fakeIp"] == true)
+    }
+
+    fn parse(mut doc: Value) -> Result<Self, String> {
+        let revision = doc["revision"].as_u64().ok_or(INVALID)?;
+        if let Some(migrated) = backup::migrate_mobile(&doc) {
+            doc = migrated;
+        } else if doc["schema"] != SCHEMA {
+            return Err(INVALID.into());
+        }
+        let Value::Array(profiles) = doc["profiles"].take() else {
+            return Err(INVALID.into());
+        };
+        Ok(Self {
+            revision,
+            settings: doc["settings"].take(),
+            profiles,
+        })
+    }
 }
 
 pub fn text<'a>(v: &'a Value, key: &str) -> Result<&'a str, String> {
     v[key].as_str().ok_or_else(|| INVALID.into())
 }
-
-const LEGACY: &str = "rill-mobile-node.json";
 
 // JNI and NSH both pass Context.filesDir. Keep secrets out of Auto Backup.
 pub fn private_dir(dir: &Path) -> Result<PathBuf, String> {
@@ -81,48 +92,15 @@ pub fn private_dir(dir: &Path) -> Result<PathBuf, String> {
     Ok(root)
 }
 
-pub fn validate(dir: &Path, db: &Value) -> Result<(), String> {
-    let profiles = db["profiles"].as_array().ok_or(INVALID)?;
-    let next = db["next"].as_u64().ok_or(INVALID)?;
-    let mut ids = std::collections::HashSet::new();
-    if next == 0
-        || !db["revision"].is_u64()
-        || !db["routing"]["rules"].is_array()
-        || !db["routing"]["mode"].is_string()
-    {
-        return Err(INVALID.into());
-    }
-    for p in profiles {
-        let id = text(p, "id")?;
-        if !ids.insert(id)
-            || !id
-                .strip_prefix('m')
-                .and_then(|s| s.parse::<u64>().ok())
-                .is_some_and(|n| n > 0 && n < next)
-        {
-            return Err(INVALID.into());
-        }
-        let items = p["items"].as_array().ok_or(INVALID)?;
-        let selected = text(p, "selected")?;
-        if !p["payload"].is_string()
-            || !items.iter().any(|n| n["name"] == selected)
-            || items
-                .iter()
-                .any(|n| !n["name"].is_string() || !n["protocol"].is_string())
-        {
-            return Err(INVALID.into());
-        }
-    }
-    let current = text(db, "active")?;
-    if !current.is_empty() && !ids.contains(current) {
-        return Err(INVALID.into());
-    }
-    DnsConfig::from_value(&db["dns"]).map_err(|_| INVALID)?;
-    crate::routing::validate(dir, db)?;
+pub fn validate(dir: &Path, db: &Store) -> Result<(), String> {
+    config::validate_portable(&db.settings).map_err(|_| INVALID)?;
+    DnsConfig::from_value(&db.dns()).map_err(|_| INVALID)?;
+    backup::validate_profiles(&db.settings, &db.profiles)?;
+    plan(dir, db, None)?;
     Ok(())
 }
 
-pub fn read(dir: &Path) -> Result<Value, String> {
+pub fn read(dir: &Path) -> Result<Store, String> {
     let root = private_dir(dir)?;
     let path = root.join(STORE);
     let old = dir.join(STORE);
@@ -135,12 +113,12 @@ pub fn read(dir: &Path) -> Result<Value, String> {
         }
         fs::rename(old, &path).map_err(|_| SAVE)?;
     }
-    if let Some(db) = lumi_shared::config::read_json(&path, LIMIT).map_err(|_| INVALID)? {
+    if let Some(doc) = config::read_json(&path, LIMIT).map_err(|_| INVALID)? {
+        let db = Store::parse(doc)?;
         validate(dir, &db)?;
         return Ok(db);
     }
-    let dns = DnsConfig::default();
-    let mut db = json!({"profiles":[],"active":"","next":1,"revision":0,"routing":{"mode":"global","rules":[]},"dns":{"fakeIp":dns.fake_ip,"fakeIpRange":dns.fake_ip_v4_cidr,"directServer":dns.direct_server.to_string(),"remoteServer":dns.remote_server.to_string()}});
+    let mut db = Store::default();
     let legacy = dir.join(LEGACY);
     if legacy.try_exists().map_err(|_| INVALID)? {
         let meta = fs::symlink_metadata(&legacy).map_err(|_| INVALID)?;
@@ -151,118 +129,58 @@ pub fn read(dir: &Path) -> Result<Value, String> {
         let [(node, _)]: [_; 1] = profile::subscription::nodes(&raw)?
             .try_into()
             .map_err(|_| INVALID)?;
-        insert(&mut db, &json!({"payload":raw}), &node.name, None)?;
+        insert(&mut db, &json!({"payload":raw}), &node.name)?;
         save(dir, &mut db)?;
     }
     Ok(db)
 }
 
-pub fn save(dir: &Path, db: &mut Value) -> Result<(), String> {
-    db["revision"] = json!(
-        db["revision"]
-            .as_u64()
-            .ok_or(INVALID)?
-            .checked_add(1)
-            .ok_or(INVALID)?
-    );
+pub fn save(dir: &Path, db: &mut Store) -> Result<(), String> {
+    let revision = db.revision.checked_add(1).ok_or(INVALID)?;
+    let doc = json!({
+        "schema": SCHEMA, "revision": revision,
+        "settings": db.settings, "profiles": db.profiles,
+    });
     let root = private_dir(dir)?;
-    lumi_shared::runtime::save_json(&root.join(STORE), db, LIMIT).map_err(|_| SAVE)?;
+    lumi_shared::runtime::save_json(&root.join(STORE), &doc, LIMIT).map_err(|_| SAVE)?;
+    db.revision = revision;
     // Only retire the old credentials after atomic replacement succeeded.
     let _ = fs::remove_file(dir.join(LEGACY));
     Ok(())
 }
 
-pub fn insert(
-    db: &mut Value,
-    report: &Value,
-    name: &str,
-    replace: Option<&str>,
-) -> Result<(), String> {
-    let raw = text(report, "payload")?;
-    let nodes = profile::subscription::nodes(raw)?;
-    if nodes
+/// Store a previewed subscription and make it active.
+pub fn insert(db: &mut Store, report: &Value, name: &str) -> Result<state::Helper, String> {
+    let payload = text(report, "payload")?;
+    if profile::subscription::nodes(payload)?
         .iter()
-        .skip(1)
         .any(|(n, _)| !rill::pool::valid_node_name(&n.name))
     {
         return Err(INVALID.into());
     }
-    let list: Vec<_> = nodes
-        .iter()
-        .map(|(node, _)| json!({"name":node.name,"protocol":protocol_info(&node.args).0}))
-        .collect();
-    if !list.iter().any(|n| n["name"] == name) {
-        return Err("所选节点已不存在，原配置未变更，请重新导入".into());
-    }
-    let source = report["sourceUrl"].as_str();
-    if let Some(link) = source
-        && !reqwest::Url::parse(link).is_ok_and(|u| profile::subscription::allowed(&u))
-    {
-        return Err(INVALID.into());
-    }
-    let format = if serde_json::from_str::<Value>(raw).is_ok_and(|v| v["outbounds"].is_array()) {
-        "sing-box"
-    } else {
-        "Clash"
+    let source = state::Source {
+        payload,
+        node: name,
+        name: None,
+        url: report["sourceUrl"].as_str(),
+        stats: report["sourceStats"].clone(),
+        usage: profile::subscription::UserInfo::from_report(report),
+        skipped: report["skipped"].as_array().map_or(0, Vec::len) as u64,
     };
-    let id = if let Some(id) = replace {
-        id.to_owned()
-    } else {
-        let next = db["next"].as_u64().ok_or(INVALID)?;
-        db["next"] = json!(next.checked_add(1).ok_or(INVALID)?);
-        format!("m{next}")
-    };
-    let item = json!({"id":id,"name":format!("{id} · {name}"),"format":format,"payload":raw,"source":source,"hasUrl":source.is_some(),"nodes":list.len(),"items":list,"selected":name,"expire":report["expire"].as_u64(),"total":report["total"].as_u64(),"used":report["used"].as_u64(),"skipped":report["skipped"].as_array().map_or(0,Vec::len)});
-    let profiles = db["profiles"].as_array_mut().ok_or(INVALID)?;
-    if replace.is_some() {
-        let current = profiles.iter_mut().find(|p| p["id"] == id).ok_or(INVALID)?;
-        let mut item = item;
-        if let Some(binding) = current.get("ruleProfileId") {
-            item["ruleProfileId"] = binding.clone();
-        }
-        *current = item;
-    } else {
-        profiles.push(item);
-        db["active"] = json!(id);
-    }
-    Ok(())
+    let item = state::subscription_profile(&db.profiles, source, rill::tracker::now_ms())?;
+    let id = text(&item, "id")?.to_owned();
+    db.profiles.push(item);
+    Ok(state::activate(&mut db.settings, &db.profiles, &id)?)
 }
 
-pub fn index(db: &Value, id: &Value) -> Result<usize, String> {
-    db["profiles"]
-        .as_array()
-        .ok_or(INVALID)?
-        .iter()
-        .position(|p| p["id"] == *id)
-        .ok_or_else(|| "请选择有效配置".into())
-}
-pub fn active(db: &Value) -> Result<&Value, String> {
-    Ok(&db["profiles"][index(db, &db["active"])?])
-}
-
-pub fn plan_with_tailscale(
+pub fn plan(
     dir: &Path,
-    db: &Value,
-    ts: Option<&crate::tailscale::TailscaleRoute>,
-    tailscale_only: bool,
+    db: &Store,
+    ts: Option<&config::TailscaleRouteConfig>,
 ) -> Result<RulePlan, String> {
     let root = private_dir(dir)?;
-    let settings = crate::routing::resolved(db);
-    let routing = if let Some(ts) = ts {
-        let route = lumi_shared::config::TailscaleRouteConfig {
-            socks_addr: ts.socks_addr.clone(),
-            subnets: if ts.accept_routes {
-                ts.advertised_subnets.clone()
-            } else {
-                Vec::new()
-            },
-            exit_node: ts.exit_node,
-        };
-        lumi_shared::config::routing_with_tailscale(&root, &settings, &route, tailscale_only)?
-    } else {
-        lumi_shared::config::routing_document(&settings, &root, None)?
-            .unwrap_or_else(|| json!({"mode":"global","rules":[]}))
-    };
+    let routing = config::effective_routing_document(&db.settings, &db.profiles, &root, ts)?
+        .unwrap_or_else(|| json!({"mode":"global","rules":[]}));
     let plan = lumi_shared::runtime::compile(&routing).map_err(|_| "规则或模式无效")?;
     if plan.rules.iter().any(|r| {
         !matches!(
@@ -275,16 +193,16 @@ pub fn plan_with_tailscale(
     Ok(plan)
 }
 
-pub fn pool(dir: &Path, db: &Value, only: Option<&str>) -> Result<Arc<OutboundPool>, String> {
+pub fn pool(dir: &Path, db: &Store, only: Option<&str>) -> Result<Arc<OutboundPool>, String> {
     let ts_route = if only.is_none() || only == Some("TAILSCALE") {
-        crate::tailscale::active_route()
+        crate::tailscale::active_route(dir)
     } else {
         None
     };
-    let active_proxy = active(db).ok().filter(|p| !is_tailscale_profile(p));
+    let active_proxy = db.active().filter(|p| !config::is_tailscale_profile(p));
     let mut pool: Option<Arc<OutboundPool>> = None;
     if let Some(p) = active_proxy {
-        for (node, _) in profile::subscription::nodes(text(p, "payload")?)? {
+        for (node, _) in profile::subscription::nodes(text(p, "rawConfig")?)? {
             if only.is_some_and(|name| name != node.name) {
                 continue;
             }
@@ -325,16 +243,12 @@ pub fn pool(dir: &Path, db: &Value, only: Option<&str>) -> Result<Arc<OutboundPo
 
     let pool = pool.ok_or(INVALID)?;
     if let Some(p) = active_proxy {
-        pool.select("GLOBAL", only.unwrap_or(text(p, "selected")?))
+        pool.select("GLOBAL", only.unwrap_or(text(p, "selectedNode")?))
             .map_err(|_| INVALID)?;
     } else {
         pool.select("GLOBAL", "TAILSCALE").map_err(|_| INVALID)?;
     }
-    pool.router().replace_plan(plan_with_tailscale(
-        dir,
-        db,
-        ts_route.as_ref(),
-        active_proxy.is_none(),
-    )?);
+    pool.router()
+        .replace_plan(plan(dir, db, ts_route.as_ref())?);
     Ok(pool)
 }

@@ -302,7 +302,8 @@ fn port(v: &Value) -> Option<u16> {
     u16::try_from(v.as_u64()?).ok().filter(|p| *p != 0)
 }
 
-pub fn validate(settings: &Value) -> Result<(), String> {
+/// Settings that every platform stores and understands.
+pub fn validate_portable(settings: &Value) -> Result<(), String> {
     rill::router::protocol_routing(settings)?;
     // Keep dormant desktop preferences from the Go store, never forward them.
     if !only(
@@ -370,6 +371,16 @@ pub fn validate(settings: &Value) -> Result<(), String> {
             return Err(format!("unknown default rule profile: {id}"));
         }
     }
+    policy(settings)?;
+    if let Some(dns) = settings.get("dns") {
+        validate_dns(dns)?;
+    }
+    Ok(())
+}
+
+/// Desktop settings: the shared part plus ports, system proxy and TUN.
+pub fn validate(settings: &Value) -> Result<(), String> {
+    validate_portable(settings)?;
     let system_proxy = network_flag(settings, "systemProxy")?;
     let tun_mode = network_flag(settings, "tunMode")?;
     let _allow_lan = network_flag(settings, "allowLan")?;
@@ -380,7 +391,6 @@ pub fn validate(settings: &Value) -> Result<(), String> {
     if tun_mode && !fake_ip {
         return Err("TUN 模式必须与 FakeIP 一同启用".into());
     }
-    policy(settings)?;
     for route in rill::exit_route::parse_routes(&settings["exitRoute"])? {
         let Some(endpoint) = route.port else {
             continue;
@@ -391,9 +401,6 @@ pub fn validate(settings: &Value) -> Result<(), String> {
         {
             return Err("Exit proxy port conflict".into());
         }
-    }
-    if let Some(dns) = settings.get("dns") {
-        validate_dns(dns)?;
     }
     match (port(&settings["mixedPort"]), port(&settings["apiPort"])) {
         (Some(a), Some(b)) if a != b => Ok(()),
@@ -1023,8 +1030,14 @@ fn pool_dns(settings: &Value) -> Option<Value> {
     if !(fake_ip || tun_mode || override_on) {
         return None;
     }
+    Some(dns_document(settings, fake_ip || tun_mode))
+}
+
+/// Stored DNS preferences in the form Rill's resolver reads.
+pub fn dns_document(settings: &Value, fake_ip: bool) -> Value {
+    let dns = settings.get("dns").and_then(Value::as_object);
     let mut out = serde_json::Map::new();
-    out.insert("fakeIp".into(), json!(fake_ip || tun_mode));
+    out.insert("fakeIp".into(), json!(fake_ip));
     if let Some(range) = dns
         .and_then(|d| d.get("fakeIpRange"))
         .and_then(Value::as_str)
@@ -1061,7 +1074,7 @@ fn pool_dns(settings: &Value) -> Option<Value> {
             out.insert("hosts".into(), Value::Object(hosts));
         }
     }
-    Some(Value::Object(out))
+    Value::Object(out)
 }
 
 fn endpoint_host(endpoint: &str) -> &str {

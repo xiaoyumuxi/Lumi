@@ -1,7 +1,7 @@
 use crate::{
     Daemon, Shared, backup, config, connectivity,
     engine::{now, save},
-    metrics, rulesets, subscription,
+    metrics, rulesets, state, subscription,
 };
 use axum::{
     Json, Router,
@@ -26,6 +26,14 @@ fn bad(msg: impl AsRef<str>) -> (StatusCode, Json<V>) {
 }
 fn missing(msg: impl AsRef<str>) -> (StatusCode, Json<V>) {
     (StatusCode::NOT_FOUND, Json(json!({"error":msg.as_ref()})))
+}
+fn refuse(e: state::Error) -> (StatusCode, Json<V>) {
+    let code = match e {
+        state::Error::Invalid(_) => StatusCode::BAD_REQUEST,
+        state::Error::Missing(_) => StatusCode::NOT_FOUND,
+        state::Error::Conflict(_) => StatusCode::CONFLICT,
+    };
+    (code, Json(json!({"error": e.to_string()})))
 }
 // Only the management request may set this preference, never downloaded YAML/JSON.
 fn set_injection(profile: &mut V, body: &V) -> Result<(), (StatusCode, Json<V>)> {
@@ -80,17 +88,7 @@ fn summary(p: &V) -> V {
     v
 }
 fn index_of(d: &Daemon, id: &str) -> Option<usize> {
-    d.profiles.iter().position(|p| p["id"] == id)
-}
-fn set_optional(target: &mut V, key: &str, value: Option<u64>) {
-    match value {
-        Some(n) => target[key] = json!(n),
-        None => {
-            if let Some(map) = target.as_object_mut() {
-                map.remove(key);
-            }
-        }
-    }
+    state::position(&d.profiles, id)
 }
 async fn import(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
     let data = base64::engine::general_purpose::STANDARD
@@ -101,11 +99,7 @@ async fn import(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
         )
         .map_err(|_| bad("invalid encoding"))?;
     let raw = String::from_utf8(data).map_err(|_| bad("invalid UTF-8"))?;
-    let format = if serde_json::from_str::<V>(&raw).is_ok_and(|v| v["outbounds"].is_array()) {
-        "sing-box"
-    } else {
-        "Clash"
-    };
+    let format = state::format_of(&raw);
     let candidate = json!({"format": format, "rawConfig": raw});
     let strict = config::list_nodes(&candidate);
     let (nodes, saved_raw, report) = match strict {
@@ -188,60 +182,31 @@ async fn select(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
         .as_str()
         .ok_or_else(|| bad("payload required"))?;
     let name = body["name"].as_str().ok_or_else(|| bad("name required"))?;
-    // Never fetch at selection time. Keep all validated nodes for explicit failover.
-    let nodes = subscription::nodes(payload).map_err(bad)?;
-    if !nodes.iter().any(|(node, _)| node.name == name) {
-        return Err(bad(subscription::INVALID));
-    }
-    let format = if nodes[0].1.get("outbounds").is_some() {
-        "sing-box"
-    } else {
-        "Clash"
+    let text = |key: &str, error: &str| match body.get(key) {
+        None | Some(V::Null) => Ok(None),
+        Some(V::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(bad(error)),
     };
-    let display = match body.get("profileName") {
-        None | Some(V::Null) => name.to_owned(),
-        Some(V::String(s)) if s.is_empty() => name.to_owned(),
-        Some(V::String(s))
-            if s.len() <= 128 && !s.trim().is_empty() && !s.chars().any(char::is_control) =>
-        {
-            s.clone()
-        }
-        Some(_) => return Err(bad("invalid profileName")),
-    };
-    let url = match body.get("url") {
-        None | Some(V::Null) => None,
-        Some(V::String(s)) if s.is_empty() => None,
-        Some(V::String(s)) => {
-            let parsed = reqwest::Url::parse(s).map_err(|_| bad("invalid url"))?;
-            if !subscription::allowed(&parsed) {
-                return Err(bad("invalid url"));
-            }
-            Some(s.clone())
-        }
-        Some(_) => return Err(bad("invalid url")),
-    };
-    let raw = payload.trim().trim_start_matches('\u{feff}');
-    let mut d = s.lock().await;
-    let timestamp = now();
-    let mut p = json!({
-        "id":format!("subscription-{timestamp}"), "kind":"local", "name":display,
-        "selectedNode":name, "updated":timestamp, "format":format,
-        "injectTailscale":false, "nodes":nodes.len(), "rawConfig":raw
-    });
-    set_injection(&mut p, &body)?;
-    p["sourceStats"] = subscription_refresh::public_stats(&body["sourceStats"]);
-    if let Some(url) = url {
-        p["kind"] = json!("remote");
-        p["url"] = json!(url);
-    }
     for key in ["used", "total", "expire"] {
-        if let Some(value) = body.get(key)
-            && !value.is_null()
+        if body
+            .get(key)
+            .is_some_and(|v| !v.is_null() && v.as_u64().is_none())
         {
-            let n = value.as_u64().ok_or_else(|| bad("invalid userinfo"))?;
-            p[key] = json!(n);
+            return Err(bad("invalid userinfo"));
         }
     }
+    let source = state::Source {
+        payload,
+        node: name,
+        name: text("profileName", "invalid profileName")?,
+        url: text("url", "invalid url")?,
+        stats: subscription_refresh::public_stats(&body["sourceStats"]),
+        usage: subscription::UserInfo::from_report(&body),
+        skipped: body["skipped"].as_array().map_or(0, Vec::len) as u64,
+    };
+    let mut d = s.lock().await;
+    let mut p = state::subscription_profile(&d.profiles, source, now()).map_err(refuse)?;
+    set_injection(&mut p, &body)?;
     store(&mut d, p, true).await?;
     Ok(Json(d.status()))
 }
@@ -338,11 +303,7 @@ async fn patch_profile(
     let new_name = match obj.get("name") {
         Some(v) => {
             let name = v.as_str().ok_or_else(|| bad("invalid name"))?;
-            if name.is_empty()
-                || name.len() > 128
-                || name.trim().is_empty()
-                || name.chars().any(char::is_control)
-            {
+            if !state::valid_name(name) {
                 return Err(bad("invalid name"));
             }
             Some(name.to_owned())
@@ -373,18 +334,8 @@ async fn patch_profile(
     set_injection(&mut next, &body)?;
     let mut rule_profile_changed = false;
     if let Some(rp_id) = new_rule_profile {
-        if !config::rule_profile_exists(&d.settings, &rp_id) {
-            return Err(bad(format!("unknown rule profile: {rp_id}")));
-        }
-        let prev_rp = old["ruleProfileId"].as_str().unwrap_or("");
-        rule_profile_changed = prev_rp != rp_id;
-        if rp_id.is_empty() {
-            if let Some(map) = next.as_object_mut() {
-                map.remove("ruleProfileId");
-            }
-        } else {
-            next["ruleProfileId"] = json!(rp_id);
-        }
+        state::bind_rule_profile(&d.settings, &mut next, &rp_id).map_err(refuse)?;
+        rule_profile_changed = old["ruleProfileId"].as_str().unwrap_or("") != rp_id;
     }
     let preference = config::injection_override(&next).map_err(bad)?;
     let previous = config::injection_override(&old).map_err(bad)?;
@@ -394,11 +345,7 @@ async fn patch_profile(
     let new_raw = new_raw.filter(|raw| old["rawConfig"] != raw.as_str());
     let raw_changed = new_raw.is_some();
     if let Some(raw) = new_raw {
-        let format = if serde_json::from_str::<V>(&raw).is_ok_and(|v| v["outbounds"].is_array()) {
-            "sing-box"
-        } else {
-            "Clash"
-        };
+        let format = state::format_of(&raw);
         let candidate = json!({"format": format, "rawConfig": raw});
         let nodes =
             config::list_nodes(&candidate).map_err(|_| bad("invalid profile configuration"))?;
@@ -468,41 +415,36 @@ async fn patch_profile(
 
 async fn delete_profile(State(s): State<Shared>, RoutePath(id): RoutePath<String>) -> Reply {
     let mut d = s.lock().await;
-    let idx = index_of(&d, &id).ok_or_else(|| missing("profile not found"))?;
     let active = d.settings["activeProfileId"] == id.as_str();
-    let old_profile = d.profiles[idx].clone();
-    let old_settings = d.settings.clone();
+    let mut settings = d.settings.clone();
+    let mut profiles = d.profiles.clone();
+    let helper = state::remove(&mut settings, &mut profiles, &id).map_err(refuse)?;
+    let running = d.is_running();
     if active {
         d.stop().await.map_err(bad)?;
     }
-    d.profiles.remove(idx);
-    let ppath = d.dir.join("profiles.json");
-    if let Err(e) = save(&ppath, &V::Array(d.profiles.clone())) {
-        d.profiles.insert(idx, old_profile);
+    let old = (
+        std::mem::replace(&mut d.settings, settings),
+        std::mem::replace(&mut d.profiles, profiles),
+    );
+    let result = save(&d.dir.join("profiles.json"), &V::Array(d.profiles.clone())).and_then(|()| {
         if active {
+            save(&d.dir.join("settings.json"), &d.settings)
+        } else {
+            Ok(())
+        }
+    });
+    if let Err(e) = result {
+        (d.settings, d.profiles) = old;
+        let _ = save(&d.dir.join("profiles.json"), &V::Array(d.profiles.clone()));
+        let _ = save(&d.dir.join("settings.json"), &d.settings);
+        if running {
             let _ = d.start().await;
         }
         return Err(bad(e));
     }
-    if active {
-        let mut next = old_settings.clone();
-        next["activeProfileId"] = json!("");
-        next["autoSwitch"] = json!(false);
-        next["directFallback"] = json!(false);
-        next["backupNode"] = json!("");
-        next["exitRoute"] = V::Null;
-        d.settings = next;
-        if let Err(e) = save(&d.dir.join("settings.json"), &d.settings) {
-            d.settings = old_settings;
-            d.profiles.insert(idx, old_profile);
-            let _ = save(&ppath, &V::Array(d.profiles.clone()));
-            let _ = save(&d.dir.join("settings.json"), &d.settings);
-            let _ = d.start().await;
-            return Err(bad(e));
-        }
-        if config::is_tailscale_profile(&old_profile) {
-            d.tailscale().disable_and_stop().await;
-        }
+    if helper == state::Helper::Stop {
+        d.tailscale().disable_and_stop().await;
     }
     let status = d.status();
     Ok(Json(json!({
@@ -518,45 +460,20 @@ async fn add_tailscale_profile(State(s): State<Shared>, body: Option<Json<V>>) -
         .and_then(|Json(v)| v["activate"].as_bool())
         .unwrap_or(true);
     let mut d = s.lock().await;
-    let mut created_idx = None;
-    let id = if let Some(existing) = d
-        .profiles
-        .iter()
-        .find(|p| config::is_tailscale_profile(p))
-        .and_then(|p| p["id"].as_str())
-    {
-        existing.to_owned()
-    } else {
-        let id = if d.profiles.iter().any(|p| p["id"] == "tailscale") {
-            format!("tailscale-{}", now())
-        } else {
-            "tailscale".to_owned()
-        };
-        let profile = json!({
-            "id": id,
-            "kind": "tailscale",
-            "name": "Tailscale",
-            "format": config::TAILSCALE_PROFILE_FORMAT,
-            "nodes": 1,
-            "rawConfig": "",
-            "selectedNode": "TAILSCALE",
-            "updated": now(),
-        });
-        d.profiles.push(profile);
+    let (id, created) = state::ensure_tailscale(&mut d.profiles, now());
+    if created {
         let ppath = d.dir.join("profiles.json");
         if let Err(e) = save(&ppath, &V::Array(d.profiles.clone())) {
             d.profiles.pop();
             return Err(bad(e));
         }
-        created_idx = Some(d.profiles.len() - 1);
-        id
-    };
+    }
     if activate {
         let mut next = d.settings.clone();
         next["activeProfileId"] = json!(id);
         if let Err(e) = d.apply(next, true).await {
-            if let Some(idx) = created_idx {
-                d.profiles.remove(idx);
+            if created {
+                d.profiles.pop();
                 let _ = save(&d.dir.join("profiles.json"), &V::Array(d.profiles.clone()));
             }
             return Err(bad(e));
@@ -593,7 +510,7 @@ async fn nodes_list(State(s): State<Shared>) -> Json<V> {
     let Some(p) = d.profiles.iter().find(|p| p["id"] == id) else {
         return Json(empty);
     };
-    let Ok(nodes) = config::list_nodes(p) else {
+    let Ok(nodes) = state::nodes(p) else {
         return Json(empty);
     };
     Json(json!({
@@ -626,21 +543,14 @@ async fn nodes_select(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
         .ok_or_else(|| bad("no active profile"))?
         .to_owned();
     let idx = index_of(&d, &id).ok_or_else(|| bad("no active profile"))?;
-    let nodes = config::list_nodes(&d.profiles[idx]).map_err(bad)?;
-    if !nodes.iter().any(|n| n.name == name) {
-        return Err(bad("unknown node"));
-    }
     let old = d.profiles[idx].clone();
     let old_settings = d.settings.clone();
-    let mut next = old.clone();
-    next["selectedNode"] = json!(name);
     let mut settings = old_settings.clone();
-    let backup_conflict =
-        settings["autoSwitch"] == true && settings["backupNode"].as_str() == Some(name.as_str());
-    if settings["backupNode"].as_str() == Some(name.as_str()) {
-        settings["autoSwitch"] = json!(false);
-        settings["backupNode"] = json!("");
-    }
+    let mut profiles = d.profiles.clone();
+    state::select_node(&mut settings, &mut profiles, &name).map_err(refuse)?;
+    let next = profiles.swap_remove(idx);
+    // Turning automatic failover off needs a rebuilt worker, not a hot switch.
+    let backup_conflict = old_settings["autoSwitch"] == true && settings["autoSwitch"] != true;
     if d.is_running() && !backup_conflict {
         let hot = match d.worker.as_mut() {
             Some(worker) => worker.select("GLOBAL", &name).await,
@@ -777,68 +687,6 @@ fn compiled_routing_for(
     Ok((plan, routing))
 }
 
-fn rule_profiles_summary(settings: &V, profiles: &[V]) -> Vec<V> {
-    let default_id = settings
-        .get("defaultRuleProfile")
-        .and_then(V::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("global");
-    let used_by = |rp_id: &str| -> Vec<V> {
-        profiles
-            .iter()
-            .filter(|p| {
-                let bound = p["ruleProfileId"].as_str().unwrap_or("");
-                if bound.is_empty() {
-                    rp_id == default_id
-                } else {
-                    bound == rp_id
-                }
-            })
-            .map(|p| {
-                json!({
-                    "id": p["id"],
-                    "name": p["name"],
-                })
-            })
-            .collect()
-    };
-    let mut out = Vec::new();
-    for mut builtin in rill::router::builtin_rule_profiles() {
-        let id = builtin["id"].as_str().unwrap_or("").to_owned();
-        builtin["isDefault"] = json!(default_id == id);
-        builtin["usedBy"] = json!(used_by(&id));
-        out.push(builtin);
-    }
-    let global_rules = match settings.get("rules") {
-        Some(v) if v.is_array() => v.clone(),
-        _ => json!([]),
-    };
-    out.push(json!({
-        "id": "global",
-        "name": "全局自定义规则",
-        "builtin": false,
-        "editable": true,
-        "deletable": false,
-        "description": "默认全局分流规则列表",
-        "rules": global_rules,
-        "isDefault": default_id == "global",
-        "usedBy": used_by("global"),
-    }));
-    if let Some(custom) = settings.get("ruleProfiles").and_then(V::as_array) {
-        for item in custom {
-            let id = item["id"].as_str().unwrap_or("");
-            let mut entry = item.clone();
-            entry["builtin"] = json!(false);
-            entry["editable"] = json!(true);
-            entry["deletable"] = json!(true);
-            entry["isDefault"] = json!(default_id == id);
-            entry["usedBy"] = json!(used_by(id));
-            out.push(entry);
-        }
-    }
-    out
-}
-
 fn exit_route_rows(d: &Daemon) -> Result<Vec<V>, String> {
     rill::exit_route::parse_routes(&d.settings["exitRoute"])?;
     let entries = route_entries(&d.settings["exitRoute"]);
@@ -888,7 +736,7 @@ async fn rules_list(State(s): State<Shared>) -> Reply {
         "rules": plan.describe_rules(),
         "protocolRouting":rill::router::protocol_routing(&d.settings).map_err(bad)?,
         "ruleSets": rulesets::list(&d.dir),
-        "ruleProfiles": rule_profiles_summary(&d.settings, &d.profiles),
+        "ruleProfiles": state::rule_profiles_summary(&d.settings, &d.profiles),
         "activeRuleProfileId": config::active_rule_profile_id(&d.settings, &d.profiles),
         "defaultRuleProfile": default_rp,
         "tailscaleRoutes": exit_route_rows(&d).map_err(bad)?,
@@ -1124,26 +972,6 @@ async fn set_mode(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
     Ok(Json(d.status()))
 }
 
-fn rules_array_references_set(rules: &V, name: &str) -> bool {
-    rules.as_array().into_iter().flatten().any(|rule| {
-        rule["type"]
-            .as_str()
-            .is_some_and(|kind| kind.eq_ignore_ascii_case("RULE-SET"))
-            && rule["payload"].as_str() == Some(name)
-    })
-}
-
-fn rules_reference_set(settings: &V, name: &str) -> bool {
-    if rules_array_references_set(&settings["rules"], name) {
-        return true;
-    }
-    settings["ruleProfiles"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .any(|rp| rules_array_references_set(&rp["rules"], name))
-}
-
 async fn rulesets_list(State(s): State<Shared>) -> Json<V> {
     let d = s.lock().await;
     Json(json!({"ruleSets": rulesets::list(&d.dir)}))
@@ -1201,7 +1029,7 @@ async fn rulesets_create(State(s): State<Shared>, Json(body): Json<V>) -> Reply 
         _ => return Err(bad("provide exactly one of source, rrsBase64, or url")),
     };
     let d = s.lock().await;
-    if rules_reference_set(&d.settings, &name) && d.worker.is_some() {
+    if state::rule_set_in_use(&d.settings, &name) && d.worker.is_some() {
         let ts_route = d.tailscale().route_config();
         let (_, routing) =
             compiled_routing_for(&d.dir, &d.settings, &d.profiles, ts_route.as_ref())
@@ -1237,7 +1065,7 @@ async fn rulesets_update(State(s): State<Shared>, RoutePath(name): RoutePath<Str
     .map_err(|_| bad("规则集更新任务中断"))?
     .map_err(bad)?;
     let d = s.lock().await;
-    if rules_reference_set(&d.settings, &name) && d.worker.is_some() {
+    if state::rule_set_in_use(&d.settings, &name) && d.worker.is_some() {
         let ts_route = d.tailscale().route_config();
         let (_, routing) =
             compiled_routing_for(&d.dir, &d.settings, &d.profiles, ts_route.as_ref())
@@ -1270,11 +1098,6 @@ async fn rule_profiles_save(State(s): State<Shared>, Json(body): Json<V>) -> Rep
         .ok_or_else(|| bad("id required"))?
         .trim()
         .to_owned();
-    if !config::valid_rule_profile_id(&id) {
-        return Err(bad(
-            "规则方案 ID 仅支持英文、数字、- 和 _，且不可与内置冲突",
-        ));
-    }
     let name = obj
         .get("name")
         .and_then(V::as_str)
@@ -1297,26 +1120,7 @@ async fn rule_profiles_save(State(s): State<Shared>, Json(body): Json<V>) -> Rep
     rill::router::RulePlan::compile(rill::router::RoutingMode::Rule, &specs, &sets).map_err(bad)?;
 
     let mut next = d.settings.clone();
-    let mut list = next
-        .get("ruleProfiles")
-        .and_then(V::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let entry = json!({
-        "id": id,
-        "name": name,
-        "description": description,
-        "rules": rules,
-    });
-    if let Some(existing) = list
-        .iter_mut()
-        .find(|item| item["id"].as_str() == Some(&id))
-    {
-        *existing = entry;
-    } else {
-        list.push(entry);
-    }
-    next["ruleProfiles"] = V::Array(list);
+    state::save_rule_profile(&mut next, &id, &name, &description, &rules).map_err(refuse)?;
     config::validate(&next).map_err(bad)?;
 
     let prev = d.settings.clone();
@@ -1345,7 +1149,7 @@ async fn rule_profiles_save(State(s): State<Shared>, Json(body): Json<V>) -> Rep
         &format!("保存分流规则方案: {name} ({id})"),
     );
     Ok(Json(json!({
-        "ruleProfiles": rule_profiles_summary(&d.settings, &d.profiles),
+        "ruleProfiles": state::rule_profiles_summary(&d.settings, &d.profiles),
         "activeRuleProfileId": config::active_rule_profile_id(&d.settings, &d.profiles),
     })))
 }
@@ -1358,17 +1162,8 @@ async fn rule_profiles_set_default(State(s): State<Shared>, Json(body): Json<V>)
         .trim()
         .to_owned();
     let mut d = s.lock().await;
-    if !config::rule_profile_exists(&d.settings, &id) {
-        return Err(bad(format!("unknown rule profile: {id}")));
-    }
     let mut next = d.settings.clone();
-    if id.is_empty() || id == "global" {
-        if let Some(map) = next.as_object_mut() {
-            map.remove("defaultRuleProfile");
-        }
-    } else {
-        next["defaultRuleProfile"] = json!(id);
-    }
+    state::set_default_rule_profile(&mut next, &id).map_err(refuse)?;
     config::validate(&next).map_err(bad)?;
     let ts_route = d.tailscale().route_config();
     let hot_routing = if d.worker.is_some() {
@@ -1391,42 +1186,15 @@ async fn rule_profiles_set_default(State(s): State<Shared>, Json(body): Json<V>)
     }
     Ok(Json(json!({
         "defaultRuleProfile": d.settings.get("defaultRuleProfile").and_then(V::as_str).unwrap_or("global"),
-        "ruleProfiles": rule_profiles_summary(&d.settings, &d.profiles),
+        "ruleProfiles": state::rule_profiles_summary(&d.settings, &d.profiles),
         "activeRuleProfileId": config::active_rule_profile_id(&d.settings, &d.profiles),
     })))
 }
 
 async fn rule_profiles_delete(State(s): State<Shared>, RoutePath(id): RoutePath<String>) -> Reply {
-    if !config::valid_rule_profile_id(&id) {
-        return Err(bad("内置或全局规则方案不可删除"));
-    }
     let mut d = s.lock().await;
-    if d.profiles
-        .iter()
-        .any(|p| p["ruleProfileId"].as_str() == Some(&id))
-    {
-        return Err((
-            StatusCode::CONFLICT,
-            Json(json!({"error": "有订阅正在使用该规则方案，请先切换订阅的规则方案"})),
-        ));
-    }
     let mut next = d.settings.clone();
-    let mut list = next
-        .get("ruleProfiles")
-        .and_then(V::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let before = list.len();
-    list.retain(|item| item["id"].as_str() != Some(&id));
-    if list.len() == before {
-        return Err(missing("rule profile not found"));
-    }
-    next["ruleProfiles"] = V::Array(list);
-    if next.get("defaultRuleProfile").and_then(V::as_str) == Some(&id)
-        && let Some(map) = next.as_object_mut()
-    {
-        map.remove("defaultRuleProfile");
-    }
+    state::delete_rule_profile(&mut next, &d.profiles, &id).map_err(refuse)?;
     config::validate(&next).map_err(bad)?;
     let prev = d.settings.clone();
     d.settings = next;
@@ -1451,7 +1219,7 @@ async fn rulesets_delete(State(s): State<Shared>, RoutePath(name): RoutePath<Str
         return Err(bad("invalid rule set name"));
     }
     let d = s.lock().await;
-    if rules_reference_set(&d.settings, &name) {
+    if state::rule_set_in_use(&d.settings, &name) {
         return Err((
             StatusCode::CONFLICT,
             Json(json!({"error": "该规则集正在被规则引用，请先移除相关规则"})),
@@ -2154,8 +1922,10 @@ async fn connection_close(State(s): State<Shared>, RoutePath(id): RoutePath<Stri
 
 async fn backup_export(State(s): State<Shared>) -> Response {
     let d = s.lock().await;
-    let body = backup::export(d.public(), &d.profiles);
-    ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
+    match backup::export(&d) {
+        Ok(body) => ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))).into_response(),
+    }
 }
 
 async fn backup_import(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
@@ -2216,7 +1986,7 @@ pub(crate) fn app(s: Shared, addr: SocketAddr) -> Router {
  .route("/connections",get(connections_get).delete(connections_close_all))
  .route("/connections/{id}",delete(connection_close))
  .route("/backup/export",get(backup_export))
- .route("/backup/import",post(backup_import))
+ .route("/backup/import",post(backup_import).layer(DefaultBodyLimit::max(32 * 1024 * 1024)))
  .route("/settings",get(|State(s):State<Shared>|async move{Json(s.lock().await.public())}).patch(patch))
  .route("/core/{action}",post(manage))
  .route("/profiles",get(|State(s):State<Shared>|async move{let d=s.lock().await;Json(json!({"profiles":d.profiles.iter().map(summary).collect::<Vec<_>>(),"activeProfileId":d.settings["activeProfileId"]}))}))

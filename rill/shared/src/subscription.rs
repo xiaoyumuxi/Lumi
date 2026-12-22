@@ -55,6 +55,17 @@ pub struct UserInfo {
     pub expire: Option<u64>,
 }
 
+impl UserInfo {
+    /// Read the counters a preview report carries.
+    pub fn from_report(report: &Value) -> Self {
+        Self {
+            used: report["used"].as_u64(),
+            total: report["total"].as_u64(),
+            expire: report["expire"].as_u64(),
+        }
+    }
+}
+
 /// Parse a `Subscription-Userinfo` response header. Unknown keys and malformed
 /// values are ignored; `used`/`total` are only exposed together.
 pub fn parse_userinfo(value: &str) -> UserInfo {
@@ -188,14 +199,34 @@ pub fn nodes(payload: &str) -> Result<Vec<(Node, Value)>, String> {
 /// Preview for adapters using the live Rill selector. Filter before serializing
 /// so the accepted names and the persisted payload always agree.
 pub fn preview_for_pool(input: &str) -> Result<Value, String> {
-    preview_inner(input, true)
+    preview_inner(input, true, USER_AGENT)
+}
+
+/// The same preview for refreshing a stored profile with its own User-Agent.
+pub fn refresh_for_pool(profile: &Value) -> Result<Value, String> {
+    let url = profile["url"].as_str().filter(|s| !s.is_empty());
+    preview_inner(url.ok_or(INVALID)?, true, agent(profile)?)
+}
+
+pub fn agent(profile: &Value) -> Result<&str, &'static str> {
+    let ua = match profile.get("userAgent") {
+        None => USER_AGENT,
+        Some(v) => v.as_str().ok_or("invalid User-Agent")?,
+    };
+    if ua.len() > 256 || !ua.bytes().all(|b| b == b' ' || b.is_ascii_graphic()) {
+        return Err("invalid User-Agent");
+    }
+    Ok(match ua.trim() {
+        "" => USER_AGENT,
+        ua => ua,
+    })
 }
 
 pub fn preview(input: &str) -> Result<Value, String> {
-    preview_inner(input, false)
+    preview_inner(input, false, USER_AGENT)
 }
 
-fn preview_inner(input: &str, live_pool: bool) -> Result<Value, String> {
+fn preview_inner(input: &str, live_pool: bool, ua: &str) -> Result<Value, String> {
     if input.len() > LIMIT {
         return Err(INVALID.into());
     }
@@ -206,7 +237,7 @@ fn preview_inner(input: &str, live_pool: bool) -> Result<Value, String> {
         .get(..8)
         .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
     {
-        let (payload, parsed) = fetch_remote(text, USER_AGENT)?;
+        let (payload, parsed) = fetch_remote(text, ua)?;
         source = Url::parse(text).ok().map(|url| url.to_string());
         info = parsed;
         payload
