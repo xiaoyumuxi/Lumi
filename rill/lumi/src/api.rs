@@ -1402,8 +1402,12 @@ async fn manage(State(s): State<Shared>, RoutePath(action): RoutePath<String>) -
 // synchronous pipe exchange off the daemon's single-threaded runtime and
 // outside its mutex. Dry-run and macOS use the original client's local state.
 async fn windows_health_snapshot(s: &Shared) -> Option<V> {
-    if !cfg!(windows) || s.lock().await.tun_service.is_dry_run() {
+    if !cfg!(windows) {
         return None;
+    }
+    match s.lock_or_status().await {
+        Ok(d) if !d.tun_service.is_dry_run() => {}
+        _ => return None,
     }
     Some(
         tokio::task::spawn_blocking(|| {
@@ -1562,7 +1566,10 @@ fn query_value<'a>(query: &'a str, key: &str) -> Option<&'a str> {
 async fn status(State(s): State<Shared>) -> Json<V> {
     let tun = windows_health_snapshot(&s).await;
     let (mut st, active, pid) = {
-        let mut d = s.lock().await;
+        let mut d = match s.lock_or_status().await {
+            Ok(d) => d,
+            Err(last) => return Json(last),
+        };
         d.check();
         let mut st = d.status_with_tun(tun.unwrap_or_else(|| d.tun_service.status()));
         let health = match d.worker.as_ref() {
@@ -1621,6 +1628,7 @@ async fn status(State(s): State<Shared>) -> Json<V> {
     st["activeInboundTasks"] = json!(active);
     st["goroutines"] = json!(active);
     st["memoryBytes"] = json!(memory);
+    s.publish(&st);
     Json(st)
 }
 
@@ -2097,7 +2105,7 @@ mod tun_service_api_tests {
         save(&dir.join("settings.json"), &settings).unwrap();
         let listen: SocketAddr = "127.0.0.1:29091".parse().unwrap();
         let ipc: SocketAddr = "127.0.0.1:29092".parse().unwrap();
-        Shared::new(tokio::sync::Mutex::new(Daemon {
+        Shared::new(crate::Core::new(Daemon {
             dir: dir.to_owned(),
             listen,
             ipc,
@@ -2133,6 +2141,23 @@ mod tun_service_api_tests {
             assert_eq!(st["tunPending"], pending);
             assert_eq!(st["tunError"], json!(error));
         }
+    }
+
+    #[tokio::test]
+    async fn status_answers_while_a_command_holds_the_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = fixture(dir.path(), false);
+        let Json(before) = status(State(s.clone())).await;
+        assert!(before["busy"].is_null());
+        let command = s.lock().await;
+        let Json(during) = tokio::time::timeout(Duration::from_secs(2), status(State(s.clone())))
+            .await
+            .expect("status waited for the command");
+        assert_eq!(during["busy"], true);
+        assert_eq!(during["coreState"], before["coreState"]);
+        drop(command);
+        let Json(after) = status(State(s.clone())).await;
+        assert!(after["busy"].is_null());
     }
 
     #[tokio::test]

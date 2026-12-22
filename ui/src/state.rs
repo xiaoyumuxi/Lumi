@@ -354,6 +354,12 @@ impl Ui {
         self.polling.set(true);
         self.owner.run(|| {
             spawn(async move {
+                let status = backend::get("/api/v1/status").await;
+                if status.as_ref().is_ok_and(|s| s["busy"] == true) {
+                    // A command is running; everything else would wait for it.
+                    self.polling.set(false);
+                    return;
+                }
                 let result: Result<
                     (
                         Value,
@@ -369,7 +375,7 @@ impl Ui {
                     ),
                     String,
                 > = async move {
-                    let status = backend::get("/api/v1/status").await?;
+                    let status = status?;
                     let peers = if tail {
                         Some(backend::get("/api/v1/tailscale/status").await)
                     } else {

@@ -9,6 +9,8 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+/// How long a status request waits for a running command.
+const BUSY_AFTER: std::time::Duration = std::time::Duration::from_millis(200);
 const DEFAULT_FAKEIP_RANGE: &str = "198.18.0.0/15";
 
 pub(crate) fn now() -> u64 {
@@ -53,6 +55,49 @@ fn dns_listen_addr(
         }
     }
     Err("cannot allocate local DNS port".into())
+}
+
+/// The daemon and the last status it reported. Commands run one at a time and
+/// may hold the daemon while the core restarts; the snapshot stays readable.
+pub(crate) struct Core {
+    daemon: tokio::sync::Mutex<Daemon>,
+    status: std::sync::Mutex<V>,
+}
+
+impl Core {
+    pub(crate) fn new(daemon: Daemon) -> Self {
+        Self {
+            daemon: tokio::sync::Mutex::new(daemon),
+            status: std::sync::Mutex::new(V::Null),
+        }
+    }
+    pub(crate) async fn lock(&self) -> tokio::sync::MutexGuard<'_, Daemon> {
+        self.daemon.lock().await
+    }
+    /// The daemon, or the last status marked `busy` while a command holds it.
+    pub(crate) async fn lock_or_status(&self) -> Result<tokio::sync::MutexGuard<'_, Daemon>, V> {
+        match tokio::time::timeout(BUSY_AFTER, self.daemon.lock()).await {
+            Ok(daemon) => Ok(daemon),
+            Err(_) => {
+                let mut last = self.status.lock().unwrap().clone();
+                if last.is_null() {
+                    return Ok(self.daemon.lock().await);
+                }
+                last["busy"] = json!(true);
+                Err(last)
+            }
+        }
+    }
+    pub(crate) fn publish(&self, status: &V) {
+        *self.status.lock().unwrap() = status.clone();
+    }
+}
+
+/// What the running core was started with, apart from its routing, which it can
+/// take while running. Holds credentials: compare it, never log it.
+struct LaunchPlan {
+    fixed: V,
+    routing: V,
 }
 
 pub(crate) struct Daemon {
@@ -322,6 +367,80 @@ impl Daemon {
             );
         }
     }
+    fn launch_plan(
+        &self,
+        settings: &V,
+        route: Option<&config::TailscaleRouteConfig>,
+    ) -> Result<LaunchPlan, String> {
+        let (node, mut pool) = config::worker_plan(settings, &self.profiles, &self.dir, route)?;
+        let routing = match pool["routing"].take() {
+            // Left out of the pool when everything uses the selected node.
+            V::Null => json!({"mode": "global", "rules": []}),
+            routing => routing,
+        };
+        let dns = &settings["dns"];
+        let tun = settings["tunMode"] == true;
+        Ok(LaunchPlan {
+            fixed: json!({
+                "node": [node.name, node.args, node.env],
+                "pool": pool,
+                "ports": [settings["mixedPort"], settings["apiPort"]],
+                "allowLan": settings["allowLan"] == true,
+                "tun": tun,
+                "tunRange": if tun { dns["fakeIpRange"].clone() } else { V::Null },
+                "dns": tun || settings["fakeIp"] == true || dns["override"] == true,
+            }),
+            routing,
+        })
+    }
+    /// Take settings that do not change how the core was started, keeping its
+    /// connections open. Returns false when it has to restart instead.
+    async fn apply_live(
+        &mut self,
+        next: &V,
+        route: Option<&config::TailscaleRouteConfig>,
+    ) -> Result<bool, String> {
+        // The old settings may no longer produce a plan; a restart recovers.
+        let Ok(old) = self.launch_plan(&self.settings, route) else {
+            return Ok(false);
+        };
+        let new = self.launch_plan(next, route)?;
+        let Some(worker) = &self.worker else {
+            return Ok(false);
+        };
+        let reroute = old.routing != new.routing;
+        if old.fixed != new.fixed {
+            return Ok(false);
+        }
+        if reroute && worker.update_rules(new.routing).await.is_err() {
+            return Ok(false);
+        }
+        let proxy = next["systemProxy"] == true;
+        let proxy_changed = proxy != (self.settings["systemProxy"] == true);
+        let mixed = next["mixedPort"].as_u64().unwrap_or(0) as u16;
+        let switch = |on: bool| {
+            if on {
+                self.sysproxy.apply(mixed)
+            } else {
+                self.sysproxy.clear()
+            }
+        };
+        let mut result = if proxy_changed { switch(proxy) } else { Ok(()) };
+        if result.is_ok() {
+            result = save(&self.dir.join("settings.json"), next);
+            if result.is_err() && proxy_changed {
+                let _ = switch(!proxy);
+            }
+        }
+        if let Err(e) = result {
+            if reroute {
+                let _ = worker.update_rules(old.routing).await;
+            }
+            return Err(e);
+        }
+        self.settings = next.clone();
+        Ok(true)
+    }
     pub(crate) async fn apply(&mut self, mut next: V, activate: bool) -> Result<(), String> {
         let was_tailscale = config::active_is_tailscale(&self.settings, &self.profiles);
         let helper = if state::settle_switch(&self.settings, &mut next)? {
@@ -349,6 +468,18 @@ impl Daemon {
             };
             config::worker_plan(&next, &self.profiles, &self.dir, tailscale_route.as_ref())?;
         }
+        // Withdrawing a permission also ends the connections that used it.
+        let revoked = (!self.settings["exitRoute"].is_null()
+            && next["exitRoute"] != self.settings["exitRoute"])
+            || ["autoSwitch", "directFallback"]
+                .iter()
+                .any(|key| self.settings[*key] == true && next[*key] != true);
+        if running && !activate && !revoked && helper == state::Helper::Keep {
+            let route = self.tailscale().route_config();
+            if self.apply_live(&next, route.as_ref()).await? {
+                return Ok(());
+            }
+        }
         if running || activate {
             self.stop().await?;
         }
@@ -356,11 +487,6 @@ impl Daemon {
             self.tailscale().disable_and_stop().await;
         }
         // A revoked permission must not come back if the replacement worker cannot start.
-        let revoked = (!self.settings["exitRoute"].is_null()
-            && next["exitRoute"] != self.settings["exitRoute"])
-            || ["autoSwitch", "directFallback"]
-                .iter()
-                .any(|key| self.settings[*key] == true && next[*key] != true);
         let prev = std::mem::replace(&mut self.settings, next);
         let result = async {
             if running || activate {

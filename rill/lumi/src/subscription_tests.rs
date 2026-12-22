@@ -17,7 +17,7 @@ fn fixture(dir: &Path) -> Shared {
     let profiles = vec![json!({"id":"legacy", "rawConfig":"private-marker"})];
     save(&dir.join("profiles.json"), &json!(profiles)).unwrap();
     save(&dir.join("settings.json"), &settings).unwrap();
-    Shared::new(tokio::sync::Mutex::new(Daemon {
+    Shared::new(crate::Core::new(Daemon {
         dir: dir.to_owned(),
         listen,
         ipc,
