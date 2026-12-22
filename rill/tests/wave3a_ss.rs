@@ -351,9 +351,18 @@ async fn spawn_ss_server(
     override_target: Option<SocketAddr>,
     tamper_response: bool,
 ) -> SsServer {
-    let udp_socket = UdpSocket::bind(LOCAL).await.unwrap();
+    // Windows reserves port ranges per protocol: a free UDP port may still be
+    // refused for TCP, so try other ports before giving up.
+    let mut attempts = 0;
+    let (udp_socket, tcp_listener) = loop {
+        let udp = UdpSocket::bind(LOCAL).await.unwrap();
+        match TcpListener::bind(udp.local_addr().unwrap()).await {
+            Ok(tcp) => break (udp, tcp),
+            Err(e) if attempts == 32 => panic!("no port free for both protocols: {e}"),
+            Err(_) => attempts += 1,
+        }
+    };
     let addr = udp_socket.local_addr().unwrap();
-    let tcp_listener = TcpListener::bind(addr).await.unwrap();
     let master = Arc::new(evp_bytes_to_key(password.as_bytes(), spec.len));
     let stats = Arc::new(SsStats::default());
 

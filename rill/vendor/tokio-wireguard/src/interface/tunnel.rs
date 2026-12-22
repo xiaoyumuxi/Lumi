@@ -27,6 +27,42 @@ pub struct Tunnel {
     socket: UdpSocket,
 }
 
+fn bind(port: u16, reuse: bool) -> io::Result<Socket> {
+    let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
+    socket.set_nonblocking(true)?;
+    socket.set_only_v6(false)?;
+    #[cfg(not(windows))]
+    socket.set_reuse_address(reuse)?;
+    #[cfg(windows)]
+    let _ = reuse;
+    let address: SockAddr = SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, port, 0, 0).into();
+    socket.bind(&address)?;
+    Ok(socket)
+}
+
+/// Open the dual-stack socket, choosing a port when `port` is zero.
+///
+/// macOS may automatically give a dual-stack socket a port that an IPv4 socket
+/// of another program already uses. That program then receives every reply and
+/// the tunnel stays silent. An explicit bind does check, so propose a port that
+/// is free for IPv4 and bind exactly that one.
+fn listen(port: u16) -> io::Result<Socket> {
+    if port != 0 {
+        return bind(port, true);
+    }
+    for _ in 0..16 {
+        let Ok(probe) = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)) else {
+            break; // No IPv4 here, so there is nothing to collide with.
+        };
+        let port = probe.local_addr()?.port();
+        drop(probe);
+        if let Ok(socket) = bind(port, false) {
+            return Ok(socket);
+        }
+    }
+    bind(0, false)
+}
+
 pub trait IntoPacket<'a> {
     fn into_packet(self, buffer: &'a [u8]) -> &'a [u8];
 }
@@ -39,17 +75,7 @@ impl Tunnel {
         let private_key = config.private_key.clone();
         let public_key = PublicKey::from(&private_key);
 
-        let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
-        socket.set_nonblocking(true)?;
-        socket.set_only_v6(false)?;
-        #[cfg(not(windows))]
-        socket.set_reuse_address(true)?;
-
-        let address: SockAddr =
-            SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, config.listen_port.unwrap_or(0), 0, 0).into();
-        socket.bind(&address)?;
-
-        let socket = UdpSocket::from_std(socket.into())?;
+        let socket = UdpSocket::from_std(listen(config.listen_port.unwrap_or(0))?.into())?;
         let mut tunnel = Tunnel {
             address: config.address,
             keypair: (private_key, public_key),
@@ -64,6 +90,10 @@ impl Tunnel {
             tunnel.add_peer(peer_config)?;
         }
         Ok(tunnel)
+    }
+
+    pub fn listen_port(&self) -> io::Result<u16> {
+        Ok(self.socket.local_addr()?.port())
     }
 
     pub fn socket(&self) -> &UdpSocket {

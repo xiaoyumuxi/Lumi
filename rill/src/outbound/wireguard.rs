@@ -445,13 +445,11 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let port = std::net::UdpSocket::bind("[::]:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        remote.interface.listen_port = Some(port);
+        // Let the system choose: a port picked beforehand could be taken by a
+        // parallel test, whose socket would then receive this tunnel's packets.
+        remote.interface.listen_port = Some(0);
         let peer = Interface::new_with(remote, options).unwrap();
+        let port = peer.listen_port();
         let (config, dns) = parse(
             &serde_json::json!({
                 "ip": "10.12.0.2", "pre-shared-key": psk, "dns": ["10.12.0.1"],
