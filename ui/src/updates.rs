@@ -215,7 +215,7 @@ pub(super) fn open(ui: Ui) {
     ui.owner.run(|| {
         spawn(async move {
             if !open_url(RELEASES).await {
-                ui.message.set("无法打开 GitHub 官方发布页".into());
+                ui.fail("无法打开 GitHub 官方发布页");
             }
         })
     });
@@ -251,8 +251,7 @@ pub(super) fn sync_preference(ui: Ui, save: Option<bool>) {
         return;
     }
     let Some(dir) = data_dir() else {
-        ui.message
-            .set("无法访问应用数据目录，自动检查偏好不可用".into());
+        ui.fail("无法访问应用数据目录，自动检查偏好不可用");
         return;
     };
     ui.update_pending.set(true);

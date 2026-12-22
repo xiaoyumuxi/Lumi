@@ -23,7 +23,12 @@ fn endpoint(path: &str) -> Result<String, String> {
                 }) => {}
         _ => return Err("无效接口".into()),
     }
-    let bind = std::env::var("NEXA_LISTEN").unwrap_or_else(|_| "127.0.0.1:9091".into());
+    // A browser has no environment, so the web build keeps the value it was
+    // built with. Otherwise a preview would control the daemon on port 9091.
+    let bind = std::env::var("NEXA_LISTEN")
+        .ok()
+        .or_else(|| option_env!("NEXA_LISTEN").map(str::to_owned))
+        .unwrap_or_else(|| "127.0.0.1:9091".into());
     let port = bind
         .strip_prefix("127.0.0.1:")
         .or_else(|| bind.strip_prefix("localhost:"))

@@ -254,7 +254,9 @@ mod native {
         unregister_all_global_shortcuts();
         let window_key = toggle_window.trim().to_owned();
         let core_key = toggle_core.trim().to_owned();
+        let applied = (window_key.clone(), core_key.clone());
         if window_key.is_empty() && core_key.is_empty() {
+            ui.shortcuts.set(applied);
             ui.message.set("已清除全局快捷键".into());
             return;
         }
@@ -279,9 +281,10 @@ mod native {
                     }
                 }
                 if failed.is_empty() {
+                    ui.shortcuts.set(applied);
                     ui.message.set(format!("已应用 {total} 个全局快捷键"));
                 } else {
-                    ui.message.set(format!(
+                    ui.fail(format!(
                         "快捷键注册失败（格式无效或被占用）：{}",
                         failed.join("、")
                     ));
@@ -320,8 +323,7 @@ mod native {
                         }
                     }
                     Err(_) => {
-                        ui.message
-                            .set("开机自启仅在独立打包的桌面应用中可用".into());
+                        ui.fail("开机自启仅在独立打包的桌面应用中可用");
                     }
                 }
             });
@@ -371,7 +373,7 @@ mod native {
                         let (name, bytes) = match read {
                             Ok(read) => read,
                             Err(e) => {
-                                ui.message.set(e);
+                                ui.fail(e);
                                 return;
                             }
                         };
@@ -390,7 +392,7 @@ mod native {
                         });
                     }
                     Ok(None) => {}
-                    Err(e) => ui.message.set(format!("无法打开文件选择器 · {e}")),
+                    Err(e) => ui.fail(format!("无法打开文件选择器 · {e}")),
                 }
             });
         });
@@ -398,7 +400,7 @@ mod native {
 
     pub(super) fn export_backup_file_impl(ui: Ui) {
         if !nsh_core::prelude::is_desktop() {
-            ui.message.set("网页预览暂不支持导出本地备份文件".into());
+            ui.fail("网页预览暂不支持导出本地备份文件");
             return;
         }
         ui.owner.run(|| {
@@ -406,7 +408,7 @@ mod native {
                 let backup = match crate::backend::get("/api/v1/backup/export").await {
                     Ok(v) => v,
                     Err(e) => {
-                        ui.message.set(format!("导出失败 · {e}"));
+                        ui.fail(format!("导出失败 · {e}"));
                         return;
                     }
                 };
@@ -417,7 +419,7 @@ mod native {
                     Ok(Some(path)) => path,
                     Ok(None) => return,
                     Err(e) => {
-                        ui.message.set(format!("无法打开保存对话框 · {e}"));
+                        ui.fail(format!("无法打开保存对话框 · {e}"));
                         return;
                     }
                 };
@@ -430,7 +432,7 @@ mod native {
                 .unwrap_or_else(|e| Err(format!("无法写入备份文件 · {e}")));
                 match write {
                     Ok(()) => ui.message.set("已导出备份文件".into()),
-                    Err(e) => ui.message.set(e),
+                    Err(e) => ui.fail(e),
                 }
             });
         });
@@ -438,7 +440,7 @@ mod native {
 
     pub(super) fn import_backup_file_impl(ui: Ui) {
         if !nsh_core::prelude::is_desktop() {
-            ui.message.set("网页预览暂不支持导入本地备份文件".into());
+            ui.fail("网页预览暂不支持导入本地备份文件");
             return;
         }
         ui.owner.run(|| {
@@ -470,7 +472,7 @@ mod native {
                         let parsed = match read {
                             Ok(parsed) => parsed,
                             Err(e) => {
-                                ui.message.set(e);
+                                ui.fail(e);
                                 return;
                             }
                         };
@@ -488,7 +490,7 @@ mod native {
                         });
                     }
                     Ok(None) => {}
-                    Err(e) => ui.message.set(format!("无法打开文件选择器 · {e}")),
+                    Err(e) => ui.fail(format!("无法打开文件选择器 · {e}")),
                 }
             });
         });
@@ -541,11 +543,6 @@ pub fn apply_shortcuts(ui: Ui, toggle_window: &str, toggle_core: &str) {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn notify(id: &str, title: &str, body: &str) {
-    native::notify_impl(id, title, body);
-}
-
-#[cfg(not(target_arch = "wasm32"))]
 pub fn load_launch_at_login(ui: Ui) {
     native::load_launch_at_login_impl(ui);
 }
@@ -578,20 +575,16 @@ pub fn apply_shortcuts(ui: Ui, toggle_window: &str, toggle_core: &str) {
     if toggle_window.trim().is_empty() && toggle_core.trim().is_empty() {
         ui.message.set("已清除全局快捷键".into());
     } else {
-        ui.message.set("全局快捷键仅在桌面应用中可用".into());
+        ui.fail("全局快捷键仅在桌面应用中可用");
     }
 }
-
-#[cfg(target_arch = "wasm32")]
-pub fn notify(_id: &str, _title: &str, _body: &str) {}
 
 #[cfg(target_arch = "wasm32")]
 pub fn load_launch_at_login(_ui: Ui) {}
 
 #[cfg(target_arch = "wasm32")]
 pub fn toggle_launch_at_login(ui: Ui, _enabled: bool) {
-    ui.message
-        .set("开机自启仅在独立打包的桌面应用中可用".into());
+    ui.fail("开机自启仅在独立打包的桌面应用中可用");
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -601,12 +594,12 @@ pub fn pick_and_import_profile(ui: Ui) {
 
 #[cfg(target_arch = "wasm32")]
 pub fn export_backup_file(ui: Ui) {
-    ui.message.set("网页预览暂不支持导出本地备份文件".into());
+    ui.fail("网页预览暂不支持导出本地备份文件");
 }
 
 #[cfg(target_arch = "wasm32")]
 pub fn import_backup_file(ui: Ui) {
-    ui.message.set("网页预览暂不支持导入本地备份文件".into());
+    ui.fail("网页预览暂不支持导入本地备份文件");
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
