@@ -6,17 +6,19 @@ use crate::{
     udp::{self, BUFFER, IDLE},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use serde::Deserialize;
 use std::{
+    collections::HashMap,
     io,
     net::{IpAddr, SocketAddr},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{
     net::TcpStream,
     sync::OnceCell,
-    time::{sleep, timeout},
+    time::{Instant, sleep, timeout},
 };
 use tokio_wireguard::{
     Config, Interface, UdpSocket, config,
@@ -132,6 +134,7 @@ pub(super) fn factory(p: &mut Parameters) -> Result<Outbound, &'static str> {
         server,
         dns,
         config,
+        dns_cache: DnsCache::default(),
         iface: OnceCell::new(),
     }))))
 }
@@ -139,8 +142,68 @@ struct Tunnel {
     server: crate::model::Server,
     config: Config,
     dns: Vec<IpAddr>,
+    dns_cache: DnsCache,
     iface: OnceCell<Interface>,
 }
+
+const DNS_CAPACITY: usize = 256;
+const DNS_STAGGER: Duration = Duration::from_millis(200);
+
+struct DnsAnswer {
+    ips: Vec<IpAddr>,
+    // None means share with current waiters only (TTL zero).
+    expires: Option<Instant>,
+}
+
+type Lookup = Arc<OnceCell<Option<DnsAnswer>>>;
+
+#[derive(Default)]
+struct DnsCache(Mutex<HashMap<String, Lookup>>);
+
+impl DnsCache {
+    // An empty cell is a flight, not a lock on other domains. If its initializer
+    // is cancelled, Tokio lets the next waiter initialize the same cell.
+    fn lookup(&self, name: &str) -> io::Result<Lookup> {
+        let mut entries = self.0.lock().unwrap();
+        let now = Instant::now();
+        if let Some(cell) = entries.get(name) {
+            match cell.get() {
+                None => return Ok(cell.clone()),
+                Some(Some(answer)) if answer.expires.is_some_and(|end| now < end) => {
+                    return Ok(cell.clone());
+                }
+                _ => {
+                    entries.remove(name);
+                }
+            }
+        }
+        if entries.len() >= DNS_CAPACITY {
+            // Prefer abandoned flights and expired entries. Never displace a
+            // live flight (including a cancelled leader with waiting callers).
+            let victim = entries
+                .iter()
+                .filter(|(_, cell)| cell.initialized() || Arc::strong_count(cell) == 1)
+                .min_by_key(|(_, cell)| cell.get().and_then(|a| a.as_ref()?.expires))
+                .map(|(key, _)| key.clone())
+                .ok_or(io::ErrorKind::WouldBlock)?;
+            entries.remove(&victim);
+        }
+        let cell = Arc::new(OnceCell::new());
+        entries.insert(name.to_owned(), cell.clone());
+        Ok(cell)
+    }
+
+    fn discard(&self, name: &str, cell: &Lookup) {
+        let mut entries = self.0.lock().unwrap();
+        if entries
+            .get(name)
+            .is_some_and(|current| Arc::ptr_eq(current, cell))
+        {
+            entries.remove(name);
+        }
+    }
+}
+
 struct WireGuard(Arc<Tunnel>);
 impl Tunnel {
     async fn interface(&self) -> io::Result<&Interface> {
@@ -185,7 +248,7 @@ impl Tunnel {
             .ok_or(io::ErrorKind::AddrNotAvailable)?;
         UdpSocket::bind(SocketAddr::new(bind, 0), iface).await
     }
-    async fn query(&self, server: IpAddr, name: &str, kind: u16) -> io::Result<Vec<IpAddr>> {
+    async fn query(&self, server: IpAddr, name: &str, kind: u16) -> io::Result<DnsAnswer> {
         use crate::dns::{self, wire};
         use ring::rand::{SecureRandom, SystemRandom};
         let mut bytes = [0; 2];
@@ -209,33 +272,74 @@ impl Tunnel {
             {
                 continue;
             }
-            if answer[2] & 0xfa != 0x80 || answer[3] & 15 != 0 {
-                return Err(io::ErrorKind::InvalidData.into());
+            let received = Instant::now();
+            let (mut ips, ttl) = dns::address_answer(answer, kind)?;
+            ips.retain(|ip| allowed_target(&self.config, *ip));
+            if ips.is_empty() {
+                return Err(io::ErrorKind::NotFound.into());
             }
-            return dns::extract_addresses(answer, kind);
+            return Ok(DnsAnswer {
+                ips,
+                expires: (ttl != 0).then(|| received + Duration::from_secs(ttl.into())),
+            });
         }
     }
-    // Bootstrap only the endpoint directly. A failed tunnel query never retries via the OS.
-    async fn remote_lookup(&self, name: &str) -> io::Result<Vec<IpAddr>> {
+
+    // Start in configured server / family order. A fast failure advances
+    // immediately; a silent server gets a head start, not a full timeout.
+    async fn resolve_uncached(&self, name: &str) -> Option<DnsAnswer> {
         let address = self.config.interface.address;
-        for &server in &self.dns {
-            for (enabled, kind) in [
-                (address.v4().is_some(), crate::dns::TYPE_A),
-                (address.v6().is_some(), crate::dns::TYPE_AAAA),
-            ] {
-                if enabled
-                    && let Ok(Ok(ips)) =
-                        timeout(Duration::from_secs(2), self.query(server, name, kind)).await
-                    && ips.iter().any(|ip| allowed_target(&self.config, *ip))
-                {
-                    return Ok(ips);
+        let kinds = [
+            address.v4().map(|_| crate::dns::TYPE_A),
+            address.v6().map(|_| crate::dns::TYPE_AAAA),
+        ];
+        let mut attempts = self
+            .dns
+            .iter()
+            .copied()
+            .flat_map(|server| kinds.into_iter().flatten().map(move |kind| (server, kind)))
+            .peekable();
+        let mut pending = FuturesUnordered::new();
+        loop {
+            if let Some((server, kind)) = attempts.next() {
+                pending.push(timeout(
+                    Duration::from_secs(2),
+                    self.query(server, name, kind),
+                ));
+            }
+            tokio::select! {
+                biased;
+                result = pending.next() => {
+                    if let Ok(Ok(answer)) = result? {
+                        return Some(answer);
+                    }
                 }
+                _ = sleep(DNS_STAGGER), if attempts.peek().is_some() => {}
             }
         }
-        Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "WireGuard DNS returned no allowed address",
-        ))
+    }
+
+    // Bootstrap only the endpoint directly. A failed tunnel query never retries via the OS.
+    async fn remote_lookup(&self, name: &str) -> io::Result<Vec<IpAddr>> {
+        let name =
+            crate::dns::normalize_domain_name(name).map_err(|_| io::ErrorKind::InvalidInput)?;
+        loop {
+            let cell = self.dns_cache.lookup(&name)?;
+            let result = cell.get_or_init(|| self.resolve_uncached(&name)).await;
+            let Some(answer) = result else {
+                self.dns_cache.discard(&name, &cell);
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "WireGuard DNS returned no allowed address",
+                ));
+            };
+            match answer.expires {
+                None => self.dns_cache.discard(&name, &cell),
+                Some(end) if Instant::now() >= end => continue, // delayed waiter
+                _ => {}
+            }
+            return Ok(answer.ips.clone());
+        }
     }
     async fn destination(&self, target: &Target) -> io::Result<SocketAddr> {
         let ips = match &target.host {
@@ -302,6 +406,7 @@ impl Driver for WireGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dns::wire;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio_wireguard::TcpListener;
 
@@ -342,6 +447,7 @@ mod tests {
             config,
             dns,
             server: format!("127.0.0.1:{port}").parse().unwrap(),
+            dns_cache: DnsCache::default(),
             iface: OnceCell::new(),
         }));
         (driver, peer)
@@ -408,6 +514,233 @@ mod tests {
         .expect("UDP writer did not resume after the queue drained");
     }
 
+    #[test]
+    fn wireguard_dns_bounded_even_with_cancelled_lookups() {
+        let cache = DnsCache::default();
+        let mut busy = (0..DNS_CAPACITY)
+            .map(|i| cache.lookup(&format!("{i}.invalid")).unwrap())
+            .collect::<Vec<_>>();
+        assert!(cache.lookup("another.invalid").is_err());
+        assert!(Arc::ptr_eq(&busy[0], &cache.lookup("0.invalid").unwrap()));
+        busy.pop(); // abandoned initializer
+        assert!(cache.lookup("another.invalid").is_ok());
+        drop(busy);
+        for i in 0..2 * DNS_CAPACITY {
+            let cell = cache.lookup(&format!("{i}.invalid")).unwrap();
+            assert!(
+                cell.set(Some(DnsAnswer {
+                    ips: vec![IpAddr::from([10, 12, 0, 1])],
+                    expires: Some(Instant::now() + Duration::from_secs(60)),
+                }))
+                .is_ok()
+            );
+        }
+        assert_eq!(cache.0.lock().unwrap().len(), DNS_CAPACITY);
+    }
+
+    async fn request(resolver: &UdpSocket, name: &str) -> (wire::DnsQuery, SocketAddr) {
+        let mut buf = [0; 512];
+        let (n, src) = resolver.recv_from(&mut buf[..]).await.unwrap();
+        let q = wire::parse_query(&buf[..n]).unwrap();
+        assert_eq!(q.qname, name);
+        (q, src)
+    }
+
+    async fn reply(resolver: &UdpSocket, name: &str, ip: [u8; 4], ttl: u32) {
+        let (q, src) = request(resolver, name).await;
+        let packet = wire::build_a_response(&q, ip.into(), ttl);
+        resolver.send_to(&packet, src).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn wireguard_dns_expiry_isolation_and_failure_recovery() {
+        timeout(Duration::from_secs(6), async {
+            let (first, peer) = loopback();
+            let (second, other_peer) = loopback();
+            let resolver = UdpSocket::bind("10.12.0.1:53", &peer).await.unwrap();
+            let other = UdpSocket::bind("10.12.0.1:53", &other_peer).await.unwrap();
+            let name = "same.invalid";
+            let ip = [10, 12, 0, 1];
+            let alias = async {
+                let (q, src) = request(&resolver, name).await;
+                let mut packet = wire::build_empty_noerror(&q);
+                packet[7] = 3;
+                // same.invalid -> dst.invalid (1s), both addresses live 60s.
+                packet.extend_from_slice(&[0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 1, 0, 6]);
+                let dst = packet.len() as u8;
+                packet.extend_from_slice(&[3, b'd', b's', b't', 0xc0, 17]);
+                for last in [3, 1] {
+                    packet.extend_from_slice(&[
+                        0xc0, dst, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 10, 12, 0, last,
+                    ]);
+                }
+                resolver.send_to(&packet, src).await.unwrap();
+            };
+            let (result, ()) = tokio::join!(first.0.remote_lookup(name), alias);
+            assert_eq!(result.unwrap(), [IpAddr::from(ip)]);
+            let cached = Target {
+                host: crate::socks::Host::Domain("Same.INVALID.".into()),
+                port: 1234,
+            };
+            assert_eq!(
+                first.0.destination(&cached).await.unwrap(),
+                SocketAddr::new(ip.into(), 1234)
+            );
+
+            // Same question, different tunnel: no positive hit, even for an
+            // identical configuration. An out-of-policy reply cannot win.
+            let (denied, ()) = tokio::join!(
+                second.0.remote_lookup(name),
+                reply(&other, name, [10, 12, 0, 3], 60)
+            );
+            assert!(denied.is_err());
+            let fail = async {
+                let (q, src) = request(&other, name).await;
+                other
+                    .send_to(&wire::build_rcode(&q, wire::RCODE_SERVFAIL), src)
+                    .await
+                    .unwrap();
+            };
+            let (a, b, ()) = tokio::join!(
+                second.0.remote_lookup(name),
+                second.0.remote_lookup(name),
+                fail
+            );
+            assert!(a.is_err() && b.is_err());
+            let (retry, ()) =
+                tokio::join!(second.0.remote_lookup(name), reply(&other, name, ip, 60));
+            assert_eq!(retry.unwrap(), [IpAddr::from(ip)]);
+
+            sleep(Duration::from_millis(1050)).await;
+            let (expired, ()) = tokio::join!(
+                first.0.remote_lookup(name),
+                reply(&resolver, name, [10, 12, 0, 3], 60)
+            );
+            assert!(expired.is_err());
+        })
+        .await
+        .expect("DNS cache isolation or expiry failed");
+    }
+
+    #[tokio::test]
+    async fn wireguard_dns_cancelled_leader_releases_waiter() {
+        timeout(Duration::from_secs(4), async {
+            let (driver, peer) = loopback();
+            let resolver = UdpSocket::bind("10.12.0.1:53", &peer).await.unwrap();
+            let name = "cancel.invalid";
+            let mut leader = Box::pin(driver.0.remote_lookup(name));
+            tokio::select! {
+                _ = request(&resolver, name) => {}
+                _ = &mut leader => panic!("unexpected DNS completion"),
+            }
+            let waiter = driver.0.remote_lookup(name);
+            tokio::pin!(waiter);
+            // A different domain can complete while this flight is blocked.
+            let other = "other.invalid";
+            let ip = [10, 12, 0, 1];
+            tokio::select! {
+                biased;
+                _ = &mut waiter => panic!("waiter completed before leader"),
+                _ = async {
+                    let (result, ()) = tokio::join!(driver.0.remote_lookup(other), reply(&resolver, other, ip, 60));
+                    result.unwrap();
+                } => {}
+            }
+            drop(leader);
+            let (result, ()) = tokio::join!(waiter, reply(&resolver, name, ip, 60));
+            assert_eq!(result.unwrap(), [IpAddr::from(ip)]);
+        }).await.expect("waiter stuck after DNS cancellation");
+    }
+
+    #[tokio::test]
+    async fn wireguard_dns_staggers_backup() {
+        let (mut driver, peer) = loopback();
+        let tunnel = Arc::get_mut(&mut driver.0).unwrap();
+        // Two configured slots on one controlled socket; drop the first query.
+        tunnel.dns.push(tunnel.dns[0]);
+        let resolver = UdpSocket::bind("10.12.0.1:53", &peer).await.unwrap();
+        let name = "backup.invalid";
+        let ip = [10, 12, 0, 1];
+        let serve = async {
+            request(&resolver, name).await;
+            reply(&resolver, name, ip, 60).await;
+        };
+        let start = Instant::now();
+        timeout(Duration::from_millis(1500), async {
+            let (result, ()) = tokio::join!(tunnel.remote_lookup(name), serve);
+            assert_eq!(result.unwrap(), [IpAddr::from(ip)]);
+        })
+        .await
+        .expect("backup waited for the full primary timeout");
+        assert!(start.elapsed() >= DNS_STAGGER);
+        eprintln!("backup: 2 requests, {:?}", start.elapsed());
+    }
+
+    #[tokio::test]
+    async fn wireguard_dns_slow_loopback() {
+        use futures_util::future::join_all;
+
+        timeout(Duration::from_secs(8), async {
+            let (driver, peer) = loopback();
+            let resolver = UdpSocket::bind("10.12.0.1:53", &peer).await.unwrap();
+            let mut buf = [0; 512];
+            let mut replies = FuturesUnordered::new();
+            for (name, count, parallel) in [
+                ("warmup.invalid", 1, false),
+                ("repeat.invalid", 8, false),
+                ("parallel.invalid", 8, true),
+            ] {
+                let target = Target {
+                    host: crate::socks::Host::Domain(name.into()),
+                    port: 8080,
+                };
+                let lookup = async || {
+                    let dst = driver.0.destination(&target).await.unwrap();
+                    assert_eq!(dst, "10.12.0.1:8080".parse().unwrap());
+                };
+                let batch = async {
+                    if parallel {
+                        join_all((0..count).map(|_| lookup())).await;
+                    } else {
+                        for _ in 0..count {
+                            lookup().await;
+                        }
+                    }
+                };
+                tokio::pin!(batch);
+                let mut requests = 0;
+                let start = Instant::now();
+                loop {
+                    tokio::select! {
+                        _ = &mut batch => break,
+                        packet = resolver.recv_from(&mut buf[..]) => {
+                            let (n, src) = packet.unwrap();
+                            let q = wire::parse_query(&buf[..n]).unwrap();
+                            assert_eq!(q.qname, name);
+                            requests += 1;
+                            // Independent latency per request, not a serial server bottleneck.
+                            replies.push(async move {
+                                sleep(Duration::from_millis(80)).await;
+                                (wire::build_a_response(&q, [10, 12, 0, 1].into(), 60), src)
+                            });
+                        }
+                        Some((response, src)) = replies.next(), if !replies.is_empty() => {
+                            resolver.send_to(&response, src).await.unwrap();
+                        }
+                    }
+                }
+                eprintln!(
+                    "{name}: {count} lookups, {requests} requests, {:?}",
+                    start.elapsed()
+                );
+                assert_eq!(requests, 1);
+                assert!(replies.is_empty());
+            }
+        })
+        .await
+        .expect("slow DNS loopback timed out");
+    }
+
     #[tokio::test]
     async fn wireguard_loopback() {
         timeout(Duration::from_secs(10), async {
@@ -425,7 +758,7 @@ mod tests {
                 let (n, src) = resolver.recv_from(&mut buf[..]).await.unwrap();
                 let q = crate::dns::wire::parse_query(&buf[..n]).unwrap();
                 assert_eq!(q.qname, "only-in-tunnel.invalid");
-                let response = crate::dns::wire::build_a_response(&q, [10, 12, 0, 1].into(), 60);
+                let response = crate::dns::wire::build_a_response(&q, [10, 12, 0, 1].into(), 0);
                 resolver.send_to(&response, src).await.unwrap();
             };
             let (result, ()) = tokio::join!(driver.open(&domain), answer());
