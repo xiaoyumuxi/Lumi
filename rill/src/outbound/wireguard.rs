@@ -235,7 +235,13 @@ impl Tunnel {
                     .next()
                     .ok_or(io::ErrorKind::AddrNotAvailable)?;
                 cfg.peers[0].endpoint = Some(SocketAddr::new(ip, target.port));
-                Interface::new(cfg)
+                // At 260 ms RTT the default 64/16 KiB windows limit a flow to
+                // ~2/0.5 Mbit/s. Keep both eager allocations within 128 KiB
+                // per Rill WG stream (+48 KiB); favor downloads.
+                let mut options = tokio_wireguard::interface::Options::default();
+                options.tcp.recv_buffer_size = 96 * 1024;
+                options.tcp.send_buffer_size = 32 * 1024;
+                Interface::new_with(cfg, options)
             })
             .await
     }
@@ -404,13 +410,25 @@ impl Driver for WireGuard {
 }
 
 #[cfg(test)]
+mod throughput;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::dns::wire;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio_wireguard::TcpListener;
+    use tokio_wireguard::{TcpListener, interface::Options as InterfaceOptions};
 
     fn loopback() -> (WireGuard, Interface) {
+        let mut options = InterfaceOptions::default();
+        // The peer must progress on events, never on the idle fallback during a test.
+        options.poll_interval = Duration::from_secs(60);
+        options.tcp.backlog = 4;
+        options.udp.send_buffer_size = 1024; // One datagram slot for the backpressure test.
+        loopback_with(options)
+    }
+
+    pub(super) fn loopback_with(options: InterfaceOptions) -> (WireGuard, Interface) {
         let (a, ap) = tokio_wireguard::x25519::keypair();
         let (b, bp) = tokio_wireguard::x25519::keypair();
         let psk = STANDARD.encode([19u8; 32]);
@@ -428,11 +446,6 @@ mod tests {
             .unwrap()
             .port();
         remote.interface.listen_port = Some(port);
-        let mut options = tokio_wireguard::interface::Options::default();
-        // The peer must progress on events, never on the idle fallback during a test.
-        options.poll_interval = Duration::from_secs(60);
-        options.tcp.backlog = 4;
-        options.udp.send_buffer_size = 1024; // One datagram slot for the backpressure test.
         let peer = Interface::new_with(remote, options).unwrap();
         let (config, dns) = parse(
             &serde_json::json!({
@@ -451,6 +464,54 @@ mod tests {
             iface: OnceCell::new(),
         }));
         (driver, peer)
+    }
+
+    #[tokio::test]
+    async fn wireguard_client_tcp_budget() {
+        let (driver, _) = loopback();
+        let options = driver.0.interface().await.unwrap().options();
+        let defaults = InterfaceOptions::default();
+        assert_eq!(defaults.tcp.recv_buffer_size, 64 * 1024);
+        assert_eq!(defaults.tcp.send_buffer_size, 16 * 1024);
+        assert!(options.tcp.recv_buffer_size > defaults.tcp.recv_buffer_size);
+        assert!(options.tcp.send_buffer_size > defaults.tcp.send_buffer_size);
+        assert!(options.tcp.recv_buffer_size + options.tcp.send_buffer_size <= 128 * 1024);
+        assert_eq!(options.udp.recv_buffer_size, defaults.udp.recv_buffer_size);
+        assert_eq!(options.udp.send_buffer_size, defaults.udp.send_buffer_size);
+    }
+
+    #[tokio::test]
+    async fn wireguard_read_reopens_full_window() {
+        const WINDOW: usize = 8192;
+        let mut options = InterfaceOptions::default();
+        options.poll_interval = Duration::from_secs(60);
+        options.tcp.backlog = 1;
+        options.tcp.recv_buffer_size = WINDOW;
+        let (driver, peer) = loopback_with(options);
+        let addr = "10.12.0.1:8000".parse::<SocketAddr>().unwrap();
+        let listener = TcpListener::bind(addr, &peer).await.unwrap();
+        let mut tx = driver.open(&Target::from(addr)).await.unwrap();
+        let send_capacity = tx.interface().options().tcp.send_buffer_size;
+        let (mut rx, _) = listener.accept().await.unwrap();
+
+        // Once the send queue is full, writing one more window proves that
+        // the peer ACKed a full window. Only a read can now unblock it.
+        tx.write_all(&vec![42; send_capacity]).await.unwrap();
+        let mut buf = [0; WINDOW];
+        let refill = async |tx: &mut tokio_wireguard::TcpStream| {
+            timeout(Duration::from_millis(500), tx.write_all(&[42; WINDOW]))
+                .await
+                .expect("window update waited for a timer")
+                .unwrap();
+        };
+        refill(&mut tx).await;
+        assert_eq!(rx.try_read(&mut buf[..]).unwrap(), WINDOW);
+        refill(&mut tx).await;
+        rx.read_exact(&mut buf).await.unwrap();
+        refill(&mut tx).await;
+        rx.split().0.read_exact(&mut buf).await.unwrap();
+        refill(&mut tx).await;
+        assert_eq!(buf, [42; WINDOW]);
     }
 
     #[tokio::test]
