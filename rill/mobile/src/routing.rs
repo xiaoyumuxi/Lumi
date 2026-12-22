@@ -50,6 +50,9 @@ pub fn handles(op: &str) -> bool {
             | "planBind"
     )
 }
+fn active_position(db: &Store) -> Option<usize> {
+    state::position(&db.profiles, db.settings["activeProfileId"].as_str()?)
+}
 /// Edit the rules in effect: the phone shows one list, that of the active plan.
 pub fn edit_rules(db: &mut Store, rules: &Value) -> Result<(), String> {
     let id = config::active_rule_profile_id(&db.settings, &db.profiles);
@@ -79,6 +82,15 @@ fn patch(db: &mut Store, q: &Value) -> Result<(), String> {
                 config::settings_with_resolved_rules(&db.settings, &db.profiles)["rules"].take();
             let name = store::text(q, "name")?;
             state::save_rule_profile(&mut db.settings, id, name, "", &rules)?;
+            // The phone edits the plan in effect, so the copy takes over from it.
+            if q["use"] == true {
+                match active_position(db) {
+                    Some(i) if !db.active_is_tailscale() => {
+                        state::bind_rule_profile(&db.settings, &mut db.profiles[i], id)?
+                    }
+                    _ => state::set_default_rule_profile(&mut db.settings, id)?,
+                }
+            }
         }
         "planDefault" => state::set_default_rule_profile(&mut db.settings, id)?,
         "planBind" => {
@@ -89,7 +101,19 @@ fn patch(db: &mut Store, q: &Value) -> Result<(), String> {
                 .ok_or("请选择有效配置")?;
             state::bind_rule_profile(&db.settings, &mut db.profiles[i], id)?;
         }
-        "planDelete" => state::delete_rule_profile(&mut db.settings, &db.profiles, id)?,
+        "planDelete" => {
+            // The phone shows the plan in effect. Once the user confirms, the
+            // subscription in use goes back to the default plan first.
+            let mut profiles = db.profiles.clone();
+            if q["release"] == true
+                && let Some(i) = active_position(db)
+                && profiles[i]["ruleProfileId"] == id
+            {
+                state::bind_rule_profile(&db.settings, &mut profiles[i], "")?;
+            }
+            state::delete_rule_profile(&mut db.settings, &profiles, id)?;
+            db.profiles = profiles;
+        }
         _ => return Err("不支持的方案操作".into()),
     }
     Ok(())

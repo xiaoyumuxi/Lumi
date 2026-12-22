@@ -227,7 +227,7 @@ pub fn routing_document(
     Ok(Some(doc))
 }
 
-const PROFILE: &str = "Rill: invalid or unsupported active profile";
+const PROFILE: &str = "没有读到可用的节点，请检查订阅链接或配置内容";
 const NODE: &str = "Rill: invalid or unsupported node";
 
 // Value keeps the last duplicate key. Compare the number of object members

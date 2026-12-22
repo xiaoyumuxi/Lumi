@@ -640,3 +640,24 @@ fn previous_release_documents_are_migrated() {
     let restored = store::read(other.path()).unwrap();
     assert_eq!(restored.active().unwrap()["selectedNode"], "B");
 }
+
+#[test]
+fn a_copied_plan_takes_effect_and_can_be_deleted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let first = import(dir);
+    let send = |mut v: Value| {
+        v["revision"] = json!(store::read(dir).unwrap().revision);
+        request(dir, &v)
+    };
+    let plan = || routing::snapshot(dir, &store::read(dir).unwrap())["activeRuleProfileId"].clone();
+    send(json!({"op":"planBind","profile":first,"id":"builtin-cn-direct"})).unwrap();
+    let rule = json!([{"type":"DOMAIN","payload":"a.example","target":"REJECT"}]);
+    assert!(send(json!({"op":"rules","rules":rule})).is_err());
+    send(json!({"op":"planCreate","id":"mine","name":"我的规则","use":true})).unwrap();
+    assert_eq!(plan(), "mine");
+    send(json!({"op":"rules","rules":rule})).unwrap();
+    assert!(send(json!({"op":"planDelete","id":"mine"})).is_err());
+    send(json!({"op":"planDelete","id":"mine","release":true})).unwrap();
+    assert_ne!(plan(), "mine");
+}

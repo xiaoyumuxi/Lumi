@@ -4,7 +4,7 @@ use reqwest::{Url, blocking::Client, redirect::Policy};
 use serde_json::{Value, json};
 use std::{io::Read, time::Duration};
 pub const LIMIT: usize = 1 << 20;
-pub const INVALID: &str = "Rill: invalid or unsupported subscription";
+pub const INVALID: &str = "无法识别这份配置，请检查内容是否完整";
 const FETCH: &str = "Rill: cannot download HTTPS subscription";
 const USERINFO: &str = "subscription-userinfo";
 // Many subscription providers gate requests by client User-Agent and answer
