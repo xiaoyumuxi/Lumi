@@ -43,6 +43,7 @@ pub(crate) use allocations::Allocation;
 #[derive(Clone)]
 pub struct Interface {
     tx: mpsc::UnboundedSender<Message>,
+    poll_tx: mpsc::Sender<()>,
     shared: Arc<Shared>,
     allocations: allocations::Allocations,
     _drop: Arc<CloseOnDrop>,
@@ -188,6 +189,8 @@ impl Interface {
             peers: peer_configs,
         } = config;
         let (tx, mut rx) = mpsc::unbounded_channel();
+        // One pending wake covers all socket changes before the next stack poll.
+        let (poll_tx, mut poll_rx) = mpsc::channel(1);
         let (mut interface, mut device) = Self::smol(&config);
 
         let mut sockets = sockets::Sockets::new();
@@ -207,6 +210,7 @@ impl Interface {
 
         let i = Self {
             tx: tx.clone(),
+            poll_tx,
             shared: shared.clone(),
             allocations: allocations::Allocations::new(&config),
             _drop: Arc::new(CloseOnDrop { tx }),
@@ -216,73 +220,45 @@ impl Interface {
         tokio::spawn(async move {
             tokio::pin!(poll);
             loop {
-                #[derive(Debug)]
-                enum Select {
-                    Poll,
-                    Message(Message),
-                    Recv,
-                    Send,
-                    Timers,
-                    Close,
+                if matches!(close, Close::Ready) && !device.can_send() {
+                    break;
                 }
 
-                let selected = poll_fn(|cx| {
-                    let recv = tunnel.socket().poll_recv_ready(cx);
-                    let send = tunnel.socket().poll_send_ready(cx);
-                    let can_send = device.can_send();
-
-                    if let Poll::Ready(()) = poll.as_mut().poll(cx) {
-                        Poll::Ready(Select::Poll)
-                    } else if let (Poll::Ready(Some(message)), Close::No) =
-                        (rx.poll_recv(cx), close)
-                    {
-                        Poll::Ready(Select::Message(message))
-                    } else if let (Poll::Ready(..), Poll::Ready(..)) = (recv, &send) {
-                        Poll::Ready(Select::Recv)
-                    } else if let (true, Poll::Ready(..)) = (can_send, send) {
-                        Poll::Ready(Select::Send)
-                    } else if let Poll::Ready(..) = timers.poll_tick(cx) {
-                        Poll::Ready(Select::Timers)
-                    } else if let (false, Close::Ready) = (can_send, close) {
-                        Poll::Ready(Select::Close)
+                // Service each ready source once per turn. Neither a busy receiver
+                // nor a stream of writes can starve egress, timers or control.
+                let (message, recv, send, tick, mut poll_now) = poll_fn(|cx| {
+                    let message = match close {
+                        Close::No => rx.poll_recv(cx),
+                        _ => Poll::Pending,
+                    };
+                    let recv = tunnel.socket().poll_recv_ready(cx).is_ready();
+                    let send = device.can_send() && tunnel.socket().poll_send_ready(cx).is_ready();
+                    let tick = timers.poll_tick(cx).is_ready();
+                    let wake = matches!(poll_rx.poll_recv(cx), Poll::Ready(Some(())));
+                    let due = wake || poll.as_mut().poll(cx).is_ready();
+                    if message.is_ready() || recv || send || tick || due {
+                        Poll::Ready((message, recv, send, tick, due))
                     } else {
                         Poll::Pending
                     }
                 })
                 .await;
 
-                match selected {
-                    Select::Poll => {
-                        let wait = sockets.with(|s| {
-                            let now = smoltcp::time::Instant::now();
-                            interface.poll(now, &mut device, s);
-                            interface.poll_delay(now, s).map(time::Duration::from)
-                        });
-                        match wait {
-                            Some(wait) => poll.as_mut().reset(time::Instant::now() + wait),
-                            None => {
-                                poll.as_mut()
-                                    .reset(time::Instant::now() + shared.options.poll_interval);
-                                if let Close::Requested = close {
-                                    close = Close::Ready;
-                                }
-                            }
-                        }
-                    }
-                    Select::Message(Message::Tcp(socket)) => {
+                match message {
+                    Poll::Ready(Some(Message::Tcp(socket))) => {
                         sockets.register_tcp(socket);
-                        poll.as_mut().reset(time::Instant::now());
+                        poll_now = true;
                     }
-                    Select::Message(Message::Udp(socket)) => {
+                    Poll::Ready(Some(Message::Udp(socket))) => {
                         sockets.register_udp(socket);
-                        poll.as_mut().reset(time::Instant::now());
+                        poll_now = true;
                     }
-                    Select::Message(Message::TcpConnect {
+                    Poll::Ready(Some(Message::TcpConnect {
                         socket,
                         allocation,
                         target,
                         result,
-                    }) => {
+                    })) => {
                         if let Some(socket) = socket.lock().as_mut() {
                             result
                                 .send(socket.connect(
@@ -293,31 +269,49 @@ impl Interface {
                                 .ok();
                         }
                         sockets.register_tcp(socket);
-                        poll.as_mut().reset(time::Instant::now());
+                        poll_now = true;
                     }
-                    Select::Message(Message::AddPeer { config, result }) => {
+                    Poll::Ready(Some(Message::AddPeer { config, result })) => {
                         result.send(tunnel.add_peer(config)).ok();
                     }
-                    Select::Message(Message::RemovePeer { key, result }) => {
+                    Poll::Ready(Some(Message::RemovePeer { key, result })) => {
                         result.send(tunnel.remove_peer(&key)).ok();
                     }
-                    Select::Message(Message::Close) => {
+                    Poll::Ready(Some(Message::Close) | None) => {
                         close = Close::Requested;
                         sockets.close();
-                        poll.as_mut().reset(time::Instant::now());
+                        poll_now = true;
                     }
-                    Select::Recv => {
-                        if let Some(packet) = tunnel.recv().await {
-                            device.enqueue_received(packet);
-                        }
+                    Poll::Pending => {}
+                }
+                if send {
+                    if let Some(packet) = device.dequeue_sent() {
+                        tunnel.send(packet, |_| true).await;
                     }
-                    Select::Send => {
-                        if let Some(packet) = device.dequeue_sent() {
-                            tunnel.send(packet, |_| true).await;
-                        }
+                }
+                if recv {
+                    if let Some(packet) = tunnel.recv().await {
+                        device.enqueue_received(packet);
+                        poll_now = true;
                     }
-                    Select::Timers => tunnel.update_timers().await,
-                    Select::Close => break,
+                }
+                if poll_now {
+                    let wait = sockets.with(|s| {
+                        let now = smoltcp::time::Instant::now();
+                        interface.poll(now, &mut device, s);
+                        interface.poll_delay(now, s).map(Duration::from)
+                    });
+                    if wait.is_none() && matches!(close, Close::Requested) {
+                        close = Close::Ready;
+                    }
+                    // An expired advisory deadline can persist without progress.
+                    // Only back off the timer; I/O still triggers an immediate poll.
+                    let delay = wait.unwrap_or(shared.options.poll_interval);
+                    poll.as_mut()
+                        .reset(time::Instant::now() + delay.max(Duration::from_millis(1)));
+                }
+                if tick {
+                    tunnel.update_timers().await;
                 }
             }
         });
@@ -349,6 +343,11 @@ impl Interface {
 
     pub(crate) fn error() -> io::Error {
         io::Error::new(io::ErrorKind::BrokenPipe, "interface is closed")
+    }
+
+    pub(crate) fn request_poll(&self) {
+        // Full means a poll is already scheduled; closed means the task exited.
+        let _ = self.poll_tx.try_send(());
     }
 
     pub(crate) fn register_tcp(
