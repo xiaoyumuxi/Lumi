@@ -222,17 +222,21 @@ pub(super) fn subscription_meter(p: &Profile) -> View {
             .bg(move || if ratio >= 0.9 { tone_bg(Tone::Amber) } else { theme().primary }))
 }
 
-pub(super) fn plan_row(ui: Ui, id: &str, bound: &str) -> View {
-    if !valid_profile_id(id) {
+fn plan_row(ui: Ui, p: &Profile) -> View {
+    if !valid_profile_id(&p.id) {
         return view();
     }
-    control_row("分流方案", "决定哪些网站直连或走代理，可在「规则」页编辑",
-        rules::subscription_plan(ui, id.to_owned(), bound))
+    let hint = if p.is_tailscale() {
+        "公网分流需要选择出口节点并启用「规则」模式"
+    } else {
+        "决定哪些网站直连或走代理，可在「规则」页编辑"
+    };
+    let bound = p.rule_profile_id.as_deref().unwrap_or_default();
+    control_row("分流方案", hint, rules::subscription_plan(ui, p.id.clone(), bound))
 }
 
 pub(super) fn profile_item(ui: Ui, p: &Profile, active_id: &str) -> View {
     let id = p.id.as_str().to_owned();
-    let bound_rp = p.rule_profile_id.as_deref().unwrap_or_default().to_owned();
     let is_ts = p.is_tailscale();
     let has_url = p.has_url;
     let is_active = valid_profile_id(&id) && id == active_id;
@@ -271,7 +275,7 @@ pub(super) fn profile_item(ui: Ui, p: &Profile, active_id: &str) -> View {
             .child(note(
                 "不使用代理节点，只连接 Tailscale 网络，可选一台设备作为出口。换用其他订阅时会自动停用 Tailscale。",
             ))
-            .child(plan_row(ui, &id, &bound_rp));
+            .child(plan_row(ui, p));
     }
     if has_url && valid_profile_id(&id) {
         let target = id.clone();
@@ -350,7 +354,7 @@ pub(super) fn profile_item(ui: Ui, p: &Profile, active_id: &str) -> View {
         };
         item = item.child(detail_row("上次更新", ago));
     }
-    item = item.child(plan_row(ui, &id, &bound_rp));
+    item = item.child(plan_row(ui, p));
     if injection_choice(p).is_some() {
         item = item.child(detail_row("Tailscale 路由", injection_label(p)));
     }

@@ -1969,7 +1969,10 @@ pub(crate) fn app(s: Shared, addr: SocketAddr) -> Router {
  .route("/settings",get(|State(s):State<Shared>|async move{Json(s.lock().await.public())}).patch(patch))
  .route("/core/{action}",post(manage))
  .route("/profiles",get(|State(s):State<Shared>|async move{let d=s.lock().await;Json(json!({"profiles":d.profiles.iter().map(summary).collect::<Vec<_>>(),"activeProfileId":d.settings["activeProfileId"]}))}))
- .route("/profiles/tailscale",post(add_tailscale_profile))
+ // The static creation path takes precedence over /profiles/{id} for this ID.
+ .route("/profiles/tailscale",post(add_tailscale_profile)
+     .patch(|state, body| patch_profile(state, RoutePath("tailscale".into()), body))
+     .delete(|state| delete_profile(state, RoutePath("tailscale".into()))))
  .route("/profiles/import-file",post(import))
  .route("/profiles/{id}",method_patch(patch_profile).delete(delete_profile))
  .route("/profiles/{id}/raw",get(raw_profile))

@@ -1109,6 +1109,42 @@ fn tailscale_only_worker_plan_requires_no_profile_and_routes_only_tailscale() {
 }
 
 #[test]
+fn tailscale_subscription_binding_affects_public_traffic_only_with_an_exit_node() {
+    use rill::router::{NetProto, RuleAction};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut profiles = Vec::new();
+    let (id, _) = crate::state::ensure_tailscale(&mut profiles, 1);
+    let settings = json!({
+        "activeProfileId": id, "mode": "rule",
+        "rules": [{"type":"MATCH","payload":"","target":"DIRECT"}],
+        "ruleProfiles": [{"id":"work","name":"Work","rules":[
+            {"type":"DOMAIN","payload":"work.example","target":"GLOBAL"}
+        ]}]
+    });
+    let target = rill::Target::from_address("work.example:443").unwrap();
+    for (binding, exit_node, expected) in [
+        ("work", false, RuleAction::Direct),
+        ("work", true, RuleAction::Outbound("GLOBAL".into())),
+        ("", true, RuleAction::Direct),
+    ] {
+        crate::state::bind_rule_profile(&settings, &mut profiles[0], binding).unwrap();
+        let ts = TailscaleRouteConfig {
+            socks_addr: "127.0.0.1:63295".into(),
+            subnets: vec![],
+            exit_node,
+        };
+        let (_, pool) = worker_plan(&settings, &profiles, dir.path(), Some(&ts)).unwrap();
+        let live = effective_routing_document(&settings, &profiles, dir.path(), Some(&ts))
+            .unwrap()
+            .unwrap();
+        assert_eq!(live, pool["routing"]);
+        let plan = crate::runtime::compile(&live).unwrap();
+        assert_eq!(plan.evaluate(NetProto::Tcp, &target).action, expected);
+    }
+}
+
+#[test]
 fn tailscale_only_with_exit_node_applies_mode_and_user_rules() {
     let dir = tempfile::tempdir().unwrap();
     let ts = TailscaleRouteConfig {
