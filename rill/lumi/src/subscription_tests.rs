@@ -275,6 +275,74 @@ async fn nodes_endpoint_lists_and_switches_without_leaking() {
 }
 
 #[tokio::test]
+async fn tailscale_profile_http_routes() {
+    async fn request(req: reqwest::RequestBuilder, expected: StatusCode) -> V {
+        let origin = "http://localhost:8790";
+        let res = req.header(header::ORIGIN, origin).send().await.unwrap();
+        assert_eq!(res.status(), expected);
+        assert_eq!(res.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], origin);
+        serde_json::from_slice(&res.bytes().await.unwrap()).unwrap()
+    }
+
+    fn tailscale(profiles: &[V]) -> &V {
+        profiles.iter().find(|p| p["id"] == "tailscale").unwrap()
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let s = fixture(dir.path());
+    let load = || config::load(dir.path()).unwrap();
+    let original = load();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(axum::serve(listener, app(s, addr)).into_future());
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let profiles = format!("http://{addr}/api/v1/profiles");
+    let url = format!("{profiles}/tailscale");
+    let patch = |id: &str| {
+        client
+            .patch(&url)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(json!({"ruleProfileId": id}).to_string())
+    };
+    let create = client
+        .post(&url)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(json!({"activate": false}).to_string());
+    let created = request(create, StatusCode::OK).await;
+    assert_eq!(created["profile"]["id"], "tailscale");
+    assert_eq!(created["status"]["coreState"], "stopped");
+    assert_eq!(created["status"]["activeProfileId"], "");
+
+    let stored = load();
+    assert_eq!(tailscale(&stored.1)["kind"], "tailscale");
+    let plan = rill::router::BUILTIN_CN_DIRECT_PROFILE;
+    let bound = request(patch(plan), StatusCode::OK).await;
+    assert_eq!(bound["id"], "tailscale");
+    assert_eq!(bound["ruleProfileId"], plan);
+    request(patch("missing"), StatusCode::BAD_REQUEST).await;
+    let listed = request(client.get(&profiles), StatusCode::OK).await;
+    assert_eq!(tailscale(listed["profiles"].as_array().unwrap()), &bound);
+    assert_eq!(tailscale(&load().1)["ruleProfileId"], plan);
+
+    let cleared = request(patch(""), StatusCode::OK).await;
+    assert!(cleared.get("ruleProfileId").is_none());
+    assert_eq!(cleared, created["profile"]);
+    let listed = request(client.get(&profiles), StatusCode::OK).await;
+    assert_eq!(tailscale(listed["profiles"].as_array().unwrap()), &cleared);
+    assert_eq!(load(), stored);
+
+    let deleted = request(client.delete(&url), StatusCode::OK).await;
+    assert_eq!(deleted["deleted"], "tailscale");
+    request(client.delete(&url), StatusCode::NOT_FOUND).await;
+    assert_eq!(load(), original);
+    server.abort();
+}
+
+#[tokio::test]
 async fn profile_raw_patch_and_delete() {
     let dir = tempfile::tempdir().unwrap();
     let s = fixture(dir.path());
