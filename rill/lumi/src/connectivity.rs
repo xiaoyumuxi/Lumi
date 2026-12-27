@@ -1,8 +1,6 @@
 use reqwest::{blocking::Client, redirect::Policy};
 use serde_json::{Value, json};
-use std::{
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 use tokio::sync::{Semaphore, SemaphorePermit};
 
 pub use lumi_shared::CONNECTIVITY_TARGETS as TARGETS;
@@ -47,14 +45,29 @@ pub fn egress_info(port: u16) -> Result<Value, &'static str> {
     use lumi_shared::egress;
     use std::io::Read;
     let err = "当前代理无法获取出口信息";
-    let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{port}")).map_err(|_|err)?;
-    let client = Client::builder().use_rustls_tls().no_proxy().proxy(proxy).https_only(true)
-        .timeout(Duration::from_secs(10)).redirect(Policy::none()).build().map_err(|_|err)?;
-    let resp = client.get(egress::URL).header("Accept","application/json").header("User-Agent","Lumi")
-        .send().map_err(|_|err)?;
-    if !resp.status().is_success() { return Err(err); }
+    let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{port}")).map_err(|_| err)?;
+    let client = Client::builder()
+        .use_rustls_tls()
+        .no_proxy()
+        .proxy(proxy)
+        .https_only(true)
+        .timeout(Duration::from_secs(10))
+        .redirect(Policy::none())
+        .build()
+        .map_err(|_| err)?;
+    let resp = client
+        .get(egress::URL)
+        .header("Accept", "application/json")
+        .header("User-Agent", "Lumi")
+        .send()
+        .map_err(|_| err)?;
+    if !resp.status().is_success() {
+        return Err(err);
+    }
     let mut bytes = Vec::new();
-    resp.take((egress::LIMIT+1) as u64).read_to_end(&mut bytes).map_err(|_|err)?;
+    resp.take((egress::LIMIT + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| err)?;
     egress::parse(&bytes)
 }
 

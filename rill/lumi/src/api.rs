@@ -156,11 +156,13 @@ async fn preview(Json(body): Json<V>) -> Reply {
         .ok_or_else(|| bad("input required"))?
         .to_owned();
     let seconds = subscription::timeout_seconds(&body).map_err(bad)?;
-    tokio::task::spawn_blocking(move || subscription::preview_with_options(&input, subscription::USER_AGENT, seconds))
-        .await
-        .map_err(|_| bad(subscription::INVALID))?
-        .map(Json)
-        .map_err(bad)
+    tokio::task::spawn_blocking(move || {
+        subscription::preview_with_options(&input, subscription::USER_AGENT, seconds)
+    })
+    .await
+    .map_err(|_| bad(subscription::INVALID))?
+    .map(Json)
+    .map_err(bad)
 }
 
 async fn select(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
@@ -234,12 +236,24 @@ async fn profile_preview(State(s): State<Shared>, RoutePath(id): RoutePath<Strin
 
 // Never include source URLs in a list, editor or status snapshot. This
 // dedicated action is only sent on an explicit reveal/copy gesture.
-async fn profile_link(State(s): State<Shared>, RoutePath(id): RoutePath<String>, Json(body): Json<V>) -> Result<impl axum::response::IntoResponse, (StatusCode,Json<V>)> {
-    if body["reveal"] != true { return Err(bad("explicit action required")); }
+async fn profile_link(
+    State(s): State<Shared>,
+    RoutePath(id): RoutePath<String>,
+    Json(body): Json<V>,
+) -> Result<impl axum::response::IntoResponse, (StatusCode, Json<V>)> {
+    if body["reveal"] != true {
+        return Err(bad("explicit action required"));
+    }
     let d = s.lock().await;
-    let idx = index_of(&d,&id).ok_or_else(|| missing("profile not found"))?;
-    let url = d.profiles[idx]["url"].as_str().filter(|s| !s.is_empty()).ok_or_else(|| bad("missing url"))?;
-    Ok(([(axum::http::header::CACHE_CONTROL,"no-store")], Json(json!({"url":url}))))
+    let idx = index_of(&d, &id).ok_or_else(|| missing("profile not found"))?;
+    let url = d.profiles[idx]["url"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| bad("missing url"))?;
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(json!({"url":url})),
+    ))
 }
 
 async fn profile_editor(State(s): State<Shared>, RoutePath(id): RoutePath<String>) -> Reply {
@@ -1646,16 +1660,24 @@ async fn logs_clear(State(s): State<Shared>) -> Reply {
     Ok(Json(json!({"ok": true})))
 }
 
-async fn egress_info(State(s): State<Shared>,Json(_): Json<V>) -> Reply {
+async fn egress_info(State(s): State<Shared>, Json(_): Json<V>) -> Reply {
     let port = {
         let mut d = s.lock().await;
-        if !d.is_running() { return Err(bad("请先连接后查询出口")); }
-        d.settings["mixedPort"].as_u64().and_then(|p| u16::try_from(p).ok()).filter(|p| *p != 0)
-            .ok_or_else(||bad("本地代理端口不可用"))?
+        if !d.is_running() {
+            return Err(bad("请先连接后查询出口"));
+        }
+        d.settings["mixedPort"]
+            .as_u64()
+            .and_then(|p| u16::try_from(p).ok())
+            .filter(|p| *p != 0)
+            .ok_or_else(|| bad("本地代理端口不可用"))?
     };
     let _permit = connectivity::probe_permit().await;
     tokio::task::spawn_blocking(move || connectivity::egress_info(port))
-        .await.map_err(|_|bad("出口查询失败"))?.map(Json).map_err(bad)
+        .await
+        .map_err(|_| bad("出口查询失败"))?
+        .map(Json)
+        .map_err(bad)
 }
 
 async fn connectivity_get() -> Json<V> {

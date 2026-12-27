@@ -647,9 +647,15 @@ async fn subscription_minutes_persist_and_reveal_requires_a_gesture() {
         "id":"minutes", "kind":"remote", "name":"Example", "format":"Clash",
         "nodes":2, "rawConfig":CLASH, "selectedNode":"A", "updated":42, "url":url
     }));
-    let Json(saved) = patch_profile(State(s.clone()), path(), Json(json!({
-        "description":"示例", "timeoutSeconds":31, "intervalMinutes":17
-    }))).await.unwrap();
+    let Json(saved) = patch_profile(
+        State(s.clone()),
+        path(),
+        Json(json!({
+            "description":"示例", "timeoutSeconds":31, "intervalMinutes":17
+        })),
+    )
+    .await
+    .unwrap();
     public(&saved);
     assert_eq!(saved["autoUpdate"], true);
     let (_, profiles) = config::load(dir.path()).unwrap();
@@ -659,11 +665,19 @@ async fn subscription_minutes_persist_and_reveal_requires_a_gesture() {
     let Json(editor) = profile_editor(State(s.clone()), path()).await.unwrap();
     assert_eq!(editor["description"], "示例");
     assert!(!editor.to_string().contains("private-marker"));
-    assert!(profile_link(State(s.clone()), path(), Json(json!({}))).await.is_err());
+    assert!(
+        profile_link(State(s.clone()), path(), Json(json!({})))
+            .await
+            .is_err()
+    );
     let response = profile_link(State(s), path(), Json(json!({"reveal":true})))
-        .await.unwrap().into_response();
+        .await
+        .unwrap()
+        .into_response();
     assert_eq!(response.headers()["cache-control"], "no-store");
-    let bytes = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
+    let bytes = axum::body::to_bytes(response.into_body(), 1024)
+        .await
+        .unwrap();
     assert_eq!(serde_json::from_slice::<V>(&bytes).unwrap()["url"], url);
 }
 

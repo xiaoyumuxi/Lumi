@@ -226,7 +226,9 @@ impl LogBuffer {
         };
         let failed = status["error"].as_str().is_some_and(|s| !s.is_empty());
         let exit = status["exitNode"].as_str().is_some_and(|s| !s.is_empty());
-        let relay = status["directWarning"].as_str().is_some_and(|s| !s.is_empty());
+        let relay = status["directWarning"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty());
         let mut summary = format!(
             "{} · 登录={} · 设备={} · 出口节点={} · 接受路由={}",
             if failed { "状态异常" } else { state },
@@ -235,7 +237,9 @@ impl LogBuffer {
             exit,
             status["acceptRoutes"] == true
         );
-        if relay { summary.push_str(" · 直连暂不可用，正在使用中继"); }
+        if relay {
+            summary.push_str(" · 直连暂不可用，正在使用中继");
+        }
         {
             let mut inner = self.lock();
             if inner.last_tailnet.as_ref() == Some(&summary) {
@@ -244,7 +248,11 @@ impl LogBuffer {
             inner.last_tailnet = Some(summary.clone());
         }
         if status["enabled"] == true || status["running"] == true || failed {
-            self.push(if failed || relay { "warn" } else { "info" }, "tailscale", &summary);
+            self.push(
+                if failed || relay { "warn" } else { "info" },
+                "tailscale",
+                &summary,
+            );
         }
     }
 

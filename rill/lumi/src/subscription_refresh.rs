@@ -43,7 +43,7 @@ pub(super) fn preferences(p: &mut V, body: &V) -> Result<(), &'static str> {
     if body.get("intervalHours").is_some() && body.get("intervalMinutes").is_none() {
         p.as_object_mut().unwrap().remove("intervalMinutes");
     }
-    subscription::apply_metadata(p,body)?;
+    subscription::apply_metadata(p, body)?;
     for k in ["autoUpdate", "intervalHours", "userAgent"] {
         if let Some(value) = body.get(k) {
             if p["kind"] != "remote" || !p["url"].is_string() {
@@ -162,10 +162,14 @@ pub(super) async fn refresh(s: Shared, id: String, automatic: bool) -> Reply {
     let seconds = subscription::timeout_seconds(&before).map_err(bad)?;
     // A disconnected HTTP client cannot cancel blocking I/O. Keep the guard
     // with the actual download, then hold it through the atomic installation.
-    let (_reservation, result) =
-        tokio::task::spawn_blocking(move || (reservation, subscription::fetch_remote_with_timeout(&url, &ua, seconds)))
-            .await
-            .map_err(|_| bad(subscription::INVALID))?;
+    let (_reservation, result) = tokio::task::spawn_blocking(move || {
+        (
+            reservation,
+            subscription::fetch_remote_with_timeout(&url, &ua, seconds),
+        )
+    })
+    .await
+    .map_err(|_| bad(subscription::INVALID))?;
     let (payload, info) = result.map_err(bad)?;
     install(s, id, before, &payload, info).await
 }
