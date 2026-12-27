@@ -644,6 +644,27 @@ impl OutboundPool {
             .await
     }
 
+    /// Like a delay probe, but read the bounded JSON reply from the fixed
+    /// exit lookup service. This never falls back to a device socket.
+    pub async fn egress_info(&self, via_exit: bool) -> Result<Vec<u8>, &'static str> {
+        let err = "当前出站无法获取出口信息";
+        let (_,driver) = if via_exit { self.resolve("TAILSCALE").ok_or(err)? } else { self.active() };
+        let parsed = parse_probe_url("https://api.ip.sb/geoip",false)?;
+        timeout(Duration::from_secs(10), async move {
+            let remote = driver.open(&parsed.target).await.map_err(|_|err)?;
+            let (client, proxy) = tokio::io::duplex(16 * 1024);
+            let _relay = AbortOnDrop(tokio::spawn(async move { driver.relay_duplex(proxy, remote).await }));
+            let host = ServerName::try_from(parsed.host).map_err(|_|err)?;
+            let mut tls = TlsConnector::from(strict_tls_config()).connect(host,client).await.map_err(|_|err)?;
+            tls.write_all(b"GET /geoip HTTP/1.0\r\nHost: api.ip.sb\r\nAccept: application/json\r\nUser-Agent: Lumi\r\nConnection: close\r\n\r\n").await.map_err(|_|err)?;
+            let mut buf = Vec::new();
+            tls.take(24 * 1024 + 1).read_to_end(&mut buf).await.map_err(|_|err)?;
+            let end = buf.windows(4).position(|p| p == b"\r\n\r\n").ok_or(err)?;
+            if end > 8192 || buf.len() > 24 * 1024 || parse_http_status_line(&buf[..end]).ok() != Some(200) { return Err(err); }
+            Ok(buf.split_off(end+4))
+        }).await.map_err(|_|err)?
+    }
+
     async fn probe_delay_inner(
         &self,
         name: &str,

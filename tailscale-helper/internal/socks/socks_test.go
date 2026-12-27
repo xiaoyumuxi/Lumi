@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -630,6 +631,119 @@ func TestCloseTerminatesActiveConnections(t *testing.T) {
 	if c2, err := net.DialTimeout("tcp", sockAddr, 300*time.Millisecond); err == nil {
 		_ = c2.Close()
 		t.Fatal("proxy still accepts connections after Close")
+	}
+}
+
+// net.Pipe has no CloseWrite. Give the relay a separate input to simulate
+// the client sending FIN without losing its ability to receive a response.
+func TestHalfCloseDrainsUntilIdle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, local := net.Pipe()
+		upstream, remote := net.Pipe()
+		defer client.Close()
+		defer remote.Close()
+		input, send := io.Pipe()
+		defer input.Close()
+		defer send.Close()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			proxy(t.Context(), local, input, upstream)
+		}()
+		synctest.Wait()
+		time.Sleep(5 * halfCloseIdle)
+		if err := send.Close(); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		for i := range 4 {
+			time.Sleep(halfCloseIdle * 3 / 4)
+			if _, err := remote.Write([]byte{byte(i)}); err != nil {
+				t.Fatalf("active response closed early: %v", err)
+			}
+			var b [1]byte
+			if _, err := io.ReadFull(client, b[:]); err != nil || b[0] != byte(i) {
+				t.Fatalf("response = %v, %v", b, err)
+			}
+			synctest.Wait()
+		}
+		time.Sleep(halfCloseIdle - time.Second)
+		synctest.Wait()
+		select {
+		case <-done:
+			t.Fatal("closed before idle timeout")
+		default:
+		}
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		select {
+		case <-done:
+		default:
+			t.Fatal("silent upstream retained the relay")
+		}
+		assertClosed(t, client)
+		assertClosed(t, remote)
+	})
+}
+
+func TestHalfCloseReleasesBlockedWrite(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, local := net.Pipe()
+		upstream, remote := net.Pipe()
+		defer client.Close()
+		defer remote.Close()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			proxy(t.Context(), local, strings.NewReader(""), upstream)
+		}()
+		synctest.Wait()
+		if _, err := remote.Write([]byte("unread")); err != nil {
+			t.Fatal(err)
+		}
+		// No client read: net.Pipe holds the response write indefinitely.
+		select {
+		case <-done:
+		case <-time.After(2 * halfCloseIdle):
+			t.Fatal("blocked write retained the relay")
+		}
+		assertClosed(t, client)
+		assertClosed(t, remote)
+	})
+}
+
+func TestCloseInterruptsHalfClosedSilentUpstream(t *testing.T) {
+	upstream, remote := net.Pipe()
+	defer remote.Close()
+	srv := startProxy(t, "127.0.0.1:0", func(context.Context, string, string) (net.Conn, error) {
+		return upstream, nil
+	})
+	c := dialProxy(t, srv.Addr().String())
+	handshakeNoAuth(t, c)
+	if _, err := c.Write(domainRequest(cmdConnect, "silent.test", 443)); err != nil {
+		t.Fatal(err)
+	}
+	if r := readReply(t, c); r.rep != repSuccess {
+		t.Fatalf("CONNECT failed: %d", r.rep)
+	}
+	if err := c.(*net.TCPConn).CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- srv.Close() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("server shutdown waited for the drain timeout")
+	}
+	assertClosed(t, remote)
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	if len(srv.conns) != 0 {
+		t.Fatalf("%d clients remained tracked", len(srv.conns))
 	}
 }
 

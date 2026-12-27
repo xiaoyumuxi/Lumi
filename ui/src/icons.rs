@@ -28,12 +28,18 @@ pub(super) enum Icon {
     Sun,
     Moon,
     Shield,
+    Plus,
+    Eye,
+    Copy,
     Trash,
     Download,
 }
 
 fn body(name: Icon) -> &'static str {
     match name {
+        Icon::Plus => r#"<path d="M5 12h14M12 5v14"/>"#,
+        Icon::Eye => r#"<path d="M2 12Q12 -3 22 12Q12 27 2 12Z"/><circle cx="12" cy="12" r="3"/>"#,
+        Icon::Copy => r#"<rect x="8" y="8" width="13" height="13" rx="2"/><path d="M15 5H5v10"/>"#,
         Icon::Dashboard => {
             "<rect x=\"3\" y=\"3\" width=\"7\" height=\"9\" rx=\"2\"/><rect x=\"14\" y=\"3\" width=\"7\" height=\"5\" rx=\"2\"/><rect x=\"14\" y=\"12\" width=\"7\" height=\"9\" rx=\"2\"/><rect x=\"3\" y=\"16\" width=\"7\" height=\"5\" rx=\"2\"/>"
         }

@@ -448,7 +448,16 @@ impl Daemon {
                 self.sysproxy.clear()
             }
         };
-        let mut result = if proxy_changed { switch(proxy) } else { Ok(()) };
+        let old_level = self.logs.level();
+        let new_level = crate::logs::configured_level(next);
+        let mut result = if old_level != new_level {
+            worker.set_log_level(new_level).await
+        } else {
+            Ok(())
+        };
+        if result.is_ok() && proxy_changed {
+            result = switch(proxy);
+        }
         if result.is_ok() {
             result = save(&self.dir.join("settings.json"), next);
             if result.is_err() && proxy_changed {
@@ -456,11 +465,15 @@ impl Daemon {
             }
         }
         if let Err(e) = result {
+            if old_level != new_level {
+                let _ = worker.set_log_level(old_level).await;
+            }
             if reroute {
                 let _ = worker.update_rules(old.routing).await;
             }
             return Err(e);
         }
+        self.logs.set_level(new_level);
         self.settings = next.clone();
         Ok(true)
     }
@@ -511,6 +524,8 @@ impl Daemon {
         }
         // A revoked permission must not come back if the replacement worker cannot start.
         let prev = std::mem::replace(&mut self.settings, next);
+        self.logs
+            .set_level(crate::logs::configured_level(&self.settings));
         let result = async {
             if running || activate {
                 self.start().await?;
@@ -521,6 +536,8 @@ impl Daemon {
         if let Err(e) = result {
             let stopped = self.stop().await;
             self.settings = prev;
+            self.logs
+                .set_level(crate::logs::configured_level(&self.settings));
             stopped?;
             if revoked {
                 self.settings["autoSwitch"] = json!(false);

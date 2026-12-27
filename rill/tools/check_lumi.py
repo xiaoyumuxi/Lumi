@@ -569,6 +569,46 @@ def check_tailscale(control):
     print('PASS embedded Tailscale: disabled status, dry-run toggle, SOCKS collision, high-priority split rules, ping, prefs, logout, port/rule cleanup')
 
 
+def check_runtime_logs(control, mixed, listener, user, pid):
+    def page(after=0):
+        return call(control, f'/api/v1/logs?after={after}&limit=2000&tail=1')
+
+    def until(after, predicate):
+        deadline = time.monotonic() + 3
+        while True:
+            snapshot = page(after)
+            if predicate(snapshot['entries']):
+                return snapshot
+            require(time.monotonic() < deadline, 'missing real worker log events')
+            time.sleep(.03)
+
+    info = until(0, lambda entries: any('example.invalid:443' in e['message'] and NODE in e['message']
+                                       and e['level'] == 'info' for e in entries))
+    require(info['captureLevel'] == 'info', 'wrong default capture level')
+    require(not any(e['level'] in ('debug', 'trace') for e in info['entries']), 'verbose logs enabled by default')
+    call(control, '/api/v1/settings', 'PATCH', {'logLevel': 'bogus'}, 400)
+    client, peer = open_tunnel(mixed, listener, user)
+    try:
+        for level in ('debug', 'trace'):
+            call(control, '/api/v1/settings', 'PATCH', {'logLevel': level})
+            before = page()
+            require(before['captureLevel'] == level, 'wrong capture level')
+            exchange(listener, mixed, user, False)
+            snapshot = until(before['lastId'], lambda entries: any(e['level'] == level for e in entries))
+            require(all(e['id'] > before['lastId'] for e in snapshot['entries']), 'duplicate incremental log')
+            require(str(user) not in json.dumps(snapshot), 'credential appeared in logs')
+        call(control, '/api/v1/settings', 'PATCH', {'logLevel': 'info'})
+        require(call(control, '/api/v1/status')['workerPid'] == pid, 'changing log level restarted Rill')
+        client.sendall(b'up')
+        require(exact(peer, 2) == b'up', 'log level change interrupted upload')
+        peer.sendall(bytes([0, 0]) + b'ok')
+        require(exact(client, 2) == b'ok', 'log level change interrupted download')
+    finally:
+        client.close()
+        peer.close()
+    print('PASS real route logs, incremental DEBUG/TRACE, live level changes without reconnect')
+
+
 def check(args, folder):
     user = uuid.uuid4()
     with contextlib.ExitStack() as stack:
@@ -627,6 +667,7 @@ def check(args, folder):
             require(call(control, '/api/v1/settings')['mode'] == 'global', 'unsupported settings persisted')
             exchange(listener, mixed, user, False)
             exchange(listener, mixed, user, True)
+            check_runtime_logs(control, mixed, listener, user, pid)
             with socket.socket() as exit_server:
                 exit_server.bind((HOST, 0))
                 exit_server.listen()

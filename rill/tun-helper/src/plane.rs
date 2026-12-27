@@ -15,7 +15,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, copy_bidirectional},
+    io::AsyncReadExt,
     net::{TcpStream, UdpSocket},
     sync::{Semaphore, mpsc},
     task::JoinSet,
@@ -242,19 +242,18 @@ async fn serve_tcp(
 }
 
 async fn forward_tcp(
-    mut stream: StackTcpStream,
+    stream: StackTcpStream,
     dst: SocketAddr,
     mixed_port: u16,
 ) -> io::Result<()> {
-    let mut remote = timeout(CONNECT_TIMEOUT, async {
+    let remote = timeout(CONNECT_TIMEOUT, async {
         let mut remote = TcpStream::connect((Ipv4Addr::LOCALHOST, mixed_port)).await?;
         socks5_connect(&mut remote, dst).await?;
         Ok::<_, io::Error>(remote)
     })
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 CONNECT 超时"))??;
-    copy_bidirectional(&mut stream, &mut remote).await?;
-    Ok(())
+    rill_relay::relay(stream, remote).await
 }
 
 async fn serve_udp(

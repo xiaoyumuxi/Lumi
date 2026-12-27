@@ -169,6 +169,7 @@ fn runtime_code(error: &str) -> StatusCode {
 async fn status_route(ApiState(shared): ApiState<crate::Shared>) -> Json<V> {
     let manager = manager_for_shared(&shared).await;
     let (status, changed) = manager.status_snapshot().await;
+    shared.lock().await.logs.tailnet_status(&status);
     if changed {
         refresh_worker(&shared).await;
     }
@@ -178,7 +179,17 @@ async fn status_route(ApiState(shared): ApiState<crate::Shared>) -> Json<V> {
 async fn config_route(ApiState(shared): ApiState<crate::Shared>, Json(body): Json<V>) -> Reply {
     let update = parse_config_body(&body).map_err(|e| failure(StatusCode::BAD_REQUEST, e))?;
     let manager = manager_for_shared(&shared).await;
-    match manager.apply_config(update).await {
+    let result = manager.apply_config(update).await;
+    shared.lock().await.logs.push(
+        if result.is_ok() { "info" } else { "warn" },
+        "tailscale",
+        if result.is_ok() {
+            "更新配置请求已处理"
+        } else {
+            "更新配置失败"
+        },
+    );
+    match result {
         Ok((status, changed)) => {
             if changed {
                 refresh_worker(&shared).await;
@@ -191,7 +202,17 @@ async fn config_route(ApiState(shared): ApiState<crate::Shared>, Json(body): Jso
 
 async fn login_route(ApiState(shared): ApiState<crate::Shared>) -> Reply {
     let manager = manager_for_shared(&shared).await;
-    match manager.login().await {
+    let result = manager.login().await;
+    shared.lock().await.logs.push(
+        if result.is_ok() { "info" } else { "warn" },
+        "tailscale",
+        if result.is_ok() {
+            "登录请求已处理"
+        } else {
+            "请求登录失败"
+        },
+    );
+    match result {
         Ok((status, changed)) => {
             if changed {
                 refresh_worker(&shared).await;
@@ -204,7 +225,17 @@ async fn login_route(ApiState(shared): ApiState<crate::Shared>) -> Reply {
 
 async fn logout_route(ApiState(shared): ApiState<crate::Shared>) -> Reply {
     let manager = manager_for_shared(&shared).await;
-    match manager.logout().await {
+    let result = manager.logout().await;
+    shared.lock().await.logs.push(
+        if result.is_ok() { "info" } else { "warn" },
+        "tailscale",
+        if result.is_ok() {
+            "退出登录请求已处理"
+        } else {
+            "退出登录失败"
+        },
+    );
+    match result {
         Ok((status, changed)) => {
             if changed {
                 refresh_worker(&shared).await;
@@ -225,7 +256,17 @@ async fn logout_route(ApiState(shared): ApiState<crate::Shared>) -> Reply {
 async fn ping_route(ApiState(shared): ApiState<crate::Shared>, Json(body): Json<V>) -> Reply {
     let target = parse_ping_body(&body).map_err(|e| failure(StatusCode::BAD_REQUEST, e))?;
     let manager = manager_for_shared(&shared).await;
-    match manager.ping(target).await {
+    let result = manager.ping(target).await;
+    shared.lock().await.logs.push(
+        if result.is_ok() { "info" } else { "warn" },
+        "tailscale",
+        if result.is_ok() {
+            "连通性测试请求已处理"
+        } else {
+            "连通性测试失败"
+        },
+    );
+    match result {
         Ok(result) => Ok(Json(result)),
         Err(e) => {
             let code = if e.contains("invalid") {

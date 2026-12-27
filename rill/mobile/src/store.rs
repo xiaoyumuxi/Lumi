@@ -161,13 +161,18 @@ pub fn insert(db: &mut Store, report: &Value, name: &str) -> Result<state::Helpe
     let source = state::Source {
         payload,
         node: name,
-        name: None,
+        name: report["profileName"].as_str().filter(|s| !s.is_empty()),
         url: report["sourceUrl"].as_str(),
         stats: report["sourceStats"].clone(),
         usage: profile::subscription::UserInfo::from_report(report),
         skipped: report["skipped"].as_array().map_or(0, Vec::len) as u64,
     };
-    let item = state::subscription_profile(&db.profiles, source, rill::tracker::now_ms())?;
+    let mut item = state::subscription_profile(&db.profiles, source, rill::tracker::now_ms())?;
+    if item["kind"] == "remote" {
+        profile::subscription::apply_metadata(&mut item,report)?;
+    } else if let Some(description) = report.get("description") {
+        profile::subscription::apply_metadata(&mut item,&json!({"description":description}))?;
+    }
     let id = text(&item, "id")?.to_owned();
     db.profiles.push(item);
     Ok(state::activate(&mut db.settings, &db.profiles, &id)?)

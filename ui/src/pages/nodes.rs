@@ -251,7 +251,7 @@ pub(super) fn preview_card(ui: Ui) -> View {
             view().w(px(260.)).child(choice("先使用哪个节点", items, &chosen, move |v| ui.query.set(v)))))
         .child(row().justify_end()
             .child(button("取消", false, move || ui.preview.set(Value::Null)))
-            .child(button("保存并使用", true, move || save_preview(ui))))
+            .child(button("导入全部可用节点", true, move || save_preview(ui))))
 }
 
 /// Store the previewed subscription and connect through the chosen node.
@@ -259,6 +259,9 @@ pub(super) fn save_preview(ui: Ui) {
     let preview = ui.preview.get_untracked();
     let name = ui.query.get_untracked();
     let mut body = json!({"payload": preview["payload"], "name": name, "sourceStats": preview["sourceStats"]});
+    for key in ["description", "timeoutSeconds", "intervalMinutes", "skipped"] {
+        if let Some(v) = preview.get(key) { body[key] = v.clone(); }
+    }
     if let Some(label) = preview["profileName"].as_str().filter(|s| !s.is_empty()) {
         body["profileName"] = json!(label);
     }
@@ -274,6 +277,7 @@ pub(super) fn save_preview(ui: Ui) {
         ui.selected_profile_id.set(string(&status, "activeProfileId").to_owned());
         ui.set_status(status);
         ui.preview.set(Value::Null);
-        ui.message.set(format!("订阅已保存，正在使用 {name}"));
+        ui.close_profile_layer();
+        ui.message.set(format!("已导入全部可用节点，当前使用 {name}"));
     });
 }

@@ -122,6 +122,7 @@ type PeerResponse struct {
 // StatusResponse is the stable JSON shape returned by /status, /login and
 // /prefs.
 type StatusResponse struct {
+	DirectWarning     string         `json:"directWarning"`
 	Installed         bool           `json:"installed"`
 	Embedded          bool           `json:"embedded"`
 	Running           bool           `json:"running"`
@@ -169,8 +170,14 @@ type pingRequest struct {
 // Manager owns the tsnet.Server lifecycle, the control HTTP server and the
 // reported runtime state.
 type Manager struct {
-	cfg   Config
-	token string
+	paths         map[netip.Addr]pathResult
+	probing       bool
+	probeTarget   netip.Addr
+	cancelProbe   context.CancelFunc
+	cancelMonitor context.CancelFunc
+	lastProbe     time.Time
+	cfg           Config
+	token         string
 
 	mu           sync.Mutex
 	ts           *tsnet.Server
@@ -420,6 +427,15 @@ func (m *Manager) StartTS(ctx context.Context) error {
 	} else {
 		m.applyPrefsSnapshot(prefs, mp)
 	}
+	m.mu.Lock()
+	select {
+	case <-m.stopCh:
+	default:
+		watch, cancelWatch := context.WithCancel(context.Background())
+		m.cancelMonitor = cancelWatch
+		go m.monitorPaths(watch, lc)
+	}
+	m.mu.Unlock()
 	return nil
 }
 
@@ -523,7 +539,18 @@ func (m *Manager) SocksAddr() string {
 func (m *Manager) StopChan() <-chan struct{} { return m.stopCh }
 
 func (m *Manager) requestStop() {
-	m.stopOnce.Do(func() { close(m.stopCh) })
+	m.stopOnce.Do(func() {
+		close(m.stopCh)
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if m.cancelMonitor != nil {
+			m.cancelMonitor()
+		}
+		if m.cancelProbe != nil {
+			m.cancelProbe()
+		}
+		m.paths = nil
+	})
 }
 
 // Close gracefully shuts down the control HTTP server and the tsnet.Server.
@@ -741,7 +768,7 @@ func (m *Manager) handlePing(w http.ResponseWriter, r *http.Request) {
 		OK:         true,
 		IP:         ip.String(),
 		LatencyMs:  latencyMs,
-		Direct:     res.Endpoint != "",
+		Direct:     res.Endpoint != "" && !confirmedRelay(res),
 		Endpoint:   res.Endpoint,
 		DERPRegion: derpRegion,
 	})
@@ -976,6 +1003,7 @@ func (m *Manager) buildStatus(st *ipnstate.Status) StatusResponse {
 		resp.AdvertisedSubnets = append(resp.AdvertisedSubnets, s)
 	}
 	sort.Strings(resp.AdvertisedSubnets)
+	resp.DirectWarning = m.preferDirect(resp)
 
 	return resp
 }

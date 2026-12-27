@@ -222,7 +222,18 @@ impl Driver for Attempt<'_> {
     async fn open(&self, target: &Target) -> io::Result<Self::Connection> {
         // A matched route owns the entire attempt, including failures.
         if let Some(dest) = first_match(&self.fallbacks.routes, target) {
-            let stream = timeout(self.deadline, dest.driver.open(target)).await??;
+            let stream = timeout(self.deadline, dest.driver.open(target))
+                .await
+                .unwrap_or_else(|_| Err(ErrorKind::TimedOut.into()))
+                .inspect_err(|e| {
+                    rill::diagnostics::emit(rill::diagnostics::Level::Error, "rill", || {
+                        format!(
+                            "指定出口拨号失败 · {} · {:?}",
+                            rill::diagnostics::field(&target.address()),
+                            e.kind()
+                        )
+                    })
+                })?;
             self.opened
                 .set(&dest.driver)
                 .map_err(|_| ErrorKind::AlreadyExists)?;
@@ -273,8 +284,30 @@ impl Driver for Attempt<'_> {
                     self.register("tcp", target, name, "failover")?;
                     return Ok(stream);
                 }
-                Err(e) if left == 1 || !network(&e) => return Err(e),
-                Err(_) => (),
+                Err(e) => {
+                    use rill::diagnostics::{Level, emit, field};
+                    let terminal = left == 1 || !network(&e);
+                    emit(
+                        if terminal { Level::Error } else { Level::Warn },
+                        "rill",
+                        || {
+                            let action = if terminal {
+                                "拨号失败"
+                            } else {
+                                "切换备用出站"
+                            };
+                            format!(
+                                "{} · {action} · 第 {} 次尝试 · {:?}",
+                                field(&target.address()),
+                                i + 1,
+                                e.kind()
+                            )
+                        },
+                    );
+                    if terminal {
+                        return Err(e);
+                    }
+                }
             }
         }
         unreachable!("primary is always present")
@@ -290,7 +323,7 @@ impl Driver for Attempt<'_> {
                 tokio::select! {
                     biased;
                     _ = &mut cancelled => Ok(()),
-                    result = opened.relay_counted(counted, remote) => result,
+                    result = opened.relay_counted(counted, remote) => result.inspect_err(|e| guard.failed("转发", e)),
                 }
             }
             None => opened.relay(local, remote).await,
@@ -331,7 +364,7 @@ impl Driver for Attempt<'_> {
         tokio::select! {
             biased;
             _ = &mut cancelled => Ok(()),
-            result = &mut future => result,
+            result = &mut future => result.inspect_err(|e| guard.failed("UDP", e)),
         }
     }
 }

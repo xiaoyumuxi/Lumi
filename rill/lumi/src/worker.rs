@@ -28,6 +28,34 @@ pub struct Worker {
     api: SocketAddr,
 }
 
+// Bound malformed or unterminated stderr records too. Do not let an invalid
+// UTF-8 line stop pipe drainage and eventually block the child.
+async fn drain_logs(input: impl tokio::io::AsyncRead + Unpin, logs: LogBuffer) {
+    let mut reader = BufReader::new(input);
+    let mut record = Vec::new();
+    let mut oversized = false;
+    while let Ok(buf) = reader.fill_buf().await {
+        let end = buf.iter().position(|&c| c == b'\n');
+        let n = end.unwrap_or(buf.len());
+        let eof = buf.is_empty();
+        oversized |= record.len() + n > 8192;
+        if !oversized {
+            record.extend_from_slice(&buf[..n]);
+        }
+        reader.consume(n + usize::from(end.is_some()));
+        if eof || end.is_some() {
+            if !oversized && let Ok(s) = std::str::from_utf8(&record) {
+                logs.worker_line(s);
+            }
+            record.clear();
+            oversized = false;
+            if eof {
+                break;
+            }
+        }
+    }
+}
+
 impl Worker {
     #[allow(clippy::too_many_arguments)]
     pub async fn start(
@@ -54,6 +82,7 @@ impl Worker {
             return Err("Rill pool document too large".into());
         }
         let mut command = command(&selected_node, mixed, api, ipc, allow_lan, dns_listen)?;
+        command.env("RILL_LUMI_LOG_LEVEL", logs.level());
         // Avoid even probing an unrelated listener. Rill's own binds remain authoritative.
         for addr in [mixed, api, ipc] {
             TcpListener::bind(addr)
@@ -75,24 +104,7 @@ impl Worker {
         // Stream worker stderr into the control-plane log buffer. The task ends
         // on pipe EOF when the child exits, so it never holds the runtime awake.
         if let Some(stderr) = child.stderr.take() {
-            tokio::spawn(async move {
-                let mut lines = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    if line.trim().is_empty() {
-                        continue;
-                    }
-                    let lower = line.to_ascii_lowercase();
-                    let level = if lower.contains("error")
-                        || lower.contains("failed")
-                        || lower.contains("unexpectedly")
-                    {
-                        "error"
-                    } else {
-                        "info"
-                    };
-                    logs.push(level, "rill", &line);
-                }
-            });
+            tokio::spawn(drain_logs(stderr, logs));
         }
         let Some(pid) = child.id() else {
             terminate(&mut child).await?;
@@ -201,6 +213,23 @@ impl Worker {
             self.selected_node = name.to_owned();
         }
         Ok(reply)
+    }
+
+    pub async fn set_log_level(&self, level: &str) -> Result<(), String> {
+        self.alive()?;
+        let body = serde_json::json!({"level":level});
+        let result = request_with(
+            self.ipc,
+            "POST",
+            "/internal/log-level",
+            Some(&body),
+            REQUEST_TIMEOUT,
+        )
+        .await?;
+        if result["ok"] != true {
+            return Err("Rill refused log level change".into());
+        }
+        Ok(())
     }
 
     /// Zero-restart routing mode switch inside the running worker.
@@ -567,6 +596,23 @@ fn parse_response(bytes: &[u8]) -> Result<Value, String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn drains_invalid_worker_records_without_losing_debug_events() {
+        let logs = LogBuffer::new();
+        logs.set_level("debug");
+        let mut input = vec![b'x'; 20_000];
+        input.extend_from_slice(b"\n\xff\nLUMI_LOG invalid\n");
+        input.extend_from_slice(
+            br#"LUMI_LOG {"level":"debug","source":"dns","ts":42,"message":"error count=0"}"#,
+        );
+        drain_logs(input.as_slice(), logs.clone()).await;
+        let page = logs.page(0, None, 10, true);
+        assert_eq!(page["lastId"], 1);
+        assert_eq!(page["entries"][0]["level"], "debug");
+        assert_eq!(page["entries"][0]["ts"], 42);
+        assert_eq!(page["entries"][0]["source"], "dns");
+    }
 
     #[test]
     fn local_distinct_ports_only() {

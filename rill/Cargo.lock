@@ -1400,6 +1400,7 @@ dependencies = [
  "libc",
  "netstack-smoltcp",
  "rill",
+ "rill-relay",
  "ring 0.17.14",
  "serde",
  "serde_json",

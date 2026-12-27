@@ -183,7 +183,7 @@ pub(super) fn settings(ui: Ui) -> View {
                         body = body.child(note(message));
                     }
                     let one_click_hint = if cfg!(windows) {
-                        "开启时将先确认，再请求 Windows 管理员授权安装或启动服务。"
+                        "点安装后，在 Windows 管理员授权窗口中允许即可。"
                     } else {
                         "开启 TUN 时会弹出系统授权框，只需授权一次。"
                     };
@@ -238,6 +238,9 @@ pub(super) fn settings(ui: Ui) -> View {
                     section = section.child(setting(title, hint, button("检查状态", false, move || ui.refresh())));
                     let mut actions = row();
                     if cfg!(windows) {
+                        if supported && !running && can_one_click {
+                            actions = actions.child(button(if installed { "授权启动并启用 TUN" } else { "授权安装并启用 TUN" }, true, move || windows_tun::install(ui)));
+                        }
                         if installed || running {
                             actions = actions.child(button("卸载 TUN 服务", false, move || windows_tun::uninstall(ui)));
                         }
@@ -378,7 +381,7 @@ pub(super) fn settings(ui: Ui) -> View {
         .child(setting("测速超时时间", "毫秒，500–30000", entry(ui.delay_timeout, "5000", 110., false)))
         .child(dynamic(move || setting("日志详细程度", "平时用「普通」即可，排查问题时再调高",
             view().w(px(110.)).child(choice("日志详细程度",
-                [("error", "仅错误"), ("warn", "警告"), ("info", "普通"), ("debug", "详细")]
+                [("error", "仅错误"), ("warn", "警告"), ("info", "普通"), ("debug", "调试 DEBUG"), ("trace", "跟踪 TRACE")]
                     .map(|(id, label)| (id.to_owned(), label.to_owned())).to_vec(),
                 &ui.log_level.get(), move |v| ui.log_level.set(v))))));
     let ports_save = save_bar("上面的开关立即生效；端口、测速和日志改完后需要保存", move || ui.reset_settings_draft(), move || {
@@ -595,8 +598,8 @@ pub(super) fn settings_params(
         return Err("混合端口与 API 端口不能相同");
     }
     let level = log_level.trim().to_ascii_lowercase();
-    if !matches!(level.as_str(), "debug" | "info" | "warn" | "error") {
-        return Err("日志级别必须是 debug、info、warn 或 error");
+    if !matches!(level.as_str(), "trace" | "debug" | "info" | "warn" | "error") {
+        return Err("日志级别必须是 trace、debug、info、warn 或 error");
     }
     let url = delay_url.trim();
     let url = if url.is_empty() {

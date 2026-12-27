@@ -9,6 +9,36 @@ use std::{
 #[path = "mobile_bridge.rs"]
 mod mobile_bridge;
 
+const LOG_WINDOW: usize = 2000;
+
+// The server returns an ascending tail. A new daemon may reuse the same IDs,
+// and clearing an existing daemon advances firstId without changing lastId.
+fn merge_logs(old: &mut Value, mut page: Value) {
+    let first = page["firstId"].as_u64().unwrap_or(0);
+    let last = page["lastId"].as_u64().unwrap_or(0);
+    let same = old["streamId"] == page["streamId"] && old["lastId"].as_u64().unwrap_or(0) <= last;
+    let mut rows = match old.take() {
+        Value::Object(mut data) if same => match data.remove("entries") {
+            Some(Value::Array(a)) => a,
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    };
+    rows.retain(|e| e["id"].as_u64().is_some_and(|id| id >= first));
+    let mut cursor = rows.last().and_then(|e| e["id"].as_u64()).unwrap_or(0);
+    if let Value::Array(incoming) = page["entries"].take() {
+        for row in incoming {
+            if let Some(id) = row["id"].as_u64() && id > cursor && id >= first {
+                rows.push(row);
+                cursor = id;
+            }
+        }
+    }
+    rows.drain(..rows.len().saturating_sub(LOG_WINDOW));
+    page["entries"] = Value::Array(rows);
+    *old = page;
+}
+
 pub(super) const DEFAULT_LOG_LEVEL: &str = "info";
 pub(super) const DEFAULT_DELAY_URL: &str = "https://www.gstatic.com/generate_204";
 pub(super) const DEFAULT_DELAY_TIMEOUT: &str = "5000";
@@ -160,6 +190,13 @@ pub(super) struct Ui {
     pub new_ruleset_url: Signal<String>,
     pub selected_rule_profile: Signal<String>,
     pub new_rp_name: Signal<String>,
+    pub exit_choices: Signal<Option<(Vec<(String, String)>, String)>>,
+    pub egress: Signal<Value>,
+    pub egress_busy: Signal<bool>,
+    pub egress_reveal: Signal<bool>,
+    pub egress_auto: Signal<bool>,
+    egress_at: Signal<Option<std::time::Instant>>,
+    pub profile_link: Signal<Option<(String, String)>>,
     pub edit_profile_id: Signal<Option<String>>,
     pub edit_profile_name: Signal<String>,
     pub edit_profile_raw: Signal<String>,
@@ -168,8 +205,10 @@ pub(super) struct Ui {
     pub profile_detach: Signal<bool>,
     pub profile_injection: Signal<Option<bool>>,
     pub loaded_injection: Signal<Option<bool>>,
-    pub profile_auto: Signal<bool>,
-    pub profile_hours: Signal<u64>,
+    pub profile_description: Signal<String>,
+    pub profile_timeout: Signal<String>,
+    pub profile_minutes: Signal<String>,
+    pub profile_reveal: Signal<bool>,
     pub profile_detail: Signal<Value>,
     profile_detail_epoch: Signal<u64>,
     pub profile_layer: Signal<Option<ProfileLayer>>,
@@ -211,6 +250,8 @@ pub(super) struct Ui {
     pub conn_custom_url: Signal<String>,
     pub conn_busy: Signal<bool>,
     pub logs: Signal<Value>,
+    logs_polling: Signal<bool>,
+    pub logs_error: Signal<String>,
     pub logs_level: Signal<String>,
     pub logs_query: Signal<String>,
     pub logs_paused: Signal<bool>,
@@ -262,6 +303,13 @@ impl Ui {
             new_ruleset_url: signal(String::new()),
             selected_rule_profile: signal(String::new()),
             new_rp_name: signal(String::new()),
+            exit_choices: signal(None),
+            egress: signal(Value::Null),
+            egress_busy: signal(false),
+            egress_reveal: signal(false),
+            egress_auto: signal(false),
+            egress_at: signal(None),
+            profile_link: signal(None),
             edit_profile_id: signal(None),
             edit_profile_name: signal(String::new()),
             edit_profile_raw: signal(String::new()),
@@ -270,8 +318,10 @@ impl Ui {
             profile_detach: signal(false),
             profile_injection: signal(None),
             loaded_injection: signal(None),
-            profile_auto: signal(false),
-            profile_hours: signal(12),
+            profile_description: signal(String::new()),
+            profile_timeout: signal("15".into()),
+            profile_minutes: signal("0".into()),
+            profile_reveal: signal(false),
             profile_detail: signal(Value::Null),
             profile_detail_epoch: signal(0),
             profile_layer: signal(None),
@@ -313,6 +363,8 @@ impl Ui {
             conn_custom_url: signal(String::new()),
             conn_busy: signal(false),
             logs: signal(Value::Null),
+            logs_polling: signal(false),
+            logs_error: signal(String::new()),
             logs_level: signal("all".into()),
             logs_query: signal(String::new()),
             logs_paused: signal(false),
@@ -331,6 +383,19 @@ impl Ui {
             update_status: signal("当前已是最新版本（待接入发布源检查接口）".into()),
         };
         if is_desktop() || cfg!(target_os = "android") {
+            let route = ui.egress_route();
+            let seen = std::cell::RefCell::new(route);
+            effect(move || {
+                ui.status.with(|_| ());
+                ui.tail.with(|_| ());
+                let next = ui.egress_route();
+                if *seen.borrow() != next {
+                    *seen.borrow_mut() = next;
+                    ui.egress.set(Value::Null);
+                    ui.egress_at.set(None);
+                    ui.egress_reveal.set(false);
+                }
+            });
             ui.refresh();
             set_interval(Duration::from_secs(if cfg!(target_os = "android") { 1 } else { 6 }), move || ui.refresh());
         }
@@ -355,6 +420,8 @@ impl Ui {
         self.confirm_direct.set(false);
         self.close_profile_layer();
         self.confirm.set(None);
+        self.exit_choices.set(None);
+        self.profile_link.set(None);
         self.edit_profile_id.set(None);
         self.more_open.set(false);
         self.tun_plan_open.set(false);
@@ -363,12 +430,40 @@ impl Ui {
         self.refresh();
     }
 
+    fn egress_route(self) -> (bool,Option<u64>,String,String) {
+        self.status.with_untracked(|s| (s.running(), s.started_at, s.selected_node.clone(),
+            self.tail.with_untracked(|t| t["exitNode"].as_str().unwrap_or("").to_owned())))
+    }
+
+    pub fn fetch_egress(self) {
+        if self.egress_busy.get_untracked() { return; }
+        let route = self.egress_route();
+        if !route.0 { self.egress.set(json!({"error":"连接后即可查询出口"})); return; }
+        self.egress_busy.set(true);
+        self.egress_at.set(Some(std::time::Instant::now()));
+        self.owner.run(|| spawn(async move {
+            #[cfg(target_os="android")]
+            let result = mobile_bridge::call(json!({"op":"egress"})).await;
+            #[cfg(not(target_os="android"))]
+            let result = backend::post("/api/v1/egress", json!({})).await;
+            self.egress_busy.set(false);
+            if self.egress_route() == route {
+                self.egress.set(result.unwrap_or_else(|_|json!({"error":"当前出口查询失败，请稍后重试"})));
+            }
+        }));
+    }
+
     pub fn refresh(self) {
         if (!is_desktop() && !cfg!(target_os = "android"))
             || self.busy.get_untracked()
             || self.polling.get_untracked()
         {
             return;
+        }
+        if self.tab.get_untracked() == 0 && self.egress_auto.get_untracked()
+            && self.status.with_untracked(|s|s.running())
+            && self.egress_at.get_untracked().is_none_or(|t| t.elapsed() >= Duration::from_secs(300)) {
+            self.fetch_egress();
         }
         #[cfg(target_os = "android")]
         if !is_desktop() {
@@ -379,7 +474,6 @@ impl Ui {
         let tail = is_desktop() && matches!(tab, 0 | 3);
         let want_nodes = matches!(tab, 0 | 1 | 4 | 8);
         let want_rules = matches!(tab, 2 | 4);
-        let want_logs = tab == 6 && !self.logs_paused.get_untracked();
         let want_connectivity = tab == 7 && self.conn_targets.get_untracked().is_null();
         let want_connections = tab == 5;
         // Windows /status already includes the same named-pipe health snapshot.
@@ -399,7 +493,6 @@ impl Ui {
                         Core,
                         Option<Result<Value, String>>,
                         Option<Profiles>,
-                        Option<Value>,
                         Option<Value>,
                         Option<Value>,
                         Option<Value>,
@@ -438,11 +531,6 @@ impl Ui {
                     } else {
                         None
                     };
-                    let logs = if want_logs {
-                        backend::get("/api/v1/logs?limit=200").await.ok()
-                    } else {
-                        None
-                    };
                     let connectivity = if want_connectivity {
                         backend::get("/api/v1/connectivity").await.ok()
                     } else {
@@ -465,7 +553,6 @@ impl Ui {
                         nodes,
                         rules,
                         rulesets,
-                        logs,
                         connectivity,
                         connections,
                         tun_service,
@@ -488,7 +575,6 @@ impl Ui {
                     nodes,
                     rules,
                     rulesets,
-                    logs,
                     connectivity,
                     connections,
                     tun_service,
@@ -496,7 +582,6 @@ impl Ui {
                     (
                         Core::failed(e.clone()),
                         Some(Err(e)),
-                        None,
                         None,
                         None,
                         None,
@@ -573,18 +658,13 @@ impl Ui {
                         self.rulesets.set(rulesets);
                     }
                 }
-                if let Some(logs) = logs {
-                    if !self.logs_paused.get() && logs != self.logs.get() {
-                        self.logs.set(logs);
-                    }
-                }
                 if let Some(connectivity) = connectivity {
                     if connectivity != self.conn_targets.get() {
                         self.conn_targets.set(connectivity);
                     }
                 }
                 if let Some(connections) = connections {
-                    if connections != self.connections.get() {
+                    if self.connections.with_untracked(|old| old != &connections) {
                         self.connections.set(connections);
                     }
                 }
@@ -670,8 +750,11 @@ impl Ui {
         self.profile_detach.set(false);
         self.profile_injection.set(None);
         self.loaded_injection.set(None);
-        self.profile_auto.set(false);
-        self.profile_hours.set(12);
+        self.profile_description.set(String::new());
+        self.profile_timeout.set("15".into());
+        self.profile_minutes.set("0".into());
+        self.profile_reveal.set(false);
+        self.profile_link.set(None);
     }
 
     pub fn load_profile_detail(self, id: String) {
@@ -717,8 +800,11 @@ impl Ui {
                         self.loaded_injection.set(injection);
                         self.profile_injection.set(injection);
                         self.profile_agent.set(data["userAgent"].as_str().unwrap_or_default().to_owned());
-                        self.profile_auto.set(data["hasUrl"] == true && data["autoUpdate"] == true);
-                        self.profile_hours.set(data["intervalHours"].as_u64().unwrap_or(12));
+                        self.profile_description.set(data["description"].as_str().unwrap_or_default().to_owned());
+                        self.profile_timeout.set(data["timeoutSeconds"].as_u64().unwrap_or(15).to_string());
+                        self.profile_minutes.set(if data["autoUpdate"] == true {
+                            data["intervalMinutes"].as_u64().unwrap_or(720).to_string()
+                        } else { "0".into() });
                         self.edit_profile_name
                             .set(data["name"].as_str().unwrap_or_default().to_owned());
                         self.edit_profile_raw
@@ -775,6 +861,45 @@ impl Ui {
                 self.refresh();
             });
         });
+    }
+
+    // Window reclamation must never discard edits. Compare against the same
+    // defaults as the forms, not an empty string (an empty field can be an edit).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn needs_window(self) -> bool {
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        if self.update_pending.get_untracked() { return true; }
+        if self.busy.get_untracked() || self.confirm_direct.get_untracked()
+            || self.confirm.with_untracked(Option::is_some)
+            || self.profile_layer.with_untracked(Option::is_some)
+            || self.edit_profile_id.with_untracked(Option::is_some)
+            || self.preview.with_untracked(|p| !p.is_null())
+            || self.profile_minutes.with_untracked(|s| s != "0")
+            || self.profile_timeout.with_untracked(|s| s != "15")
+            || [self.draft, self.edit_profile_name, self.edit_profile_raw, self.profile_description,
+                self.profile_url, self.new_rule_payload, self.new_ruleset_name, self.new_ruleset_source,
+                self.new_ruleset_url, self.new_rp_name].iter().any(|s|s.with_untracked(|v|!v.is_empty())) {
+            return true;
+        }
+        let keys = self.shortcuts.get_untracked();
+        if self.shortcut_show_window.with_untracked(|s|s.trim()!=keys.0)
+            || self.shortcut_toggle_core.with_untracked(|s|s.trim()!=keys.1) { return true; }
+        self.status.with_untracked(|s| {
+            let Some(settings) = s.settings.as_ref() else {
+                return self.settings_synced.get_untracked() || self.dns_synced.get_untracked();
+            };
+            if self.settings_synced.get_untracked() {
+                let (level,url,timeout) = settings_draft_defaults(settings);
+                if self.mixed_port.get_untracked() != settings.mixed_port.map(|n|n.to_string()).unwrap_or_default()
+                    || self.api_port.get_untracked() != settings.api_port.map(|n|n.to_string()).unwrap_or_default()
+                    || self.log_level.get_untracked() != level || self.delay_url.get_untracked() != url
+                    || self.delay_timeout.get_untracked() != timeout { return true; }
+            }
+            if !self.dns_synced.get_untracked() { return false; }
+            let (range,direct,remote,hosts) = dns_draft_defaults(settings);
+            self.dns_fake_range.get_untracked() != range || self.dns_direct.get_untracked() != direct
+                || self.dns_remote.get_untracked() != remote || self.dns_hosts.with_untracked(|s|s!=&hosts)
+        })
     }
 
     /// Fills the settings draft from the first `status.settings` snapshot we
@@ -1021,6 +1146,44 @@ impl Ui {
         });
     }
 
+    pub fn refresh_logs(self) {
+        if !is_desktop() || self.tab.get_untracked() != 6 || self.busy.get_untracked()
+            || self.logs_paused.get_untracked() || self.logs_polling.get_untracked() {
+            return;
+        }
+        let rev = self.revision.get_untracked();
+        let (after, stream) = self.logs.with_untracked(|old| (
+            old["lastId"].as_u64().unwrap_or(0), old["streamId"].as_str().map(str::to_owned),
+        ));
+        self.logs_polling.set(true);
+        self.owner.run(|| spawn(async move {
+            let path = format!("/api/v1/logs?tail=1&after={after}&limit={LOG_WINDOW}");
+            let mut result = backend::get(&path).await;
+            if after > 0 && result.as_ref().is_ok_and(|p| {
+                p["streamId"].as_str() != stream.as_deref() || p["lastId"].as_u64().unwrap_or(0) < after
+            }) {
+                result = backend::get(&format!("/api/v1/logs?tail=1&limit={LOG_WINDOW}")).await;
+            }
+            self.logs_polling.set(false);
+            if self.revision.get_untracked() != rev || self.tab.get_untracked() != 6
+                || self.logs_paused.get_untracked() || self.busy.get_untracked() {
+                return;
+            }
+            match result {
+                Ok(page) => {
+                    if !self.logs_error.get_untracked().is_empty() {
+                        self.logs_error.set(String::new());
+                    }
+                    if self.logs.with_untracked(|old| ["streamId", "firstId", "lastId", "captureLevel", "fileDropped"]
+                        .iter().any(|key| old[*key] != page[*key])) {
+                        self.logs.update(|old| merge_logs(old, page));
+                    }
+                }
+                Err(e) => self.logs_error.set(format!("日志刷新失败 · {e}")),
+            }
+        }));
+    }
+
     pub fn refresh_connections(self) {
         if !is_desktop() {
             return;
@@ -1029,7 +1192,7 @@ impl Ui {
             spawn(async move {
                 match backend::get("/api/v1/connections").await {
                     Ok(data) => {
-                        if data != self.connections.get() {
+                        if self.connections.with_untracked(|old| old != &data) {
                             self.connections.set(data);
                         }
                     }
@@ -1186,6 +1349,26 @@ impl Ui {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incremental_logs_bound_rows_and_respect_clear_and_restart() {
+        let mut data = Value::Null;
+        let page = |stream: &str, first: usize, last: usize, from: usize| {
+            let rows = (from..=last).map(|id| json!({"id": id})).collect::<Vec<_>>();
+            json!({"streamId":stream, "firstId":first, "lastId":last, "entries":rows})
+        };
+        merge_logs(&mut data, page("a", 1, 3, 1));
+        merge_logs(&mut data, page("a", 1, 4, 3));
+        assert_eq!(data["entries"].as_array().unwrap().len(), 4);
+        merge_logs(&mut data, page("a", 1, LOG_WINDOW + 4, 5));
+        assert_eq!(data["entries"].as_array().unwrap().len(), LOG_WINDOW);
+        assert_eq!(data["entries"][0]["id"], 5);
+        merge_logs(&mut data, page("a", LOG_WINDOW + 5, LOG_WINDOW + 4, LOG_WINDOW + 5));
+        assert_eq!(data["entries"], json!([]));
+        merge_logs(&mut data, page("b", 1, 2, 1));
+        merge_logs(&mut data, page("c", 1, 2, 2));
+        assert_eq!(data["entries"], json!([{"id":2}]));
+    }
 
     #[test]
     fn settings_draft_defaults_fill_missing_optional_fields() {

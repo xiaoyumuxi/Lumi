@@ -1,13 +1,15 @@
 //! Connection tracking and byte accounting outside `rill-relay`.
+use crate::diagnostics::{Level, emit, field};
 use crate::{dispatch::Driver, outbound::Outbound, socks::Target};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    cmp::Reverse,
+    collections::{BinaryHeap, HashMap},
     io,
     pin::Pin,
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -26,6 +28,8 @@ pub fn now_ms() -> u64 {
 }
 
 pub struct ConnCounters {
+    id: u64,
+    half_closed: AtomicBool,
     upload: AtomicU64,
     download: AtomicU64,
     upload_total: Arc<AtomicU64>,
@@ -33,12 +37,22 @@ pub struct ConnCounters {
 }
 
 impl ConnCounters {
-    fn new(upload_total: Arc<AtomicU64>, download_total: Arc<AtomicU64>) -> Self {
+    fn new(id: u64, upload_total: Arc<AtomicU64>, download_total: Arc<AtomicU64>) -> Self {
         Self {
+            id,
+            half_closed: AtomicBool::new(false),
             upload: AtomicU64::new(0),
             download: AtomicU64::new(0),
             upload_total,
             download_total,
+        }
+    }
+
+    fn half_close(&self, direction: &str) {
+        if !self.half_closed.swap(true, Ordering::Relaxed) {
+            emit(Level::Debug, "rill", || {
+                format!("TCP #{} · {direction}结束 · 等待反向传输", self.id)
+            });
         }
     }
 
@@ -99,6 +113,9 @@ impl<S: AsyncRead + Unpin> AsyncRead for CountedStream<S> {
         match Pin::new(&mut this.inner).poll_read(cx, buf) {
             Poll::Ready(Ok(())) => {
                 let filled = buf.filled().len().saturating_sub(before);
+                if filled == 0 && buf.remaining() != 0 {
+                    this.counters.half_close("上传");
+                }
                 this.counters.add_upload(filled as u64);
                 Poll::Ready(Ok(()))
             }
@@ -128,7 +145,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CountedStream<S> {
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+        let this = self.get_mut();
+        this.counters.half_close("下载");
+        Pin::new(&mut this.inner).poll_shutdown(cx)
     }
 }
 
@@ -158,11 +177,44 @@ pub struct ConnGuard {
     tracker: Arc<Tracker>,
     id: u64,
     shard: usize,
+    started: std::time::Instant,
     pub counters: Arc<ConnCounters>,
     pub cancel: Arc<Notify>,
 }
 
 impl ConnGuard {
+    pub fn connected(&self) {
+        emit(Level::Debug, "rill", || {
+            format!(
+                "TCP #{} · 出站已连接 · {} ms",
+                self.id,
+                self.started.elapsed().as_millis()
+            )
+        });
+    }
+
+    pub fn failed(&self, stage: &str, error: &io::Error) {
+        let stalled = error.kind() == io::ErrorKind::TimedOut
+            && self.counters.half_closed.load(Ordering::Relaxed);
+        let level = if stalled || error.kind() == io::ErrorKind::ConnectionReset {
+            Level::Warn
+        } else {
+            Level::Error
+        };
+        emit(level, "rill", || {
+            let cause = if stalled {
+                "半关闭超时，回收连接".to_owned()
+            } else {
+                format!("{stage}失败 · {:?}", error.kind())
+            };
+            format!(
+                "#{} · {cause} · {} ms",
+                self.id,
+                self.started.elapsed().as_millis()
+            )
+        });
+    }
+
     pub fn id(&self) -> u64 {
         self.id
     }
@@ -178,10 +230,20 @@ impl Drop for ConnGuard {
             let mut bucket = self.tracker.buckets[self.shard]
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            bucket.remove(&self.id).is_some()
+            bucket.remove(&self.id)
         };
-        if removed {
+        if let Some(entry) = removed {
             self.tracker.active_count.fetch_sub(1, Ordering::Relaxed);
+            emit(Level::Debug, "rill", || {
+                format!(
+                    "{} #{} · 已释放 · {} ms · ↑{} B ↓{} B",
+                    entry.network.to_ascii_uppercase(),
+                    self.id,
+                    self.started.elapsed().as_millis(),
+                    self.counters.upload(),
+                    self.counters.download()
+                )
+            });
         }
     }
 }
@@ -241,10 +303,29 @@ impl Tracker {
         let shard = shard % self.shards;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let counters = Arc::new(ConnCounters::new(
+            id,
             self.upload_total.clone(),
             self.download_total.clone(),
         ));
         let cancel = Arc::new(Notify::new());
+        let started = std::time::Instant::now();
+        let origin = if outbound.eq_ignore_ascii_case("tailscale") {
+            "tailscale"
+        } else {
+            "rill"
+        };
+        emit(Level::Info, origin, || {
+            format!(
+                "{} #{id} · {} → {} · 规则 {}",
+                network.to_ascii_uppercase(),
+                field(&target),
+                field(&outbound),
+                field(&rule)
+            )
+        });
+        emit(Level::Trace, origin, || {
+            format!("#{id} · 注册连接 · 分片 {shard} · 来源 {}", field(&source))
+        });
         let entry = ConnEntry {
             id,
             shard,
@@ -266,6 +347,7 @@ impl Tracker {
         self.active_count.fetch_add(1, Ordering::Relaxed);
         ConnGuard {
             tracker: Arc::clone(self),
+            started,
             id,
             shard,
             counters,
@@ -306,37 +388,57 @@ impl Tracker {
     }
 
     pub fn snapshot(&self) -> Value {
-        let mut entries = Vec::new();
+        const LIMIT: usize = 500;
+        // Select IDs first. Building JSON for every flow and then truncating it
+        // made peak allocation on every UI poll scale with the entire table.
+        let mut newest = BinaryHeap::new();
+        let mut half_closed = 0;
         for bucket in &self.buckets {
             let guard = bucket.lock().unwrap_or_else(|e| e.into_inner());
             for entry in guard.values() {
-                entries.push((
-                    entry.id,
-                    json!({
-                        "id": entry.id,
-                        "network": entry.network,
-                        "source": entry.source,
-                        "target": entry.target,
-                        "outbound": entry.outbound,
-                        "rule": entry.rule,
-                        "startedAt": entry.started_at_ms,
-                        "startedAtMs": entry.started_at_ms,
-                        "upload": entry.counters.upload(),
-                        "download": entry.counters.download(),
-                    }),
-                ));
+                half_closed += usize::from(entry.counters.half_closed.load(Ordering::Relaxed));
+                let key = Reverse((entry.id, entry.shard));
+                if newest.len() < LIMIT {
+                    newest.push(key);
+                } else if let Some(mut oldest) = newest.peek_mut()
+                    && key < *oldest
+                {
+                    *oldest = key;
+                }
             }
         }
-        entries.sort_by_key(|a| std::cmp::Reverse(a.0));
-        entries.truncate(500);
-        let connections: Vec<Value> = entries.into_iter().map(|(_, value)| value).collect();
-        json!({
+        let mut connections = Vec::with_capacity(newest.len());
+        for Reverse((id, shard)) in newest.into_sorted_vec() {
+            let guard = self.buckets[shard]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            // IDs are never reused. A flow can finish between these two passes.
+            let Some(entry) = guard.get(&id) else {
+                continue;
+            };
+            connections.push(json!({
+                "id": entry.id,
+                "network": entry.network,
+                "source": entry.source,
+                "target": entry.target,
+                "outbound": entry.outbound,
+                "rule": entry.rule,
+                "startedAt": entry.started_at_ms,
+                "startedAtMs": entry.started_at_ms,
+                "upload": entry.counters.upload(),
+                "download": entry.counters.download(),
+                "halfClosed": entry.counters.half_closed.load(Ordering::Relaxed),
+            }));
+        }
+        let mut snapshot = json!({
             "uploadTotal": self.upload_total(),
             "downloadTotal": self.download_total(),
             "activeCount": self.active_count(),
+            "halfClosedCount": half_closed,
             "shards": self.shards,
-            "connections": connections,
-        })
+        });
+        snapshot["connections"] = Value::Array(connections);
+        snapshot
     }
 }
 
@@ -425,7 +527,12 @@ impl Driver for TrackedOutbound {
         if self.guard.set(guard).is_err() {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
-        self.outbound.open(target).await
+        let guard = self.guard.get().ok_or(io::ErrorKind::NotConnected)?;
+        self.outbound
+            .open(target)
+            .await
+            .inspect(|_| guard.connected())
+            .inspect_err(|e| guard.failed("拨号", e))
     }
 
     async fn relay(&self, local: TcpStream, remote: Self::Connection) -> io::Result<()> {
@@ -436,7 +543,7 @@ impl Driver for TrackedOutbound {
         tokio::select! {
             biased;
             _ = &mut cancelled => Ok(()),
-            result = self.outbound.relay_counted(counted, remote) => result,
+            result = self.outbound.relay_counted(counted, remote) => result.inspect_err(|e| guard.failed("转发", e)),
         }
     }
 
@@ -464,7 +571,7 @@ impl Driver for TrackedOutbound {
         tokio::select! {
             biased;
             _ = &mut cancelled => Ok(()),
-            result = &mut future => result,
+            result = &mut future => result.inspect_err(|e| guard.failed("UDP", e)),
         }
     }
 }
@@ -505,6 +612,34 @@ mod tests {
         assert_eq!(guard.counters.download(), 5);
         assert_eq!(tracker.upload_total(), 7);
         assert_eq!(tracker.download_total(), 5);
+    }
+
+    #[tokio::test]
+    async fn snapshot_limits_details_not_totals_and_marks_both_fin_directions() {
+        let tracker = Tracker::new(4);
+        let mut flows: Vec<_> = (0..600)
+            .map(|i| tracker.register(i, "tcp", "".into(), "".into(), "A".into(), "".into()))
+            .collect();
+        let (local, mut peer) = tokio::io::duplex(4);
+        let mut first = CountedStream::new(local, flows[0].counters.clone());
+        peer.shutdown().await.unwrap();
+        assert_eq!(first.read(&mut [0]).await.unwrap(), 0);
+        let (local, _peer) = tokio::io::duplex(4);
+        let mut last = CountedStream::new(local, flows.last().unwrap().counters.clone());
+        last.shutdown().await.unwrap();
+        let page = tracker.snapshot();
+        let rows = page["connections"].as_array().unwrap();
+        assert_eq!(page["activeCount"], 600);
+        assert_eq!(page["halfClosedCount"], 2);
+        assert_eq!(rows.len(), 500);
+        assert_eq!(rows[0]["halfClosed"], true);
+        assert_eq!(rows[1]["halfClosed"], false);
+        for (row, guard) in rows.iter().zip(flows.iter().rev()) {
+            assert_eq!(row["id"], guard.id());
+        }
+        flows.clear();
+        assert_eq!(tracker.snapshot()["halfClosedCount"], 0);
+        assert_eq!(tracker.active_count(), 0);
     }
 
     #[tokio::test]

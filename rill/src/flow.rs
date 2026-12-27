@@ -60,7 +60,18 @@ impl FlowManager {
         let plan = self.router.snapshot();
         let decision = plan.evaluate_for(self.pool.primary_protocol(), net, target);
         let (name, driver) = match decision.action {
-            RuleAction::Reject => return Err(io::ErrorKind::PermissionDenied.into()),
+            RuleAction::Reject => {
+                use crate::diagnostics::{Level, emit, field};
+                emit(Level::Warn, "rill", || {
+                    format!(
+                        "{} · {} → REJECT · 规则 {}",
+                        net.as_str(),
+                        field(&target.address()),
+                        field(&decision.rule_label)
+                    )
+                });
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
             RuleAction::Direct => (
                 "DIRECT".to_owned(),
                 self.direct.clone().ok_or(io::ErrorKind::Unsupported)?,
@@ -95,9 +106,10 @@ impl FlowManager {
     ) -> io::Result<(Session, Box<dyn Stream>)> {
         let session = self.begin(NetProto::Tcp, shard, source, target)?;
         let remote = session
-            .run(session.driver.open(target))
+            .run("拨号", session.driver.open(target))
             .await?
             .ok_or(io::ErrorKind::Interrupted)?;
+        session.guard.connected();
         Ok((session, remote))
     }
 
@@ -137,11 +149,15 @@ impl FlowManager {
 }
 
 impl Session {
-    async fn run<T>(&self, work: impl Future<Output = io::Result<T>>) -> io::Result<Option<T>> {
+    async fn run<T>(
+        &self,
+        stage: &str,
+        work: impl Future<Output = io::Result<T>>,
+    ) -> io::Result<Option<T>> {
         tokio::select! {
             biased;
             _ = wait_cancel(&self.guard.cancel) => Ok(None),
-            result = work => result.map(Some),
+            result = work => result.map(Some).inspect_err(|e| self.guard.failed(stage, e)),
         }
     }
 
@@ -151,7 +167,7 @@ impl Session {
         remote: Box<dyn Stream>,
     ) -> io::Result<()> {
         let counted = CountedStream::new(local, self.guard.counters.clone());
-        self.run(self.driver.relay_boxed(Box::new(counted), remote))
+        self.run("转发", self.driver.relay_boxed(Box::new(counted), remote))
             .await
             .map(|_| ())
     }
@@ -395,7 +411,7 @@ impl UdpFlows {
             let _permit = permit;
             let expired = async { while timeout(idle, wake.notified()).await.is_ok() {} };
             session
-                .run(async {
+                .run("UDP", async {
                     tokio::select! {
                         biased;
                         _ = rules.changed() => Ok(()),

@@ -415,13 +415,7 @@ async fn relay(
     local: impl AsyncRead + AsyncWrite + Unpin + Send,
     remote: impl AsyncRead + AsyncWrite + Unpin + Send,
 ) -> io::Result<()> {
-    let (src, dst) = split(local);
-    let (mut rx, tx) = split(remote);
-    tokio::try_join!(rill_relay::pump(src, tx), async {
-        response(codec, &mut rx).await?;
-        rill_relay::pump(rx, dst).await
-    })?;
-    Ok(())
+    rill_relay::relay_with_response(local, remote, async |rx| response(codec, rx).await).await
 }
 
 #[cfg(test)]

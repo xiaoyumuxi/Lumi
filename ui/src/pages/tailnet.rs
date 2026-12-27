@@ -60,7 +60,10 @@ pub(super) fn request_tail_login(ui: Ui, was_running: bool) {
 pub(super) fn tailnet(ui: Ui) -> View {
     let search = signal(false);
     let measurements = signal(json!({}));
-    view()
+    view().child(dynamic(move || {
+        let msg = ui.tail.with(|t| string(t,"directWarning").to_owned());
+        if msg.is_empty() { view() } else { warning_box(msg) }
+    }))
         .gap_4()
         .child(dynamic(move || {
             let t = ui.tail.get();

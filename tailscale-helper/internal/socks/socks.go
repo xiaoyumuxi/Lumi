@@ -18,6 +18,7 @@ import (
 	"net/netip"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -386,43 +387,68 @@ func (s *Server) handle(client net.Conn) {
 		return
 	}
 
-	proxy(client, br, upstream)
+	proxy(s.ctx, client, br, upstream)
 }
 
-// proxy relays bytes in both directions, propagating half-close (FIN) to the
-// opposite side. A hard error in either direction tears down both
-// connections so neither copy goroutine can stay blocked forever.
-func proxy(client net.Conn, clientReader io.Reader, upstream net.Conn) {
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		if _, err := io.Copy(upstream, clientReader); err != nil {
-			_ = client.Close()
-			_ = upstream.Close()
-			return
-		}
-		closeWrite(upstream)
-	}()
-	go func() {
-		defer wg.Done()
-		if _, err := io.Copy(client, upstream); err != nil {
-			_ = client.Close()
-			_ = upstream.Close()
-			return
-		}
-		closeWrite(client)
-	}()
-	wg.Wait()
-	_ = upstream.Close()
+// Match Rill's TCP drain policy. Full-duplex connections have no idle timer.
+const halfCloseIdle = 60 * time.Second
+
+type relayWriter struct {
+	dst   io.Writer
+	timer *atomic.Pointer[time.Timer]
 }
 
-func closeWrite(c net.Conn) {
-	type halfCloser interface {
-		CloseWrite() error
+func (w relayWriter) Write(p []byte) (int, error) {
+	// A chunk just arrived. Bound a blocked write as well as a silent read.
+	if t := w.timer.Load(); t != nil {
+		t.Reset(halfCloseIdle)
 	}
-	if hc, ok := c.(halfCloser); ok {
-		_ = hc.CloseWrite()
+	n, err := w.dst.Write(p)
+	if n > 0 {
+		if t := w.timer.Load(); t != nil {
+			t.Reset(halfCloseIdle)
+		}
+	}
+	return n, err
+}
+
+func proxy(ctx context.Context, client net.Conn, clientReader io.Reader, upstream net.Conn) {
+	shutdown := sync.OnceFunc(func() {
+		_ = client.Close()
+		_ = upstream.Close()
+	})
+	defer shutdown()
+	// Closing the client alone cannot wake a blocked read from tsnet.
+	stop := context.AfterFunc(ctx, shutdown)
+	defer stop()
+
+	var timer atomic.Pointer[time.Timer]
+	startDrain := sync.OnceFunc(func() {
+		timer.Store(time.AfterFunc(halfCloseIdle, shutdown))
+	})
+	forward := func(dst net.Conn, src io.Reader) {
+		// Hide WriterTo/ReaderFrom so all progress passes through relayWriter
+		// and each direction holds only one small copy buffer while idle.
+		_, err := io.CopyBuffer(relayWriter{dst, &timer}, struct{ io.Reader }{src}, make([]byte, 8*1024))
+		if err != nil {
+			shutdown()
+			return
+		}
+		// Start before CloseWrite: even a peer without half-close support
+		// may still have a valid response to send.
+		startDrain()
+		if hc, ok := dst.(interface{ CloseWrite() error }); ok {
+			if err := hc.CloseWrite(); err != nil {
+				shutdown()
+			}
+		}
+	}
+	var wg sync.WaitGroup
+	wg.Go(func() { forward(upstream, clientReader) })
+	forward(client, upstream)
+	wg.Wait()
+	if t := timer.Load(); t != nil {
+		t.Stop()
 	}
 }
 

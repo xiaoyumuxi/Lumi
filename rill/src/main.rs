@@ -580,6 +580,9 @@ async fn main() -> io::Result<()> {
         },
         None => None,
     };
+    if control.is_some() {
+        rill::diagnostics::init()?;
+    }
     let result = serve(endpoint, connections, control, dns_binding).await;
     runtime.shutdown();
     result

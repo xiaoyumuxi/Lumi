@@ -8,6 +8,7 @@ mod forward {
     pub mod dispatch;
     pub(crate) mod udp;
 }
+pub mod diagnostics;
 pub mod dns;
 pub mod exit_route;
 pub mod fdlimit;

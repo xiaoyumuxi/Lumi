@@ -429,6 +429,7 @@ impl TailscaleManager {
             json!(if running { "Running" } else { "Stopped" }),
         );
         m.insert("loggedIn".into(), json!(false));
+        m.insert("directWarning".into(), json!(""));
         m.insert("authUrl".into(), json!(""));
         m.insert("hostname".into(), json!(cfg.hostname));
         m.insert("dnsName".into(), json!(""));
@@ -598,6 +599,9 @@ impl TailscaleManager {
         base.insert("available".into(), json!(true));
         base.insert("installed".into(), json!(true));
         base.insert("running".into(), json!(running));
+        if running && let Some(warning) = body["directWarning"].as_str() {
+            base.insert("directWarning".into(), json!(warning));
+        }
 
         let peers: Vec<V> = obj
             .get("peers")

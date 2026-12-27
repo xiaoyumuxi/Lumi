@@ -20,6 +20,8 @@ pub(super) fn preferences(p: &mut V, body: &V) -> Result<(), &'static str> {
                 "url",
                 "autoUpdate",
                 "intervalHours",
+                "intervalMinutes",
+                "timeoutSeconds",
                 "userAgent",
                 "used",
                 "total",
@@ -38,6 +40,10 @@ pub(super) fn preferences(p: &mut V, body: &V) -> Result<(), &'static str> {
             p["url"] = json!(url);
         }
     }
+    if body.get("intervalHours").is_some() && body.get("intervalMinutes").is_none() {
+        p.as_object_mut().unwrap().remove("intervalMinutes");
+    }
+    subscription::apply_metadata(p,body)?;
     for k in ["autoUpdate", "intervalHours", "userAgent"] {
         if let Some(value) = body.get(k) {
             if p["kind"] != "remote" || !p["url"].is_string() {
@@ -85,12 +91,7 @@ impl Drop for Reservation {
 }
 
 fn due(p: &V, time: u64) -> bool {
-    p["kind"] == "remote"
-        && p["autoUpdate"] == true
-        && p["url"].as_str().is_some_and(|url| !url.is_empty())
-        && p["updated"]
-            .as_u64()
-            .is_some_and(|last| time.saturating_sub(last) >= hours(p) * 3_600_000)
+    subscription::refresh_due(p, time)
 }
 
 #[test]
@@ -158,10 +159,11 @@ pub(super) async fn refresh(s: Shared, id: String, automatic: bool) -> Reply {
         .ok_or_else(|| bad("missing url"))?
         .to_owned();
     let ua = agent(&before).map_err(bad)?.to_owned();
+    let seconds = subscription::timeout_seconds(&before).map_err(bad)?;
     // A disconnected HTTP client cannot cancel blocking I/O. Keep the guard
     // with the actual download, then hold it through the atomic installation.
     let (_reservation, result) =
-        tokio::task::spawn_blocking(move || (reservation, subscription::fetch_remote(&url, &ua)))
+        tokio::task::spawn_blocking(move || (reservation, subscription::fetch_remote_with_timeout(&url, &ua, seconds)))
             .await
             .map_err(|_| bad(subscription::INVALID))?;
     let (payload, info) = result.map_err(bad)?;

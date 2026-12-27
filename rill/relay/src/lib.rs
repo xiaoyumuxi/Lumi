@@ -1,7 +1,62 @@
 //! A read buffer per active worker, not per idle stream direction.
 #![forbid(unsafe_code)]
-use std::{cell::RefCell, future::poll_fn, io, pin::Pin, sync::OnceLock, task::Poll};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf, split};
+use std::{
+    cell::RefCell,
+    future::poll_fn,
+    io,
+    pin::{Pin, pin},
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
+    task::Poll,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, split},
+    time::{Instant, sleep},
+};
+
+const HALF_CLOSE_IDLE: Duration = Duration::from_secs(60);
+
+// Both pumps run in the same task. Keep their shared state Send without an
+// extra task, lock, or timer per full-duplex connection.
+#[derive(Default)]
+struct Drain {
+    started: AtomicBool,
+    progress: AtomicBool,
+}
+
+impl Drain {
+    fn advanced(&self) {
+        if self.started.load(Relaxed) {
+            self.progress.store(true, Relaxed);
+        }
+    }
+
+    async fn run(&self, transfer: impl Future<Output = io::Result<()>>) -> io::Result<()> {
+        let mut transfer = pin!(transfer);
+        let mut deadline = None;
+        poll_fn(|cx| {
+            let result = transfer.as_mut().poll(cx);
+            if result.is_ready() || !self.started.load(Relaxed) {
+                return result;
+            }
+            let timer = deadline.get_or_insert_with(|| Box::pin(sleep(HALF_CLOSE_IDLE)));
+            if self.progress.swap(false, Relaxed) {
+                timer.as_mut().reset(Instant::now() + HALF_CLOSE_IDLE);
+            }
+            if timer.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "no TCP relay progress for 60s after half-close",
+                )));
+            }
+            Poll::Pending
+        })
+        .await
+    }
+}
 
 const KIB: usize = 1024;
 
@@ -75,9 +130,18 @@ pub async fn pump<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 }
 
 async fn pump_with_limits<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    reader: R,
+    writer: W,
+    limits: Limits,
+) -> io::Result<()> {
+    pump_inner(reader, writer, limits, &Drain::default()).await
+}
+
+async fn pump_inner<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     mut reader: R,
     mut writer: W,
     limits: Limits,
+    drain: &Drain,
 ) -> io::Result<()> {
     let mut window = limits.initial;
     let mut previous_full = None;
@@ -127,6 +191,8 @@ async fn pump_with_limits<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         .await?;
         match step {
             Step::End => {
+                // Flush and shutdown may themselves block after the first EOF.
+                drain.started.store(true, Relaxed);
                 writer.flush().await?;
                 return writer.shutdown().await;
             }
@@ -135,6 +201,7 @@ async fn pump_with_limits<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                 dirty = false;
             }
             Step::Sent { full } => {
+                drain.advanced();
                 // Require two matching, immediately written reads per adjustment.
                 if previous_full == Some(full) {
                     window = if full {
@@ -151,7 +218,16 @@ async fn pump_with_limits<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             Step::Tail(bytes) => {
                 window = limits.initial;
                 previous_full = None;
-                writer.write_all(&bytes).await?;
+                drain.advanced();
+                let mut tail = bytes.as_slice();
+                while !tail.is_empty() {
+                    let written = writer.write(tail).await?;
+                    if written == 0 {
+                        return Err(io::ErrorKind::WriteZero.into());
+                    }
+                    drain.advanced();
+                    tail = &tail[written..];
+                }
                 dirty = true;
             }
         }
@@ -163,10 +239,33 @@ pub async fn relay<A: AsyncRead + AsyncWrite + Unpin, B: AsyncRead + AsyncWrite 
     a: A,
     b: B,
 ) -> io::Result<()> {
+    relay_with_response(a, b, async |_| Ok(())).await
+}
+
+/// A framed peer may wait for the first upload before sending its response
+/// header. Read it concurrently, under the same half-close policy as raw TCP.
+pub async fn relay_with_response<A, B>(
+    a: A,
+    b: B,
+    response: impl AsyncFnOnce(&mut ReadHalf<B>) -> io::Result<()>,
+) -> io::Result<()>
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
     let (ar, aw) = split(a);
-    let (br, bw) = split(b);
-    tokio::try_join!(pump(ar, bw), pump(br, aw))?;
-    Ok(())
+    let (mut br, bw) = split(b);
+    let limits = current_limits();
+    let drain = Drain::default();
+    drain
+        .run(async {
+            tokio::try_join!(pump_inner(ar, bw, limits, &drain), async {
+                response(&mut br).await?;
+                pump_inner(br, aw, limits, &drain).await
+            })?;
+            Ok(())
+        })
+        .await
 }
 
 #[cfg(test)]
@@ -319,6 +418,74 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_stalled_half_closed_relays_expire() {
+        let (mut client, a) = duplex(32);
+        let (b, mut peer) = duplex(32);
+        let task = tokio::spawn(relay(a, b));
+        tokio::task::yield_now().await;
+        tokio::time::advance(HALF_CLOSE_IDLE * 5).await;
+        client.write_u8(42).await.unwrap();
+        assert_eq!(peer.read_u8().await.unwrap(), 42);
+        client.shutdown().await.unwrap();
+        assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+
+        // The response can take far longer than the idle timeout in total.
+        for byte in 0..4 {
+            tokio::time::advance(HALF_CLOSE_IDLE * 3 / 4).await;
+            peer.write_u8(byte).await.unwrap();
+            assert_eq!(client.read_u8().await.unwrap(), byte);
+        }
+        tokio::time::advance(HALF_CLOSE_IDLE - Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert!(!task.is_finished());
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert_eq!(
+            task.await.unwrap().unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn remote_fin_bounds_a_stalled_upload_but_not_partial_writes() {
+        let (mut client, a) = duplex(32);
+        let (b, mut peer) = duplex(1);
+        let task = tokio::spawn(relay(a, b));
+        peer.shutdown().await.unwrap();
+        assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+        client.write_all(b"abcdef").await.unwrap();
+        tokio::task::yield_now().await;
+        for byte in b"abc" {
+            tokio::time::advance(HALF_CLOSE_IDLE * 3 / 4).await;
+            assert_eq!(peer.read_u8().await.unwrap(), *byte);
+            tokio::task::yield_now().await;
+            assert!(!task.is_finished());
+        }
+        tokio::time::advance(HALF_CLOSE_IDLE + Duration::from_secs(1)).await;
+        assert_eq!(
+            task.await.unwrap().unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert!(client.write_u8(1).await.is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn missing_response_header_cannot_pin_a_finished_upload() {
+        let (mut client, a) = duplex(32);
+        let (b, mut peer) = duplex(32);
+        let task = tokio::spawn(relay_with_response(a, b, async |rx| {
+            rx.read_u16().await?;
+            Ok(())
+        }));
+        client.shutdown().await.unwrap();
+        assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+        let result = tokio::time::timeout(HALF_CLOSE_IDLE * 2, task)
+            .await
+            .unwrap();
+        assert_eq!(result.unwrap().unwrap_err().kind(), io::ErrorKind::TimedOut);
     }
 
     #[tokio::test]

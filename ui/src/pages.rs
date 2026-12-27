@@ -5,6 +5,7 @@ mod connectivity;
 mod dashboard;
 mod mobile;
 mod nodes;
+mod overview;
 mod profile_dialogs;
 mod rules;
 mod settings;
@@ -433,6 +434,7 @@ mod tests {
                 "delayTestTimeout": 5000,
             })
         );
+        assert_eq!(settings_params("7890", "9090", "TRACE", "", "5000").unwrap()["logLevel"], "trace");
         // An empty delay URL falls back to the default test URL.
         assert_eq!(
             settings_params("7890", "9090", "info", "  ", "5000")
@@ -444,7 +446,7 @@ mod tests {
             ("65536", "9090", "info", "https://example.com", "5000"),
             ("7890", "7890", "info", "https://example.com", "5000"),
             ("7890", "abc", "info", "https://example.com", "5000"),
-            ("7890", "9090", "trace", "https://example.com", "5000"),
+            ("7890", "9090", "verbose", "https://example.com", "5000"),
             ("7890", "9090", "info", "ftp://example.com", "5000"),
             ("7890", "9090", "info", "https://example.com", "499"),
             ("7890", "9090", "info", "https://example.com", "30001"),

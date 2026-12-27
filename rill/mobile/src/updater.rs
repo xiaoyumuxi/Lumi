@@ -24,7 +24,45 @@ struct AppInfo {
 }
 
 static APP_INFO: OnceLock<Mutex<AppInfo>> = OnceLock::new();
-static UPDATE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+// A single producer owns the staging file. Callers join the current
+// operation by observing its snapshot rather than queueing another download.
+static PROGRESS: Mutex<Value> = Mutex::new(Value::Null);
+static FINISHED: std::sync::Condvar = std::sync::Condvar::new();
+
+pub fn progress() -> Value {
+    PROGRESS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn stage(phase: &str, bytes: u64, size: u64) {
+    let mut p = PROGRESS.lock().unwrap_or_else(|e| e.into_inner());
+    p["phase"] = json!(phase);
+    p["bytes"] = json!(bytes);
+    p["total"] = json!(size);
+}
+
+fn run_once(phase: &str, job: impl FnOnce() -> Result<Value,String>) -> Result<Value,String> {
+    {
+        let mut p = PROGRESS.lock().unwrap_or_else(|e| e.into_inner());
+        let checking = phase == "检查更新";
+        // A download requested during a check must not complete as a check.
+        // Wait only for that transition; other taps follow the same producer.
+        while p["active"] == true && p["checking"] == true && !checking {
+            p = FINISHED.wait(p).unwrap_or_else(|e| e.into_inner());
+        }
+        if p["active"] == true { return Ok(json!({"joined":true})); }
+        *p = json!({"active":true,"phase":phase});
+        if checking { p["checking"] = json!(true); }
+    }
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
+        .unwrap_or_else(|_| Err("更新中断，可重新尝试".into()));
+    let mut p = PROGRESS.lock().unwrap_or_else(|e| e.into_inner());
+    *p = match &result {
+        Ok(v) => json!({"active":false,"result":v}),
+        Err(_) => json!({"active":false,"failed":true,"retryDownload":phase != "检查更新"}),
+    };
+    FINISHED.notify_all();
+    result
+}
 
 fn app_info_lock() -> &'static Mutex<AppInfo> {
     APP_INFO.get_or_init(|| Mutex::new(AppInfo::default()))
@@ -214,7 +252,7 @@ fn fetch_release_plan(client: &reqwest::blocking::Client) -> Result<ReleasePlan,
             if !url.starts_with("https://") {
                 return None;
             }
-            let size = a["size"].as_u64()?;
+            let size = if a["size"].is_null() { 0 } else { a["size"].as_u64()? };
             let sha256 = a["digest"]
                 .as_str()
                 .and_then(|d| d.strip_prefix("sha256:"))
@@ -304,7 +342,7 @@ fn download_verified(
     dst: &Path,
     max_bytes: u64,
 ) -> Result<(), String> {
-    if asset.size == 0 || asset.size > max_bytes {
+    if asset.size > max_bytes {
         return Err("更新文件大小异常".to_owned());
     }
     let expected = asset
@@ -312,6 +350,8 @@ fn download_verified(
         .as_deref()
         .ok_or_else(|| "缺少文件校验摘要".to_owned())?;
 
+    let kind = if max_bytes == MAX_APK_BYTES { "下载安装包" } else { "下载增量补丁" };
+    stage(kind, 0, asset.size);
     let mut resp = client
         .get(&asset.url)
         .send()
@@ -320,6 +360,8 @@ fn download_verified(
         return Err(format!("下载失败（HTTP {}）", resp.status().as_u16()));
     }
 
+    let length = if asset.size > 0 { asset.size } else { resp.content_length().unwrap_or(0) };
+    if length > max_bytes { return Err("更新文件过大".into()); }
     let mut file = fs::File::create(dst).map_err(|_| "无法创建临时更新文件".to_owned())?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
@@ -332,13 +374,16 @@ fn download_verified(
             break;
         }
         total = total.saturating_add(n as u64);
-        if total > max_bytes {
+        if total > max_bytes || (length > 0 && total > length) {
             return Err("下载文件超出大小限制".to_owned());
         }
         hasher.update(&buf[..n]);
         file.write_all(&buf[..n])
             .map_err(|_| "写入更新文件失败".to_owned())?;
+        stage(kind, total, length);
     }
+    if total == 0 || (length > 0 && total != length) { return Err("下载大小不符".into()); }
+    stage("校验更新", total, length);
     file.flush().map_err(|_| "写入更新文件失败".to_owned())?;
 
     let actual = hex_lower(&hasher.finalize());
@@ -447,6 +492,7 @@ fn try_stage_delta(
     let patch_file = part_dst.with_extension("bsdiff");
     let result = (|| -> Result<(), String> {
         download_verified(client, patch, &patch_file, MAX_PATCH_BYTES)?;
+        stage("合成安装包", patch.size, patch.size);
         let old_bytes = fs::read(installed_apk).map_err(|_| "无法读取当前安装包".to_owned())?;
         let patch_bytes = fs::read(&patch_file).map_err(|_| "无法读取补丁文件".to_owned())?;
         let rebuilt = apply_bsdiff(&old_bytes, &patch_bytes)?;
@@ -466,6 +512,10 @@ fn try_stage_delta(
 }
 
 pub fn check_update(dir: &Path) -> Result<Value, String> {
+    run_once("检查更新", || check_release(dir))
+}
+
+fn check_release(dir: &Path) -> Result<Value, String> {
     let client = http_client()?;
     let plan = fetch_release_plan(&client)?;
     let staged = staged_apk_path(dir);
@@ -493,10 +543,10 @@ pub fn check_update(dir: &Path) -> Result<Value, String> {
 }
 
 pub fn download_update(dir: &Path) -> Result<Value, String> {
-    let lock = UPDATE_LOCK.get_or_init(|| Mutex::new(()));
-    let _guard = lock
-        .try_lock()
-        .map_err(|_| "已有更新任务正在下载中".to_owned())?;
+    run_once("获取版本信息", || download_release(dir))
+}
+
+fn download_release(dir: &Path) -> Result<Value, String> {
 
     let client = http_client()?;
     let plan = fetch_release_plan(&client)?;
@@ -546,6 +596,7 @@ pub fn download_update(dir: &Path) -> Result<Value, String> {
         let _ = fs::remove_file(&part);
         return Err(err);
     }
+    if downloaded == 0 { downloaded = fs::metadata(&part).map_err(|_| "更新文件不可用")?.len(); }
     fs::rename(&part, &dst).map_err(|_| {
         let _ = fs::remove_file(&part);
         "保存更新安装包失败".to_owned()
@@ -555,7 +606,7 @@ pub fn download_update(dir: &Path) -> Result<Value, String> {
         "version": plan.latest_version,
         "mode": mode,
         "downloadedBytes": downloaded,
-        "fullBytes": full.size,
+        "fullBytes": if full.size == 0 { downloaded } else { full.size },
         "readyToInstall": true,
         "releaseUrl": plan.release_url,
     }))
@@ -564,6 +615,29 @@ pub fn download_update(dir: &Path) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_taps_join_progress_and_retry_after_failure() {
+        let (entered, wait) = std::sync::mpsc::channel();
+        let (finish, hold) = std::sync::mpsc::channel();
+        let task = std::thread::spawn(move || run_once("准备", || {
+            stage("下载", 1024, 4096);
+            entered.send(()).unwrap();
+            hold.recv().unwrap();
+            Err("模拟失败".to_owned())
+        }));
+        wait.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        for _ in 0..25 {
+            let v = run_once("重复", || panic!("restarted the download")).unwrap();
+            assert_eq!(v["joined"], true);
+        }
+        assert_eq!(progress(),json!({"active":true,"phase":"下载","bytes":1024,"total":4096}));
+        finish.send(()).unwrap();
+        assert!(task.join().unwrap().is_err());
+        assert_eq!(progress()["failed"],true);
+        run_once("重试", || Ok(json!({"readyToInstall":true}))).unwrap();
+        assert_eq!(progress()["result"]["readyToInstall"], true);
+    }
 
     #[test]
     fn semver_comparison_works() {

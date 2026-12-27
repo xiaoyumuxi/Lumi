@@ -155,7 +155,8 @@ async fn preview(Json(body): Json<V>) -> Reply {
         .as_str()
         .ok_or_else(|| bad("input required"))?
         .to_owned();
-    tokio::task::spawn_blocking(move || subscription::preview(&input))
+    let seconds = subscription::timeout_seconds(&body).map_err(bad)?;
+    tokio::task::spawn_blocking(move || subscription::preview_with_options(&input, subscription::USER_AGENT, seconds))
         .await
         .map_err(|_| bad(subscription::INVALID))?
         .map(Json)
@@ -191,6 +192,7 @@ async fn select(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
     };
     let mut d = s.lock().await;
     let mut p = state::subscription_profile(&d.profiles, source, now()).map_err(refuse)?;
+    subscription::apply_metadata(&mut p, &body).map_err(bad)?;
     set_injection(&mut p, &body)?;
     store(&mut d, p, true).await?;
     Ok(Json(json!(d.status())))
@@ -230,12 +232,27 @@ async fn profile_preview(State(s): State<Shared>, RoutePath(id): RoutePath<Strin
     })))
 }
 
+// Never include source URLs in a list, editor or status snapshot. This
+// dedicated action is only sent on an explicit reveal/copy gesture.
+async fn profile_link(State(s): State<Shared>, RoutePath(id): RoutePath<String>, Json(body): Json<V>) -> Result<impl axum::response::IntoResponse, (StatusCode,Json<V>)> {
+    if body["reveal"] != true { return Err(bad("explicit action required")); }
+    let d = s.lock().await;
+    let idx = index_of(&d,&id).ok_or_else(|| missing("profile not found"))?;
+    let url = d.profiles[idx]["url"].as_str().filter(|s| !s.is_empty()).ok_or_else(|| bad("missing url"))?;
+    Ok(([(axum::http::header::CACHE_CONTROL,"no-store")], Json(json!({"url":url}))))
+}
+
 async fn profile_editor(State(s): State<Shared>, RoutePath(id): RoutePath<String>) -> Reply {
     let d = s.lock().await;
     let idx = index_of(&d, &id).ok_or_else(|| missing("profile not found"))?;
     let p = &d.profiles[idx];
     let mut data = json!(summary(p));
     data["rawConfig"] = json!("");
+    data["description"] = json!(p["description"].as_str().unwrap_or_default());
+    if data["hasUrl"] == true {
+        data["timeoutSeconds"] = json!(subscription::timeout_seconds(p).map_err(bad)?);
+        data["intervalMinutes"] = json!(subscription::interval_minutes(p));
+    }
     if data["hasUrl"] == true {
         data["userAgent"] = json!(subscription_refresh::agent(p).unwrap_or_default());
     } else {
@@ -279,6 +296,9 @@ async fn patch_profile(
                 | "userAgent"
                 | "autoUpdate"
                 | "intervalHours"
+                | "intervalMinutes"
+                | "timeoutSeconds"
+                | "description"
                 | "injectTailscale"
                 | "injectTailscaleOverride"
                 | "ruleProfileId"
@@ -1263,6 +1283,9 @@ fn merge_settings_patch(obj: &serde_json::Map<String, V>, next: &mut V) -> Resul
         ) {
             return Err("unsupported Rust setting".into());
         }
+        if k == "logLevel" && v.as_str().and_then(crate::logs::level_index).is_none() {
+            return Err("日志级别必须是 error、warn、info、debug 或 trace".into());
+        }
         next[k] = v.clone()
     }
     if obj.get("tunMode").and_then(V::as_bool) == Some(true) && !obj.contains_key("fakeIp") {
@@ -1613,13 +1636,26 @@ async fn logs_get(State(s): State<Shared>, req: Request) -> Reply {
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(200);
     let logs = { s.lock().await.logs.clone() };
-    Ok(Json(logs.query(after, level, limit)))
+    let tail = query_value(query, "tail") == Some("1");
+    Ok(Json(logs.page(after, level, limit, tail)))
 }
 
 async fn logs_clear(State(s): State<Shared>) -> Reply {
     let logs = { s.lock().await.logs.clone() };
     logs.clear();
     Ok(Json(json!({"ok": true})))
+}
+
+async fn egress_info(State(s): State<Shared>,Json(_): Json<V>) -> Reply {
+    let port = {
+        let mut d = s.lock().await;
+        if !d.is_running() { return Err(bad("请先连接后查询出口")); }
+        d.settings["mixedPort"].as_u64().and_then(|p| u16::try_from(p).ok()).filter(|p| *p != 0)
+            .ok_or_else(||bad("本地代理端口不可用"))?
+    };
+    let _permit = connectivity::probe_permit().await;
+    tokio::task::spawn_blocking(move || connectivity::egress_info(port))
+        .await.map_err(|_|bad("出口查询失败"))?.map(Json).map_err(bad)
 }
 
 async fn connectivity_get() -> Json<V> {
@@ -1959,6 +1995,7 @@ pub(crate) fn app(s: Shared, addr: SocketAddr) -> Router {
     let api=Router::new().route("/status",get(status))
  .route("/logs",get(logs_get))
  .route("/logs/clear",post(logs_clear))
+ .route("/egress", post(egress_info))
  .route("/connectivity",get(connectivity_get).post(connectivity_probe))
  .route("/nodes/delay",post(node_delay))
  .route("/nodes/delays",post(nodes_delays))
@@ -1977,6 +2014,7 @@ pub(crate) fn app(s: Shared, addr: SocketAddr) -> Router {
  .route("/profiles/{id}",method_patch(patch_profile).delete(delete_profile))
  .route("/profiles/{id}/raw",get(raw_profile))
  .route("/profiles/{id}/editor",get(profile_editor))
+ .route("/profiles/{id}/link",post(profile_link))
  .route("/profiles/{id}/preview",get(profile_preview))
  .route("/profiles/{id}/update",post(update_profile))
  .route("/subscription/preview",post(preview))

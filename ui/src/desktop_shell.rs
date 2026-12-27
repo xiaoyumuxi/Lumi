@@ -72,9 +72,6 @@ mod native {
         /// setting this again.
         static MAIN_WINDOW_OPEN: RefCell<Option<nsh_core::element::Signal<bool>>> =
             const { RefCell::new(None) };
-        /// Last `(running, selectedNode)` the tray was built for, so frequent
-        /// status refreshes (memory, counters, ...) do not rebuild it.
-        static LAST_TRAY: RefCell<Option<(bool, String)>> = const { RefCell::new(None) };
     }
 
     fn show_and_focus(window: &nsh_core::element::desktop::WindowRef) {
@@ -129,16 +126,36 @@ mod native {
             *cell.borrow_mut() = Some(open);
         });
         on_reopen(show_main_window);
+        // NSH binds tray callbacks to their owner. Once the window is gone,
+        // install the wake-up menu here, under App, never the dead window.
+        effect(move || {
+            if !open.get() {
+                MAIN_WINDOW.with(|w| w.borrow_mut().take());
+                set_tray(Some(tray().tooltip("Lumi").menu([
+                    MenuItem::new("显示 Lumi").on_select(show_main_window),
+                    MenuItem::separator(),
+                    MenuItem::new("退出 Lumi").on_select(quit),
+                ]).on_click(|_| show_main_window())));
+            }
+        });
+    }
+
+    pub(super) fn can_reclaim(
+        since: &std::cell::Cell<Option<std::time::Instant>>, now: std::time::Instant,
+        hidden: bool, protected: bool,
+    ) -> bool {
+        if !hidden || protected {
+            since.set(None);
+            return false;
+        }
+        let start = since.get().unwrap_or(now);
+        since.set(Some(start));
+        now.saturating_duration_since(start).as_secs() >= 600
     }
 
     pub(super) fn install_impl(ui: Ui) {
         // Closing the window keeps the app alive in the tray.
         set_quit_mode(QuitMode::Explicit);
-        // A reopened window brings a new `Ui`: rebuild the tray for it
-        // instead of keeping the old callbacks.
-        LAST_TRAY.with(|cell| {
-            *cell.borrow_mut() = None;
-        });
         let main_window = current_window();
         MAIN_WINDOW.with(|cell| {
             *cell.borrow_mut() = Some(main_window.clone());
@@ -153,6 +170,22 @@ mod native {
             main_window.set_placement(saved);
             *last_saved_placement.borrow_mut() = Some(saved);
         }
+        let hidden_since = std::rc::Rc::new(std::cell::Cell::new(None));
+        let visibility = main_window.clone();
+        let since = hidden_since.clone();
+        // Even a quick show/hide between timer ticks must restart the clock.
+        effect(move || {
+            let hidden = visibility.state().is_some_and(|w| !w.visible || w.minimized);
+            can_reclaim(&since, std::time::Instant::now(), hidden, false);
+        });
+        let idle_window = main_window.clone();
+        nsh_core::prelude::set_interval(std::time::Duration::from_secs(10), move || {
+            let hidden = idle_window.state().is_some_and(|w| !w.visible || w.minimized);
+            if can_reclaim(&hidden_since, std::time::Instant::now(), hidden, hidden && ui.needs_window())
+                && let Some(open) = MAIN_WINDOW_OPEN.with(|s| *s.borrow()) {
+                open.set(false);
+            }
+        });
         let tracked_window = main_window.clone();
         effect(move || {
             let Some(st) = tracked_window.state() else {
@@ -175,22 +208,17 @@ mod native {
             }
         });
 
+        // NSH cleans up handlers on effect re-run. Never attach the tray to
+        // the high-frequency status effect, even when its body early-returns.
+        let tray_state = signal(None);
         effect(move || {
-            let status = ui.status.get();
-            let running = status.running();
-            let node = status.selected_node.trim().to_owned();
-            let changed = LAST_TRAY.with(|cell| {
-                let mut last = cell.borrow_mut();
-                if last.as_ref() == Some(&(running, node.clone())) {
-                    false
-                } else {
-                    *last = Some((running, node.clone()));
-                    true
-                }
-            });
-            if !changed {
-                return;
+            let next = ui.status.with(|s| (s.running(),s.selected_node.trim().to_owned()));
+            if tray_state.with_untracked(|old| old.as_ref() != Some(&next)) {
+                tray_state.set(Some(next));
             }
+        });
+        effect(move || {
+            let Some((running,node)) = tray_state.get() else { return; };
             let tooltip = if running {
                 if node.is_empty() {
                     "Lumi · 运行中".to_owned()
@@ -226,6 +254,16 @@ mod native {
             ));
         });
 
+        let relayed = signal(false);
+        effect(move || {
+            let msg = ui.tail.with(|t| t["directWarning"].as_str().unwrap_or_default().to_owned());
+            let warn = !msg.is_empty();
+            if warn && !relayed.get_untracked() {
+                ui.message.set(msg.clone());
+                if ui.notify_enabled.get_untracked() { notify_impl("lumi-relay", "Tailscale", &msg); }
+            }
+            relayed.set(warn);
+        });
         // Core state transitions can surface a native notification.
         let last_state = signal(None);
         effect(move || {
@@ -612,6 +650,22 @@ mod tests {
     };
     use nsh_core::desktop::{WindowMode, WindowPlacement};
     use nsh_core::geometry::{Bounds, Point, Points, Size};
+
+    #[test]
+    fn only_reclaim_continuously_hidden_idle_windows() {
+        let start = std::time::Instant::now();
+        let since = std::cell::Cell::new(None);
+        let check = |seconds, hidden, protected| super::native::can_reclaim(
+            &since, start + std::time::Duration::from_secs(seconds), hidden, protected);
+        assert!(!check(0,true,false));
+        assert!(!check(599,true,false));
+        assert!(!check(600,false,false));
+        assert!(!check(601,true,false));
+        assert!(!check(1201,true,true));
+        assert!(!check(1802,true,false));
+        assert!(!check(2401,true,false));
+        assert!(check(2402,true,false));
+    }
 
     #[test]
     fn base64_matches_rfc_vectors() {

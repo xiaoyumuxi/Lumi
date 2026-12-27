@@ -1,34 +1,11 @@
-use reqwest::{Url, blocking::Client, redirect::Policy};
+use reqwest::{blocking::Client, redirect::Policy};
 use serde_json::{Value, json};
 use std::{
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     time::{Duration, Instant},
 };
 use tokio::sync::{Semaphore, SemaphorePermit};
 
-/// Built-in HTTPS connectivity targets, aligned with the desktop target list.
-pub const TARGETS: &[(&str, &str, &str)] = &[
-    ("youtube", "YouTube", "https://www.youtube.com/"),
-    ("cloudflare", "Cloudflare", "https://www.cloudflare.com/"),
-    ("telegram", "Telegram", "https://web.telegram.org/"),
-    ("bilibili", "Bilibili", "https://www.bilibili.com/"),
-    ("bahamut", "巴哈姆特", "https://www.gamer.com.tw/"),
-    ("chatgpt", "ChatGPT", "https://chatgpt.com/"),
-    ("claude", "Claude", "https://claude.ai/"),
-    ("disneyplus", "Disney+", "https://www.disneyplus.com/"),
-    ("gemini", "Gemini", "https://gemini.google.com/"),
-    ("netflix", "Netflix", "https://www.netflix.com/"),
-    ("primevideo", "Prime Video", "https://www.primevideo.com/"),
-    ("spotify", "Spotify", "https://www.spotify.com/"),
-    ("tiktok", "TikTok", "https://www.tiktok.com/"),
-    (
-        "youtube-premium",
-        "YouTube Premium",
-        "https://www.youtube.com/premium",
-    ),
-    ("github", "GitHub", "https://github.com/"),
-    ("google", "Google", "https://www.google.com/"),
-];
+pub use lumi_shared::CONNECTIVITY_TARGETS as TARGETS;
 
 static PROBES: Semaphore = Semaphore::const_new(4);
 
@@ -52,66 +29,7 @@ pub fn target(id: &str) -> Option<(&'static str, &'static str, &'static str)> {
     TARGETS.iter().copied().find(|(tid, _, _)| *tid == id)
 }
 
-fn blocked_v4(ip: Ipv4Addr) -> bool {
-    let o = ip.octets();
-    ip.is_loopback()
-        || ip.is_private()
-        || ip.is_link_local()
-        || ip.is_unspecified()
-        || ip.is_broadcast()
-        || o[0] == 0
-        || o[0] == 127
-        || o[0] == 10
-        || (o[0] == 172 && (16..=31).contains(&o[1]))
-        || (o[0] == 192 && o[1] == 168)
-        || (o[0] == 169 && o[1] == 254)
-}
-
-fn blocked_v6(ip: Ipv6Addr) -> bool {
-    if ip.is_loopback() || ip.is_unspecified() {
-        return true;
-    }
-    if let Some(v4) = ip.to_ipv4_mapped() {
-        return blocked_v4(v4);
-    }
-    let segments = ip.segments();
-    (segments[0] & 0xfe00) == 0xfc00 || (segments[0] & 0xffc0) == 0xfe80
-}
-
-/// Strict custom target validation: HTTPS only, no credentials, bounded
-/// length, and no loopback/private/link-local/unspecified hosts.
-pub fn safe_url(raw: &str) -> Result<Url, String> {
-    if raw.len() > 512 {
-        return Err("URL 过长".into());
-    }
-    let url = Url::parse(raw).map_err(|_| "无效的 URL".to_string())?;
-    if url.scheme() != "https" {
-        return Err("仅支持 HTTPS 地址".into());
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err("URL 不能包含凭据".into());
-    }
-    let host = url.host_str().ok_or_else(|| "URL 缺少主机".to_string())?;
-    let host = host
-        .strip_prefix('[')
-        .and_then(|h| h.strip_suffix(']'))
-        .unwrap_or(host);
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        let blocked = match ip {
-            IpAddr::V4(v4) => blocked_v4(v4),
-            IpAddr::V6(v6) => blocked_v6(v6),
-        };
-        if blocked {
-            return Err("不允许访问内网或回环地址".into());
-        }
-    } else {
-        let lower = host.trim_end_matches('.').to_ascii_lowercase();
-        if lower == "localhost" || lower.ends_with(".localhost") {
-            return Err("不允许访问本机地址".into());
-        }
-    }
-    Ok(url)
-}
+pub use lumi_shared::connectivity::safe_url;
 
 fn build_client(proxy_port: u16, timeout: Duration) -> Result<Client, ()> {
     let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{proxy_port}")).map_err(|_| ())?;
@@ -123,6 +41,21 @@ fn build_client(proxy_port: u16, timeout: Duration) -> Result<Client, ()> {
         .redirect(Policy::limited(3))
         .build()
         .map_err(|_| ())
+}
+
+pub fn egress_info(port: u16) -> Result<Value, &'static str> {
+    use lumi_shared::egress;
+    use std::io::Read;
+    let err = "当前代理无法获取出口信息";
+    let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{port}")).map_err(|_|err)?;
+    let client = Client::builder().use_rustls_tls().no_proxy().proxy(proxy).https_only(true)
+        .timeout(Duration::from_secs(10)).redirect(Policy::none()).build().map_err(|_|err)?;
+    let resp = client.get(egress::URL).header("Accept","application/json").header("User-Agent","Lumi")
+        .send().map_err(|_|err)?;
+    if !resp.status().is_success() { return Err(err); }
+    let mut bytes = Vec::new();
+    resp.take((egress::LIMIT+1) as u64).read_to_end(&mut bytes).map_err(|_|err)?;
+    egress::parse(&bytes)
 }
 
 pub struct ProbeResult {

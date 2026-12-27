@@ -47,7 +47,7 @@ extern "C" fn copy_reply(ctx: *mut c_void, ptr: *const u8, len: usize) {
     }
 }
 
-async fn call(mut req: Value) -> Result<Value, String> {
+pub(super) async fn call(mut req: Value) -> Result<Value, String> {
     // NSH's Android data directory is filesDir/nsh/<app id>.
     let app = nsh_core::prelude::data_dir().ok_or("应用目录不可用")?;
     let dir = app
@@ -94,6 +94,7 @@ pub(super) fn refresh(ui: Ui) {
     ui.owner.run(|| {
         spawn(async move {
             let result = call(json!({"op":"snapshot","tab":tab})).await;
+            let progress = if tab == 8 { call(json!({"op":"update_progress"})).await.ok() } else { None };
             ui.polling.set(false);
             if ui.tab.get_untracked() != tab || ui.revision.get_untracked() != revision {
                 ui.refresh();
@@ -106,6 +107,19 @@ pub(super) fn refresh(ui: Ui) {
                     return;
                 }
             };
+            if let Some(p) = progress {
+                if p["active"] == true {
+                    set_changed(ui.mobile_update, p);
+                } else if let Some(mut value) = p.get("result").cloned() {
+                    if value.get("version").is_some() {
+                        value["latestVersion"] = value["version"].clone();
+                        value["hasUpdate"] = json!(true);
+                    }
+                    set_changed(ui.mobile_update, value);
+                } else if p["failed"] == true {
+                    set_changed(ui.mobile_update, p);
+                }
+            }
             let status = Core::from(pick::<Status>(&data["status"]));
             let old = ui.status.get_untracked();
             if old.revision != status.revision {
@@ -146,8 +160,38 @@ pub(super) fn refresh(ui: Ui) {
 
 impl Ui {
     pub(crate) fn mobile_command(self, mut req: Value) {
+        if matches!(string(&req,"op"), "update_download" | "update_check") {
+            if self.mobile_update.with_untracked(|p| p["active"] == true) { return; }
+            self.revision.update(|v| *v=v.wrapping_add(1));
+            self.mobile_update.update(|p| {
+                if !p.is_object() { *p=json!({}); }
+                p["active"]=json!(true); p["phase"]=json!("准备更新");
+            });
+            self.owner.run(|| spawn(async move {
+                let download = req["op"] == "update_download";
+                let result = call(req).await;
+                self.revision.update(|v| *v=v.wrapping_add(1));
+                match result {
+                    Ok(value) if value["joined"] == true => (),
+                    Ok(mut value) => {
+                        if download {
+                            value["hasUpdate"]=json!(true);
+                            value["latestVersion"]=value["version"].clone();
+                        }
+                        self.mobile_update.set(value);
+                        if download && self.tab.get_untracked() == 8 && self.mobile_update.with_untracked(|v| v["readyToInstall"] == true) {
+                            self.open("lumi://update/install");
+                        }
+                    }
+                    Err(e) => {
+                        self.mobile_update.set(json!({"active":false,"failed":true,"retryDownload":download}));
+                        self.fail(e);
+                    }
+                }
+            }));
+            return;
+        }
         if self.busy.get_untracked() {
-            self.message.set("正在处理上一项操作".into());
             return;
         }
         self.busy.set(true);
@@ -158,8 +202,7 @@ impl Ui {
             "probe_all" => "正在测速全部节点…".into(),
             "probe" => "正在测速…".into(),
             "probe_connectivity_all" => "正在检测连通性…".into(),
-            "update_check" => "正在检查更新…".into(),
-            "update_download" => "正在下载并校验更新，请稍候…".into(),
+            "update" => "正在更新订阅…".into(),
             _ => "处理中…".into(),
         });
         self.owner.run(|| {
@@ -169,6 +212,15 @@ impl Ui {
                 match result {
                     Err(e) => self.fail(e),
                     Ok(data) => match string(&req, "op") {
+                        "profile_link" => {
+                            let id = string(&req, "id");
+                            if self.tab.get_untracked() == 2 && self.edit_profile_id.get_untracked().as_deref() == Some(id) {
+                                let url = string(&data,"url").to_owned();
+                                self.message.set(String::new());
+                                if req["copy"] == true { self.copy_text("订阅链接", url); }
+                                else { self.profile_link.set(Some((id.to_owned(),url))); }
+                            }
+                        }
                         "match" => {
                             self.rule_match.set(data);
                             self.message.set(String::new());
@@ -253,32 +305,6 @@ impl Ui {
                             } else {
                                 Err(format!("测试失败：{}", string(&data, "error")))
                             });
-                        }
-                        "update_check" => {
-                            self.mobile_update.set(data.clone());
-                            if data["hasUpdate"] == true {
-                                let ver = string(&data, "latestVersion");
-                                self.message.set(format!("发现新版本 v{ver}"));
-                            } else {
-                                self.message.set("当前已是最新版本".into());
-                            }
-                        }
-                        "update_download" => {
-                            let mut info = self.mobile_update.get_untracked();
-                            if !info.is_object() {
-                                info = json!({});
-                            }
-                            info["hasUpdate"] = json!(true);
-                            info["latestVersion"] = data["version"].clone();
-                            info["mode"] = data["mode"].clone();
-                            info["readyToInstall"] = json!(true);
-                            if !data["releaseUrl"].is_null() {
-                                info["releaseUrl"] = data["releaseUrl"].clone();
-                            }
-                            self.mobile_update.set(info);
-                            self.message
-                                .set("更新已校验完成，正在打开系统安装器…".into());
-                            self.open("lumi://update/install");
                         }
                         "backup_export" => {
                             let raw = string(&data, "backup").to_owned();

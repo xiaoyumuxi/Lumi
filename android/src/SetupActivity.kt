@@ -52,11 +52,11 @@ class SetupActivity : Activity() {
             }
         }
 
-        private fun parse(input: String): Preview {
+        private fun parse(input: String, options: Options): Preview {
             val text = input.trim()
             require(text.isNotEmpty() && text.toByteArray().size <= LIMIT)
             require(!text.startsWith("http://", ignoreCase = true))
-            val report = nativeCall { Rill.previewSubscription(text) }
+            val report = nativeCall { Rill.previewSubscription(text, options.timeout) }
             val json = JSONObject(report)
             val payload = json.get("payload") as String
             val array = json.getJSONArray("names")
@@ -78,10 +78,13 @@ class SetupActivity : Activity() {
                     ))
                 }
             }
-            return Preview(report, names.toList(), json.optJSONArray("warnings")?.length() ?: 0, skipped)
+            json.put("profileName", options.name).put("description", options.description)
+                .put("timeoutSeconds", options.timeout).put("intervalMinutes", options.minutes)
+            return Preview(json.toString(), names.toList(), json.optJSONArray("warnings")?.length() ?: 0, skipped)
         }
     }
 
+    private data class Options(val name: String = "", val description: String = "", val timeout: Int = 15, val minutes: Int = 0)
     private class Skipped(val name: String, val protocol: String, val reason: String)
     private class Row(val name: String, val detail: String, val accepted: Boolean)
     private class Preview(val report: String, val names: List<String>, val warnings: Int, val skipped: List<Skipped>)
@@ -92,6 +95,8 @@ class SetupActivity : Activity() {
         var selected: String? = null
         var query = ""
         var error: String? = null
+        var options = Options()
+        var remote = true
         var ready = false
         var refresh: (() -> Unit)? = null
         var task: Future<*>? = null
@@ -105,10 +110,12 @@ class SetupActivity : Activity() {
         }
 
         fun load(source: () -> String) {
+            if (task != null) return
+            val params = options
             val id = ++generation
             error = null
             task = previews.submit {
-                val result = try { parse(source()) } catch (_: Exception) { null }
+                val result = try { parse(source(), params) } catch (_: Exception) { null }
                 main.post {
                     if (generation != id) return@post
                     task = null
@@ -122,6 +129,7 @@ class SetupActivity : Activity() {
         }
 
         fun select(path: String, report: String, name: String) {
+            if (task != null) return
             val id = ++generation
             error = null
             task = writes.submit {
@@ -152,8 +160,8 @@ class SetupActivity : Activity() {
     private val surface by lazy { color("#FFFFFF", "#1C232A") }
     private val ink by lazy { color("#192635", "#F1F5FA") }
     private val muted by lazy { color("#536579", "#ACBCCC") }
-    private val accent by lazy { color("#006C62", "#73DFCC") }
-    private val tint by lazy { color("#D6F4ED", "#16443E") }
+    private val accent by lazy { color("#2355D8", "#9DB8FF") }
+    private val tint by lazy { color("#E9EFFF", "#263860") }
     private val compact get() = resources.configuration.screenHeightDp < 500
 
     override fun onCreate(state: Bundle?) {
@@ -258,54 +266,108 @@ class SetupActivity : Activity() {
                 if (preview == null) page.item(button("返回", false) { onBackPressed() }, 12)
             }
             preview == null -> showInput()
-            else -> showNodes(preview)
+            preview.warnings > 0 || preview.skipped.isNotEmpty() || session.error != null -> showNodes(preview)
+            else -> session.select(filesDir.absolutePath, preview.report, preview.names.first())
         }
     }
 
     private fun showInput() {
         val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         page.item(ScrollView(this).apply { addView(body) })
-        body.item(label("添加订阅", 28, ink, true), 14)
-        body.item(label("粘贴服务商给的订阅链接，或 Clash / sing-box 配置内容。", 15, muted), 8)
+        body.item(label("添加订阅", 22, ink, true), 6)
+        val modes = LinearLayout(this)
+        val name = field("名称（选填）").apply { setSingleLine(); setText(session.options.name) }
+        val description = field("描述（选填）").apply { setSingleLine(); setText(session.options.description) }
         val input = field("https://…").apply {
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or
-                InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            if (Build.VERSION.SDK_INT >= 26) imeOptions = imeOptions or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
-            transformationMethod = android.text.method.PasswordTransformationMethod.getInstance()
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS or
+                InputType.TYPE_TEXT_VARIATION_PASSWORD or InputType.TYPE_TEXT_FLAG_MULTI_LINE
             typeface = Typeface.DEFAULT
-            gravity = Gravity.TOP or Gravity.START
-            setLines(if (compact) 3 else 6)
+            minLines = 1
+            maxLines = 5
         }
         draft = input
-        body.item(input, 20)
-        body.item(CheckBox(this).apply {
-            text = "显示输入内容"
-            textSize = 14f
-            minHeight = dp(48)
-            setTextColor(muted)
-            buttonTintList = android.content.res.ColorStateList.valueOf(accent)
-            setOnCheckedChangeListener { _, shown ->
-                val cursor = input.selectionEnd
-                input.transformationMethod =
-                    if (shown) null else android.text.method.PasswordTransformationMethod.getInstance()
-                input.setSelection(cursor.coerceIn(0, input.text.length))
-            }
-        }, 4)
-        body.item(label("订阅链接等同于密码，只保存在 Lumi 的私有目录里，用来更新订阅。订阅自带的分流规则不会导入。", 13, muted), 4)
+        val timing = LinearLayout(this)
+        fun number(hint: String, n: Int) = field(hint).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER
+            if (n > 0) setText(n.toString())
+        }
+        val timeout = number("15", session.options.timeout)
+        val minutes = number("0 · 手动", session.options.minutes)
+        fun col(labelText: String, entry: EditText) = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            item(label(labelText, 13, muted)); item(entry, 6)
+        }
+        fun half() = LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(6) }
+        timing.addView(col("HTTP 超时 · 秒", timeout), half())
+        timing.addView(col("更新间隔 · 分钟", minutes), half())
         val error = errorLabel()
-        body.item(error, 10)
-        body.item(button("下一步") {
-            val text = input.text.toString()
-            if (text.isBlank() || text.trimStart().startsWith("http://", true)) {
-                error.text = if (text.isBlank()) "请先粘贴订阅链接或配置内容。" else "http:// 链接不安全，请使用 https:// 开头的链接。"
+        fun snapshot(): Boolean {
+            val seconds = timeout.text.toString().ifBlank { "15" }.toIntOrNull() ?: 0
+            val interval = minutes.text.toString().ifBlank { "0" }.toIntOrNull() ?: -1
+            if (session.remote && (seconds !in 1..120 || interval !in 0..525600)) {
+                error.text = "超时 1–120 秒；更新间隔 0–525600 分钟，0 表示手动。"
+                error.visibility = View.VISIBLE
+                return false
+            }
+            session.options = Options(name.text.toString().trim(), description.text.toString().trim(),
+                if (session.remote) seconds else 15, if (session.remote) interval else 0)
+            return true
+        }
+        val linkRow = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        linkRow.addView(input, LinearLayout.LayoutParams(0, -2, 1f))
+        val eye = ImageButton(this).apply {
+            setImageResource(android.R.drawable.ic_menu_view)
+            setColorFilter(accent); setBackgroundColor(Color.TRANSPARENT)
+            contentDescription = "显示或隐藏订阅内容"
+            setOnClickListener {
+                val pos = input.selectionEnd
+                input.transformationMethod = if (input.transformationMethod == null)
+                    android.text.method.PasswordTransformationMethod.getInstance() else null
+                input.setSelection(pos.coerceIn(0, input.length()))
+            }
+        }
+        linkRow.addView(eye, LinearLayout.LayoutParams(dp(44),dp(48)))
+        val copy = ImageButton(this).apply {
+            setImageResource(android.R.drawable.ic_menu_save)
+            setColorFilter(accent); setBackgroundColor(Color.TRANSPARENT)
+            contentDescription = "复制订阅内容"
+            setOnClickListener {
+                if (input.text.isNotEmpty()) {
+                    val clip = android.content.ClipData.newPlainText("Lumi", input.text.toString())
+                    if (Build.VERSION.SDK_INT >= 33) clip.description.extras = android.os.PersistableBundle().apply {
+                        putBoolean(android.content.ClipDescription.EXTRA_IS_SENSITIVE, true)
+                    }
+                    getSystemService(android.content.ClipboardManager::class.java).setPrimaryClip(clip)
+                }
+            }
+        }
+        linkRow.addView(copy, LinearLayout.LayoutParams(dp(44),dp(48)))
+        fun mode(remote: Boolean) {
+            session.remote = remote
+            input.transformationMethod = android.text.method.PasswordTransformationMethod.getInstance()
+            input.hint = if (remote) "订阅链接 · HTTPS" else "粘贴配置文本"
+            timing.visibility = if (remote) View.VISIBLE else View.GONE
+            modes.removeAllViews()
+            modes.addView(button("远程订阅",remote) { mode(true) }, half())
+            modes.addView(button("本地配置",!remote) { mode(false) }, half())
+        }
+        mode(session.remote)
+        body.item(modes, 16); body.item(linkRow, 16)
+        body.item(name, 12); body.item(description, 12); body.item(timing, 16)
+        body.item(error, 8)
+        body.item(button("导入全部可用节点") {
+            val text = input.text.toString().trim()
+            if (!snapshot()) return@button
+            if (text.isBlank() || text.startsWith("http://",true) || session.remote != text.startsWith("https://",true)) {
+                error.text = if (session.remote) "请粘贴 HTTPS 订阅链接" else "请粘贴配置内容，或从文件导入"
                 error.visibility = View.VISIBLE
             } else {
                 hideKeyboard()
-                input.text.clear()
                 session.load { text }
             }
-        }, 18)
+        }, 12)
         body.item(button("从文件导入", false) {
+            if (!snapshot()) return@button
             try {
                 hideKeyboard()
                 startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
@@ -331,7 +393,7 @@ class SetupActivity : Activity() {
 
     private fun showNodes(preview: Preview) {
         val header = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
-        header.addView(label("选择节点", if (compact) 17 else 21, ink, true), LinearLayout.LayoutParams(0, -2, 1f))
+        header.addView(label("导入全部节点", if (compact) 17 else 21, ink, true), LinearLayout.LayoutParams(0, -2, 1f))
         header.addView(button("返回", false) { onBackPressed() })
         page.item(header)
         val rows = preview.names.map { Row(it, "", true) } + preview.skipped.map {
@@ -364,14 +426,14 @@ class SetupActivity : Activity() {
             if (preview.warnings > 0) parts.add("${preview.warnings} 项安全警告，可能关闭了证书校验")
             page.item(label(parts.joinToString(" · "), 13, muted))
         }
-        val connect = button(if (LumiVpnService.activeRunning) "保存并使用" else "保存并连接") {
+        val connect = button("导入全部 "+preview.names.size+" 个可用节点") {
             val name = session.selected ?: return@button
             hideKeyboard()
             session.select(filesDir.absolutePath, preview.report, name)
         }
         page.item(connect, if (compact) 2 else 10)
         fun updateSelection() {
-            chosen.text = session.selected?.let { "已选择：$it" } ?: "请点选一个节点"
+            chosen.text = session.selected?.let { "首选节点：$it" } ?: "使用第一个可用节点"
             connect.isEnabled = session.selected != null
             connect.alpha = if (connect.isEnabled) 1f else 0.45f
         }
@@ -475,7 +537,7 @@ class SetupActivity : Activity() {
         isAllCaps = false
         minHeight = dp(48)
         setPadding(dp(14), dp(6), dp(14), dp(6))
-        setTextColor(if (primary) color("#FFFFFF", "#003730") else accent)
+        setTextColor(if (primary) color("#FFFFFF", "#10224B") else accent)
         background = rounded(if (primary) accent else tint)
         filterTouchesWhenObscured = true
         setOnClickListener { click() }
