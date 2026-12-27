@@ -118,7 +118,14 @@ pub fn bounded(reader: impl Read) -> Result<String, String> {
     Ok(text)
 }
 
-fn download_request(link: &str, ua: &str) -> Result<reqwest::blocking::RequestBuilder, String> {
+fn download_request(
+    link: &str,
+    ua: &str,
+    seconds: u64,
+) -> Result<reqwest::blocking::RequestBuilder, String> {
+    if !(1..=120).contains(&seconds) {
+        return Err("invalid timeoutSeconds".into());
+    }
     let url = Url::parse(link).map_err(|_| FETCH)?;
     if !allowed(&url) {
         return Err(FETCH.into());
@@ -128,7 +135,6 @@ fn download_request(link: &str, ua: &str) -> Result<reqwest::blocking::RequestBu
         .https_only(true)
         .no_proxy()
         .referer(false)
-        .timeout(Duration::from_secs(15))
         .redirect(Policy::custom(|attempt| {
             if attempt.previous().len() > 5 || !allowed(attempt.url()) {
                 attempt.error(FETCH)
@@ -138,12 +144,15 @@ fn download_request(link: &str, ua: &str) -> Result<reqwest::blocking::RequestBu
         }))
         .build()
         .map_err(|_| FETCH)?;
-    Ok(client.get(url).header(reqwest::header::USER_AGENT, ua))
+    Ok(client
+        .get(url)
+        .timeout(Duration::from_secs(seconds))
+        .header(reqwest::header::USER_AGENT, ua))
 }
 
 #[test]
 fn subscription_offline_agent_and_stats() {
-    let request = download_request("https://example.invalid/", "Desktop/1.2")
+    let request = download_request("https://example.invalid/", "Desktop/1.2", 89)
         .unwrap()
         .build()
         .unwrap();
@@ -151,6 +160,7 @@ fn subscription_offline_agent_and_stats() {
         request.headers()[reqwest::header::USER_AGENT],
         "Desktop/1.2"
     );
+    assert_eq!(request.timeout(), Some(&Duration::from_secs(89)));
     let doc = json!({"outbounds":[{"type":"selector"},{"type":"urltest"},{"type":"direct"}],
         "route":{"rule_set":[{}],"rules":[{},{},{}]}});
     assert_eq!(
@@ -161,7 +171,15 @@ fn subscription_offline_agent_and_stats() {
 
 /// Blocking: call on an import worker, never on a Tokio runtime thread.
 pub fn fetch_remote(link: &str, ua: &str) -> Result<(String, UserInfo), String> {
-    let response = download_request(link, ua)?.send().map_err(|_| FETCH)?;
+    fetch_remote_with_timeout(link, ua, DEFAULT_TIMEOUT_SECONDS)
+}
+
+pub fn fetch_remote_with_timeout(
+    link: &str,
+    ua: &str,
+    seconds: u64,
+) -> Result<(String, UserInfo), String> {
+    let response = download_request(link, ua, seconds)?.send().map_err(|_| FETCH)?;
     if !response.status().is_success()
         || response.content_length().is_some_and(|n| n > LIMIT as u64)
     {
@@ -199,13 +217,76 @@ pub fn nodes(payload: &str) -> Result<Vec<(Node, Value)>, String> {
 /// Preview for adapters using the live Rill selector. Filter before serializing
 /// so the accepted names and the persisted payload always agree.
 pub fn preview_for_pool(input: &str) -> Result<Value, String> {
-    preview_inner(input, true, USER_AGENT)
+    preview_for_pool_with_timeout(input, DEFAULT_TIMEOUT_SECONDS)
+}
+
+pub const DEFAULT_TIMEOUT_SECONDS: u64 = 15;
+
+pub fn interval_minutes(p: &Value) -> u64 {
+    match p.get("intervalMinutes") {
+        Some(v) => v.as_u64().filter(|n| *n <= 525600).unwrap_or(0),
+        None => p["intervalHours"].as_u64().filter(|n| matches!(n, 6|12|24)).unwrap_or(12) * 60,
+    }
+}
+
+pub fn refresh_due(p: &Value, now_ms: u64) -> bool {
+    let minutes = interval_minutes(p);
+    p["kind"] == "remote" && p["autoUpdate"] == true && minutes > 0
+        && p["url"].as_str().is_some_and(|s| !s.is_empty())
+        && p["updated"].as_u64().is_some_and(|t| now_ms.saturating_sub(t) >= minutes * 60_000)
+}
+
+pub fn apply_metadata(p: &mut Value, body: &Value) -> Result<(), &'static str> {
+    if let Some(d) = body.get("description") {
+        let s = d.as_str().filter(|s| s.len() <= 512 && !s.chars().any(char::is_control))
+            .ok_or("invalid description")?;
+        p["description"] = json!(s.trim());
+    }
+    if body.get("timeoutSeconds").is_some() || body.get("intervalMinutes").is_some() {
+        if p["kind"] != "remote" { return Err("remote subscription required"); }
+        if body.get("timeoutSeconds").is_some() { p["timeoutSeconds"] = json!(timeout_seconds(body)?); }
+        if let Some(v) = body.get("intervalMinutes") {
+            let n = v.as_u64().filter(|n| *n <= 525600).ok_or("invalid intervalMinutes")?;
+            p["intervalMinutes"] = json!(n);
+            p["autoUpdate"] = json!(n > 0 && body["autoUpdate"] != false);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn minute_schedule_is_exact_and_backward_compatible() {
+    let mut p = json!({"kind":"remote","url":"https://example.invalid","updated":42,"intervalHours":6,"autoUpdate":true});
+    assert_eq!(interval_minutes(&p),360);
+    apply_metadata(&mut p, &json!({"intervalMinutes":7,"timeoutSeconds":47,"description":"测试"})).unwrap();
+    assert_eq!(timeout_seconds(&p).unwrap(),47);
+    assert!(!refresh_due(&p,420041));
+    assert!(refresh_due(&p,420042));
+    for bad in [json!({"intervalMinutes":-1}),json!({"intervalMinutes":525601}),json!({"timeoutSeconds":0}),json!({"timeoutSeconds":121})] {
+        assert!(apply_metadata(&mut p,&bad).is_err());
+    }
+    apply_metadata(&mut p,&json!({"intervalMinutes":0})).unwrap();
+    assert!(!refresh_due(&p,u64::MAX));
+}
+
+pub fn timeout_seconds(profile: &Value) -> Result<u64, &'static str> {
+    match profile.get("timeoutSeconds") {
+        None => Ok(DEFAULT_TIMEOUT_SECONDS),
+        Some(value) => value
+            .as_u64()
+            .filter(|n| (1..=120).contains(n))
+            .ok_or("invalid timeoutSeconds"),
+    }
+}
+
+pub fn preview_for_pool_with_timeout(input: &str, seconds: u64) -> Result<Value, String> {
+    preview_inner(input, true, USER_AGENT, seconds)
 }
 
 /// The same preview for refreshing a stored profile with its own User-Agent.
 pub fn refresh_for_pool(profile: &Value) -> Result<Value, String> {
     let url = profile["url"].as_str().filter(|s| !s.is_empty());
-    preview_inner(url.ok_or(INVALID)?, true, agent(profile)?)
+    preview_inner(url.ok_or(INVALID)?, true, agent(profile)?, timeout_seconds(profile)?)
 }
 
 pub fn agent(profile: &Value) -> Result<&str, &'static str> {
@@ -223,10 +304,17 @@ pub fn agent(profile: &Value) -> Result<&str, &'static str> {
 }
 
 pub fn preview(input: &str) -> Result<Value, String> {
-    preview_inner(input, false, USER_AGENT)
+    preview_inner(input, false, USER_AGENT, DEFAULT_TIMEOUT_SECONDS)
 }
 
-fn preview_inner(input: &str, live_pool: bool, ua: &str) -> Result<Value, String> {
+pub fn preview_with_options(input: &str, ua: &str, seconds: u64) -> Result<Value, String> {
+    preview_inner(input, false, ua, seconds)
+}
+
+fn preview_inner(input: &str, live_pool: bool, ua: &str, seconds: u64) -> Result<Value, String> {
+    if !(1..=120).contains(&seconds) {
+        return Err("invalid timeoutSeconds".into());
+    }
     if input.len() > LIMIT {
         return Err(INVALID.into());
     }
@@ -237,7 +325,7 @@ fn preview_inner(input: &str, live_pool: bool, ua: &str) -> Result<Value, String
         .get(..8)
         .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
     {
-        let (payload, parsed) = fetch_remote(text, ua)?;
+        let (payload, parsed) = fetch_remote_with_timeout(text, ua, seconds)?;
         source = Url::parse(text).ok().map(|url| url.to_string());
         info = parsed;
         payload

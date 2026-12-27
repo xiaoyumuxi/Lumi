@@ -68,6 +68,12 @@ fn launch(dir: &Path, fd: OwnedFd) -> Result<Session, OwnedFd> {
                 tokio::select! {
                     _=&mut stopped=>(),
                     _=live.monitor()=>(),
+                    _=async {
+                        loop {
+                            tokio::time::sleep(Duration::from_secs(60)).await;
+                            control::tick_subscriptions(&dir);
+                        }
+                    }=>(),
                     _=tun::run(copy, live.clone(), config, tx)=>control::log("error","TUN 转发已停止"),
                 }
             });
@@ -185,9 +191,10 @@ extern "system" fn Java_io_github_xiaoyumuxi_lumi_Rill_previewSubscription(
     env: JNIEnv,
     _: JClass,
     text: JString,
+    seconds: i32,
 ) -> jstring {
     bridge(env, |e| {
-        let out = profile::preview(&input(e, text)?)?;
+        let out = profile::subscription::preview_for_pool_with_timeout(&input(e, text)?, seconds as u64)?.to_string();
         Ok(e.new_string(out).map_err(|_| "string")?.into_raw())
     })
 }

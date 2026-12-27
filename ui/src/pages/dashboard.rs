@@ -15,8 +15,9 @@ pub(super) fn dashboard(ui: Ui) -> View {
         .child(sub_card(ui, &status, &profiles, span(4, 12)))
         .child(traffic_card(ui, &status, span(8, 12)))
         .child(status_row_card(ui, &status).col_span(span(4, 12)))
+        .child(overview::egress(ui).col_span(span(6,12)))
         .child(quick_nodes_card(ui, &status, span(6, 12)))
-        .child(tailscale_card(ui, &tail, span(6, 12)))
+        .child(tailscale_card(ui, &tail, 12))
 }
 
 pub(super) fn dashboard_header(title: &str, subtitle: impl Into<String>, actions: View) -> View {
@@ -229,10 +230,10 @@ pub(super) fn traffic_card(ui: Ui, status: &Core, span: u16) -> View {
     let mut chart = String::from(r#"<svg xmlns="http://www.w3.org/2000/svg" width="552" height="112" viewBox="0 0 552 112" preserveAspectRatio="none">"#);
     chart.push_str(r##"<path d="M0 27H552 M0 65H552" fill="none" stroke="#94a3b8" stroke-opacity="0.22" stroke-dasharray="3 4"/><path d="M0 103H552" stroke="#94a3b8" stroke-opacity="0.2"/>"##);
     let mut legend = row();
-    let mut metrics = row().gap(px(10.));
-    for (down, label, token, speed, total) in [
-        (true, "下行", "down", status.download_speed, status.download_total),
-        (false, "上行", "up", status.upload_speed, status.upload_total),
+
+    for (down, label, token) in [
+        (true, "下行", "down"),
+        (false, "上行", "up"),
     ] {
         let color = match (down, dark()) {
             (true, false) => "#2563eb",
@@ -242,19 +243,6 @@ pub(super) fn traffic_card(ui: Ui, status: &Core, span: u16) -> View {
         };
         legend = legend.child(view().size(px(7.)).rounded(px(4.)).bg(move || token_color(token)))
             .child(note(label));
-        let speed = speed.filter(|_| running).map(fmt_bytes);
-        let mut rate = view().flex_row().items_baseline().gap_1p5();
-        if let Some((number, unit)) = speed.as_deref().and_then(|s| s.split_once(' ')) {
-            rate = rate.child(headline(number).text_size(px(24.)))
-                .child(note(format!("{unit}/s")));
-        } else {
-            rate = rate.child(headline("—").text_size(px(24.)));
-        }
-        let total = total.map(fmt_bytes).unwrap_or_else(|| "—".into());
-        metrics = metrics.child(view().min_w(px(112.)).gap(px(2.))
-            .child(note(format!("{label}速率")))
-            .child(rate)
-            .child(note(format!("累计 {total}")).text_size(px(11.))));
         // Right-align partial histories. Horizontal Bézier tangents avoid overshooting samples.
         let mut path = String::new();
         let mut previous = 0.;
@@ -283,8 +271,8 @@ pub(super) fn traffic_card(ui: Ui, status: &Core, span: u16) -> View {
     let subtitle = if samples.is_empty() { String::new() } else { format!("最近 {} 组采样", samples.len()) };
     card().col_span(span).p(px(19.)).min_h(px(270.))
         .child(dashboard_header("实时流量", subtitle, legend))
-        .child(metrics)
         .child(svg(nsh_core::element::ImageSrc::svg_markup(&chart)).w_full().h(px(112.)))
+        .child(overview::metrics(ui,status,false))
 }
 
 pub(super) fn status_row_card(ui: Ui, status: &Core) -> View {

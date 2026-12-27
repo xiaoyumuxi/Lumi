@@ -778,18 +778,38 @@ impl DnsResolver {
 
     /// Async counterpart used by the server paths (TUN, UDP listener).
     pub async fn resolve_packet_async(&self, query: &[u8]) -> io::Result<Vec<u8>> {
+        use crate::diagnostics::{Level, emit, field};
         let (parsed, action) = self.classify(query)?;
-        match action {
+        let path = match &action {
+            Action::Reply(_) => "本地",
+            Action::Direct(_) => "直连",
+            Action::Proxy { .. } => "代理",
+        };
+        let start = std::time::Instant::now();
+        let response = match action {
             Action::Reply(reply) => Ok(reply),
-            Action::Direct(server) => Ok(self
-                .exchange_direct_async(query, &parsed, server)
-                .await
-                .unwrap_or_else(|_| wire::build_rcode(&parsed, RCODE_SERVFAIL))),
-            Action::Proxy { server, outbound } => Ok(self
-                .exchange_proxy(query.to_vec(), parsed.clone(), server, &outbound)
-                .await
-                .unwrap_or_else(|_| wire::build_rcode(&parsed, RCODE_SERVFAIL))),
-        }
+            Action::Direct(server) => self.exchange_direct_async(query, &parsed, server).await,
+            Action::Proxy { server, outbound } => {
+                self.exchange_proxy(query.to_vec(), parsed.clone(), server, &outbound)
+                    .await
+            }
+        };
+        let reply = response.unwrap_or_else(|e| {
+            emit(Level::Warn, "dns", || {
+                format!("{} · {path}查询失败：{:?}", field(&parsed.qname), e.kind())
+            });
+            wire::build_rcode(&parsed, RCODE_SERVFAIL)
+        });
+        emit(Level::Debug, "dns", || {
+            let rcode = reply.get(3).map_or(0, |b| b & 15);
+            format!(
+                "{} · QTYPE={} · {path} · RCODE={rcode} · {} ms",
+                field(&parsed.qname),
+                parsed.qtype,
+                start.elapsed().as_millis()
+            )
+        });
+        Ok(reply)
     }
 
     fn valid_response(query: &DnsQuery, answer: &[u8]) -> bool {

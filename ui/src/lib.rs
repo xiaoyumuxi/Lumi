@@ -620,10 +620,15 @@ fn more_page(ui: Ui) -> View {
             }
             if id == 5 {
                 item = item.child(dynamic(move || {
-                    match ui.connections.get()["connections"].as_array() {
-                        Some(list) => badge(list.len().to_string(), Tone::Blue, false),
-                        None => view(),
-                    }
+                    ui.connections.with(|data| {
+                        let count = data["activeCount"].as_u64().or_else(|| {
+                            data["connections"].as_array().map(|rows| rows.len() as u64)
+                        });
+                        match count {
+                            Some(n) => badge(n.to_string(), Tone::Blue, false),
+                            None => view(),
+                        }
+                    })
                 }));
             }
             rows = rows.child(item.child(icon(Icon::ChevronRight, 14., || theme().muted_foreground)));

@@ -21,12 +21,7 @@ use store::{Store, text};
 mod tests;
 
 const INVALID: &str = "无效操作";
-const CHECKS: [(&str, &str); 4] = [
-    ("Google", "https://www.gstatic.com/generate_204"),
-    ("Cloudflare", "https://www.cloudflare.com/cdn-cgi/trace"),
-    ("GitHub", "https://github.com/robots.txt"),
-    ("Apple", "https://captive.apple.com/hotspot-detect.html"),
-];
+use lumi_shared::CONNECTIVITY_TARGETS as CHECKS;
 
 pub struct Live {
     pub pool: Arc<OutboundPool>,
@@ -159,6 +154,12 @@ fn snapshot(dir: &Path, db: &Store, session: Option<&Session>, tab: u64) -> Valu
             CoreState::Running
         };
         status.started_at = Some(live.started);
+        status.active_connections = Some(live.tracker.active_count() as u64);
+        if tab == 0 {
+            status.memory_bytes = std::fs::read_to_string("/proc/self/status").ok().and_then(|s| {
+                s.lines().find_map(|line| line.strip_prefix("VmRSS:")?.split_whitespace().next()?.parse::<u64>().ok()?.checked_mul(1024))
+            });
+        }
         let (up, down) = live.totals();
         status.upload_total = Some(up);
         status.download_total = Some(down);
@@ -202,7 +203,7 @@ fn snapshot(dir: &Path, db: &Store, session: Option<&Session>, tab: u64) -> Valu
         4 => out["rules"] = routing::snapshot(dir, db),
         6 => out["logs"] = json!({"entries":*LOG.lock().unwrap()}),
         7 => {
-            out["targets"] = json!({"targets":CHECKS.map(|(name,_)|json!({"id":name,"name":name}))})
+            out["targets"] = json!({"targets":CHECKS.iter().map(|(id,name,_)|json!({"id":id,"name":name})).collect::<Vec<_>>()})
         }
         _ => (),
     }
@@ -240,6 +241,9 @@ fn change(
             session.as_ref().map(|s| s.live.as_ref()),
             report,
         );
+    }
+    if session.is_some() && op == "deactivate" {
+        return Err("请先断开 VPN，或直接启用另一个订阅".into());
     }
     if session.is_some() && op == "delete" && q["id"] == db.settings["activeProfileId"] {
         return Err("正在使用的订阅不能删除，请先切换到其他订阅或断开 VPN".into());
@@ -280,6 +284,13 @@ fn mutate(
         "add_tailscale_profile" => {
             let (id, _) = state::ensure_tailscale(profiles, now_ms());
             helper = state::activate(settings, profiles, &id)?;
+        }
+        "deactivate" => {
+            if settings["activeProfileId"] != text(q, "id")? { return Err(INVALID.into()); }
+            let previous = settings.clone();
+            settings["activeProfileId"] = json!("");
+            state::settle_switch(&previous, settings)?;
+            helper = state::Helper::after(db.active_is_tailscale(), false);
         }
         "activate" => helper = state::activate(settings, profiles, text(q, "id")?)?,
         "delete" => helper = state::remove(settings, profiles, text(q, "id")?)?,
@@ -394,11 +405,53 @@ fn probe_pool(
     store::pool(dir, db, name)
 }
 
+// The UI and the VPN service can be alive independently. They share one
+// scheduler; no download occurs on a transfer thread or under SESSION.
+static REFRESH_SCAN: Mutex<Option<Instant>> = Mutex::new(None);
+static REFRESH_SLOT: Mutex<()> = Mutex::new(());
+static RETRY: std::sync::LazyLock<Mutex<std::collections::HashMap<String,u64>>> = std::sync::LazyLock::new(|| Mutex::new(Default::default()));
+
+pub(super) fn tick_subscriptions(dir: &Path) {
+    let Ok(mut last) = REFRESH_SCAN.try_lock() else { return; };
+    if last.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) { return; }
+    *last = Some(Instant::now());
+    let dir = dir.to_owned();
+    let _ = thread::Builder::new().name("lumi-refresh".into()).spawn(move || {
+        let Ok(_scan) = SCANNING.try_lock() else { return; };
+        let mut ids = Vec::new();
+        {
+            let Ok(_session) = SESSION.lock() else { return; };
+            let Ok(db) = store::read(&dir) else { return; };
+            let now = now_ms();
+            let Ok(mut retry) = RETRY.lock() else { return; };
+            retry.retain(|_,at| *at > now);
+            for p in &db.profiles {
+                if profile::subscription::refresh_due(p,now) && let Some(id) = p["id"].as_str() && !retry.contains_key(id) {
+                    ids.push(id.to_owned());
+                }
+            }
+        }
+        for id in ids {
+            // Recheck eligibility under the session lock immediately before
+            // downloading. The normal update path rejects stale commits.
+            let result = request(&dir,&json!({"op":"update","id":id,"automatic":true}));
+            if result.is_err() {
+                if let Ok(mut retry) = RETRY.lock() { retry.insert(id,now_ms() + 900_000); }
+                log("warn","订阅自动更新未完成，已保留原配置，15 分钟后重试");
+            }
+        }
+    });
+}
+
+static SCANNING: Mutex<()> = Mutex::new(());
+
 pub fn request(dir: &Path, q: &Value) -> Result<Value, String> {
     let op = text(q, "op")?;
+    if op == "update_progress" { return Ok(updater::progress()); }
     let mut guard = SESSION.lock().map_err(|_| INVALID)?;
     let mut db = store::read(dir)?;
     if op == "snapshot" {
+        if guard.is_none() && db.profiles.iter().any(|p|p["autoUpdate"] == true) { tick_subscriptions(dir); }
         return Ok(snapshot(
             dir,
             &db,
@@ -407,6 +460,17 @@ pub fn request(dir: &Path, q: &Value) -> Result<Value, String> {
         ));
     }
     match op {
+        "egress" => {
+            let pool = guard.as_ref().filter(|s|!s.task.is_finished()).map(|s|s.live.pool.clone()).ok_or("请先连接 VPN")?;
+            drop(guard);
+            let exit = tailscale::active_route(dir).is_some_and(|r| r.exit_node);
+            let raw = probe_runtime()?.block_on(pool.egress_info(exit))?;
+            return Ok(lumi_shared::egress::parse(&raw)?);
+        }
+        "profile_link" => {
+            let i = state::position(&db.profiles, text(q,"id")?).ok_or(INVALID)?;
+            return Ok(json!({"url":text(&db.profiles[i],"url")?}));
+        }
         "tailscale_config" => {
             let live = guard.as_ref().map(|s| s.live.clone());
             drop(guard);
@@ -446,7 +510,7 @@ pub fn request(dir: &Path, q: &Value) -> Result<Value, String> {
         "update_download" => {
             drop(guard);
             let res = updater::download_update(dir)?;
-            log("info", "已下载并校验 Android 更新包");
+            if res["joined"] != true { log("info", "已下载并校验 Android 更新包"); }
             return Ok(res);
         }
         "backup_export" => {
@@ -475,7 +539,8 @@ pub fn request(dir: &Path, q: &Value) -> Result<Value, String> {
         }
         _ => {}
     }
-    if q["revision"] != db.revision {
+    let automatic = op == "update" && q["automatic"] == true;
+    if !automatic && q["revision"] != db.revision {
         return Err("配置已变化，请刷新后重试".into());
     }
     if routing::handles(op) {
@@ -499,7 +564,7 @@ pub fn request(dir: &Path, q: &Value) -> Result<Value, String> {
     if op == "probe_all" {
         let live_pool = guard.as_ref().map(|s| s.live.pool.clone());
         drop(guard);
-        let url = CHECKS[0].1;
+        let url = "https://www.gstatic.com/generate_204";
         let rt = probe_runtime()?;
         return rt.block_on(async {
             let pool = probe_pool(dir, &db, live_pool, None)?;
@@ -555,10 +620,13 @@ pub fn request(dir: &Path, q: &Value) -> Result<Value, String> {
         return rt.block_on(async {
             let pool = probe_pool(dir, &db, live_pool, Some(&name))?;
             let mut set = tokio::task::JoinSet::new();
-            for (id, url) in CHECKS {
+            let permits = Arc::new(tokio::sync::Semaphore::new(4));
+            for &(id, _, url) in CHECKS {
+                let limit = permits.clone();
                 let pool = pool.clone();
                 let node = name.clone();
                 set.spawn(async move {
+                    let _permit = limit.acquire().await.expect("local semaphore");
                     let res = pool.probe_delay(&node, url, 6000).await;
                     let item = match res {
                         Ok(r) => json!({
@@ -593,10 +661,14 @@ pub fn request(dir: &Path, q: &Value) -> Result<Value, String> {
         let live_pool = guard.as_ref().map(|s| s.live.pool.clone());
         drop(guard);
         let name = text(q, "name")?;
-        let (_, url) = CHECKS
-            .iter()
-            .find(|(id, _)| q["target"] == *id)
-            .ok_or(INVALID)?;
+        let custom;
+        let url = if q["target"] == "custom" {
+            custom = lumi_shared::connectivity::safe_url(text(q, "url")?)?;
+            custom.as_str()
+        } else {
+            CHECKS.iter().find(|(id,label,_)| q["target"] == *id || q["target"] == *label)
+                .map(|entry|entry.2).ok_or(INVALID)?
+        };
         let rt = probe_runtime()?;
         return rt.block_on(async {
             let pool = probe_pool(dir, &db, live_pool, Some(name))?;
@@ -617,9 +689,12 @@ pub fn request(dir: &Path, q: &Value) -> Result<Value, String> {
         });
     }
     let mut report = None;
+    let _slot;
     if op == "update" {
+        _slot = REFRESH_SLOT.try_lock().map_err(|_| "订阅正在同步")?;
         let i = state::position(&db.profiles, text(q, "id")?).ok_or("请选择有效配置")?;
         let p = db.profiles[i].clone();
+        if automatic && !profile::subscription::refresh_due(&p,now_ms()) { return Ok(json!({})); }
         text(&p, "url").map_err(|_| "本地配置请重新导入")?;
         drop(guard);
         let new = profile::subscription::refresh_for_pool(&p)

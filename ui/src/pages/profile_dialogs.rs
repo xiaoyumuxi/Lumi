@@ -207,8 +207,8 @@ pub(super) fn profile_layer(ui: Ui) -> View {
                 (
                     "粘贴配置内容",
                     "支持 Clash YAML、sing-box JSON 或节点 URI 列表",
-                    "下一步可以预览并选择节点，确认后才会保存。",
-                    "下一步",
+                    "导入所有支持的节点，之后可随时切换。",
+                    "导入全部",
                 )
             } else if remote {
                 (
@@ -225,6 +225,24 @@ pub(super) fn profile_layer(ui: Ui) -> View {
                     "保存修改",
                 )
             };
+            let source_id = match &layer { ProfileLayer::Edit(id) => id.clone(), _ => String::new() };
+            let link_action = move |copy: bool| {
+                let id = source_id.clone();
+                if !ui.profile_url.get_untracked().is_empty() {
+                    if copy { ui.copy_text("订阅链接", ui.profile_url.get_untracked()); }
+                    else { ui.profile_reveal.update(|v| *v = !*v); }
+                    return;
+                }
+                if !copy && ui.profile_link.get_untracked().is_some() {
+                    ui.profile_link.set(None); return;
+                }
+                ui.request(format!("/api/v1/profiles/{id}/link"), json!({"reveal":true}), move |v| {
+                    if ui.profile_epoch.get_untracked() != epoch { return; }
+                    let url = string(&v,"url").to_owned();
+                    if copy { ui.copy_text("订阅链接",url); } else { ui.profile_link.set(Some((id,url))); }
+                });
+            };
+            let copy_action = link_action.clone();
             let content = view()
                 .child(note("配置名称"))
                 .child(field(
@@ -236,29 +254,21 @@ pub(super) fn profile_layer(ui: Ui) -> View {
                     },
                     false,
                 ))
+                .child(field(ui.profile_description,"描述（选填）",false))
                 .child(if remote {
                     view().gap_2()
-                        .child(note("替换订阅链接（HTTPS）"))
-                        .child(field(ui.profile_url, "已隐藏，留空不变", false))
+                        .child(row().child(note("订阅链接"))
+                            .child(view().flex_1().min_w(px(0.)).child(dynamic(move || note(ui.profile_link.get().map_or_else(|| "***".to_owned(), |(_,url)| url)))))
+                            .child(icon_button(Icon::Eye,"显示或隐藏链接", move || link_action(false)))
+                            .child(icon_button(Icon::Copy,"复制订阅链接", move || copy_action(true))))
+                        .child(field(ui.profile_url, "替换为新链接（留空不变）", false).masked(move || !ui.profile_reveal.get()))
                         .child(dynamic(move || {
                             let local = ui.profile_detach.get();
                             button(if local { "将转为本地配置 · 撤销" } else { "移除订阅链接，保留本地节点" }, local, move || {
                                 ui.profile_detach.set(!local);
                             })
                         }))
-                        .child(note("自动更新"))
-                        .child(dynamic(move || {
-                            let auto = ui.profile_auto.get();
-                            let hours = ui.profile_hours.get();
-                            let mut controls = row().child(button("仅手动", !auto, move || ui.profile_auto.set(false)));
-                            for (n, label) in [(6, "6 小时"), (12, "12 小时"), (24, "每天")] {
-                                controls = controls.child(button(label, auto && hours == n, move || {
-                                    ui.profile_hours.set(n);
-                                    ui.profile_auto.set(true);
-                                }));
-                            }
-                            controls
-                        }))
+                        .child(timing_fields(ui))
                         .child(note("User-Agent"))
                         .child(field(ui.profile_agent, "留空恢复默认", false))
                 } else {
@@ -297,9 +307,10 @@ pub(super) fn profile_layer(ui: Ui) -> View {
                     ui.fail("配置不可用");
                     return;
                 }
+                if remote && !ui.profile_detach.get_untracked() && timing(ui).is_none() { ui.fail("超时 1–120 秒，更新间隔 0–525600 分钟"); return; }
                 let draft = move || {
                     let choice = ui.profile_injection.get();
-                    let mut body = json!({"name":ui.edit_profile_name.get().trim()});
+                    let mut body = json!({"name":ui.edit_profile_name.get().trim(),"description":ui.profile_description.get()});
                     if choice != ui.loaded_injection.get_untracked() {
                         body["injectTailscale"] = json!(choice.unwrap_or(false));
                         body["injectTailscaleOverride"] = json!(choice.is_some());
@@ -307,8 +318,10 @@ pub(super) fn profile_layer(ui: Ui) -> View {
                     if remote && ui.profile_detach.get() {
                         body["url"] = json!("");
                     } else if remote {
-                        body["autoUpdate"] = json!(ui.profile_auto.get());
-                        body["intervalHours"] = json!(ui.profile_hours.get());
+                        if let Some((seconds,minutes)) = timing(ui) {
+                            body["timeoutSeconds"] = json!(seconds);
+                            body["intervalMinutes"] = json!(minutes);
+                        }
                         body["userAgent"] = json!(ui.profile_agent.get());
                         let url = ui.profile_url.get();
                         if !url.trim().is_empty() {

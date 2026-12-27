@@ -449,6 +449,22 @@ impl State {
             (true, "POST", "/internal/select") => respond_result(self.internal_select(body)),
             (true, "POST", "/internal/delay") => respond_result(self.internal_delay(body).await),
             (true, "POST", "/internal/delays") => respond_result(self.internal_delays(body).await),
+            (true, "POST", "/internal/log-level") => {
+                let ok = serde_json::from_slice::<Value>(body).ok().is_some_and(|v| {
+                    v["level"]
+                        .as_str()
+                        .is_some_and(rill::diagnostics::set_level)
+                });
+                if ok {
+                    ("200 OK", json!({"ok": true}), false)
+                } else {
+                    (
+                        "400 Bad Request",
+                        json!({"error": "invalid log level"}),
+                        false,
+                    )
+                }
+            }
             (true, "POST", "/internal/mode") => respond_result(self.internal_mode(body)),
             (true, "POST", "/internal/rules") => respond_owned(self.internal_rules(body)),
             (true, "POST", "/internal/rules/match") => {

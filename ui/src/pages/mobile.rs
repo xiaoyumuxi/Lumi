@@ -2,15 +2,40 @@ use super::*;
 use nsh_core::element::ImageSrc;
 
 pub(super) fn screen(ui: Ui, tab: usize) -> View {
+    // The picker owns a stable snapshot. Live byte counters must never
+    // reconstruct the pressed row between touch-down and touch-up.
+    if matches!(tab, 0 | 3) {
+        return view().child(dynamic(move || {
+            if let Some((items, chosen)) = ui.exit_choices.get() {
+                let mut picker = panel().child(line().child(title("出口节点"))
+                    .child(button("取消", false, move || ui.exit_choices.set(None))));
+                for (target, label) in items {
+                    let selected = target == chosen;
+                    let mut row = line().min_h(px(48.)).child(view().flex_1().child(title(label)));
+                    if selected { row = row.child(icon(Icon::Check, 18., ink)); }
+                    picker = picker.child(row.active(|a| a.bg(|| theme().muted)).on_press(move || {
+                        if ui.busy.get_untracked() { return; }
+                        ui.exit_choices.set(None);
+                        if !selected { command(ui, json!({"op":"tailscale_config", "exitNode":target})); }
+                    }));
+                }
+                return picker;
+            }
+            let mut body = view().gap_3().child(dynamic(move || {
+                let warning = ui.tail.with(|t| string(t, "directWarning").to_owned());
+                if warning.is_empty() { view() } else { warning_box(warning) }
+            }));
+            body = if tab == 0 { body.child(dynamic(move || home(ui))) } else { body.child(tailscale(ui)) };
+            body
+        }));
+    }
     match tab {
-        0 => view().child(dynamic(move || home(ui))),
         1 => node_page(ui),
         2 => view().child(dynamic(move || subscriptions(ui))),
-        3 => tailscale(ui),
         4 => rules::page(ui),
         5 => connections_page(ui),
         6 => logs_page(ui),
-        7 => view().child(dynamic(move || tests(ui))),
+        7 => view().gap_3().child(custom_test(ui)).child(dynamic(move || tests(ui))),
         _ => view().child(dynamic(move || preferences(ui))),
     }
 }
@@ -83,9 +108,13 @@ fn exit_choice(ui: Ui, tail: &Value) -> Option<View> {
         items.push((chosen.clone(), chosen.clone()));
     }
     (items.len() > 1).then(|| {
-        choice("出口节点", items, &chosen, move |target| {
-            command(ui, json!({"op": "tailscale_config", "exitNode": target}))
-        })
+        let label = items.iter().find(|(key,_)| key == &chosen)
+            .map(|(_,s)| s.clone()).unwrap_or_else(|| "不使用".into());
+        line().min_h(px(48.)).child(title(label))
+            .child(icon(Icon::ChevronDown, 16., ink)).label("选择出口节点")
+            .on_press(move || {
+                ui.exit_choices.set(Some((items.clone(), chosen.clone())));
+            })
     })
 }
 
@@ -274,40 +303,14 @@ fn home(ui: Ui) -> View {
         .gap_3()
         .child(hero)
         .child(traffic(ui, &s))
+        .child(overview::egress(ui))
         .child(sub.on_press(move || ui.navigate(2)))
         .child(quick)
 }
 
-fn traffic(_ui: Ui, s: &Core) -> View {
-    let mut metrics = line();
-    for (label, speed) in [("下载", s.download_speed), ("上传", s.upload_speed)] {
-        let rate = speed
-            .map(|n| format!("{}/s", fmt_bytes(n)))
-            .unwrap_or_else(|| "—".into());
-        metrics = metrics.child(
-            view()
-                .flex_1()
-                .rounded(px(10.))
-                .bg(|| theme().muted)
-                .px_3()
-                .py(px(10.))
-                .gap_0p5()
-                .child(note(label))
-                .child(title(rate).text_size(px(17.))),
-        );
-    }
-    let mut result = panel()
-        .child(title("实时流量"))
-        .child(metrics);
-    if let (Some(up), Some(down)) = (s.upload_total, s.download_total) {
-        result = result.child(note(format!(
-            "本次连接  ↓ {}   ↑ {}",
-            fmt_bytes(down),
-            fmt_bytes(up)
-        )));
-    } else {
-        return result.child(note("连接后显示实时速度"));
-    }
+fn traffic(ui: Ui, s: &Core) -> View {
+    let mut result = panel().child(title("实时流量")).child(overview::metrics(ui,s,true));
+    if !s.running() { return result.child(note("连接后显示实时速度")); }
     let samples = &s.samples;
     if samples.len() < 2 {
         return result.child(note("正在统计…"));
@@ -493,6 +496,12 @@ fn profile_summary(p: &Profile, active: bool, compact: bool) -> View {
     summary
 }
 
+fn action_icon(name: Icon, label: &'static str, action: impl Fn() + 'static) -> View {
+    view().w(px(44.)).h(px(44.)).items_center().justify_center().rounded(px(12.))
+        .child(icon(name, 19., move || if name == Icon::Trash { tone_bg(Tone::Red) } else { ink() }))
+        .label(label).active(|a| a.opacity(0.55)).on_press(action)
+}
+
 fn subscriptions(ui: Ui) -> View {
     let profiles = ui.profiles.get();
     let s = ui.status.get();
@@ -530,6 +539,20 @@ fn subscriptions(ui: Ui) -> View {
             }));
         } else if p.has_url {
             let key = id.clone();
+            let show_id = id.clone();
+            let copy_id = id.clone();
+            let link = ui.profile_link.get().filter(|(k,_)| k == &id);
+            let visible = link.is_some();
+            actions = actions.child(line()
+                .child(view().flex_1().min_w(px(0.)).child(note(link.map_or_else(|| "***".to_owned(),|(_,url)| url))))
+                .child(action_icon(Icon::Eye, if visible { "隐藏链接" } else { "显示链接" }, move || {
+                    if visible { ui.profile_link.set(None); } else {
+                        command(ui, json!({"op":"profile_link", "id":show_id}));
+                    }
+                }))
+                .child(action_icon(Icon::Copy, "复制链接", move || {
+                    command(ui, json!({"op":"profile_link", "id":copy_id, "copy":true}));
+                })));
             actions = actions.child(button("更新订阅", false, move || {
                 command(ui, json!({"op":"update","id":key}))
             }));
@@ -554,7 +577,10 @@ fn subscriptions(ui: Ui) -> View {
     }
     let has_ts_profile = profiles.profiles.as_ref()
         .is_some_and(|a| a.iter().any(|p| p.is_tailscale()));
-    let mut list = view().gap_3().child(setup(ui, "添加订阅", true));
+    let mut list = view().gap_3().child(line()
+        .child(title("我的订阅"))
+        .child(action_icon(Icon::Plus, "添加订阅", move || ui.open("lumi://vpn/setup"))
+            .bg(|| theme().muted)));
     let Some(items) = profiles.profiles.as_ref().filter(|a| !a.is_empty()) else {
         return list
             .child(dashed_note("支持订阅链接、配置文本和文件"))
@@ -564,10 +590,40 @@ fn subscriptions(ui: Ui) -> View {
         let id = p.id.clone();
         let mut item = profile_summary(p, !id.is_empty() && id == active, false);
         if !id.is_empty() {
-            item = item
-                .child(note("管理 ›").text_color(ink))
-                .active(|a| a.opacity(0.7))
-                .on_press(move || ui.edit_profile_id.set(Some(id.clone())));
+            let current = id == active;
+            let running = s.running();
+            let select = id.clone();
+            let details = id.clone();
+            let mut controls = line()
+                .child(toggle(current, "切换使用的订阅", move || {
+                    command(ui, json!({"op":if current { "deactivate" } else { "activate" },"id":select}));
+                }))
+                .child(view().flex_1())
+                .child(action_icon(Icon::ChevronRight, "查看订阅", move || {
+                    ui.profile_link.set(None);
+                    ui.edit_profile_id.set(Some(details.clone()));
+                }));
+            if p.has_url {
+                let update = id.clone();
+                controls = controls.child(action_icon(Icon::Refresh, "更新订阅", move || {
+                    command(ui, json!({"op":"update","id":update}));
+                }));
+            }
+            let key = format!("remove:{id}");
+            let armed = ui.confirm.get().as_ref() == Some(&key);
+            controls = controls.child(action_icon(Icon::Trash, "删除订阅", move || {
+                if current && running {
+                    ui.message.set("请先切换订阅或断开 VPN，再删除当前订阅".into());
+                } else { ui.confirm.set(Some(key.clone())); }
+            }));
+            item = item.child(controls);
+            if armed {
+                item = item.child(line().child(button("取消", false, move || ui.confirm.set(None)))
+                    .child(button("确认删除", true, move || {
+                        ui.confirm.set(None);
+                        command(ui, json!({"op":"delete", "id":id}));
+                    }).bg(|| tone_bg(Tone::Red))));
+            }
         }
         list = list.child(item);
     }
@@ -605,7 +661,7 @@ fn preferences(ui: Ui) -> View {
         }
     };
 
-    let size = fmt_bytes(if dl_size > 0 { dl_size } else { full_size });
+    let size = if dl_size == 0 && full_size == 0 { String::new() } else { format!("（{}）",fmt_bytes(if dl_size > 0 { dl_size } else { full_size })) };
     let mut update_panel = panel().child(
         line()
             .child(title("应用更新"))
@@ -614,7 +670,24 @@ fn preferences(ui: Ui) -> View {
     let check = move |label: &'static str| {
         button(label, false, move || command(ui, json!({"op":"update_check"})))
     };
-    if has_update {
+    if upd["active"] == true {
+        let bytes = upd["bytes"].as_u64().unwrap_or(0);
+        let total = upd["total"].as_u64().unwrap_or(0);
+        update_panel = update_panel.child(title(value(&upd,"phase","检查更新")));
+        if total > 0 {
+            let ratio = (bytes as f32 / total as f32).min(1.);
+            update_panel = update_panel.child(view().h(px(6.)).rounded(px(3.)).bg(|| theme().muted)
+                .child(view().h(px(6.)).w(relative(ratio)).rounded(px(3.)).bg(ink)))
+                .child(note(format!("{:.0}% · {} / {}",ratio * 100.,fmt_bytes(bytes),fmt_bytes(total))));
+        } else if bytes > 0 {
+            update_panel = update_panel.child(note(format!("已下载 {}",fmt_bytes(bytes))));
+        }
+    } else if upd["failed"] == true {
+        update_panel = update_panel.child(note("更新未完成，已保留当前版本。"))
+            .child(if upd["retryDownload"] == true {
+                button("重新下载", true, move || command(ui, json!({"op":"update_download"})))
+            } else { check("重新检查") });
+    } else if has_update {
         let upd_notes = string(&upd, "notes").to_owned();
         update_panel = update_panel.child(title(format!("新版本 v{latest_ver}")));
         if !upd_notes.is_empty() {
@@ -623,12 +696,12 @@ fn preferences(ui: Ui) -> View {
         update_panel = update_panel.child(if ready {
             button("安装", true, move || ui.open("lumi://update/install"))
         } else {
-            button(format!("下载并安装（{size}）"), true, move || {
+            button(format!("下载并安装{size}"), true, move || {
                 command(ui, json!({"op":"update_download"}))
             })
         });
     } else {
-        if !upd.is_null() {
+        if upd["hasUpdate"] == false {
             update_panel = update_panel.child(note("已是最新版本"));
         }
         update_panel = update_panel.child(check("检查更新"));
@@ -883,6 +956,29 @@ fn logs_page(ui: Ui) -> View {
         })))
 }
 
+// Keep the text input outside the dynamic status subtree so typing survives polling.
+fn custom_test(ui: Ui) -> View {
+    let run = move || {
+        let mut url = ui.conn_custom_url.get_untracked().trim().to_owned();
+        if url.is_empty() { return; }
+        if !url.contains("://") { url.insert_str(0,"https://"); }
+        command(ui,json!({"op":"probe","target":"custom","url":url,
+            "name":ui.status.get_untracked().selected_node,"connectivity":true}));
+    };
+    panel().child(title("自定义网站"))
+        .child(line().child(view().flex_1().min_w(px(0.)).child(field(ui.conn_custom_url,"域名或 HTTPS 地址",false)
+            .on_submit(move |_: &str| run())))
+            .child(button("测试",true,run)))
+        .child(dynamic(move || ui.conn_results.with(|all| {
+            let r = &all["custom"];
+            match r["ok"].as_bool() {
+                Some(true) => view().child(note(format!("{} ms · HTTP {}", r["delayMs"],r["httpStatus"]))),
+                Some(false) => view().child(note("当前节点无法访问该网站")),
+                None => view(),
+            }
+        })))
+}
+
 fn tests(ui: Ui) -> View {
     let targets = ui.conn_targets.get();
     let results = ui.conn_results.get();
@@ -907,11 +1003,14 @@ fn tests(ui: Ui) -> View {
         let id = string(target, "id").to_owned();
         let r = &results[&id];
         let label = match r["ok"].as_bool() {
-            Some(true) => format!("{} ms", r["delayMs"]),
+            Some(true) => match r["httpStatus"].as_u64() {
+                Some(code) => format!("{} ms · HTTP {code}", r["delayMs"]),
+                None => format!("{} ms", r["delayMs"]),
+            },
             Some(false) => "无法访问".into(),
             None => "未测试".into(),
         };
-        rows=rows.child(line().child(view().flex_1().child(title(&id)).child(note(label))).child(button("测试",false,move ||{
+        rows=rows.child(line().child(view().flex_1().child(title(string(target, "name"))).child(note(label))).child(button("测试",false,move ||{
             command(ui,json!({"op":"probe","target":id,"name":ui.status.get_untracked().selected_node,"connectivity":true}));
         })));
     }

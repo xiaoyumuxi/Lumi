@@ -64,10 +64,18 @@ pub(super) fn toggle(ui: Ui) {
         return;
     }
     match ui.status.with_untracked(toggle_action) {
-        Ok(Action::Install) => confirm(ui, Action::Install),
         Ok(action) => apply(ui, action),
         Err(message) => ui.fail(message),
     }
+}
+
+pub(super) fn install(ui: Ui) {
+    if ui.busy.get_untracked() { return; }
+    if ui.status.with_untracked(|s| {
+        let service = s.tun();
+        service.platform.as_deref() == Some("windows") && service.supported == Some(true)
+            && service.running == Some(false) && service.can_one_click_install == Some(true)
+    }) { apply(ui, Action::Install); } else { ui.refresh(); }
 }
 
 pub(super) fn uninstall(ui: Ui) {
@@ -81,38 +89,25 @@ pub(super) fn uninstall(ui: Ui) {
         ui.fail("请先关闭 TUN，等隧道停止后再卸载服务。");
         return;
     }
-    confirm(ui, Action::Uninstall);
+    confirm_uninstall(ui);
 }
 
-// Only the two explicit press handlers above may open an authorization flow.
-fn confirm(ui: Ui, action: Action) {
+// Installation uses the system consent dialog. Uninstall also needs confirmation.
+fn confirm_uninstall(ui: Ui) {
     ui.busy.set(true);
     let dialog = nsh_base::alert_dialog()
         .close_on_escape(true)
         .cancel("cancel", "取消");
-    let answer = if action == Action::Install {
-        dialog.title("安装 Windows TUN 服务并启用？")
-            .description("Windows 将请求管理员授权来安装或启动 Lumi TUN 系统服务和 Wintun 组件。成功后才会启用 TUN 和 FakeIP，仅处理 IPv4 FakeIP 流量。取消不会更改设置。")
-            .action("confirm", "安装并启用")
-    } else {
-        dialog.title("卸载 Windows TUN 服务？")
-            .description("Windows 将请求管理员授权。卸载后会关闭 TUN 设置，保留 FakeIP 设置，不删除共享驱动。")
-            .destructive("confirm", "卸载服务")
-    }.show();
+    let answer = dialog.title("卸载 Windows TUN 服务？")
+        .description("Windows 将请求管理员授权。卸载后会关闭 TUN 设置，保留 FakeIP 设置，不删除共享驱动。")
+        .destructive("confirm", "卸载服务").show();
     ui.owner.run(|| {
         spawn(async move {
             let result = answer.await;
             ui.busy.set(false);
             match result {
                 Ok(r) if r.action.as_deref() == Some("confirm") => {
-                    // A refresh started before the dialog may have finished meanwhile.
-                    if action == Action::Install
-                        && ui.status.with_untracked(toggle_action) != Ok(action)
-                    {
-                        ui.fail("TUN 状态已变化，请重新确认");
-                    } else {
-                        apply(ui, action);
-                    }
+                    apply(ui, Action::Uninstall);
                 }
                 Err(e) => ui.fail(format!("无法确认 TUN 操作 · {e}")),
                 _ => (),
@@ -185,7 +180,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_missing_installable_service_needs_confirmation() {
+    fn only_a_missing_installable_service_requests_install() {
         assert!(toggle_action(&Core::default()).is_err());
         let mut status = json!({"settings":{"tunMode":false},"tunService":{
             "platform":"windows","supported":true,"running":false,"canOneClickInstall":false

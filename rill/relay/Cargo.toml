@@ -5,4 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-tokio = { version = "1", features = ["io-util", "macros", "rt"] }
+tokio = { version = "1", features = ["io-util", "macros", "rt", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }

@@ -23,19 +23,45 @@ pub(super) fn source_counts(p: &Profile) -> String {
     }
 }
 pub(super) fn subscription(ui: Ui) -> View {
-    view()
-        .gap_4()
+    let expanded = signal(false);
+    let reveal = signal(false);
+    view().gap_4()
         .child(card()
-            .child(plain_header("添加订阅", "支持 Clash、sing-box、节点链接和 WireGuard 配置", None))
+            .child(plain_header("添加订阅", "远程链接或本地配置", None))
             .child(row()
-                .child(view().flex_1().min_w(px(260.)).child(
-                    field(ui.draft, "粘贴订阅链接", false).on_submit(move |_: &str| preview_subscription(ui, false))))
-                .child(button("添加", true, move || preview_subscription(ui, false)))
-                .child(button("粘贴配置内容…", false, move || ui.show_profile_layer(ProfileLayer::Paste)))
-                .child(button("选择文件…", false, move || desktop_shell::pick_and_import_profile(ui)))))
+                .child(view().flex_1().min_w(px(160.)).child(
+                    field(ui.draft, "粘贴 HTTPS 订阅链接", false).masked(move || !reveal.get())
+                        .on_submit(move |_: &str| preview_subscription(ui, false))))
+                .child(icon_button(Icon::Eye, "显示或隐藏链接", move || reveal.update(|v| *v = !*v)))
+                .child(icon_button(Icon::Copy, "复制链接", move || ui.copy_text("订阅链接", ui.draft.get_untracked())))
+                .child(button("导入全部", true, move || { reveal.set(false); preview_subscription(ui, false); }))
+                .child(button("新建", false, move || expanded.update(|v| *v = !*v))))
+            .child(dynamic(move || {
+                if !expanded.get() { return view(); }
+                view().gap_2().child(row().child(note("类型"))
+                    .child(button("远程", true, move || expanded.set(true)))
+                    .child(button("本地文本", false, move || ui.show_profile_layer(ProfileLayer::Paste)))
+                    .child(button("选择文件…", false, move || desktop_shell::pick_and_import_profile(ui))))
+                    .child(row().child(view().flex_1().child(field(ui.edit_profile_name,"名称（选填）",false)))
+                        .child(view().flex_1().child(field(ui.profile_description,"描述（选填）",false))))
+                    .child(timing_fields(ui))
+            })))
         .child(dynamic(move || preview_card(ui)))
         .child(dynamic(move || profiles_card(ui)))
         .child(dynamic(move || profile_layer(ui)))
+}
+
+pub(super) fn timing_fields(ui: Ui) -> View {
+    row().child(view().flex_1().gap_1().child(note("HTTP 请求超时 · 秒"))
+        .child(field(ui.profile_timeout, "1–120", false)))
+        .child(view().flex_1().gap_1().child(note("更新间隔 · 分钟（0 仅手动）"))
+            .child(field(ui.profile_minutes, "0–525600", false)))
+}
+
+pub(super) fn timing(ui: Ui) -> Option<(u64, u64)> {
+    let seconds = ui.profile_timeout.get_untracked().trim().parse().ok()?;
+    let minutes = ui.profile_minutes.get_untracked().trim().parse().ok()?;
+    ((1..=120).contains(&seconds) && minutes <= 525600).then_some((seconds, minutes))
 }
 
 pub(super) fn preview_subscription(ui: Ui, paste: bool) {
@@ -45,11 +71,9 @@ pub(super) fn preview_subscription(ui: Ui, paste: bool) {
     } else {
         ui.draft.get()
     };
-    let name = if paste {
-        ui.edit_profile_name.get().trim().to_owned()
-    } else {
-        String::new()
-    };
+    let name = ui.edit_profile_name.get_untracked().trim().to_owned();
+    let description = ui.profile_description.get_untracked();
+    let Some((seconds,minutes)) = timing(ui) else { ui.fail("超时 1–120 秒，更新间隔 0–525600 分钟"); return; };
     if name.len() > 128 || name.chars().any(char::is_control) {
         ui.fail("名称不能超过 128 字节或含控制字符");
         return;
@@ -60,7 +84,7 @@ pub(super) fn preview_subscription(ui: Ui, paste: bool) {
     }
     ui.request(
         "/api/v1/subscription/preview",
-        json!({"input":raw.trim()}),
+        json!({"input":raw.trim(), "timeoutSeconds":seconds}),
         move |mut data| {
             if epoch != ui.profile_epoch.get_untracked() {
                 return;
@@ -70,6 +94,10 @@ pub(super) fn preview_subscription(ui: Ui, paste: bool) {
             {
                 ui.fail("没有找到可用节点，请检查链接或内容");
                 return;
+            }
+            if ui.edit_profile_name.get_untracked().trim() != name || ui.profile_description.get_untracked() != description
+                || timing(ui) != Some((seconds, minutes)) || (!paste && ui.draft.get_untracked() != raw) {
+                ui.fail("内容已变更，请重新导入"); return;
             }
             if paste {
                 if ui.edit_profile_raw.get() != raw || ui.edit_profile_name.get().trim() != name {
@@ -82,8 +110,15 @@ pub(super) fn preview_subscription(ui: Ui, paste: bool) {
             }
             ui.query.set(data["names"][0].as_str().unwrap_or_default().to_owned());
             data["profileName"] = json!(name);
+            data["description"] = json!(description);
+            if data["sourceUrl"].is_string() {
+                data["timeoutSeconds"] = json!(seconds);
+                data["intervalMinutes"] = json!(minutes);
+            }
+            let needs_review = ["warnings", "skipped"].iter().any(|key| data[*key].as_array().is_some_and(|v| !v.is_empty()));
             ui.preview.set(data);
             ui.message.set(String::new());
+            if !needs_review { save_preview(ui); }
         },
     );
 }

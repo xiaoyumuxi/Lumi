@@ -15,6 +15,25 @@ fn import(dir: &Path) -> String {
 }
 
 #[test]
+fn import_all_reveal_explicitly_and_toggle() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let id = import(dir);
+    let snap = request(dir, &json!({"op":"snapshot","tab":2})).unwrap();
+    assert!(!snap.to_string().contains("private-marker"));
+    assert_eq!(snap["nodes"]["nodes"].as_array().unwrap().len(), 2);
+    let link = request(dir, &json!({"op":"profile_link", "id":id})).unwrap();
+    assert!(link["url"].as_str().unwrap().ends_with("private-marker"));
+    let targets = request(dir, &json!({"op":"snapshot", "tab":7})).unwrap();
+    assert_eq!(targets["targets"]["targets"].as_array().unwrap().len(), lumi_shared::CONNECTIVITY_TARGETS.len());
+    for op in ["deactivate", "activate"] {
+        let rev = store::read(dir).unwrap().revision;
+        request(dir,&json!({"op":op,"id":id,"revision":rev})).unwrap();
+        assert_eq!(store::read(dir).unwrap().active().is_some(), op == "activate");
+    }
+}
+
+#[test]
 fn mobile_rrs_survives_rotation_and_restarts() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = &tmp.path().join("files");

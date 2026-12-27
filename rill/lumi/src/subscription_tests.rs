@@ -637,6 +637,37 @@ async fn subscription_injection_refresh_cannot_change_user_preference() {
 }
 
 #[tokio::test]
+async fn subscription_minutes_persist_and_reveal_requires_a_gesture() {
+    use axum::response::IntoResponse;
+    let dir = tempfile::tempdir().unwrap();
+    let s = fixture(dir.path());
+    let path = || RoutePath("minutes".to_string());
+    let url = "https://example.invalid/private-marker";
+    s.lock().await.profiles.push(json!({
+        "id":"minutes", "kind":"remote", "name":"Example", "format":"Clash",
+        "nodes":2, "rawConfig":CLASH, "selectedNode":"A", "updated":42, "url":url
+    }));
+    let Json(saved) = patch_profile(State(s.clone()), path(), Json(json!({
+        "description":"示例", "timeoutSeconds":31, "intervalMinutes":17
+    }))).await.unwrap();
+    public(&saved);
+    assert_eq!(saved["autoUpdate"], true);
+    let (_, profiles) = config::load(dir.path()).unwrap();
+    let p = profiles.iter().find(|p| p["id"] == "minutes").unwrap();
+    assert_eq!(p["intervalMinutes"], 17);
+    assert_eq!(p["timeoutSeconds"], 31);
+    let Json(editor) = profile_editor(State(s.clone()), path()).await.unwrap();
+    assert_eq!(editor["description"], "示例");
+    assert!(!editor.to_string().contains("private-marker"));
+    assert!(profile_link(State(s.clone()), path(), Json(json!({}))).await.is_err());
+    let response = profile_link(State(s), path(), Json(json!({"reveal":true})))
+        .await.unwrap().into_response();
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let bytes = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
+    assert_eq!(serde_json::from_slice::<V>(&bytes).unwrap()["url"], url);
+}
+
+#[tokio::test]
 async fn subscription_offline_edit_refresh_and_preview() {
     let dir = tempfile::tempdir().unwrap();
     let s = fixture(dir.path());
@@ -1037,7 +1068,13 @@ async fn logs_endpoints_query_filter_and_clear() {
     )
     .await
     .unwrap();
-    assert_eq!(defaulted["entries"].as_array().unwrap().len(), 3);
+    assert_eq!(defaulted["entries"], json!([]));
+    assert_eq!(defaulted["captureLevel"], "info");
+    let Json(tail) = logs_get(State(s.clone()), request("/api/v1/logs?tail=1&limit=1"))
+        .await
+        .unwrap();
+    assert_eq!(tail["entries"][0]["id"], 3);
+    assert_eq!(tail["firstId"], 1);
 
     let Json(cleared) = logs_clear(State(s.clone())).await.unwrap();
     assert_eq!(cleared["ok"], true);

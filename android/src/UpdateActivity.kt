@@ -26,14 +26,17 @@ internal fun stagedApk(context: Context) = File(context.filesDir, "update/Lumi.a
  * is a newer build of this package signed by the same key.
  */
 class UpdateActivity : Activity() {
+    companion object {
+        // A single producer, including while the APK is being validated and
+        // before the installer publishes its first session.
+        private val preparing = java.util.concurrent.atomic.AtomicBoolean(false)
+    }
+
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         if (state != null) return finish()
         if (intent.action != Intent.ACTION_VIEW || intent.dataString != "lumi://update/install") return finish()
-        val apk = stagedApk(this)
-        val problem = if (apk.isFile) check(apk) else "没有已下载的更新，请在设置中重新检查更新。"
-        if (problem != null) return explain(problem)
-
+        if (preparing.get()) return finish()
         if (Build.VERSION.SDK_INT >= 26 && !packageManager.canRequestPackageInstalls()) {
             try {
                 startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
@@ -43,14 +46,45 @@ class UpdateActivity : Activity() {
             }
             return finish()
         }
-        try {
-            install(apk)
-            Toast.makeText(this, "正在安装 Lumi 更新…", Toast.LENGTH_SHORT).show()
-        } catch (e: Exception) {
-            Log.e("LumiUpdate", "install failed", e)
-            return explain("无法启动安装：${e.message ?: e.javaClass.simpleName}")
+        if (!preparing.compareAndSet(false, true)) return finish()
+        val label = android.widget.TextView(this).apply {
+            text = "正在准备安装包…"
+            gravity = android.view.Gravity.CENTER
         }
-        finish()
+        setContentView(label)
+        Thread({
+            val problem = try {
+                prepareInstall()
+            } catch (e: Exception) {
+                Log.e("LumiUpdate", "install failed", e)
+                "无法启动安装，请重试。"
+            } finally {
+                preparing.set(false)
+            }
+            runOnUiThread {
+                if (problem == null) finish()
+                else if (isDestroyed || isFinishing) {
+                    Toast.makeText(applicationContext, problem, Toast.LENGTH_LONG).show()
+                } else explain(problem)
+            }
+        }, "lumi-apk-stage").start()
+    }
+
+    private fun prepareInstall(): String? {
+        val installer = packageManager.packageInstaller
+        for (entry in installer.mySessions) {
+            if (entry.appPackageName != packageName) continue
+            // A sealed session is already being processed or waiting for
+            // consent. An unsealed inactive one survived a process death.
+            if (entry.isActive || (Build.VERSION.SDK_INT >= 26 && entry.isSealed)) return null
+            if (Build.VERSION.SDK_INT >= 26) installer.abandonSession(entry.sessionId)
+            else return null
+        }
+        val apk = stagedApk(this)
+        if (!apk.isFile) return "没有已下载的更新，请在设置中重新检查更新。"
+        check(apk)?.let { return it }
+        install(apk)
+        return null
     }
 
     private fun explain(message: String) {

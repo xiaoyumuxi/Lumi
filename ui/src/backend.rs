@@ -44,8 +44,8 @@ fn endpoint(path: &str) -> Result<String, String> {
 fn is_long_running(path: &str) -> bool {
     matches!(
         path,
-        "/api/v1/tun/service/install" | "/api/v1/tun/service/uninstall"
-    )
+        "/api/v1/tun/service/install" | "/api/v1/tun/service/uninstall" | "/api/v1/subscription/preview"
+    ) || (path.starts_with("/api/v1/profiles/") && path.ends_with("/update"))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -66,7 +66,7 @@ fn request(method: &str, path: &str, body: Value) -> Result<Value, String> {
     static CLIENT: OnceLock<ureq::Agent> = OnceLock::new();
     static LONG_CLIENT: OnceLock<ureq::Agent> = OnceLock::new();
     let client = if is_long_running(path) {
-        agent(&LONG_CLIENT, 120)
+        agent(&LONG_CLIENT, 135)
     } else {
         agent(&CLIENT, 25)
     };

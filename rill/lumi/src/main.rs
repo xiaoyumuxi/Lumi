@@ -3,6 +3,7 @@ mod backup;
 use lumi_shared::{config, rulesets, state, subscription};
 mod connectivity;
 mod engine;
+mod log_file;
 mod logs;
 mod metrics;
 mod sysproxy;
@@ -86,6 +87,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
+    let logs = logs::LogBuffer::for_daemon(&dir, &settings);
     let mut d = Daemon {
         dir,
         listen,
@@ -96,7 +98,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         started: 0,
         restarts: 0,
         error: String::new(),
-        logs: logs::LogBuffer::new(),
+        logs,
         speed: metrics::SpeedMeter::default(),
         sysproxy: sysproxy::SysProxyManager::new(),
         tun_service: tun_service::TunServiceClient::new(),
