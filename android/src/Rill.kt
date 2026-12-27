@@ -10,6 +10,10 @@ internal object Rill {
     @JvmStatic external fun setNativeLibDir(dir: String)
     @JvmStatic external fun setAppInfo(version: String, apkPath: String)
     @JvmStatic external fun updateNetworks(snapshot: String)
+    @JvmStatic external fun networkChanged(offline: Boolean)
+
+    @Volatile var onHealth: ((String) -> Unit)? = null
+    @JvmStatic fun healthChanged(message: String) { onHealth?.invoke(message) }
 }
 
 // Class initialization and native method resolution may throw LinkageError,

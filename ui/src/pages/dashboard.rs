@@ -144,7 +144,45 @@ pub(super) fn active_strip(ui: Ui, status: &Core, span: u16) -> View {
     } else if !last_error.is_empty() {
         card_view = card_view.child(warning_box(format!("最近错误 · {last_error}")));
     }
-    card_view
+    with_network_health(card_view, ui, status)
+}
+
+pub(super) fn with_network_health(card: View, ui: Ui, status: &Core) -> View {
+    if !status.running() || status.busy || status.loading() || !text_of(&status.read_error).is_empty()
+        || !text_of(&status.last_error).is_empty()
+    {
+        return card;
+    }
+    // NSH treats an unknown route as online; only a definite link loss wins.
+    if !nsh_core::element::network().online() {
+        return card.child(warning_box("当前网络不可用，请检查网络连接".to_owned()));
+    }
+    let Some(health) = &status.network_health else { return card };
+    let mut card = card;
+    if let Some(message) = health.warning() {
+        let tab = if matches!(health.state.as_str(), "vpn_down" | "vpn_slow") { 1 } else { 7 };
+        card = card.child(
+            warning_box(format!("{message}  ›"))
+                .role(AccessibilityRole::Button)
+                .label(message)
+                .on_press(move || ui.navigate(tab)),
+        );
+    }
+    if let Some(times) = first_response_label(health) {
+        card = card.child(note(times));
+    }
+    card
+}
+
+// Both home screens also show the manual, warmed-up node test separately.
+pub(super) fn first_response_label(health: &lumi_types::NetworkHealth) -> Option<String> {
+    match health.state.as_str() {
+        "healthy" | "local_slow" | "vpn_slow" => Some(format!(
+            "首次响应 · 直连 {} ms · VPN {} ms",
+            health.direct_ms?, health.vpn_ms?
+        )),
+        _ => None,
+    }
 }
 
 pub(super) fn sub_card(ui: Ui, status: &Core, profiles: &Profiles, span: u16) -> View {

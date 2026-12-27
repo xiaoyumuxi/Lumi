@@ -243,7 +243,9 @@ fn home(ui: Ui) -> View {
                         .child(note(hero_sub)),
                 )
                 .child(power),
-        )
+        );
+    let hero = if running { with_network_health(hero, ui, &s) } else { hero };
+    let hero = hero
         .child(
             line()
                 .p(px(3.))

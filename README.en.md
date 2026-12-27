@@ -71,6 +71,10 @@ For a fresh install, use one of the files above. The `.update.zip` archives are 
 
 To check which route a request took, open Connections and inspect its proxy chain. If a site fails to load, test the destination under Connectivity, then check the routing rules and logs.
 
+**Automatic network diagnostics.** The macOS, Windows and Android home screens distinguish a slow local network from a slow or unavailable VPN route. Android also updates the existing VPN notification. First-response times include connection setup and TLS, unlike the warmed-up latency in the server list. If both paths fail without a definite offline signal, Lumi does not assign blame.
+
+Sustained TCP problems trigger paired HTTPS HEAD checks to fixed Apple and Cloudflare endpoints, directly and through the selected server. Direct checks expose the local public IP to those services. Lumi never replays browsing destinations, switches servers or reroutes user traffic for diagnostics. Checks stop when idle and are skipped in direct-only mode, on a Tailscale-only route or without a direct driver.
+
 ## Repository layout
 
 | Path | Purpose |

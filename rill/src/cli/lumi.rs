@@ -416,6 +416,7 @@ impl State {
                     "uploadTotal": self.tracker.upload_total(),
                     "downloadTotal": self.tracker.download_total(),
                     "activeConnections": self.tracker.active_count(),
+                    "networkHealth": self.tracker.network_health(),
                     "selectedNode": self.pool.active_name(),
                     "poolSize": self.pool.size(),
                     "mode": plan.mode.as_str(),

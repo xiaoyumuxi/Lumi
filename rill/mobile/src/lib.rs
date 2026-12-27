@@ -5,6 +5,7 @@ mod tun;
 mod udp_e2e;
 
 mod control;
+mod health;
 mod routing;
 mod store;
 mod tailscale;
@@ -66,6 +67,7 @@ fn launch(dir: &Path, fd: OwnedFd) -> Result<Session, OwnedFd> {
                 let Ok(config)=rill::dns::DnsConfig::from_value(&db.dns()) else{return};
                 let live=control::Live::new(pool);
                 tokio::select! {
+                    _=health::observe(&live.tracker)=>(),
                     _=&mut stopped=>(),
                     _=live.monitor()=>(),
                     _=async {
@@ -77,6 +79,7 @@ fn launch(dir: &Path, fd: OwnedFd) -> Result<Session, OwnedFd> {
                     _=tun::run(copy, live.clone(), config, tx)=>control::log("error","TUN 转发已停止"),
                 }
             });
+            health::notify("");
             rt.shutdown_timeout(Duration::from_secs(1));
         });
     let Ok(task) = spawned else {
@@ -218,7 +221,7 @@ extern "system" fn Java_io_github_xiaoyumuxi_lumi_Rill_selectSubscription(
 #[unsafe(no_mangle)]
 extern "system" fn Java_io_github_xiaoyumuxi_lumi_Rill_start(
     env: JNIEnv,
-    _: JClass,
+    class: JClass,
     path: JString,
     fd: jint,
 ) {
@@ -230,6 +233,7 @@ extern "system" fn Java_io_github_xiaoyumuxi_lumi_Rill_start(
         let owned = unsafe { BorrowedFd::borrow_raw(fd) }
             .try_clone_to_owned()
             .map_err(|_| "dup")?;
+        health::initialize(e, class);
         start(PathBuf::from(input(e, path)?), owned)
     })
 }
