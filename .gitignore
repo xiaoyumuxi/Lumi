@@ -4,6 +4,17 @@
 !/README.md
 !/README.en.md
 !/CHANGELOG.md
+!/docs/
+!/docs/screenshots/
+!/docs/screenshots/01-dashboard.png
+!/docs/screenshots/02-subscriptions.png
+!/docs/screenshots/03-logs.png
+!/docs/screenshots/04-mobile-profiles.png
+!/docs/screenshots/05-mobile-dashboard.png
+!/docs/screenshots/06-mobile-update.png
+!/docs/screenshots/07-mobile-tailscale.png
+!/docs/screenshots/08-mobile-picker.png
+!/docs/screenshots/09-mobile-tests.png
 !/rill/
 !/rill/ROADMAP.md
 !/rill/Cargo.toml
