@@ -51,8 +51,8 @@ for tool in nsh cargo go jq curl zip ditto hdiutil codesign lipo; do
 done
 
 nsh_version="$(nsh --version)"
-[[ "$nsh_version" =~ ^nsh\ 0\.10\.[0-9]+([[:space:]]|$) ]] || {
-  echo "Expected longbridge/nsh 0.10.x, got: $nsh_version" >&2
+[[ "$nsh_version" =~ ^nsh\ 0\.11\.[0-9]+([[:space:]]|$) ]] || {
+  echo "Expected longbridge/nsh 0.11.x, got: $nsh_version" >&2
   exit 1
 }
 

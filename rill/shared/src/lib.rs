@@ -7,9 +7,9 @@ pub mod subscription;
 pub mod rulesets;
 
 pub mod backup;
+pub mod egress;
 pub mod runtime;
 pub mod state;
-pub mod egress;
 pub mod tailscale;
 
 /// Built-in HTTPS connectivity targets, aligned with the desktop target list.

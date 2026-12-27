@@ -4,7 +4,7 @@ inputs:
   version:
     description: NSH release version (without leading v)
     required: false
-    default: '0.10.0'
+    default: '0.11.0'
   cache:
     description: Restore the CLI from cache (disable for signing)
     default: 'true'

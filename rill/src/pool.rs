@@ -648,8 +648,12 @@ impl OutboundPool {
     /// exit lookup service. This never falls back to a device socket.
     pub async fn egress_info(&self, via_exit: bool) -> Result<Vec<u8>, &'static str> {
         let err = "当前出站无法获取出口信息";
-        let (_,driver) = if via_exit { self.resolve("TAILSCALE").ok_or(err)? } else { self.active() };
-        let parsed = parse_probe_url("https://api.ip.sb/geoip",false)?;
+        let (_, driver) = if via_exit {
+            self.resolve("TAILSCALE").ok_or(err)?
+        } else {
+            self.active()
+        };
+        let parsed = parse_probe_url("https://api.ip.sb/geoip", false)?;
         timeout(Duration::from_secs(10), async move {
             let remote = driver.open(&parsed.target).await.map_err(|_|err)?;
             let (client, proxy) = tokio::io::duplex(16 * 1024);

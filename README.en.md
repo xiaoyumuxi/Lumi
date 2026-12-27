@@ -92,7 +92,7 @@ To check which route a request took, open Connections and inspect its proxy chai
 ### Prerequisites
 
 - Stable Rust toolchain
-- [longbridge/nsh v0.10.0](https://github.com/longbridge/nsh/releases/tag/v0.10.0) (the native UI toolkit, not the shell; verify the archive against the upstream checksum, add `nsh/bin` to `PATH`, and confirm with `nsh --version`)
+- [longbridge/nsh v0.11.0](https://github.com/longbridge/nsh/releases/tag/v0.11.0) (the native UI toolkit, not the shell; verify the archive against the upstream checksum, add `nsh/bin` to `PATH`, and confirm with `nsh --version`)
 - Go (for building `tailscale-helper`, version pinned in [tailscale-helper/go.mod](tailscale-helper/go.mod))
 - Python 3 (for release/delta test scripts)
 

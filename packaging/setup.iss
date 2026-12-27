@@ -6,7 +6,7 @@ DefaultDirName={localappdata}\Programs\Lumi
 ArchitecturesAllowed=x64os
 ArchitecturesInstallIn64BitMode=x64os
 PrivilegesRequired=lowest
-; NSH 0.10 preserves root uninsNNN.exe/.dat/.msg when absent from the payload.
+; NSH preserves root uninsNNN.exe/.dat/.msg when absent from the payload.
 ; Keep the existing uninstall log on upgrades; both builders reserve these names.
 UninstallFilesDir={app}
 SetupIconFile={#SourceDir}\nsh\icon.ico

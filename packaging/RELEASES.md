@@ -2,7 +2,7 @@
 
 ## 桌面 CI（从仓库根目录运行）
 
-macOS arm64 和 Windows x64 原生 runner 均安装 stable Rust（含 Cargo）、Python 3.12、校验过的 longbridge/nsh 0.10.0。macOS 需要 Xcode；Windows 需要 MSVC、Windows SDK 和 Inno Setup 6。根 `nsh.json` 应含 `"rust": "ui", "root": "App"`，入口在 `ui/src/lib.rs`。不要用预编译 TSX runner，也不要检查 `bundle.nshc`。
+macOS arm64 和 Windows x64 原生 runner 均安装 stable Rust（含 Cargo）、Python 3.12、校验过的 longbridge/nsh 0.11.0。macOS 需要 Xcode；Windows 需要 MSVC、Windows SDK 和 Inno Setup 6。根 `nsh.json` 应含 `"rust": "ui", "root": "App"`，入口在 `ui/src/lib.rs`。不要用预编译 TSX runner，也不要检查 `bundle.nshc`。
 
 用以下步骤替换旧 UI/Go 构建与安装包步骤（每条失败即停止）：
 
@@ -19,7 +19,7 @@ python -B packaging/test_installers.py
 
 启动器仅使用同包 `lumi-core daemon` 和 `rill`。数据位于 `~/Library/Application Support/Lumi-Rill` 或 `%APPDATA%\Lumi-Rill`，不读取或迁移旧 `Lumi` 数据。旧版 Windows 自更新程序要求旧内核文件名，切换首版应使用完整安装包，不投放旧客户端自动更新。
 
-## NSH 0.10.0 桌面清单（从 v0.1.0 起）
+## NSH 0.11.0 桌面清单（从 v0.1.0 起）
 
 - `nsh.json` 保留 `id: io.github.xiaoyumuxi.lumi`，设置 `version: 0.1.0`、`updater.github: xiaoyumuxi/Lumi-release`、`updater.publicKey`（独立 `nsh keygen` 生成的 `.pub` 单行内容）。不要同时设 `url`。源仓只在清单签名步骤传入 Actions secret `NSH_UPDATER_KEY`（对应 `.secret` 文本），不复用 `LUMI_UPDATE_KEY`。镜像仓设置 Actions variable `NSH_UPDATER_PUBLIC_KEY` 为相同公钥，同步下述三个模板文件；不向镜像提供私钥。验签需 OpenSSL 3，macOS 测试时将其 bin 目录放在系统 LibreSSL 前。
 - 唯一浮动入口 `https://github.com/xiaoyumuxi/Lumi-release/releases/latest/download/latest.json`，旁置 `latest.json.sig`。清单内容全部使用 `https://github.com/xiaoyumuxi/Lumi-release/releases/download/vX.Y.Z/`。不要改写签名后的 JSON。两个 `.update.zip` 保持原样，另从它们生成 `Lumi-X.Y.Z-macos-aarch64.tar.gz`（`Lumi.app/Contents/...`）和 `Lumi-X.Y.Z-windows-x86_64.zip`（`Lumi/...`）。禁止拿加 sidecar 前的 UI 包替代。发布前检查内置 `nsh/assets/nsh-updater.json`、完整应用结构、签名、目标版本和每个 URL、长度、摘要；草稿附件同本地逐一核对。三行安装包校验和、旧签名清单、Android BSDIFF 不变。

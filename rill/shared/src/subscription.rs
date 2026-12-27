@@ -179,7 +179,9 @@ pub fn fetch_remote_with_timeout(
     ua: &str,
     seconds: u64,
 ) -> Result<(String, UserInfo), String> {
-    let response = download_request(link, ua, seconds)?.send().map_err(|_| FETCH)?;
+    let response = download_request(link, ua, seconds)?
+        .send()
+        .map_err(|_| FETCH)?;
     if !response.status().is_success()
         || response.content_length().is_some_and(|n| n > LIMIT as u64)
     {
@@ -225,28 +227,47 @@ pub const DEFAULT_TIMEOUT_SECONDS: u64 = 15;
 pub fn interval_minutes(p: &Value) -> u64 {
     match p.get("intervalMinutes") {
         Some(v) => v.as_u64().filter(|n| *n <= 525600).unwrap_or(0),
-        None => p["intervalHours"].as_u64().filter(|n| matches!(n, 6|12|24)).unwrap_or(12) * 60,
+        None => {
+            p["intervalHours"]
+                .as_u64()
+                .filter(|n| matches!(n, 6 | 12 | 24))
+                .unwrap_or(12)
+                * 60
+        }
     }
 }
 
 pub fn refresh_due(p: &Value, now_ms: u64) -> bool {
     let minutes = interval_minutes(p);
-    p["kind"] == "remote" && p["autoUpdate"] == true && minutes > 0
+    p["kind"] == "remote"
+        && p["autoUpdate"] == true
+        && minutes > 0
         && p["url"].as_str().is_some_and(|s| !s.is_empty())
-        && p["updated"].as_u64().is_some_and(|t| now_ms.saturating_sub(t) >= minutes * 60_000)
+        && p["updated"]
+            .as_u64()
+            .is_some_and(|t| now_ms.saturating_sub(t) >= minutes * 60_000)
 }
 
 pub fn apply_metadata(p: &mut Value, body: &Value) -> Result<(), &'static str> {
     if let Some(d) = body.get("description") {
-        let s = d.as_str().filter(|s| s.len() <= 512 && !s.chars().any(char::is_control))
+        let s = d
+            .as_str()
+            .filter(|s| s.len() <= 512 && !s.chars().any(char::is_control))
             .ok_or("invalid description")?;
         p["description"] = json!(s.trim());
     }
     if body.get("timeoutSeconds").is_some() || body.get("intervalMinutes").is_some() {
-        if p["kind"] != "remote" { return Err("remote subscription required"); }
-        if body.get("timeoutSeconds").is_some() { p["timeoutSeconds"] = json!(timeout_seconds(body)?); }
+        if p["kind"] != "remote" {
+            return Err("remote subscription required");
+        }
+        if body.get("timeoutSeconds").is_some() {
+            p["timeoutSeconds"] = json!(timeout_seconds(body)?);
+        }
         if let Some(v) = body.get("intervalMinutes") {
-            let n = v.as_u64().filter(|n| *n <= 525600).ok_or("invalid intervalMinutes")?;
+            let n = v
+                .as_u64()
+                .filter(|n| *n <= 525600)
+                .ok_or("invalid intervalMinutes")?;
             p["intervalMinutes"] = json!(n);
             p["autoUpdate"] = json!(n > 0 && body["autoUpdate"] != false);
         }
@@ -257,16 +278,25 @@ pub fn apply_metadata(p: &mut Value, body: &Value) -> Result<(), &'static str> {
 #[test]
 fn minute_schedule_is_exact_and_backward_compatible() {
     let mut p = json!({"kind":"remote","url":"https://example.invalid","updated":42,"intervalHours":6,"autoUpdate":true});
-    assert_eq!(interval_minutes(&p),360);
-    apply_metadata(&mut p, &json!({"intervalMinutes":7,"timeoutSeconds":47,"description":"测试"})).unwrap();
-    assert_eq!(timeout_seconds(&p).unwrap(),47);
-    assert!(!refresh_due(&p,420041));
-    assert!(refresh_due(&p,420042));
-    for bad in [json!({"intervalMinutes":-1}),json!({"intervalMinutes":525601}),json!({"timeoutSeconds":0}),json!({"timeoutSeconds":121})] {
-        assert!(apply_metadata(&mut p,&bad).is_err());
+    assert_eq!(interval_minutes(&p), 360);
+    apply_metadata(
+        &mut p,
+        &json!({"intervalMinutes":7,"timeoutSeconds":47,"description":"测试"}),
+    )
+    .unwrap();
+    assert_eq!(timeout_seconds(&p).unwrap(), 47);
+    assert!(!refresh_due(&p, 420041));
+    assert!(refresh_due(&p, 420042));
+    for bad in [
+        json!({"intervalMinutes":-1}),
+        json!({"intervalMinutes":525601}),
+        json!({"timeoutSeconds":0}),
+        json!({"timeoutSeconds":121}),
+    ] {
+        assert!(apply_metadata(&mut p, &bad).is_err());
     }
-    apply_metadata(&mut p,&json!({"intervalMinutes":0})).unwrap();
-    assert!(!refresh_due(&p,u64::MAX));
+    apply_metadata(&mut p, &json!({"intervalMinutes":0})).unwrap();
+    assert!(!refresh_due(&p, u64::MAX));
 }
 
 pub fn timeout_seconds(profile: &Value) -> Result<u64, &'static str> {
@@ -286,7 +316,12 @@ pub fn preview_for_pool_with_timeout(input: &str, seconds: u64) -> Result<Value,
 /// The same preview for refreshing a stored profile with its own User-Agent.
 pub fn refresh_for_pool(profile: &Value) -> Result<Value, String> {
     let url = profile["url"].as_str().filter(|s| !s.is_empty());
-    preview_inner(url.ok_or(INVALID)?, true, agent(profile)?, timeout_seconds(profile)?)
+    preview_inner(
+        url.ok_or(INVALID)?,
+        true,
+        agent(profile)?,
+        timeout_seconds(profile)?,
+    )
 }
 
 pub fn agent(profile: &Value) -> Result<&str, &'static str> {

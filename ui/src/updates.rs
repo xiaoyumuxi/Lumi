@@ -83,8 +83,8 @@ pub(super) fn current() -> String {
     raw.strip_prefix('v').unwrap_or(&raw).to_owned()
 }
 
-// NSH 0.10 treats missing config like no update, and permits unsigned GitHub
-// feeds. Check the packaged Rust runner's actual asset before invoking it.
+// Lumi requires a signed feed even for GitHub sources. Validate the packaged
+// Rust runner's actual asset before invoking the updater.
 fn validate(bytes: &[u8], id: &str, version: &str) -> Result<Config, Status> {
     let config = Config::parse(bytes).map_err(|_| Status::InvalidConfig)?;
     if config.id != id

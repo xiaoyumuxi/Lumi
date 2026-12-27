@@ -16,9 +16,8 @@ mod native {
     };
     use nsh_core::element::{effect, signal, spawn};
     use lumi_types::CoreState;
-    use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
     use nsh_core::notifications::Notification;
-    use nsh_core::prelude::{blocking, data_dir, pick_paths, pick_save_path, show_notification};
+    use nsh_core::prelude::{FileFilter, blocking, data_dir, file_dialog, show_notification};
     use std::cell::RefCell;
     use std::path::{Path, PathBuf};
 
@@ -378,15 +377,12 @@ mod native {
         }
         ui.owner.run(|| {
             spawn(async move {
-                let dialog = OpenDialog::files().filter(FileFilter::new(
+                let dialog = file_dialog().filter(FileFilter::new(
                     "配置文件",
                     ["yaml", "yml", "json", "txt", "conf"],
                 ));
-                match pick_paths(dialog).await {
-                    Ok(Some(paths)) => {
-                        let Some(path) = paths.into_iter().next() else {
-                            return;
-                        };
+                match dialog.open_file().await {
+                    Ok(Some(path)) => {
                         let max_bytes = 2 * 1024 * 1024;
                         let read = nsh_core::prelude::blocking(
                             move || -> Result<(String, Vec<u8>), String> {
@@ -453,10 +449,10 @@ mod native {
                         return;
                     }
                 };
-                let dialog = SaveDialog::new()
+                let dialog = file_dialog()
                     .file_name("lumi-backup.json")
                     .filter(FileFilter::new("Lumi 备份", ["json"]));
-                let path = match pick_save_path(dialog).await {
+                let path = match dialog.save_file().await {
                     Ok(Some(path)) => path,
                     Ok(None) => return,
                     Err(e) => {
@@ -487,12 +483,9 @@ mod native {
         ui.owner.run(|| {
             spawn(async move {
                 let dialog =
-                    OpenDialog::files().filter(FileFilter::new("Lumi 备份", ["json"]));
-                match pick_paths(dialog).await {
-                    Ok(Some(paths)) => {
-                        let Some(path) = paths.into_iter().next() else {
-                            return;
-                        };
+                    file_dialog().filter(FileFilter::new("Lumi 备份", ["json"]));
+                match dialog.open_file().await {
+                    Ok(Some(path)) => {
                         let max_bytes = 4 * 1024 * 1024;
                         let read = blocking(move || -> Result<serde_json::Value, String> {
                             let meta = std::fs::metadata(&path)

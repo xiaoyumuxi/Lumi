@@ -92,7 +92,7 @@
 ### 环境依赖
 
 - Rust stable 工具链
-- [longbridge/nsh v0.10.0](https://github.com/longbridge/nsh/releases/tag/v0.10.0)（原生 UI 工具链，非同名 Shell；对照上游校验值验证下载包，解压后将 `nsh/bin` 加入 `PATH`，用 `nsh --version` 确认）
+- [longbridge/nsh v0.11.0](https://github.com/longbridge/nsh/releases/tag/v0.11.0)（原生 UI 工具链，非同名 Shell；对照上游校验值验证下载包，解压后将 `nsh/bin` 加入 `PATH`，用 `nsh --version` 确认）
 - Go（构建 `tailscale-helper` 时需要，版本见 [tailscale-helper/go.mod](tailscale-helper/go.mod)）
 - Python 3（仅用于运行发布/增量测试脚本）
 
