@@ -141,7 +141,7 @@ class DesktopTests(unittest.TestCase):
 
         def fake_run(*args, **kwargs):
             if '--version' in args:
-                return 'nsh 0.10.0'
+                return 'nsh 0.11.0'
             if args[0] == 'signtool.exe':
                 path = args[-1]
                 if args[1] == 'sign':

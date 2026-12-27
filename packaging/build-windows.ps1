@@ -64,8 +64,8 @@ function Add-Wintun([string]$Root, [string]$Archive) {
 }
 
 $nshVersion = (& nsh --version).Trim()
-if ($LASTEXITCODE -ne 0 -or $nshVersion -notmatch '^nsh 0\.10\.\d+(\s|$)') {
-    throw "Expected longbridge/nsh 0.10.x, got: $nshVersion"
+if ($LASTEXITCODE -ne 0 -or $nshVersion -notmatch '^nsh 0\.11\.\d+(\s|$)') {
+    throw "Expected longbridge/nsh 0.11.x, got: $nshVersion"
 }
 
 $nshConfig = Get-Content -Raw (Join-Path $rootDir 'nsh.json') | ConvertFrom-Json

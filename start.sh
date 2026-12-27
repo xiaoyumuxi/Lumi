@@ -68,7 +68,7 @@ ensure_daemon() {
 mkdir "$LOCK" 2>/dev/null || { echo "[nexa] 启动器已运行；确认已退出后可移除空锁目录：$LOCK" >&2; exit 1; }
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
-nsh --version | grep -Eq '^nsh 0\.10\.' || { echo 'Lumi requires NSH 0.10.x' >&2; exit 1; }
+nsh --version | grep -Eq '^nsh 0\.11\.' || { echo 'Lumi requires NSH 0.11.x' >&2; exit 1; }
 ensure_daemon
 cd "$DIR"
 if [[ ${1:-} == --web ]]; then

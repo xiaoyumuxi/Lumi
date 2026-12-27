@@ -157,7 +157,7 @@ def nsh_names(tag, old):
 
 
 def verify_signature(directory, public):
-    # NSH 0.10.0 signs the context and the exact JSON bytes, not a JSON reserialization.
+    # NSH 0.11.0 signs the context and the exact JSON bytes, not a JSON reserialization.
     key = base64.b64decode(public, validate=True)
     sig = base64.b64decode((directory / SIGNATURE).read_bytes().strip(), validate=True)
     require(len(key) == 32 and len(sig) == 64, 'Invalid NSH key or signature length')

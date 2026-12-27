@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build on the target OS with NSH 0.10, Cargo and native signing tools.
+"""Build on the target OS with NSH 0.11, Cargo and native signing tools.
 
 --test: local throwaway build, no signing identities or online submission.
 --test --target windows from macOS needs the Windows Rust linker and SDK.
@@ -95,8 +95,8 @@ def package_ui(work, mac):
     src = work / 'source'
     stage_ui(src)
     nsh = shutil.which('nsh')
-    require(nsh and re.match(r'^nsh 0\.10\.\d+(?:\s|$)', run(nsh, '--version', capture=True)),
-            'Install longbridge/nsh 0.10.x with Cargo')
+    require(nsh and re.match(r'^nsh 0\.11\.\d+(?:\s|$)', run(nsh, '--version', capture=True)),
+            'Install longbridge/nsh 0.11.x with Cargo')
     out = work / 'nsh-out'
     env = os.environ.copy()
     env.pop('NSH_RUNTIME', None)  # Rust roots must link the app's own runner.

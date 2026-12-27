@@ -1,4 +1,4 @@
-"""Stage full Lumi applications for NSH 0.10.0; never publish or overwrite releases."""
+"""Stage full Lumi applications for NSH 0.11.0; never publish or overwrite releases."""
 import argparse
 import gzip
 import json
@@ -116,8 +116,8 @@ def build(entry, dist, tag, history, secret):
     updater = config(entry, tag)
     public = updater['publicKey']
     ra.require(secret and secret.strip(), 'Missing NSH_UPDATER_KEY')
-    ra.require(subprocess.check_output(['nsh', '--version']).split()[:2] == [b'nsh', b'0.10.0'],
-               'Expected NSH 0.10.0')
+    ra.require(subprocess.check_output(['nsh', '--version']).split()[:2] == [b'nsh', b'0.11.0'],
+               'Expected NSH 0.11.0')
     old = ra.nsh_previous(history, tag)
     with tempfile.TemporaryDirectory(dir=entry / 'packaging') as folder:
         work = Path(folder)

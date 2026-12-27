@@ -93,7 +93,7 @@ $locked = $false
 try {
   try { $locked = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $locked = $true }
   if (-not $locked) { throw '[nexa] Launcher already running.' }
-  if ((nsh --version) -notmatch '^nsh 0\.10\.') { throw 'Lumi requires NSH 0.10.x' }
+  if ((nsh --version) -notmatch '^nsh 0\.11\.') { throw 'Lumi requires NSH 0.11.x' }
   Ensure-Daemon
   $uiArgs = if ($Web) { "run . --target web --port $Port" } else { 'run .' }
   $UiProc = Start-Process -FilePath 'nsh' -WorkingDirectory $Dir -ArgumentList $uiArgs -NoNewWindow -PassThru
