@@ -1,4 +1,5 @@
-//! Loopback-only HTTP CONNECT. Established tunnels belong to the driver.
+//! CONNECT tunnels and ordinary HTTP/1 forward proxy requests.
+mod forward;
 use crate::socks::Target;
 use std::{io, time::Duration};
 use tokio::{
@@ -26,7 +27,10 @@ pub async fn handle_with_lan(
 ) -> io::Result<()> {
     crate::socks::check_inbound(&socket, allow_lan)?;
     let target = match timeout(deadline, handshake(&mut socket)).await {
-        Ok(Ok(target)) => target,
+        Ok(Ok(Handshake::Tunnel(target))) => target,
+        Ok(Ok(Handshake::Forward(head))) => {
+            return forward::serve(socket, head, driver, deadline).await;
+        }
         Ok(Err(status)) => return reject(&mut socket, status).await,
         Err(_) => return reject(&mut socket, "408 Request Timeout").await,
     };
@@ -47,17 +51,16 @@ pub async fn handle_with_lan(
 }
 
 async fn reject(socket: &mut TcpStream, status: &str) -> io::Result<()> {
-    let allow = if status.starts_with("405 ") {
-        "Allow: CONNECT\r\n"
-    } else {
-        ""
-    };
-    let response =
-        format!("HTTP/1.1 {status}\r\n{allow}Connection: close\r\nContent-Length: 0\r\n\r\n");
+    let response = format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
     socket.write_all(response.as_bytes()).await
 }
 
-async fn handshake(socket: &mut TcpStream) -> Result<Target, &'static str> {
+enum Handshake {
+    Tunnel(Target),
+    Forward(Vec<u8>),
+}
+
+async fn handshake(socket: &mut TcpStream) -> Result<Handshake, &'static str> {
     // Peek before consuming: relay needs the original socket, including any
     // tunnel bytes sent in the same write as the final CRLF.
     let mut buf = vec![0; MAX_HEADER];
@@ -81,7 +84,11 @@ async fn handshake(socket: &mut TcpStream) -> Result<Target, &'static str> {
             .await
             .map_err(|_| BAD_REQUEST)?;
         if end.is_some() {
-            return parse(&buf[..next - 4]);
+            buf.truncate(next);
+            if buf.starts_with(b"CONNECT ") {
+                return parse(&buf[..next - 4]).map(Handshake::Tunnel);
+            }
+            return Ok(Handshake::Forward(buf));
         }
         used = next;
     }
@@ -104,9 +111,7 @@ fn parse(header: &[u8]) -> Result<Target, &'static str> {
     if !matches!(version, "HTTP/1.0" | "HTTP/1.1") || !token(method) {
         return Err(BAD_REQUEST);
     }
-    if method != "CONNECT" {
-        return Err("405 Method Not Allowed");
-    }
+    debug_assert_eq!(method, "CONNECT");
     let (host, port) = authority.rsplit_once(':').ok_or(BAD_REQUEST)?;
     if !port.bytes().all(|b| b.is_ascii_digit()) || host.contains('%') {
         return Err(BAD_REQUEST);

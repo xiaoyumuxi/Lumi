@@ -936,3 +936,201 @@ async fn hot_rule_updates_rule_sets_api_configs_and_fail_closed() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn ordinary_http_routes_per_request_across_direct_proxy_and_reject() {
+    timeout(Duration::from_secs(20), async {
+        // Local HTTP server reached via DIRECT (when static-direct is enabled).
+        let local_http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = local_http.local_addr().unwrap();
+        let (local_release_tx, local_release_rx) = tokio::sync::oneshot::channel::<()>();
+        let local_task = tokio::spawn(async move {
+            let mut stream = BufReader::new(local_http.accept().await.unwrap().0);
+            let mut req = String::new();
+            while !req.ends_with("\r\n\r\n") {
+                assert!(stream.read_line(&mut req).await.unwrap() > 0);
+            }
+            assert!(req.starts_with("GET /local HTTP/1.1\r\n"), "{req}");
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\ndir")
+                .await
+                .unwrap();
+            stream.flush().await.unwrap();
+            let _ = local_release_rx.await;
+            stream.write_all(b"ect").await.unwrap();
+        });
+
+        // Mock proxy node speaking VLESS (or loopback SOCKS5 without static-vless)
+        // that serves a real HTTP response inside the framed tunnel.
+        let proxy_node = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_node_addr = proxy_node.local_addr().unwrap();
+        let (proxy_release_tx, proxy_release_rx) = tokio::sync::oneshot::channel::<()>();
+        let proxy_release_rx = Arc::new(tokio::sync::Mutex::new(Some(proxy_release_rx)));
+        let proxy_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = proxy_node.accept().await else {
+                    break;
+                };
+                let release_rx = proxy_release_rx.clone();
+                tokio::spawn(async move {
+                    if !cfg!(feature = "static-vless") {
+                        let Ok(rill::socks::Request::Connect(_)) =
+                            rill::socks::handshake(&mut stream).await
+                        else {
+                            return;
+                        };
+                        rill::socks::reply(&mut stream, 0).await.unwrap();
+                    } else {
+                        let mut head = [0u8; 17];
+                        if stream.read_exact(&mut head).await.is_err() {
+                            return;
+                        }
+                        let mut addons_len = [0u8; 1];
+                        if stream.read_exact(&mut addons_len).await.is_err() {
+                            return;
+                        }
+                        if addons_len[0] > 0 {
+                            let mut skip = vec![0u8; addons_len[0] as usize];
+                            if stream.read_exact(&mut skip).await.is_err() {
+                                return;
+                            }
+                        }
+                        let mut fixed = [0u8; 4];
+                        if stream.read_exact(&mut fixed).await.is_err() {
+                            return;
+                        }
+                        match fixed[3] {
+                            1 => {
+                                let mut b = [0u8; 4];
+                                if stream.read_exact(&mut b).await.is_err() {
+                                    return;
+                                }
+                            }
+                            2 => {
+                                let mut len = [0u8; 1];
+                                if stream.read_exact(&mut len).await.is_err() {
+                                    return;
+                                }
+                                let mut domain = vec![0u8; len[0] as usize];
+                                if stream.read_exact(&mut domain).await.is_err() {
+                                    return;
+                                }
+                            }
+                            3 => {
+                                let mut b = [0u8; 16];
+                                if stream.read_exact(&mut b).await.is_err() {
+                                    return;
+                                }
+                            }
+                            _ => return,
+                        }
+                        if stream.write_all(&[0, 0]).await.is_err() {
+                            return;
+                        }
+                    }
+                    let mut reader = BufReader::new(stream);
+                    let mut req = String::new();
+                    while !req.ends_with("\r\n\r\n") {
+                        if reader.read_line(&mut req).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                    }
+                    assert!(req.starts_with("GET /proxied HTTP/1.1\r\n"), "{req}");
+                    let _ = reader
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\npro")
+                        .await;
+                    let _ = reader.flush().await;
+                    if let Some(rx) = release_rx.lock().await.take() {
+                        let _ = rx.await;
+                    }
+                    let _ = reader.write_all(b"xy").await;
+                });
+            }
+        });
+
+        let rules = json!([
+            {"type": "DOMAIN", "payload": "blocked.test", "target": "REJECT"},
+            {"type": "IP-CIDR", "payload": "127.0.0.0/8", "target": TCP_ROUTE},
+            {"type": "DOMAIN", "payload": "remote.test", "target": "A"},
+        ]);
+        let pool = pool_document(proxy_node_addr, rules, None);
+        let mut running = spawn_lumi(pool, vec![]).await;
+
+        let mut client = BufReader::new(TcpStream::connect(running.proxy).await.unwrap());
+
+        // 1. Loopback target hits IP-CIDR 127.0.0.0/8 -> DIRECT (when static-direct is enabled).
+        let known = known_ids(running.ipc).await;
+        if cfg!(feature = "static-direct") {
+            client
+                .write_all(
+                    format!("GET http://{local_addr}/local HTTP/1.1\r\nHost: {local_addr}\r\n\r\n")
+                        .as_bytes(),
+                )
+                .await
+                .unwrap();
+            let mut resp = String::new();
+            while !resp.ends_with("\r\n\r\n") {
+                assert!(client.read_line(&mut resp).await.unwrap() > 0);
+            }
+            assert!(resp.starts_with("HTTP/1.1 200 "), "{resp}");
+            let mut first = [0; 3];
+            client.read_exact(&mut first).await.unwrap();
+            assert_eq!(&first, b"dir");
+            let entry = wait_for_new_connection(running.ipc, &known).await;
+            assert_eq!(entry["outbound"], "DIRECT");
+            assert_eq!(entry["rule"], "IP-CIDR,127.0.0.0/8");
+            assert!(entry["upload"].as_u64().unwrap() > 0);
+            assert!(entry["download"].as_u64().unwrap() > 0);
+            let _ = local_release_tx.send(());
+            let mut rest = [0; 3];
+            client.read_exact(&mut rest).await.unwrap();
+            assert_eq!(&rest, b"ect");
+            local_task.await.unwrap();
+        } else {
+            drop(local_release_tx);
+            local_task.abort();
+        }
+
+        // 2. Second request on the SAME keep-alive connection routes through framed node A.
+        let known = known_ids(running.ipc).await;
+        client
+            .write_all(b"GET http://remote.test/proxied HTTP/1.1\r\nHost: remote.test\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = String::new();
+        while !resp.ends_with("\r\n\r\n") {
+            assert!(client.read_line(&mut resp).await.unwrap() > 0);
+        }
+        assert!(resp.starts_with("HTTP/1.1 200 "), "{resp}");
+        let mut first = [0; 3];
+        client.read_exact(&mut first).await.unwrap();
+        assert_eq!(&first, b"pro");
+        let entry = wait_for_new_connection(running.ipc, &known).await;
+        assert_eq!(entry["outbound"], "A");
+        assert_eq!(entry["rule"], "DOMAIN,remote.test");
+        assert!(entry["upload"].as_u64().unwrap() > 0);
+        assert!(entry["download"].as_u64().unwrap() > 0);
+        let _ = proxy_release_tx.send(());
+        let mut rest = [0; 2];
+        client.read_exact(&mut rest).await.unwrap();
+        assert_eq!(&rest, b"xy");
+
+        // 3. Third request on the SAME connection hits REJECT -> 403 Forbidden.
+        client
+            .write_all(b"GET http://blocked.test/secret HTTP/1.1\r\nHost: blocked.test\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = String::new();
+        while !resp.ends_with("\r\n\r\n") {
+            assert!(client.read_line(&mut resp).await.unwrap() > 0);
+        }
+        assert!(resp.starts_with("HTTP/1.1 403 "), "{resp}");
+
+        drop(client);
+        let exit = running.shutdown().await;
+        assert!(exit.success());
+        proxy_task.abort();
+    })
+    .await
+    .unwrap();
+}

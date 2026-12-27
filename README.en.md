@@ -13,7 +13,7 @@
 
 ## Key features
 
-- **Protocols:** VLESS (TLS / WebSocket(WSS) / REALITY), Hysteria 2 (with Salamander obfuscation), Shadowsocks (AEAD), Trojan, VMess (AEAD), WireGuard (experimental), plus Direct and loopback SOCKS5 outbounds. Desktop supports HTTP CONNECT, SOCKS5, and Mixed local inbounds and signed dynamic modules (ABI v3).
+- **Protocols:** VLESS (TLS / WebSocket(WSS) / REALITY), Hysteria 2 (with Salamander obfuscation), Shadowsocks (AEAD), Trojan, VMess (AEAD), WireGuard (experimental), plus Direct and loopback SOCKS5 outbounds. Desktop supports HTTP (plain forwarding & CONNECT), SOCKS5, and Mixed local inbounds and signed dynamic modules (ABI v3).
 - **Routing & networking:** Compiled rule engine with `.rrs` rule-set management, zero-restart mode switching, ordered first-match split routing (`exitRoute`), built-in DNS / FakeIP, `allow-lan`, macOS/Windows system proxy, and a privileged TUN helper (`lumi-tun-helper`, with one-click service install/uninstall on macOS).
 - **Tailscale integration:** Embedded userspace Tailscale helper (`lumi-tailscale`), Tailscale-only mode without requiring a subscription (routing through the exit node per mode and rules), VPN coexistence routing, and optional official client interop.
 - **Observability & management:** Live connections and traffic speeds, batch delay testing and hot node switching, connectivity checks, logs and metrics, and profile backup/restore.
@@ -29,7 +29,7 @@ On desktop and Android, open **Rules → Per-protocol routing**. In rule mode, a
 
 ## Protocols and import formats
 
-These are Rill outbounds. Desktop HTTP CONNECT, SOCKS5 and Mixed are **local inbounds**, not remote node formats.
+These are Rill outbounds. Desktop HTTP (plain forwarding & CONNECT), SOCKS5 and Mixed are **local inbounds**, not remote node formats.
 
 | Outbound | TCP | UDP | Support and limits |
 | --- | :---: | :---: | --- |

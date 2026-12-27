@@ -8,6 +8,9 @@ use tokio::{
     time::timeout,
 };
 
+#[path = "support/forward.rs"]
+mod forward;
+
 const LOCAL: &str = "127.0.0.1:0";
 const LIMIT: Duration = Duration::from_secs(10);
 
@@ -88,6 +91,19 @@ async fn preserves_first_packet_and_half_close() {
     .unwrap();
 }
 
+#[tokio::test]
+async fn forwards_ordinary_http_requests() {
+    timeout(LIMIT, async {
+        let (_child, addr) = start("5000").await;
+        forward::round_trip(addr).await;
+        forward::streaming_and_chunked(addr).await;
+        forward::http10_head_expect_and_ipv6(addr).await;
+        forward::upgrade_tunnel(addr).await;
+    })
+    .await
+    .unwrap();
+}
+
 async fn rejection(addr: SocketAddr, request: &str) -> u16 {
     let mut client = TcpStream::connect(addr).await.unwrap();
     client.write_all(request.as_bytes()).await.unwrap();
@@ -105,12 +121,15 @@ async fn rejects(addr: SocketAddr, request: &str, code: u16) {
 async fn rejects_invalid_requests_and_failed_open() {
     timeout(LIMIT, async {
         let (_child, addr) = start("1000").await;
-        rejects(
-            addr,
-            "GET http://localhost/ HTTP/1.1\r\nHost: localhost\r\n\r\n",
-            405,
-        )
-        .await;
+        for bad in [
+            "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "GET https://localhost/ HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "GET http://localhost/ HTTP/1.1\r\n\r\n",
+            "GET http://user@localhost/ HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "GET http://localhost:0/ HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        ] {
+            rejects(addr, bad, 400).await;
+        }
         for line in [
             "CONNECT localhost HTTP/1.1",
             "CONNECT localhost:0 HTTP/1.1",
@@ -131,6 +150,12 @@ async fn rejects_invalid_requests_and_failed_open() {
         let target = closed.local_addr().unwrap();
         // A bound but non-listening socket may refuse or time out, depending on the OS.
         let code = rejection(addr, &format!("CONNECT {target} HTTP/1.0\r\n\r\n")).await;
+        assert!(matches!(code, 502 | 504), "unexpected status {code}");
+        let code = rejection(
+            addr,
+            &format!("GET http://{target}/ HTTP/1.1\r\nHost: {target}\r\n\r\n"),
+        )
+        .await;
         assert!(matches!(code, 502 | 504), "unexpected status {code}");
     })
     .await

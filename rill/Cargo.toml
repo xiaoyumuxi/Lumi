@@ -37,6 +37,9 @@ tokio-tungstenite = { version = "0.28", default-features = false, features = ["h
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 ring = "0.17"
 h2 = "0.4"
+hyper = { version = "1", features = ["client", "server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
 http = "1"
 bytes = "1"
 zstd = { version = "0.14", default-features = false }

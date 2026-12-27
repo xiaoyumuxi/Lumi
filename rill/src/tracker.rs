@@ -555,6 +555,35 @@ impl TrackedOutbound {
 }
 
 impl Driver for TrackedOutbound {
+    async fn open_forward<'a>(
+        &'a self,
+        target: &Target,
+        local: tokio::io::DuplexStream,
+    ) -> io::Result<crate::dispatch::Forward<'a>> {
+        let guard = self.tracker.register(
+            self.shard,
+            "tcp",
+            self.source.clone(),
+            target.address(),
+            self.name.clone(),
+            self.rule.clone(),
+        );
+        let remote = self
+            .outbound
+            .open(target)
+            .await
+            .inspect_err(|e| guard.failed("拨号", e))?;
+        guard.connected();
+        Ok(Box::pin(async move {
+            let counted = CountedStream::new(local, guard.counters.clone());
+            tokio::select! {
+                biased;
+                _ = wait_cancel(&guard.cancel) => Ok(()),
+                result = self.outbound.relay_boxed(Box::new(counted), remote) => result.inspect_err(|e| guard.failed("转发", e)),
+            }
+        }))
+    }
+
     type Connection = <Outbound as Driver>::Connection;
 
     async fn open(&self, target: &Target) -> io::Result<Self::Connection> {
