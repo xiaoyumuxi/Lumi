@@ -1,4 +1,4 @@
-//! Loopback-only SOCKS5 and HTTP CONNECT on a single listener.
+//! SOCKS5, HTTP forwarding and CONNECT on a single listener.
 use crate::{dispatch, http};
 use std::{io, time::Duration};
 use tokio::{
@@ -33,7 +33,6 @@ pub async fn handle_with_lan(
         .ok_or(io::ErrorKind::TimedOut)?;
     match first[0] {
         5 => dispatch::handle_with_lan(socket, driver, remaining, allow_lan).await,
-        // The HTTP parser rejects non-CONNECT methods with 405.
         b'A'..=b'Z' => http::handle_with_lan(socket, driver, remaining, allow_lan).await,
         _ => Err(io::ErrorKind::InvalidData.into()),
     }

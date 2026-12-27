@@ -565,6 +565,18 @@ impl RoutedDriver {
 }
 
 impl Driver for RoutedDriver {
+    async fn open_forward<'a>(
+        &'a self,
+        target: &Target,
+        local: tokio::io::DuplexStream,
+    ) -> io::Result<crate::dispatch::Forward<'a>> {
+        let (session, remote) = self
+            .flows
+            .open_tcp(self.shard, self.source.clone(), target)
+            .await?;
+        Ok(Box::pin(async move { session.relay(local, remote).await }))
+    }
+
     type Connection = <Outbound as Driver>::Connection;
 
     async fn open(&self, target: &Target) -> io::Result<Self::Connection> {

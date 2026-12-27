@@ -7,7 +7,7 @@ Rill 与 Lumi 同仓维护，可独立构建和测试。桌面开发启动器默
 在仓库根目录执行 `./start.sh` 或 `./start.ps1`。默认编译 `lumi-core` 和 `rill`。不复用不兼容的后台。建议设置 `NEXA_DATA_DIR` 为独立开发目录。
 
 桌面后台现已支持：
-- **入站与分流**：回环或受控局域网（`allow-lan`）Mixed / SOCKS5 / HTTP CONNECT 入站、编译型规则引擎与 `.rrs` 规则集、零重启模式切换、有序前置分流（`exitRoute`），以及显式授权的备用出站与故障策略。
+- **入站与分流**：回环或受控局域网（`allow-lan`）Mixed / SOCKS5 / HTTP（含 CONNECT 与普通 HTTP 转发）入站、编译型规则引擎与 `.rrs` 规则集、零重启模式切换、有序前置分流（`exitRoute`），以及显式授权的备用出站与故障策略。
 - **协议与配置**：VLESS（TLS / WSS / REALITY）、Hysteria 2（含 Salamander 混淆）、Shadowsocks（AEAD）、Trojan、VMess（AEAD）、Direct 与回环 SOCKS5（Tailscale/tsnet）出站；支持 Clash 订阅导入/更新与本地配置管理；`LUMI_RILL_NODE` 可指定唯一节点。
 - **系统网络与 Tailscale**：内置 DNS / FakeIP、macOS / Windows 系统代理、独立特权 TUN 助手（`lumi-tun-helper`，macOS 支持一键安装/卸载后台服务），以及内嵌用户态 Tailscale 助手（`lumi-tailscale`）和无订阅 Tailscale-only 模式；同时保留可选的官方系统客户端联动。
 - **观测与运维**：连接追踪、实时速率、批量测速、节点热切换、连通性检测、日志/指标与配置备份恢复。
@@ -15,7 +15,7 @@ Rill 与 Lumi 同仓维护，可独立构建和测试。桌面开发启动器默
 | 路径 | 负责内容 |
 | --- | --- |
 | [src/cli](src/cli/) · [presets](presets/) | 参数、预设和启动装配 |
-| [src/inbound](src/inbound/) | SOCKS5、HTTP CONNECT 与 Mixed |
+| [src/inbound](src/inbound/) | SOCKS5、HTTP（普通转发 / CONNECT）与 Mixed |
 | [src/forward](src/forward/) | 协议驱动转发接口与 UDP 数据报收发 |
 | [src/flow.rs](src/flow.rs) | `FlowManager`：TCP/UDP 选路、连接追踪与计量，UDP 会话复用、取消和回收 |
 | [src/outbound](src/outbound/) | 通用模型、协议驱动（Direct / VLESS / HY2 / SS / Trojan / VMess / SOCKS5）、工厂和动态模块适配 |
@@ -27,7 +27,7 @@ Rill 与 Lumi 同仓维护，可独立构建和测试。桌面开发启动器默
 | [relay](relay/) | 自适应窗口转发器 |
 | [tests](tests/) | 回环、协议互通与扩展测试 |
 
-本机程序 → SOCKS5（TCP / UDP）或 HTTP CONNECT（TCP）→ Direct / VLESS / Hysteria 2 / Shadowsocks / Trojan / VMess / 回环 SOCKS5。无需 sing-box、Lumi UI 或订阅文件即可独立运行 CLI。一次启动选择一个出站，默认监听 `127.0.0.1:1080`。入口无认证，默认仅允许回环地址。
+本机程序 → SOCKS5（TCP / UDP）或 HTTP / CONNECT（TCP）→ Direct / VLESS / Hysteria 2 / Shadowsocks / Trojan / VMess / 回环 SOCKS5。无需 sing-box、Lumi UI 或订阅文件即可独立运行 CLI。一次启动选择一个出站，默认监听 `127.0.0.1:1080`。入口无认证，默认仅允许回环地址。
 
 ## Android arm64（Rust）
 
@@ -86,7 +86,7 @@ cargo run --locked -- --listen 127.0.0.1:1080 direct
 
 ## 启动时装配
 
-默认入站是 SOCKS5。可显式选 `--inbound http`，仅处理 HTTP/1.0、HTTP/1.1 CONNECT 隧道（最多 16 KiB 请求头），不支持普通 HTTP 转发。`--inbound mixed` 或 `inbound.mixed` 允许在同一本机端口使用 SOCKS5（含 UDP ASSOCIATE）和 HTTP CONNECT。也可以用本地预设替代入站和出站名称。在 `rill/` 下任选一行：
+默认入站是 SOCKS5。可显式选 `--inbound http`，支持 HTTP/1.0、HTTP/1.1 CONNECT 隧道以及普通 absolute-form HTTP 代理转发（含流式响应、长连接逐请求路由与 `Upgrade`，最多 16 KiB 请求头）。`--inbound mixed` 或 `inbound.mixed` 允许在同一本机端口同时使用 SOCKS5（含 UDP ASSOCIATE）、普通 HTTP 转发和 HTTP CONNECT。也可以用本地预设替代入站和出站名称。在 `rill/` 下任选一行：
 
 ```sh
 cargo run --locked -- --inbound http direct

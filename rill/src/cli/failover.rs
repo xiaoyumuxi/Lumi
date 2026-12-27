@@ -217,6 +217,33 @@ fn network(error: &io::Error) -> bool {
 }
 
 impl Driver for Attempt<'_> {
+    async fn open_forward<'a>(
+        &'a self,
+        target: &Target,
+        local: tokio::io::DuplexStream,
+    ) -> io::Result<dispatch::Forward<'a>> {
+        let request = Self {
+            opened: OnceLock::new(),
+            guard: OnceLock::new(),
+            track: self.track.clone(),
+            ..*self
+        };
+        let remote = request.open(target).await?;
+        let opened = request.opened.into_inner().ok_or(ErrorKind::NotConnected)?;
+        let guard = request.guard.into_inner();
+        Ok(Box::pin(async move {
+            let Some(guard) = guard else {
+                return opened.relay_duplex(local, remote).await;
+            };
+            let counted = CountedStream::new(local, guard.counters.clone());
+            tokio::select! {
+                biased;
+                _ = rill::tracker::wait_cancel(&guard.cancel) => Ok(()),
+                result = opened.relay_boxed(Box::new(counted), remote) => result.inspect_err(|e| guard.failed("转发", e)),
+            }
+        }))
+    }
+
     type Connection = <Outbound as Driver>::Connection;
 
     async fn open(&self, target: &Target) -> io::Result<Self::Connection> {

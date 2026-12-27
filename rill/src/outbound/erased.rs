@@ -130,6 +130,14 @@ impl Driver for Outbound {
     async fn open(&self, target: &Target) -> io::Result<Self::Connection> {
         self.0.open(target).await
     }
+    async fn open_forward<'a>(
+        &'a self,
+        target: &Target,
+        local: DuplexStream,
+    ) -> io::Result<crate::dispatch::Forward<'a>> {
+        let remote = Driver::open(self, target).await?;
+        Ok(Box::pin(self.relay_duplex(local, remote)))
+    }
     async fn relay(&self, local: TcpStream, remote: Self::Connection) -> io::Result<()> {
         self.0.relay(local, remote).await
     }

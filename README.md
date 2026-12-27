@@ -13,7 +13,7 @@
 
 ## 核心特性
 
-- **多协议支持**：VLESS（TLS / WebSocket(WSS) / REALITY）、Hysteria 2（支持 Salamander 混淆）、Shadowsocks（AEAD）、Trojan、VMess（AEAD）、WireGuard（实验性），以及 Direct 与回环 SOCKS5 出站；桌面端同时支持 HTTP CONNECT、SOCKS5 和 Mixed 本地入站及签名动态模块（ABI v3）。
+- **多协议支持**：VLESS（TLS / WebSocket(WSS) / REALITY）、Hysteria 2（支持 Salamander 混淆）、Shadowsocks（AEAD）、Trojan、VMess（AEAD）、WireGuard（实验性），以及 Direct 与回环 SOCKS5 出站；桌面端同时支持 HTTP（含普通 HTTP 转发与 CONNECT）、SOCKS5 和 Mixed 本地入站及签名动态模块（ABI v3）。
 - **分流与网络栈**：内置编译型规则引擎与 `.rrs` 规则集管理，支持零重启切换路由模式、有序前置分流（`exitRoute`）、内置 DNS / FakeIP、`allow-lan`，以及 macOS / Windows 系统代理和独立特权 TUN 助手（`lumi-tun-helper`，macOS 支持一键安装/卸载后台服务）。
 - **Tailscale 集成**：内置用户态 Tailscale 助手（`lumi-tailscale`），支持无订阅的 Tailscale-only 模式（可按模式与规则走 Exit Node）及与代理共存路由，并保留可选的官方客户端联动。
 - **可观测与日常管理**：实时连接列表与速率监控、批量测速与节点热切换、连通性检测、日志与指标查看、配置备份与恢复。
@@ -29,7 +29,7 @@
 
 ## 协议与导入格式
 
-下表列出 Rill 出站能力。桌面端的 HTTP CONNECT、SOCKS5 和 Mixed 是**本地入站**，不代表能导入同名远程代理。
+下表列出 Rill 出站能力。桌面端的 HTTP（含 CONNECT）、SOCKS5 和 Mixed 是**本地入站**，不代表能导入同名远程代理。
 
 | 出站协议 | TCP | UDP | 支持范围与限制 |
 | --- | :---: | :---: | --- |

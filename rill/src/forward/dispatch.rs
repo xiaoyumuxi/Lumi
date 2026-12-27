@@ -12,6 +12,9 @@ use tokio::{
     time::timeout,
 };
 
+/// A single routed byte stream. Dropping it cancels relay and accounting.
+pub type Forward<'a> = std::pin::Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>>;
+
 /// Runtime capability separate from a protocol's configuration and secrets.
 /// Implement `open` for ordinary byte streams. Framed protocols can also
 /// override `relay`. Datagram support is opt-in, never a direct fallback.
@@ -19,6 +22,19 @@ pub trait Driver: Sync {
     type Connection: AsyncRead + AsyncWrite + Unpin + Send;
 
     fn open(&self, target: &Target) -> impl Future<Output = io::Result<Self::Connection>> + Send;
+
+    /// Unlike a tunnel, one HTTP client can route many independent requests.
+    /// Stateful drivers must not reuse the accepted socket's handshake slot.
+    fn open_forward<'a>(
+        &'a self,
+        target: &Target,
+        local: tokio::io::DuplexStream,
+    ) -> impl Future<Output = io::Result<Forward<'a>>> + Send {
+        async move {
+            let remote = self.open(target).await?;
+            Ok(Box::pin(self.relay_stream(local, remote)) as Forward<'a>)
+        }
+    }
 
     fn relay(
         &self,
@@ -57,8 +73,8 @@ pub trait Driver: Sync {
 }
 
 /// Wraps a per-connection driver so every inbound that uses [`Driver::open`]
-/// (SOCKS5, HTTP CONNECT, mixed) resolves FakeIP destinations back to their
-/// original domain before rule matching and outbound dialing.
+/// or [`Driver::open_forward`] (SOCKS5, HTTP/CONNECT, mixed) resolves FakeIP
+/// destinations back to their original domain before rule matching and dialing.
 pub struct RestoreDriver<D> {
     inner: D,
     dns: Arc<DnsResolver>,
@@ -73,6 +89,16 @@ impl<D> RestoreDriver<D> {
 #[allow(clippy::manual_async_fn)]
 impl<D: Driver> Driver for RestoreDriver<D> {
     type Connection = D::Connection;
+
+    async fn open_forward<'a>(
+        &'a self,
+        target: &Target,
+        local: tokio::io::DuplexStream,
+    ) -> io::Result<Forward<'a>> {
+        self.inner
+            .open_forward(&self.dns.restore_target(target), local)
+            .await
+    }
 
     fn open(&self, target: &Target) -> impl Future<Output = io::Result<Self::Connection>> + Send {
         async move {

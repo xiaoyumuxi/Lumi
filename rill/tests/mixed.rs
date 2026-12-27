@@ -9,6 +9,9 @@ use tokio::{
     time::{sleep, timeout},
 };
 
+#[path = "support/forward.rs"]
+mod forward;
+
 const LOCAL: &str = "127.0.0.1:0";
 const LIMIT: Duration = Duration::from_secs(10);
 
@@ -122,17 +125,31 @@ async fn preset_udp_associate_lives_until_control_eof() {
 }
 
 #[tokio::test]
-async fn rejects_ordinary_http_and_unknown_protocols_without_opening_target() {
+async fn forwards_ordinary_http_on_mixed_port() {
+    timeout(LIMIT, async {
+        let (mut child, proxy) = start("5000", false).await;
+        forward::round_trip(proxy).await;
+        forward::streaming_and_chunked(proxy).await;
+        forward::http10_head_expect_and_ipv6(proxy).await;
+        forward::upgrade_tunnel(proxy).await;
+        child.kill().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn rejects_origin_form_http_and_unknown_protocols_without_opening_target() {
     timeout(LIMIT, async {
         let (mut child, proxy) = start("5000", false).await;
         let target = TcpListener::bind(LOCAL).await.unwrap();
         let addr = target.local_addr().unwrap();
         let mut http = TcpStream::connect(proxy).await.unwrap();
-        let get = format!("GET http://{addr}/ HTTP/1.1\r\nHost: {addr}\r\n\r\n");
+        let get = format!("GET / HTTP/1.1\r\nHost: {addr}\r\n\r\n");
         http.write_all(get.as_bytes()).await.unwrap();
         let mut response = String::new();
         http.read_to_string(&mut response).await.unwrap();
-        assert!(response.starts_with("HTTP/1.1 405 "));
+        assert!(response.starts_with("HTTP/1.1 400 "), "{response}");
 
         let mut unknown = TcpStream::connect(proxy).await.unwrap();
         unknown
