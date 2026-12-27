@@ -691,7 +691,7 @@ impl OutboundPool {
         }
         let result = timeout(
             Duration::from_millis(timeout_ms),
-            probe_once(driver, parsed, ca, timeout_ms),
+            probe_once(driver, parsed, ca, Some(timeout_ms)),
         )
         .await;
         let (ok, delay_ms, status, error) = match result {
@@ -1185,12 +1185,41 @@ where
     Ok((delay_ms, status, can_reuse))
 }
 
+/// Bypass rule matching and delay history. No user target is accepted here.
+pub(crate) async fn health_probe(
+    driver: Arc<Outbound>,
+    target: crate::network_health::Target,
+) -> crate::network_health::Sample {
+    use crate::network_health::{Sample, Target};
+    let (url, expected) = match target {
+        Target::Primary => ("https://www.apple.com/library/test/success.html", 200),
+        Target::Confirmation => ("https://cp.cloudflare.com/generate_204", 204),
+    };
+    let Ok(parsed) = parse_probe_url(url, false) else {
+        return Sample::Unavailable;
+    };
+    match timeout(
+        Duration::from_secs(3),
+        probe_once(driver, parsed, None, None),
+    )
+    .await
+    {
+        Ok(Ok((delay, code))) if code == expected => Sample::Success(delay as u32),
+        Ok(Ok(_)) => Sample::Unavailable,
+        Ok(Err(_)) => Sample::Failed,
+        Err(_) => Sample::Timeout,
+    }
+}
+
 async fn probe_once(
     driver: Arc<Outbound>,
     parsed: ProbeUrl,
     ca: Option<&Path>,
-    timeout_ms: u64,
+    warmup_ms: Option<u64>,
 ) -> Result<(u64, u16), String> {
+    // Diagnostics include DNS, transport setup, the tunnel and TLS. Manual
+    // benchmarks below still report only the warmed-up request latency.
+    let started = Instant::now();
     let remote = driver
         .open(&parsed.target)
         .await
@@ -1206,12 +1235,17 @@ async fn probe_once(
     let mut relay = AbortOnDrop(tokio::spawn(async move {
         relay_driver.relay_duplex(proxy_side, remote).await
     }));
-    let second_timeout = Duration::from_millis((timeout_ms / 2).clamp(500, 2000));
     let probe = async move {
         let mut tls = connector
             .connect(server_name, client_side)
             .await
             .map_err(|error| format!("tls failed: {error}"))?;
+        // Health checks need one bounded request, not a warmed-up benchmark.
+        let Some(timeout_ms) = warmup_ms else {
+            let (_, code, _) = send_head_probe(&mut tls, &parsed, false, false).await?;
+            return Ok((started.elapsed().as_millis() as u64, code));
+        };
+        let second_timeout = Duration::from_millis((timeout_ms / 2).clamp(500, 2000));
         // Mihomo-style unified delay: warm up the proxy tunnel and TLS session
         // with a first keep-alive HEAD request, then measure a second HEAD on
         // the established stream so protocol/TLS handshakes do not inflate RTT.
@@ -1351,6 +1385,7 @@ mod tests {
 
     async fn spawn_vless_forwarder(
         target: SocketAddr,
+        setup_delay: Duration,
     ) -> (SocketAddr, Arc<AtomicBool>, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1405,6 +1440,9 @@ mod tests {
                     let Ok(upstream) = tokio::net::TcpStream::connect(target).await else {
                         return;
                     };
+                    if !setup_delay.is_zero() {
+                        tokio::time::sleep(setup_delay).await;
+                    }
                     // VLESS response header must be stripped by relay_stream before TLS.
                     if client.write_all(&[0, 0]).await.is_err() {
                         return;
@@ -1558,6 +1596,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn diagnostic_head_does_not_modify_selection_or_delay_history() {
+        let (addr, ca, server) = spawn_tls_http("204 No Content", Duration::ZERO).await;
+        let pool = direct_pool();
+        let target = parse_probe_url(&format!("https://{addr}/probe"), true).unwrap();
+        let (_, code) = probe_once(pool.active().1, target, Some(ca.path()), None)
+            .await
+            .unwrap();
+        assert_eq!(code, 204);
+        assert_eq!(pool.active_name(), "A");
+        assert_eq!(pool.proxies_value()["A"]["history"], json!([]));
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn direct_probe_records_history_and_never_switches_global() {
         let (addr, ca, server) = spawn_tls_http("204 No Content", Duration::ZERO).await;
         let pool = direct_pool();
@@ -1671,7 +1723,8 @@ mod tests {
     #[tokio::test]
     async fn vless_probe_strips_response_header_before_tls() {
         let (https_addr, ca, server) = spawn_tls_http("204 No Content", Duration::ZERO).await;
-        let (vless_addr, validated, forwarder) = spawn_vless_forwarder(https_addr).await;
+        let (vless_addr, validated, forwarder) =
+            spawn_vless_forwarder(https_addr, Duration::ZERO).await;
         let driver = serde_json::from_value::<NodeConfig>(vless(vless_addr))
             .unwrap()
             .build_in_process()
@@ -1687,6 +1740,31 @@ mod tests {
         assert!(validated.load(AtomicOrdering::SeqCst));
         forwarder.abort();
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn diagnostic_latency_includes_slow_vless_setup_before_tls() {
+        let setup = Duration::from_millis(1_200);
+        let (https, ca, server) = spawn_tls_http("204 No Content", Duration::ZERO).await;
+        let (proxy, validated, forwarder) = spawn_vless_forwarder(https, setup).await;
+        let driver = serde_json::from_value::<NodeConfig>(vless(proxy))
+            .unwrap()
+            .build_in_process()
+            .unwrap();
+        let url = format!("https://localhost:{}/probe", https.port());
+        let target = parse_probe_url(&url, true).unwrap();
+        let (elapsed, status) = timeout(
+            Duration::from_secs(3),
+            probe_once(Arc::new(driver), target, Some(ca.path()), None),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        forwarder.abort();
+        server.abort();
+        assert!(validated.load(AtomicOrdering::SeqCst));
+        assert_eq!(status, 204);
+        assert!(Duration::from_millis(elapsed) >= setup, "got {elapsed} ms");
     }
 
     #[tokio::test]

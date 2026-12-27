@@ -265,7 +265,13 @@ impl Driver for Attempt<'_> {
             match timeout(budget, driver.open(target))
                 .await
                 .unwrap_or_else(|_| Err(ErrorKind::TimedOut.into()))
-            {
+                .inspect_err(|error| {
+                    if i == 0
+                        && let Some(track) = &self.track
+                    {
+                        track.tracker.primary_dial_failed(self.primary_name, error);
+                    }
+                }) {
                 Ok(stream) => {
                     self.opened
                         .set(driver)

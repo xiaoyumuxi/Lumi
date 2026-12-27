@@ -265,6 +265,13 @@ fn session_snapshot_limits_history_and_connection_visibility() {
     assert_eq!(home["status"]["samples"][0][0], 3);
     assert_eq!(home["status"]["uploadSpeed"], 26);
     assert!(!home.to_string().contains("destination.invalid"));
+    assert!(home["status"].get("networkHealth").is_none());
+    session.live.tracker.network_offline();
+    let offline = snapshot(tmp.path(), &db, Some(&session), 0);
+    assert_eq!(offline["status"]["networkHealth"]["state"], "local_offline");
+    session.live.tracker.reset_network_health();
+    let restored = snapshot(tmp.path(), &db, Some(&session), 0);
+    assert!(restored["status"].get("networkHealth").is_none());
     let rows = snapshot(tmp.path(), &db, Some(&session), 5);
     assert_eq!(rows["connections"]["connections"][0]["upload"], 42);
     drop(flow);

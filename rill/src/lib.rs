@@ -13,6 +13,7 @@ pub mod dns;
 pub mod exit_route;
 pub mod fdlimit;
 pub mod flow;
+pub mod network_health;
 pub mod outbound;
 pub mod pool;
 pub mod reactor;

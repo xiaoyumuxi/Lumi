@@ -97,6 +97,7 @@ document! {
         download_speed: Option<u64>,
         /// Recent (upload, download) speeds, oldest first.
         samples: VecDeque<(u64, u64)>,
+        network_health: Option<NetworkHealth>,
         active_connections: Option<u64>,
         active_inbound_tasks: Option<u64>,
         goroutines: Option<u64>,
@@ -111,6 +112,29 @@ document! {
         tun_active: Option<bool>,
         tun_pending: Option<bool>,
         tun_error: Option<String>,
+    }
+}
+
+document! {
+    /// A completed network diagnosis. Missing latencies are not zeroes.
+    NetworkHealth {
+        state: String,
+        direct_ms: Option<u64>,
+        vpn_ms: Option<u64>,
+    }
+}
+
+impl NetworkHealth {
+    /// Shared by the home screen and the Android service notification.
+    pub fn warning(&self) -> Option<&'static str> {
+        match self.state.as_str() {
+            "local_slow" => Some("当前网络较慢，建议切换网络"),
+            "local_offline" => Some("当前网络不可用，请检查网络连接"),
+            "vpn_slow" => Some("VPN 线路较慢，建议切换节点"),
+            "vpn_down" => Some("VPN 线路不可用，请切换节点"),
+            "unknown" => Some("连接异常，请检测连通性"),
+            _ => None,
+        }
     }
 }
 
@@ -255,6 +279,28 @@ document! {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn network_health_wire_and_warnings() {
+        assert!(read::<Status>(json!({})).network_health.is_none());
+        let raw = json!({"state":"healthy", "directMs":12, "vpnMs":57});
+        let status: Status = read(json!({"networkHealth":raw}));
+        assert_eq!(serde_json::to_value(&status).unwrap()["networkHealth"], raw);
+        let mut health = status.network_health.unwrap();
+        assert_eq!(health.warning(), None);
+        for (state, expected) in [
+            ("local_slow", Some("当前网络较慢，建议切换网络")),
+            ("local_offline", Some("当前网络不可用，请检查网络连接")),
+            ("vpn_slow", Some("VPN 线路较慢，建议切换节点")),
+            ("vpn_down", Some("VPN 线路不可用，请切换节点")),
+            ("unknown", Some("连接异常，请检测连通性")),
+            ("future", None),
+            ("", None),
+        ] {
+            health.state = state.into();
+            assert_eq!(health.warning(), expected);
+        }
+    }
 
     #[test]
     fn malformed_fields_do_not_hide_the_rest() {

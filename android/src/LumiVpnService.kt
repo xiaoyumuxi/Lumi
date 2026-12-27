@@ -23,6 +23,47 @@ class LumiVpnService : VpnService() {
     private var observer: android.net.ConnectivityManager.NetworkCallback? = null
     private var tunnel: android.os.ParcelFileDescriptor? = null
 
+    private val main = android.os.Handler(android.os.Looper.getMainLooper())
+    private var currentNetwork: android.net.Network? = null
+    private var checkLoss: Runnable? = null
+    @Volatile private var warning = ""
+    private val updateHealth: (String) -> Unit = { message ->
+        worker.execute {
+            if (running && message != warning) {
+                runCatching {
+                    getSystemService(NotificationManager::class.java).notify(9091, notification(message))
+                    warning = message
+                }
+            }
+        }
+    }
+
+    // Only a change of physical network invalidates in-flight measurements.
+    // During a handover Android may report no default route briefly.
+    private fun routeChanged(network: android.net.Network?) {
+        if (network != null && network == currentNetwork) return
+        if (network == null && checkLoss != null) return
+        currentNetwork = network
+        checkLoss?.let { main.removeCallbacks(it) }
+        checkLoss = null
+        runCatching { nativeCall { Rill.networkChanged(false) } }
+        if (network == null) {
+            val loss = object : Runnable {
+                override fun run() {
+                    worker.execute {
+                        if (running && checkLoss === this) {
+                            runCatching {
+                                if (connectivity.activeNetwork == null) nativeCall { Rill.networkChanged(true) }
+                            }
+                        }
+                    }
+                }
+            }
+            checkLoss = loss
+            main.postDelayed(loss, 1500)
+        }
+    }
+
     private fun observeNetworks() {
         val callback = object : android.net.ConnectivityManager.NetworkCallback() {
             private fun refresh() {
@@ -34,6 +75,7 @@ class LumiVpnService : VpnService() {
                             connectivity.getNetworkCapabilities(it)?.hasCapability(
                                 android.net.NetworkCapabilities.NET_CAPABILITY_NOT_VPN) == true
                         }
+                        if (network == null || external != null) routeChanged(external)
                         setUnderlyingNetworks(external?.let { arrayOf(it) })
                         val snapshot = connectivity.networkSnapshot() ?: "[]"
                         runCatching { nativeCall { Rill.updateNetworks(snapshot) } }
@@ -62,6 +104,11 @@ class LumiVpnService : VpnService() {
     }
 
     private fun stopObserving() {
+        checkLoss?.let { main.removeCallbacks(it) }
+        checkLoss = null
+        currentNetwork = null
+        warning = ""
+        runCatching { if (Rill.onHealth === updateHealth) Rill.onHealth = null }
         val callback = observer ?: return
         observer = null
         try {
@@ -78,7 +125,7 @@ class LumiVpnService : VpnService() {
         when (intent?.action) {
             START -> {
                 try {
-                    showNotification()
+                    startForeground(9091, notification(warning))
                 } catch (e: RuntimeException) {
                     Log.e("LumiVPN", "Cannot enter foreground", e)
                     stopSelfResult(startId)
@@ -106,9 +153,11 @@ class LumiVpnService : VpnService() {
                                     nativeCall { Rill.updateNetworks(snap) }
                                 }
                             }
+                            nativeCall { Rill.onHealth = updateHealth }
                             nativeCall { Rill.start(filesDir.absolutePath, tun.fd) }
                             running = true
                             activeRunning = true
+                            runCatching { routeChanged(connectivity.activeNetwork) }
                             LumiTileService.requestSync(this)
                             LumiShortcuts.sync(this)
                         } catch (e: Exception) {
@@ -160,7 +209,7 @@ class LumiVpnService : VpnService() {
         super.onDestroy()
     }
 
-    private fun showNotification() {
+    private fun notification(message: String): Notification {
         val builder = if (Build.VERSION.SDK_INT >= 26) {
             getSystemService(NotificationManager::class.java).createNotificationChannel(
                 NotificationChannel(CHANNEL, "Lumi VPN", NotificationManager.IMPORTANCE_LOW)
@@ -179,8 +228,8 @@ class LumiVpnService : VpnService() {
             }
             builder.setContentIntent(PendingIntent.getActivity(this, 0, launchIntent, flags))
         }
-        startForeground(9091, builder.setSmallIcon(android.R.drawable.stat_sys_warning)
-            .setContentTitle("Lumi VPN").setContentText("VPN 服务正在运行")
-            .setOngoing(true).build())
+        return builder.setSmallIcon(android.R.drawable.stat_sys_warning)
+            .setContentTitle("Lumi VPN").setContentText(message.ifEmpty { "VPN 服务正在运行" })
+            .setOnlyAlertOnce(true).setOngoing(true).build()
     }
 }

@@ -399,6 +399,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn home_shows_first_response_only_for_comparable_measurements() {
+        let mut health = lumi_types::NetworkHealth {
+            state: "vpn_slow".into(),
+            direct_ms: Some(40),
+            vpn_ms: Some(1290),
+        };
+        assert_eq!(first_response_label(&health).as_deref(), Some("首次响应 · 直连 40 ms · VPN 1290 ms"));
+        health.state = "unknown".into();
+        assert_eq!(first_response_label(&health), None);
+        health.state = "local_slow".into();
+        health.vpn_ms = None;
+        assert_eq!(first_response_label(&health), None);
+    }
+
+    #[test]
     fn tail_login_only_accepts_web_links_without_credentials() {
         assert!(valid_tail_link("https://login.tailscale.com/a/abc?x=1&y=2"));
         assert!(valid_tail_link("http://127.0.0.1:8080/login"));

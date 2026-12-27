@@ -1,6 +1,11 @@
 //! Connection tracking and byte accounting outside `rill-relay`.
-use crate::diagnostics::{Level, emit, field};
-use crate::{dispatch::Driver, outbound::Outbound, socks::Target};
+use crate::{
+    diagnostics::{Level, emit, field},
+    dispatch::Driver,
+    network_health::runtime::{Health, Observation},
+    outbound::Outbound,
+    socks::Target,
+};
 use serde_json::{Value, json};
 use std::{
     cmp::Reverse,
@@ -30,6 +35,7 @@ pub fn now_ms() -> u64 {
 pub struct ConnCounters {
     id: u64,
     half_closed: AtomicBool,
+    observation: Option<Observation>,
     upload: AtomicU64,
     download: AtomicU64,
     upload_total: Arc<AtomicU64>,
@@ -37,10 +43,16 @@ pub struct ConnCounters {
 }
 
 impl ConnCounters {
-    fn new(id: u64, upload_total: Arc<AtomicU64>, download_total: Arc<AtomicU64>) -> Self {
+    fn new(
+        id: u64,
+        upload_total: Arc<AtomicU64>,
+        download_total: Arc<AtomicU64>,
+        observation: Option<Observation>,
+    ) -> Self {
         Self {
             id,
             half_closed: AtomicBool::new(false),
+            observation,
             upload: AtomicU64::new(0),
             download: AtomicU64::new(0),
             upload_total,
@@ -68,7 +80,11 @@ impl ConnCounters {
         if bytes == 0 {
             return;
         }
-        self.download.fetch_add(bytes, Ordering::Relaxed);
+        if self.download.fetch_add(bytes, Ordering::Relaxed) == 0
+            && let Some(sample) = &self.observation
+        {
+            sample.response();
+        }
         self.download_total.fetch_add(bytes, Ordering::Relaxed);
     }
 
@@ -165,6 +181,7 @@ pub struct ConnEntry {
 }
 
 pub struct Tracker {
+    pub(crate) health: Arc<Health>,
     shards: usize,
     buckets: Vec<Mutex<HashMap<u64, ConnEntry>>>,
     next_id: AtomicU64,
@@ -196,6 +213,14 @@ impl ConnGuard {
     pub fn failed(&self, stage: &str, error: &io::Error) {
         let stalled = error.kind() == io::ErrorKind::TimedOut
             && self.counters.half_closed.load(Ordering::Relaxed);
+        if let Some(sample) = &self.counters.observation {
+            // A half-close cleanup deadline isn't evidence of a bad path.
+            if stalled {
+                sample.cancel();
+            } else {
+                sample.failed(error);
+            }
+        }
         let level = if stalled || error.kind() == io::ErrorKind::ConnectionReset {
             Level::Warn
         } else {
@@ -233,6 +258,11 @@ impl Drop for ConnGuard {
             bucket.remove(&self.id)
         };
         if let Some(entry) = removed {
+            if self.counters.download() == 0
+                && let Some(sample) = &self.counters.observation
+            {
+                sample.unanswered(self.counters.upload() > 0);
+            }
             self.tracker.active_count.fetch_sub(1, Ordering::Relaxed);
             emit(Level::Debug, "rill", || {
                 format!(
@@ -266,6 +296,7 @@ impl Tracker {
     pub fn new(shards: usize) -> Arc<Self> {
         let shards = shards.max(1);
         Arc::new(Self {
+            health: Arc::default(),
             shards,
             buckets: (0..shards).map(|_| Mutex::new(HashMap::new())).collect(),
             next_id: AtomicU64::new(1),
@@ -306,6 +337,11 @@ impl Tracker {
             id,
             self.upload_total.clone(),
             self.download_total.clone(),
+            if network == "tcp" {
+                self.health.begin(&outbound)
+            } else {
+                None
+            },
         ));
         let cancel = Arc::new(Notify::new());
         let started = std::time::Instant::now();
@@ -360,6 +396,9 @@ impl Tracker {
         for bucket in &self.buckets {
             let guard = bucket.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = guard.get(&id) {
+                if let Some(sample) = &entry.counters.observation {
+                    sample.cancel();
+                }
                 found = Some(entry.cancel.clone());
                 break;
             }
@@ -377,6 +416,9 @@ impl Tracker {
         for bucket in &self.buckets {
             let guard = bucket.lock().unwrap_or_else(|e| e.into_inner());
             for entry in guard.values() {
+                if let Some(sample) = &entry.counters.observation {
+                    sample.cancel();
+                }
                 cancels.push(entry.cancel.clone());
             }
         }

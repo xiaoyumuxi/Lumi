@@ -1611,6 +1611,7 @@ async fn status(State(s): State<Shared>) -> Json<Status> {
                 st.active_connections = Some(health["activeConnections"].as_u64().unwrap_or(0));
                 st.shards = Some(health["shards"].as_u64().unwrap_or(0));
                 st.pool_size = Some(health["poolSize"].as_u64().unwrap_or(0));
+                st.network_health = pick(&health["networkHealth"]);
                 if let Some(value) = health.get("allowLan") {
                     st.allow_lan = value.as_bool();
                 }

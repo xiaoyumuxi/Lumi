@@ -428,19 +428,22 @@ async fn serve(
     let control_loop = async {
         match control {
             Some(controller) => {
-                controller
-                    .run(
+                let route = &endpoint.route;
+                let direct = route.direct_available.then(|| route.direct.clone());
+                tokio::select! {
+                    result = controller.run(
                         addr,
                         active.clone(),
-                        endpoint.route.protocol,
-                        endpoint.route.tracker.clone(),
-                        endpoint.route.pool.clone(),
+                        route.protocol,
+                        route.tracker.clone(),
+                        route.pool.clone(),
                         shards,
-                        endpoint.route.allow_lan,
-                        endpoint.route.dns.config().fake_ip,
+                        route.allow_lan,
+                        route.dns.config().fake_ip,
                         dns_addr,
-                    )
-                    .await
+                    ) => result,
+                    _ = route.tracker.monitor_network(&route.pool, direct) => Ok(()),
+                }
             }
             None => std::future::pending().await,
         }

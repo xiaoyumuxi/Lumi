@@ -131,7 +131,7 @@ fn snapshot(dir: &Path, db: &Store, session: Option<&Session>, tab: u64) -> Valu
         core_state: CoreState::Stopped,
         supervisor: "lumi-android-rust".into(),
         engine: "rill".into(),
-        version: updater::current_version().into(),
+        version: updater::current_version(),
         active_profile_id: pick(&db.settings["activeProfileId"]),
         selected_node: pick(&active["selectedNode"]),
         tailscale_state: ts_state.into(),
@@ -151,6 +151,7 @@ fn snapshot(dir: &Path, db: &Store, session: Option<&Session>, tab: u64) -> Valu
         status.core_state = if s.task.is_finished() {
             CoreState::Error
         } else {
+            status.network_health = pick(&live.tracker.network_health());
             CoreState::Running
         };
         status.started_at = Some(live.started);

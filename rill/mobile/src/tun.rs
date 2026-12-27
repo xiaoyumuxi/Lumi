@@ -63,7 +63,7 @@ pub async fn run(
     let engine = Arc::new(TunEngine::new(
         router,
         pool,
-        direct,
+        direct.clone(),
         true,
         live.tracker.clone(),
         dns,
@@ -80,6 +80,7 @@ pub async fn run(
     // Keep both pumps independently pollable even when a stack queue is full.
     // Dropping this select also drops the flow JoinSets, aborting all workers.
     tokio::select! {
+        _ = live.tracker.monitor_network(&live.pool, Some(direct)) => Ok(()),
         result = runner => result,
         result = serve_tcp(tcp, engine.clone()) => result,
         result = serve_udp(rx, engine.clone(), replies) => result,
