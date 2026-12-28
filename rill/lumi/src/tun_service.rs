@@ -294,7 +294,7 @@ impl TunServiceClient {
         }
         #[cfg(windows)]
         {
-            windows_install::available()
+            windows_install::available().is_ok()
         }
         #[cfg(not(any(target_os = "macos", windows)))]
         {
@@ -425,13 +425,12 @@ impl TunServiceClient {
             } else {
                 "Windows TUN 服务运行中，隧道未启用"
             });
-            let available = self.can_one_click_install();
-            let hint = if !available {
-                "请使用包含已签名 Lumi 和官方 Wintun 的完整 x64 发行包，或参考手动安装方案"
-            } else if !running {
-                "请授权 Windows 安装或启动当前用户的 Lumi TUN 服务"
-            } else {
-                ""
+            let preflight = windows_install::available();
+            let available = preflight.is_ok();
+            let hint = match &preflight {
+                Err(reason) => reason.as_str(),
+                Ok(()) if !running => "请授权 Windows 安装或启动当前用户的 Lumi TUN 服务",
+                Ok(()) => "",
             };
             return read(
                 json!({"supported":supported,"platform":platform_name(),"installed":installed,"running":running,

@@ -424,6 +424,13 @@ pub async fn socks5_udp_associate(stream: &mut TcpStream) -> io::Result<SocketAd
     read_socks_reply(stream).await
 }
 
+/// Check the mixed listener without allocating a UDP relay or dialing a target.
+/// A TCP-only outbound may legitimately refuse UDP ASSOCIATE (REP 7).
+pub async fn probe_socks5(port: u16) -> io::Result<()> {
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?;
+    negotiate_no_auth(&mut stream).await
+}
+
 async fn negotiate_no_auth(stream: &mut TcpStream) -> io::Result<()> {
     timeout(SOCKS_TIMEOUT, stream.write_all(&[5, 1, 0])).await??;
     let mut method = [0u8; 2];
@@ -982,6 +989,26 @@ mod tests {
         mock.abort();
         let _ = udp_task.await;
         let _ = tcp_task.await;
+    }
+
+    #[tokio::test]
+    async fn socks5_probe_works_without_udp_and_rejects_failed_negotiation() {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        for method in [0, 0xff] {
+            let server = async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut hello = [0; 3];
+                stream.read_exact(&mut hello).await.unwrap();
+                assert_eq!(hello, [5, 1, 0]);
+                stream.write_all(&[5, method]).await.unwrap();
+                assert_eq!(stream.read(&mut hello).await.unwrap(), 0);
+            };
+            let (result, ()) = tokio::join!(probe_socks5(port), server);
+            assert_eq!(result.is_ok(), method == 0);
+        }
     }
 
     #[tokio::test]

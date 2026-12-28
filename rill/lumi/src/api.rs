@@ -1534,7 +1534,10 @@ async fn tun_service_install(State(s): State<Shared>, body: Bytes) -> Reply {
         let patch = json!({"tunMode": true, "fakeIp": true});
         merge_settings_patch(patch.as_object().unwrap(), &mut next).map_err(bad)?;
         config::validate(&next).map_err(bad)?;
-        d.apply(next, false).await.map_err(bad)?;
+        // A restarted Windows service has no session. If the preference was
+        // already on, apply_live would otherwise skip preparing the new helper.
+        let restart = cfg!(windows) && d.settings["tunMode"] == true && d.is_running();
+        d.apply(next, restart).await.map_err(bad)?;
     }
     drop(d);
     tun_service_result(&s).await

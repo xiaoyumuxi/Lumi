@@ -420,24 +420,23 @@ impl Bundle {
 }
 
 #[cfg(windows)]
-pub(super) fn available() -> bool {
+pub(super) fn available() -> Result<(), String> {
     // Status is polled frequently. Cache only the UI hint; never reuse this
     // result or any of its file handles/paths to authorize an operation.
     use std::{
         sync::Mutex,
         time::{Duration, Instant},
     };
-    static CACHE: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
-    let Ok(mut cache) = CACHE.lock() else {
-        return false;
-    };
-    if let Some((at, result)) = *cache
+    type Hint = (Instant, Result<(), String>);
+    static CACHE: Mutex<Option<Hint>> = Mutex::new(None);
+    let mut cache = CACHE.lock().map_err(|_| "无法读取 TUN 安装状态")?;
+    if let Some((at, result)) = cache.as_ref()
         && at.elapsed() < Duration::from_secs(30)
     {
-        return result;
+        return result.clone();
     }
-    let result = system_host().is_ok() && Bundle::open(true).is_ok();
-    *cache = Some((Instant::now(), result));
+    let result = system_host().and_then(|_| Bundle::open(true)).map(drop);
+    *cache = Some((Instant::now(), result.clone()));
     result
 }
 

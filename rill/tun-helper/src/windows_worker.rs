@@ -1,16 +1,13 @@
 //! The daemon prepares TUN before spawning Rill. Wait for *its child*, not
 //! merely someone listening on the two requested loopback ports.
-use lumi_tun_helper::{StartParams, socks5_udp_associate};
+use lumi_tun_helper::{StartParams, probe_socks5};
 use std::{
     io,
     net::Ipv4Addr,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     time::Duration,
 };
-use tokio::{
-    net::TcpStream,
-    time::{sleep, timeout},
-};
+use tokio::time::{sleep, timeout};
 use windows_sys::Win32::{
     Foundation::*,
     NetworkManagement::IpHelper::*,
@@ -93,10 +90,21 @@ fn listener(tcp: bool, port: u16) -> io::Result<Option<u32>> {
     {
         return Err(io::Error::other("无法读取上游端口表"));
     }
-    let mut data = vec![0u32; (bytes as usize).div_ceil(4)];
-    let code = query(data.as_mut_ptr().cast(), &mut bytes);
-    if code != 0 {
-        return Err(io::Error::from_raw_os_error(code as i32));
+    // The system table can grow between the size query and the read. Retry
+    // only that race, never an ownership conflict or an unexpected error.
+    let mut data = Vec::<u32>::new();
+    for attempt in 0..3 {
+        if !(4..=16 * 1024 * 1024).contains(&bytes) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        data.resize((bytes as usize).div_ceil(4), 0);
+        let code = query(data.as_mut_ptr().cast(), &mut bytes);
+        if code == ERROR_SUCCESS {
+            break;
+        }
+        if code != ERROR_INSUFFICIENT_BUFFER || attempt == 2 {
+            return Err(io::Error::from_raw_os_error(code as i32));
+        }
     }
     let (width, offset) = if tcp {
         (size_of::<MIB_TCPROW_OWNER_PID>() / 4, 1)
@@ -145,11 +153,7 @@ pub async fn wait(owner: u32, p: &StartParams) -> io::Result<Process> {
 
 pub async fn probe(p: &StartParams) -> io::Result<()> {
     timeout(Duration::from_secs(2), async {
-        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, p.mixed_port)).await?;
-        let relay = socks5_udp_associate(&mut stream).await?;
-        if relay.ip() != Ipv4Addr::LOCALHOST || relay.port() == 0 {
-            return Err(io::Error::other("SOCKS5 UDP 中继不可用"));
-        }
+        probe_socks5(p.mixed_port).await?;
         dns(Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST, p.dns_port).await
     })
     .await?

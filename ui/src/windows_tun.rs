@@ -15,7 +15,7 @@ pub(super) fn requested(status: &Core) -> bool {
         || status.tun().pending == Some(true)
 }
 
-fn toggle_action(status: &Core) -> Result<Action, &'static str> {
+fn toggle_action(status: &Core) -> Result<Action, &str> {
     let service = status.tun();
     if status.settings().tun_mode.is_none() {
         return Err("尚未读取到 TUN 设置，请刷新后重试");
@@ -31,7 +31,8 @@ fn toggle_action(status: &Core) -> Result<Action, &'static str> {
     } else if service.running == Some(false) && service.can_one_click_install == Some(true) {
         Ok(Action::Install)
     } else {
-        Err("无法一键安装 TUN 服务，请查看设置中的安装提示")
+        Err(service.install_hint.as_deref().filter(|s| !s.trim().is_empty())
+            .unwrap_or("无法一键安装 TUN 服务，请查看设置中的安装提示"))
     }
 }
 
@@ -63,7 +64,7 @@ pub(super) fn toggle(ui: Ui) {
     if ui.busy.get_untracked() {
         return;
     }
-    match ui.status.with_untracked(toggle_action) {
+    match ui.status.with_untracked(|s| toggle_action(s).map_err(str::to_owned)) {
         Ok(action) => apply(ui, action),
         Err(message) => ui.fail(message),
     }
@@ -186,6 +187,8 @@ mod tests {
             "platform":"windows","supported":true,"running":false,"canOneClickInstall":false
         }});
         assert!(toggle_action(&core(&status)).is_err());
+        status["tunService"]["installHint"] = json!("需要启用 Windows UAC 管理员确认");
+        assert_eq!(toggle_action(&core(&status)), Err("需要启用 Windows UAC 管理员确认"));
         status["tunService"]["canOneClickInstall"] = json!(true);
         assert_eq!(toggle_action(&core(&status)), Ok(Action::Install));
         status["tunService"]["running"] = json!(true);
