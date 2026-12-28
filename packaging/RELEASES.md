@@ -26,6 +26,7 @@ python -B packaging/test_installers.py
 - Windows `.update.zip` 从安装根开始，不带外层目录；NSH ZIP 只加一层 `Lumi/`。该目录下直接放启动器 `Lumi.exe`、NSH runner `Lumi-ui.exe`、`nsh/app.json`、`nsh/assets/nsh-updater.json` 和 `lumi-core.exe`、`rill.exe`、`lumi-tailscale.exe`、`lumi-tun-helper.exe`。拒绝旧 `ui/` 子树、重复套层、混装或缺件，不在发布阶段重命名旧包。
 - 历史安装包仍按原合约读取。v0.0.7 使用 `nexa-core` + TSX，无 NSH 基线；切换至 v0.1.0 时桌面仅发全量。此后取最高较低稳定版的已签名原生归档，验证签名、附件元数据和下载摘要后，仅对布局兼容的平台传 `--previous`。完整旧 `ui/` 布局不作为新 Windows 差分基线，其他平台独立处理。CLI 只保留不超过全量 90% 的 `.from-X.Y.Z.patch`；基线校验失败则停止。镜像验签后按原字节复制，不执行附件。
 - **真机验证前，Windows 仅验签并提示手动安装完整安装包**，不自动应用全量或差分。须在 Windows 真机确认整包替换、失败回滚及重启经 `Lumi.exe` 启动，而非直接启动 `Lumi-ui.exe`。macOS 也要验证重启经过 launcher。`release.yml` 目前使用 test 模式；清单签名不等于 Developer ID、公证或 Authenticode。未完成验证前不要触发发布。
+- Windows 未签名构建（未在编译期设置 `LUMI_WIN_THUMBPRINT`）的 TUN 一键安装只跳过发布者签名校验，保留路径、SID、会话、目录 ACL 和文件 SHA-256 校验，并在界面标出「未签名构建」；配置发布证书并切回 `-Mode release` 后恢复签名校验。
 
 ## 启用（需两仓库维护者分别审核，本文不执行任何发布操作）
 
