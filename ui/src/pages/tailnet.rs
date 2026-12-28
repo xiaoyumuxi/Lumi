@@ -408,7 +408,7 @@ pub(super) fn tailnet(ui: Ui) -> View {
                 }
                 let path = if own { "本机" } else if !online { "离线" }
                     else if !string(p, "curAddr").is_empty() { "直连" }
-                    else if p["active"] == true && !string(p, "relay").is_empty() { "DERP" }
+                    else if p["relayed"] == true { "中继" }
                     else { "在线" };
                 let mut connection = view().w(px(96.)).gap_1()
                     .child(badge(path, if online { Tone::Green } else { Tone::Slate }, false));

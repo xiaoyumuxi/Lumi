@@ -1018,6 +1018,7 @@ fn compat_peer(p: &V) -> V {
         "exitNode": p["exitNode"] == true,
         "exitNodeOption": p["exitNodeOption"] == true,
         "relay": p["relay"],
+        "relayed": p["relayed"] == true,
         "curAddr": p["curAddr"],
         "rxBytes": p["rxBytes"],
         "txBytes": p["txBytes"],
