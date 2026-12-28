@@ -427,8 +427,12 @@ impl TunServiceClient {
             });
             let preflight = windows_install::available();
             let available = preflight.is_ok();
+            let unsigned = windows_install::unsigned();
             let hint = match &preflight {
                 Err(reason) => reason.as_str(),
+                Ok(()) if !running && unsigned => {
+                    "未签名构建：安装 TUN 服务只校验文件哈希，不校验发布者签名"
+                }
                 Ok(()) if !running => "请授权 Windows 安装或启动当前用户的 Lumi TUN 服务",
                 Ok(()) => "",
             };

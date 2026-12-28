@@ -1,6 +1,8 @@
 //! The app is per-user, not an elevation boundary. Only the OS PowerShell host
 //! receives runas. No script, module, PATH lookup or program from the bundle
-//! runs elevated. The installer below is compiled into the signed core.
+//! runs elevated. The installer below is compiled into the core. Signed builds
+//! pin the release certificate; unsigned builds skip only the publisher
+//! signature checks and keep the path, SID, session, ACL and digest checks.
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 
@@ -34,21 +36,32 @@ const DLL: &str = r"wintun\amd64\wintun.dll";
 
 // Use the same certificate selector as both release builders, captured at
 // compile time. Never derive expected identity from a file next to the app.
-fn publisher(value: Option<&str>) -> Result<String, String> {
+// Unsigned builds carry no pin: publisher checks are skipped and the path,
+// SID, session, ACL and digest checks below are the remaining authorization.
+fn publisher(value: Option<&str>) -> Result<Option<String>, String> {
     let pin = value.unwrap_or_default().trim();
+    if pin.is_empty() {
+        return Ok(None);
+    }
     if pin.len() != 40
         || !pin.bytes().all(|c| c.is_ascii_hexdigit())
         || pin.eq_ignore_ascii_case(VENDOR)
     {
-        return Err("当前构建没有可信的 Lumi 发布证书，无法一键安装".into());
+        return Err("当前构建的 Lumi 发布证书配置无效，无法一键安装".into());
     }
-    Ok(pin.to_ascii_uppercase())
+    Ok(Some(pin.to_ascii_uppercase()))
+}
+
+#[cfg(windows)]
+pub(super) fn unsigned() -> bool {
+    matches!(publisher(option_env!("LUMI_WIN_THUMBPRINT")), Ok(None))
 }
 
 // Authenticode alone also accepts the launcher, UI and worker signed by the
 // same publisher. Require the helper ABI and SCM imports in the PE sections,
-// not in an unsigned certificate-table overlay.
-fn helper_image(bytes: &[u8], version: &str) -> Option<()> {
+// not in an unsigned certificate-table overlay. Unsigned builds have no
+// certificate table, so sections are bounded by the end of the file instead.
+fn helper_image(bytes: &[u8], version: &str, signed: bool) -> Option<()> {
     let word = |pos| Some(u16::from_le_bytes(bytes.get(pos..pos + 2)?.try_into().ok()?) as usize);
     let dword = |pos| Some(u32::from_le_bytes(bytes.get(pos..pos + 4)?.try_into().ok()?) as usize);
     let pe = dword(60)?;
@@ -61,19 +74,27 @@ fn helper_image(bytes: &[u8], version: &str) -> Option<()> {
     }
     let table = pe + 24 + word(pe + 20)?;
     let cert = dword(pe + 24 + 112 + 4 * 8)?;
+    let limit = if signed {
+        if cert > bytes.len() {
+            return None;
+        }
+        cert
+    } else {
+        bytes.len()
+    };
     let mut markers = [version, "WintunCreateAdapter"];
     // Check actual named imports, not just strings (the core itself embeds
     // these names). PE32+ import descriptors and thunks contain RVAs.
     let imports = dword(pe + 24 + 112 + 8)?;
     let count = word(pe + 6)?;
-    if !(1..=96).contains(&count) || cert > bytes.len() || table + count * 40 > cert {
+    if !(1..=96).contains(&count) || table + count * 40 > limit {
         return None;
     }
     for n in 0..count {
         let row = table + n * 40;
         let start = dword(row + 20)?;
         let end = start + dword(row + 16)?;
-        if end > cert {
+        if end > limit {
             return None;
         }
         let section = bytes.get(start..end)?;
@@ -117,7 +138,7 @@ fn helper_image(bytes: &[u8], version: &str) -> Option<()> {
                 break;
             }
             if high == 0 {
-                let entry = bytes.get(offset(name)? + 2..cert)?;
+                let entry = bytes.get(offset(name)? + 2..limit)?;
                 dispatcher |= entry.starts_with(b"StartServiceCtrlDispatcherW\0");
                 handler |= entry.starts_with(b"RegisterServiceCtrlHandlerExW\0");
                 if dispatcher && handler {
@@ -320,7 +341,7 @@ fn sha256(bytes: &[u8]) -> Result<String, String> {
 #[cfg(windows)]
 struct Bundle {
     root: String,
-    publisher: String,
+    publisher: Option<String>,
     sid: String,
     // Deny path replacement from before verification until PowerShell exits.
     locks: Vec<File>,
@@ -384,7 +405,9 @@ impl Bundle {
             bundle.lock(dir, true)?;
         }
         bundle.lock(&exe, false)?;
-        verify(bundle.locks.last().unwrap(), &exe, &bundle.publisher)?;
+        if let Some(pin) = &bundle.publisher {
+            verify(bundle.locks.last().unwrap(), &exe, pin)?;
+        }
         if !install {
             return Ok(bundle);
         }
@@ -409,8 +432,11 @@ impl Bundle {
                 }
                 verify(file, &path, VENDOR)?;
             } else {
-                verify(file, &path, &bundle.publisher)?;
-                helper_image(&bytes, lumi_tun_helper::HELPER_VERSION)
+                let signed = bundle.publisher.is_some();
+                if let Some(pin) = &bundle.publisher {
+                    verify(file, &path, pin)?;
+                }
+                helper_image(&bytes, lumi_tun_helper::HELPER_VERSION, signed)
                     .ok_or("不是匹配的 Lumi TUN 服务程序")?;
                 bundle.helper_hash = hash;
             }
@@ -494,7 +520,7 @@ pub(super) fn run(install: bool) -> Result<(), String> {
     let params = command(
         &bundle.root,
         &bundle.sid,
-        &bundle.publisher,
+        bundle.publisher.as_deref().unwrap_or(""),
         &bundle.helper_hash,
         lumi_tun_helper::WINTUN_AMD64_SHA256,
     )?;
@@ -579,10 +605,12 @@ function CheckAcl($acl, $mask) {
 }
 function Verify($path, $pin, $hash) {
     CheckPath $path $false
-    $sig = Get-AuthenticodeSignature -LiteralPath $path
-    if ($sig.Status -ne 'Valid' -or !$sig.TimeStamperCertificate -or
-        $sig.SignerCertificate.Thumbprint -ne $pin -or
-        (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $hash) { throw 'Invalid signature or digest' }
+    if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $hash) { throw 'Invalid digest' }
+    if ($pin) {
+        $sig = Get-AuthenticodeSignature -LiteralPath $path
+        if ($sig.Status -ne 'Valid' -or !$sig.TimeStamperCertificate -or
+            $sig.SignerCertificate.Thumbprint -ne $pin) { throw 'Invalid signature' }
+    }
 }
 function CheckBundle($path) {
     CheckPath $path $true
@@ -663,9 +691,11 @@ function Deploy {
     $core = "$root\lumi-core.exe"
     if ($owner.ReturnValue -ne 0 -or $owner.Sid -cne $sid -or
         $caller.ExecutablePath -ne $core -or $caller.SessionId -ne [Diagnostics.Process]::GetCurrentProcess().SessionId) { throw 'Invalid caller' }
-    $signature = Get-AuthenticodeSignature -LiteralPath $core
-    if ($signature.Status -ne 'Valid' -or !$signature.TimeStamperCertificate -or
-        $signature.SignerCertificate.Thumbprint -ne $publisher) { throw 'Invalid caller signature' }
+    if ($publisher) {
+        $signature = Get-AuthenticodeSignature -LiteralPath $core
+        if ($signature.Status -ne 'Valid' -or !$signature.TimeStamperCertificate -or
+            $signature.SignerCertificate.Thumbprint -ne $publisher) { throw 'Invalid caller signature' }
+    }
     $windows = [Microsoft.Win32.Registry]::GetValue('HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion','CurrentBuildNumber',0)
     if ($sid -cnotmatch '\AS-1-5-21-([0-9]+-){3}[0-9]+\z' -or
         [Environment]::GetFolderPath('ProgramFiles') -ne $parent -or
@@ -738,18 +768,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn release_identity_is_mandatory() {
+    fn release_identity_is_optional() {
         assert_eq!(VENDOR.len(), 40);
-        for invalid in [
-            None,
-            Some(""),
-            Some("Valid"),
-            Some(VENDOR),
-            Some(&"x".repeat(40)),
-        ] {
+        assert_eq!(publisher(None).unwrap(), None);
+        assert_eq!(publisher(Some("  ")).unwrap(), None);
+        for invalid in [Some("Valid"), Some(VENDOR), Some(&"x".repeat(40))] {
             assert!(publisher(invalid).is_err());
         }
-        assert_eq!(publisher(Some(&"ab".repeat(20))).unwrap(), "AB".repeat(20));
+        assert_eq!(
+            publisher(Some(&"ab".repeat(20))).unwrap(),
+            Some("AB".repeat(20))
+        );
     }
 
     #[test]
@@ -767,10 +796,10 @@ mod tests {
         data[348..352].copy_from_slice(&384u32.to_le_bytes());
         let markers = b"version StartServiceCtrlDispatcherW RegisterServiceCtrlHandlerExW WintunCreateAdapter";
         data[640..640 + markers.len()].copy_from_slice(markers);
-        assert!(helper_image(&data, "version").is_none());
+        assert!(helper_image(&data, "version", true).is_none());
         data[384..384 + markers.len()].copy_from_slice(markers);
         // Even with all the strings present this is not yet a service image.
-        assert!(helper_image(&data, "version").is_none());
+        assert!(helper_image(&data, "version", true).is_none());
         data[340..344].copy_from_slice(&384u32.to_le_bytes());
         data[208..212].copy_from_slice(&480u32.to_le_bytes());
         data[496..500].copy_from_slice(&520u32.to_le_bytes());
@@ -780,11 +809,17 @@ mod tests {
         let handler = b"RegisterServiceCtrlHandlerExW\0";
         data[546..546 + dispatcher.len()].copy_from_slice(dispatcher);
         data[586..586 + handler.len()].copy_from_slice(handler);
-        assert!(helper_image(&data, "version").is_some());
-        assert!(helper_image(&data, "other").is_none());
+        assert!(helper_image(&data, "version", true).is_some());
+        assert!(helper_image(&data, "other", true).is_none());
+        // Unsigned builds have no certificate table; sections may reach EOF.
+        data[232..236].copy_from_slice(&0u32.to_le_bytes());
+        data[344..348].copy_from_slice(&384u32.to_le_bytes());
+        assert!(helper_image(&data, "version", true).is_none());
+        assert!(helper_image(&data, "version", false).is_some());
+        assert!(helper_image(&data, "other", false).is_none());
         data[68] = 0xaa;
-        assert!(helper_image(&data, "version").is_none());
-        assert!(helper_image(&data[..20], "version").is_none());
+        assert!(helper_image(&data, "version", false).is_none());
+        assert!(helper_image(&data[..20], "version", false).is_none());
     }
 
     #[test]
