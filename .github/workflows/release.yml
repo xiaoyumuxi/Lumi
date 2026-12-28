@@ -99,51 +99,10 @@ jobs:
       - name: Build and verify installer (macOS)
         if: runner.os == 'macOS'
         run: bash packaging/build-macos.sh --mode test
-      - name: Prepare Authenticode signing (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        env:
-          LUMI_WIN_THUMBPRINT: ${{ vars.LUMI_WIN_THUMBPRINT }}
-          LUMI_WIN_PFX_BASE64: ${{ secrets.LUMI_WIN_PFX_BASE64 }}
-          LUMI_WIN_PFX_PASSWORD: ${{ secrets.LUMI_WIN_PFX_PASSWORD }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $pin = $env:LUMI_WIN_THUMBPRINT.Trim()
-          if ($pin -notmatch '^[A-Fa-f0-9]{40}$' -or !$env:LUMI_WIN_PFX_BASE64 -or !$env:LUMI_WIN_PFX_PASSWORD) {
-            throw 'Windows releases require LUMI_WIN_THUMBPRINT and a protected code-signing PFX. Unsigned packages cannot install TUN.'
-          }
-          $tool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" |
-            Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
-          if (!$tool) { throw 'Windows SDK signtool.exe not found' }
-          $tool.DirectoryName >> $env:GITHUB_PATH
-          $pfx = Join-Path $env:RUNNER_TEMP 'lumi-signing.pfx'
-          try {
-            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:LUMI_WIN_PFX_BASE64))
-            $password = ConvertTo-SecureString $env:LUMI_WIN_PFX_PASSWORD -AsPlainText -Force
-            $cert = Import-PfxCertificate -FilePath $pfx -Password $password -CertStoreLocation Cert:\CurrentUser\My
-            if (!($cert | Where-Object { $_.HasPrivateKey -and $_.Thumbprint -eq $pin })) {
-              throw 'Windows signing certificate does not match the configured publisher'
-            }
-          } finally {
-            [IO.File]::Delete($pfx)
-          }
       - name: Build and verify installer (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        env:
-          LUMI_WIN_THUMBPRINT: ${{ vars.LUMI_WIN_THUMBPRINT }}
-          LUMI_TIMESTAMP_URL: ${{ vars.LUMI_TIMESTAMP_URL }}
-        run: ./packaging/build-windows.ps1 -Mode release
-      - name: Remove release signing key
-        if: always() && runner.os == 'Windows'
-        shell: pwsh
-        env:
-          LUMI_WIN_THUMBPRINT: ${{ vars.LUMI_WIN_THUMBPRINT }}
-        run: |
-          $pin = $env:LUMI_WIN_THUMBPRINT.Trim()
-          if ($pin -match '^[A-Fa-f0-9]{40}$' -and (Test-Path "Cert:\CurrentUser\My\$pin")) {
-            Remove-Item -LiteralPath "Cert:\CurrentUser\My\$pin" -DeleteKey
-          }
+        run: ./packaging/build-windows.ps1 -Mode test
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.platform }}
@@ -286,7 +245,7 @@ jobs:
           mkdir dist
           mac="stage/mac/Lumi-${VERSION}-macOS-arm64-test.dmg"
           mac_zip="stage/mac/Lumi-${VERSION}-macOS-arm64.update.zip"
-          win="stage/win/Lumi-${VERSION}-Windows-x64.exe"
+          win="stage/win/Lumi-${VERSION}-Windows-x64-test.exe"
           win_zip="stage/win/Lumi-${VERSION}-Windows-x64.update.zip"
           apk=$(find stage/android -name '*.apk' -print -quit)
           test -s "$mac"
