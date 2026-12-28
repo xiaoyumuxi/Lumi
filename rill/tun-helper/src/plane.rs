@@ -116,6 +116,19 @@ impl FakeDns {
     }
 }
 
+// netstack-smoltcp 0.2.5 treats an incomplete UDP datagram as stream EOF.
+// It has no UDP reassembly; discard individual fragments, not the tunnel.
+fn incomplete_udp(ip: &[u8]) -> bool {
+    use netstack_smoltcp::smoltcp::wire::{IpProtocol, Ipv4Packet, UdpPacket};
+    ip.first().is_some_and(|b| b >> 4 == 4)
+        && Ipv4Packet::new_checked(ip).is_ok_and(|p| {
+            p.next_header() == IpProtocol::Udp
+                && (p.more_frags()
+                    || p.frag_offset() != 0
+                    || UdpPacket::new_checked(p.payload()).is_err())
+        })
+}
+
 pub struct Plane {
     dns: FakeDns,
     config: DataPlaneConfig,
@@ -197,6 +210,7 @@ impl Plane {
                 loop {
 
                     let Some(ip) = tun.receive(&mut buf).await? else { return Ok(()) };
+                    if incomplete_udp(&ip) { continue; }
                     if let Err(e) = sink.send(ip).await
                         && e.kind() != io::ErrorKind::InvalidInput
                     {
@@ -449,6 +463,11 @@ mod tests {
         resolver.fake_ip().allocate_v4("second.invalid");
         route
             .run(async |endpoint| {
+                // First fragment with an incomplete UDP body must not end the plane.
+                let mut fragment = packet(src, dns, A);
+                fragment[6] = 0x20;
+                fragment[24..26].copy_from_slice(&1500u16.to_be_bytes());
+                tx.send(fragment).await.unwrap();
                 tx.send(packet(src, dns, A)).await.unwrap();
                 let mut buf = [0; 512];
                 let (n, from) = upstream.recv_from(&mut buf).await?;

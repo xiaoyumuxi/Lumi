@@ -26,6 +26,11 @@ nsh-core = { version = "=0.11.0", features = ["updater"] }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+dispatch2 = "0.3.1"
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSWindow"] }
+
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"
 ureq = { version = "3", default-features = false, features = ["native-tls-no-default"] }

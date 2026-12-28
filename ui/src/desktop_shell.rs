@@ -118,13 +118,46 @@ mod native {
         });
     }
 
+    // NSH 0.11.0 orders its empty engine host front on Dock reopen when no
+    // window is visible. WindowRef::hide ignores the app root. Only the host
+    // shares the application delegate; declared windows have their own.
+    // Never close the host: doing so would terminate the engine.
+    #[cfg(target_os = "macos")]
+    fn hide_reopened_host() {
+        use objc2::{MainThreadMarker, rc::Retained};
+        use objc2_app_kit::{NSApplication, NSWindowStyleMask};
+
+        dispatch2::DispatchQueue::main().exec_async(|| {
+            let Some(mtm) = MainThreadMarker::new() else { return };
+            let app = NSApplication::sharedApplication(mtm);
+            let Some(delegate) = app.delegate() else { return };
+            let windows = app.windows();
+            for i in 0..windows.count() {
+                let window = windows.objectAtIndex(i);
+                if window.isVisible()
+                    && window.styleMask() == NSWindowStyleMask::Borderless
+                    && window.delegate().is_some_and(|d| {
+                        Retained::as_ptr(&d).cast::<()>() == Retained::as_ptr(&delegate).cast::<()>()
+                    })
+                {
+                    window.orderOut(None);
+                    break;
+                }
+            }
+        });
+    }
+
     /// Binds the main window's `open` state and answers the OS asking the
     /// app to show itself (Dock icon click, Finder, a later launch).
     pub(super) fn bind_main_window_impl(open: nsh_core::element::Signal<bool>) {
         MAIN_WINDOW_OPEN.with(|cell| {
             *cell.borrow_mut() = Some(open);
         });
-        on_reopen(show_main_window);
+        on_reopen(|| {
+            #[cfg(target_os = "macos")]
+            hide_reopened_host();
+            show_main_window();
+        });
         // NSH binds tray callbacks to their owner. Once the window is gone,
         // install the wake-up menu here, under App, never the dead window.
         effect(move || {
