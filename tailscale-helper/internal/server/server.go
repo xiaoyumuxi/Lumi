@@ -113,6 +113,7 @@ type PeerResponse struct {
 	ExitNode       bool     `json:"exitNode"`
 	ExitNodeOption bool     `json:"exitNodeOption"`
 	Relay          string   `json:"relay"`
+	Relayed        bool     `json:"relayed"`
 	CurAddr        string   `json:"curAddr"`
 	RxBytes        int64    `json:"rxBytes"`
 	TxBytes        int64    `json:"txBytes"`
@@ -763,12 +764,16 @@ func (m *Manager) handlePing(w http.ResponseWriter, r *http.Request) {
 	if derpRegion == "" && res.DERPRegionID != 0 {
 		derpRegion = strconv.Itoa(int(res.DERPRegionID))
 	}
+	direct := res.Endpoint != "" && !confirmedRelay(res)
+	if direct {
+		m.recordDirectPing(ip)
+	}
 	latencyMs := math.Round(res.LatencySeconds*1000*1000) / 1000
 	writeJSON(w, http.StatusOK, PingResponse{
 		OK:         true,
 		IP:         ip.String(),
 		LatencyMs:  latencyMs,
-		Direct:     res.Endpoint != "" && !confirmedRelay(res),
+		Direct:     direct,
 		Endpoint:   res.Endpoint,
 		DERPRegion: derpRegion,
 	})
