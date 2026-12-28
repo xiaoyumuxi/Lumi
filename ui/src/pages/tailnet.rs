@@ -1,5 +1,26 @@
 //! Embedded Tailscale page.
 use super::*;
+use crate::widgets::{row_action, status_label};
+
+fn peer_path(peer: &Value) -> View {
+    if peer["self"] == true {
+        status_label("本机", Tone::Blue)
+    } else if peer["online"] != true {
+        status_label("离线", Tone::Slate)
+    } else if !string(peer, "curAddr").is_empty() {
+        status_label("直连", Tone::Green)
+    } else if peer["relayed"] == true {
+        status_label("中继", Tone::Amber)
+    } else {
+        status_label("在线", Tone::Green)
+    }
+}
+
+fn network_info(label: &'static str, value: String) -> View {
+    view().flex_row().gap_2().items_start()
+        .child(view().w(px(68.)).child(note(label)))
+        .child(view().flex_1().min_w(px(0.)).child(text(value).text_xs()))
+}
 
 pub(super) fn valid_tail_link(url: &str) -> bool {
     let Some(rest) = url
@@ -62,7 +83,7 @@ pub(super) fn tailnet(ui: Ui) -> View {
     let measurements = signal(json!({}));
     view().child(dynamic(move || {
         let msg = ui.tail.with(|t| string(t,"directWarning").to_owned());
-        if msg.is_empty() { view() } else { warning_box(msg) }
+        if msg.is_empty() { nothing() } else { warning_box(msg) }
     }))
         .gap_4()
         .child(dynamic(move || {
@@ -90,26 +111,9 @@ pub(super) fn tailnet(ui: Ui) -> View {
             let magic_suffix = string(&t, "magicDnsSuffix").to_owned();
             let socks = string(&t, "socksAddr").to_owned();
             let exit_node = string(&t, "exitNode").to_owned();
-            let exit_label = t["peers"]
+            let exit_peer = t["peers"]
                 .as_array()
-                .and_then(|peers| peers.iter().find(|p| p["exitNode"] == true))
-                .map(|p| {
-                    let name = string(p, "name");
-                    let ip = string(p, "ip");
-                    if ip.is_empty() {
-                        name.to_owned()
-                    } else {
-                        format!("{name} · {ip}")
-                    }
-                })
-                .filter(|label| !label.is_empty())
-                .unwrap_or_else(|| {
-                    if exit_node.is_empty() {
-                        "未设置".to_owned()
-                    } else {
-                        exit_node.clone()
-                    }
-                });
+                .and_then(|peers| peers.iter().find(|p| p["exitNode"] == true));
             let accept_routes = t["acceptRoutes"] == true;
             let ips = t["tailscaleIPs"]
                 .as_array()
@@ -239,23 +243,22 @@ pub(super) fn tailnet(ui: Ui) -> View {
                 }));
             }
             let mut c = card()
-                .child(plain_header(if enabled && available && running { "已连接 Tailscale" } else { "Tailscale" },
-                    "不用另装客户端",
+                .child(plain_header(if running { "本机" } else { "Tailscale" }, "",
                     Some(row()
-                        .child(badge(state_label, tone, false))
+                        .child(status_label(state_label, tone))
                         .child(switch)),
                 ))
-                .child(headline(title));
+                .child(headline(title).truncate());
             if enabled {
-                let mut facts = row();
+                let mut facts = view().gap_2();
                 if !ips.is_empty() {
-                    facts = facts.child(badge(ips, Tone::Sky, false));
+                    facts = facts.child(network_info("本机 IP", ips));
                 }
                 if !socks.is_empty() {
-                    facts = facts.child(badge(format!("SOCKS5 {socks}"), Tone::Slate, false));
+                    facts = facts.child(network_info("SOCKS5", socks));
                 }
                 if !magic_suffix.is_empty() {
-                    facts = facts.child(badge(format!("MagicDNS · {magic_suffix}"), Tone::Violet, false));
+                    facts = facts.child(network_info("MagicDNS", magic_suffix));
                 }
                 c = c.child(facts);
             }
@@ -294,33 +297,45 @@ pub(super) fn tailnet(ui: Ui) -> View {
             }
             let mut c = c.child(actions);
             if tailscale_only {
-                let exit_ready = ui.status.get().tailscale_exit_node;
+                let exit_ready = live_status.tailscale_exit_node;
                 c = c.child(note(if exit_ready {
-                    "正在使用「仅 Tailscale」：普通流量经出口节点或直连，不使用代理节点。想换回代理，到「订阅」页选择其他订阅。"
+                    "仅 Tailscale 模式下，普通流量经出口节点或直连。可在「订阅」切换模式。"
                 } else {
-                    "正在使用「仅 Tailscale」：只有访问 Tailscale 设备时走 Tailscale，其余直连。在下方设备列表设置出口节点后，普通流量也能经它上网。想换回代理，到「订阅」页选择其他订阅。"
+                    "仅 Tailscale 模式下，普通流量直连。可在下方设置出口，或在「订阅」切换模式。"
                 }));
             }
             if !enabled {
                 return split_cards(c, card().child(plain_header("出口与路由", "", None))
                     .child(note("开启 Tailscale 后可配置出口节点和子网路由。")));
             }
-            let mut controls = row();
-            if !exit_node.is_empty() || exit_label != "未设置" {
-                controls = controls.child(button("清除出口节点", false, move || {
+            let controls = (!exit_node.is_empty() || exit_peer.is_some()).then(|| {
+                button("清除出口", false, move || {
                     update_tail_route(ui, json!({"exitNode": ""}));
-                }));
-            }
+                })
+            });
+            let exit = if let Some(peer) = exit_peer {
+                let ip = match string(peer, "ip") {
+                    "" => string(peer, "ipv6"),
+                    ip => ip,
+                };
+                view().flex_row().items_center().gap_2()
+                    .child(table_cell(string(peer, "name"), ip))
+                    .child(peer_path(peer))
+            } else if exit_node.is_empty() {
+                view().child(note("未设置出口，可在设备列表中选择。"))
+            } else {
+                view().child(note(exit_node))
+            };
             let routes = card()
-                .child(plain_header("出口与路由", "", Some(controls)))
-                .child(detail_row("当前出口节点", exit_label))
+                .child(plain_header("出口与路由", "", controls))
+                .child(exit)
                 .child(row().justify_between()
                     .child(note("接收子网路由"))
                     .child(toggle(accept_routes, "接收子网路由", move || {
                         update_tail_route(ui, json!({"acceptRoutes": !accept_routes}));
                     })))
-                .child(detail_row("通告子网", if advertised.is_empty() { "—".into() } else { advertised }))
-                .child(note("访问 Tailscale 设备（100.64.0.0/10 和 *.ts.net）时会自动走 Tailscale，不用另外设置。"));
+                .child(network_info("通告子网", if advertised.is_empty() { "无".into() } else { advertised }))
+                .child(note("100.64.0.0/10 和 *.ts.net 自动走 Tailscale。"));
             split_cards(c, routes)
         }))
         .child(card()
@@ -328,13 +343,13 @@ pub(super) fn tailnet(ui: Ui) -> View {
             if search.get() && ui.tail.get()["backendState"] == "Running" {
                 view().child(field(ui.devices, "搜索设备、系统或地址", false))
             } else {
-                view()
+                nothing()
             }
         }))
         .child(dynamic(move || {
             let t = ui.tail.get();
             let narrow = window().width < px(900.);
-            let mut list = view().gap_2();
+            let mut list = view().gap_1();
             if t.is_null() || t["readError"].is_string() {
                 return list.child(plain_header("设备", "", None)).child(note("暂无设备数据"));
             }
@@ -364,10 +379,10 @@ pub(super) fn tailnet(ui: Ui) -> View {
                 format!("{online_count} 台在线 · 共 {} 台", peers.len()), Some(row().child(disclosure(search, "搜索")).child(button("刷新", false, move || ui.refresh())))));
             if !narrow {
                 list = list.child(table_line()
-                    .child(table_cell("设备名 / 角色", ""))
-                    .child(table_cell("Tailscale IP / 系统", ""))
+                    .child(view().flex_1().child(note("设备")))
+                    .child(view().flex_1().child(note("Tailscale IP")))
                     .child(view().w(px(96.)).child(note("连接方式")))
-                    .child(view().w(px(210.)).child(note("出口节点 / 操作"))));
+                    .child(view().w(px(190.)).items_end().child(note("操作"))));
             }
             for p in peers {
                 if !["name", "fqdn", "ip", "ipv6", "os"]
@@ -379,14 +394,10 @@ pub(super) fn tailnet(ui: Ui) -> View {
                 count += 1;
                 let own = local.is_some_and(|s| std::ptr::eq(s, p));
                 let online = p["online"] == true;
-                let ip = string(p, "ip").to_owned();
-                let ipv6 = string(p, "ipv6").to_owned();
-                let exit_ip = if ip.is_empty() { ipv6.clone() } else { ip.clone() };
-                let address = if ip.is_empty() {
-                    ipv6.clone()
-                } else {
-                    ip.clone()
-                };
+                let address = match string(p, "ip") {
+                    "" => string(p, "ipv6"),
+                    ip => ip,
+                }.to_owned();
                 let name = ["name", "fqdn", "ip", "ipv6"]
                     .iter()
                     .map(|k| string(p, k))
@@ -406,35 +417,29 @@ pub(super) fn tailnet(ui: Ui) -> View {
                 for subnet in p["subnets"].as_array().into_iter().flatten().filter_map(Value::as_str) {
                     role.push_str(&format!(" · {subnet}"));
                 }
-                let path = if own { "本机" } else if !online { "离线" }
-                    else if !string(p, "curAddr").is_empty() { "直连" }
-                    else if p["relayed"] == true { "中继" }
-                    else { "在线" };
                 let mut connection = view().w(px(96.)).gap_1()
-                    .child(badge(path, if online { Tone::Green } else { Tone::Slate }, false));
+                    .child(peer_path(p));
                 if online && !own {
                     if let Some(last) = measured[address.as_str()].as_str() {
                         connection = connection.child(note(last.to_owned()));
                     }
                 }
-                let device = table_line()
-                    .bg(move || if selected { tone_bg(Tone::Sky).opacity(0.10) } else { token_color("surface") })
+                let device = view().flex_row().items_center().gap_2()
                     .child(table_cell(&name, &role))
                     .child(table_cell(&address, string(p, "os")))
                     .child(connection);
                 let mut actions = row();
                 if !address.is_empty() {
-                    let address = address.clone();
-                    actions = actions.child(button("复制", false, move || {
-                        ui.copy(address.clone())
+                    let copy_ip = address.clone();
+                    actions = actions.child(row_action("复制", &address, move || {
+                        ui.copy(copy_ip.clone())
                     }));
                 }
-                if !own && online && (!ip.is_empty() || !ipv6.is_empty()) {
-                    let target = if ip.is_empty() { ipv6 } else { ip };
-                    let label_ip = target.clone();
-                    actions = actions.child(button("测试", false, move || {
+                if !own && online && !address.is_empty() {
+                    let target = address.clone();
+                    actions = actions.child(row_action("测试", &name, move || {
                         let ip = target.clone();
-                        let label = label_ip.clone();
+                        let label = target.clone();
                         ui.request(
                             "/api/v1/tailscale/ping",
                             json!({"target": ip, "ip": ip}),
@@ -462,17 +467,20 @@ pub(super) fn tailnet(ui: Ui) -> View {
                         );
                     }));
                 }
-                if !own && (selected || (online && p["exitNodeOption"] == true && !exit_ip.is_empty())) {
-                    actions = actions.child(button(if selected { "取消出口" } else { "设为出口" }, selected, move || {
-                        let value = if selected { "" } else { exit_ip.as_str() };
+                if !own && (selected || (online && p["exitNodeOption"] == true && !address.is_empty())) {
+                    actions = actions.child(row_action(if selected { "取消出口" } else { "设为出口" }, &name, move || {
+                        let value = if selected { "" } else { address.as_str() };
                         update_tail_route(ui, json!({"exitNode": value}));
                     }));
                 }
-                list = if narrow {
-                    list.child(device).child(actions)
+                let line = table_line()
+                    .bg(move || if selected { theme().accent } else { theme().card });
+                let content = if narrow {
+                    view().flex_1().min_w(px(0.)).gap_2().child(device).child(actions.justify_end())
                 } else {
-                    list.child(device.child(actions.w(px(210.))))
+                    device.flex_1().min_w(px(0.)).child(actions.w(px(190.)).justify_end())
                 };
+                list = list.child(line.child(content));
             }
             if count == 0 {
                 list.child(dashed_note("未找到设备"))

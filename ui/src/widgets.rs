@@ -7,6 +7,34 @@ pub(crate) fn nothing() -> View {
     view().absolute()
 }
 
+pub(crate) fn status_label(label: &'static str, tone: Tone) -> View {
+    row().gap_1p5()
+        .child(view().size(px(7.)).rounded_full().bg(move || tone_bg(tone)))
+        .child(text(label).text_xs().text_color(|| theme().foreground))
+}
+
+/// A compact action for repeated rows. Include the target in its spoken name.
+pub(crate) fn row_action(label: &'static str, target: &str, click: impl Fn() + 'static) -> View {
+    view().child(
+        nsh_base::button()
+            .accessibility_label(format!("{label} {target}"))
+            .on_press(move |_: &()| click())
+            .h(px(30.))
+            .px_2()
+            .items_center()
+            .justify_center()
+            .rounded_md()
+            .border(px(1.))
+            .border_color(|| theme().border)
+            .bg(|| theme().card)
+            .transition_colors()
+            .hover(|s| s.bg(|| theme().secondary))
+            .active(|s| s.bg(|| theme().accent))
+            .focus_visible(|s| s.border_color(|| theme().ring))
+            .child(text(label).text_xs().text_color(|| theme().foreground)),
+    )
+}
+
 /// An on/off setting that applies at once.
 pub(crate) fn toggle(on: bool, label: impl Into<String>, click: impl Fn() + 'static) -> View {
     let label = label.into();

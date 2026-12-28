@@ -603,10 +603,11 @@ impl TailscaleManager {
             base.insert("directWarning".into(), json!(warning));
         }
 
+        let exit = body["exitNode"].as_str().unwrap_or_default();
         let peers: Vec<V> = obj
             .get("peers")
             .and_then(V::as_array)
-            .map(|list| list.iter().map(compat_peer).collect())
+            .map(|list| list.iter().map(|p| compat_peer(p, exit)).collect())
             .unwrap_or_default();
         let hostname = base
             .get("hostname")
@@ -911,10 +912,12 @@ impl TailscaleManager {
             } else {
                 format!("直连 · {endpoint}")
             }
-        } else if derp.is_empty() {
-            "DERP 中继".to_owned()
-        } else {
+        } else if !derp.is_empty() {
             format!("DERP · {derp}")
+        } else if body["relayed"] == true {
+            "中继".to_owned()
+        } else {
+            "路径未知".to_owned()
         };
         Ok(json!({
             "ok": body["ok"].as_bool().unwrap_or(true),
@@ -987,8 +990,14 @@ fn config_from_base(base: &Map<String, V>) -> V {
     })
 }
 
-fn compat_peer(p: &V) -> V {
+fn compat_peer(p: &V, exit: &str) -> V {
     let ips = p["ips"].as_array().cloned().unwrap_or_default();
+    // During a switch the per-peer flag can lag the exit used by the helper.
+    let selected = if exit.is_empty() {
+        p["exitNode"] == true
+    } else {
+        p["id"] == exit || ips.iter().any(|ip| ip == exit)
+    };
     let ipv4 = ips
         .iter()
         .filter_map(V::as_str)
@@ -1015,7 +1024,7 @@ fn compat_peer(p: &V) -> V {
         "os": p["os"],
         "online": p["online"] == true,
         "active": p["active"] == true,
-        "exitNode": p["exitNode"] == true,
+        "exitNode": selected,
         "exitNodeOption": p["exitNodeOption"] == true,
         "relay": p["relay"],
         "relayed": p["relayed"] == true,

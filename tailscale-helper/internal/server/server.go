@@ -149,6 +149,7 @@ type PingResponse struct {
 	IP         string  `json:"ip"`
 	LatencyMs  float64 `json:"latencyMs"`
 	Direct     bool    `json:"direct"`
+	Relayed    bool    `json:"relayed"`
 	Endpoint   string  `json:"endpoint"`
 	DERPRegion string  `json:"derpRegion"`
 	Error      string  `json:"error,omitempty"`
@@ -764,7 +765,8 @@ func (m *Manager) handlePing(w http.ResponseWriter, r *http.Request) {
 	if derpRegion == "" && res.DERPRegionID != 0 {
 		derpRegion = strconv.Itoa(int(res.DERPRegionID))
 	}
-	direct := res.Endpoint != "" && !confirmedRelay(res)
+	relayed := confirmedRelay(res)
+	direct := res.Endpoint != "" && !relayed
 	if direct {
 		m.recordDirectPing(ip)
 	}
@@ -774,6 +776,7 @@ func (m *Manager) handlePing(w http.ResponseWriter, r *http.Request) {
 		IP:         ip.String(),
 		LatencyMs:  latencyMs,
 		Direct:     direct,
+		Relayed:    relayed,
 		Endpoint:   res.Endpoint,
 		DERPRegion: derpRegion,
 	})
