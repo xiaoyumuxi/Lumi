@@ -169,6 +169,16 @@ pub(super) fn delay_action(ui: Ui, delay: Option<&Value>, name: String) -> View 
         .child(label)
 }
 
+pub(super) fn has_unmigrated_policy(data: &Value) -> bool {
+    ["groups", "ruleSets", "rules"].iter().any(|k| data["sourceStats"][*k].as_u64().unwrap_or(0) > 0)
+}
+
+#[test]
+fn migration_review_does_not_silently_discard_provider_policy() {
+    assert!(has_unmigrated_policy(&json!({"sourceStats":{"ruleSets":2}})));
+    assert!(!has_unmigrated_policy(&json!({"sourceStats":{"groups":0,"rules":0}})));
+}
+
 pub(super) fn preview_card(ui: Ui) -> View {
     let data = ui.preview.get();
     let Some(names) = data["names"].as_array() else {
@@ -188,6 +198,12 @@ pub(super) fn preview_card(ui: Ui) -> View {
         .collect();
     let mut c = card().border_color(|| theme().primary.opacity(0.5))
         .child(plain_header(format!("读取到 {} 个节点", names.len()), "还没有保存", None));
+    if has_unmigrated_policy(&data) {
+        let stats = &data["sourceStats"];
+        let count = |key: &str| stats[key].as_u64().unwrap_or(0);
+        c = c.child(warning_box(format!("仅迁移节点。原配置中的 {} 个策略组、{} 个规则集和 {} 条规则不会自动生效。导入后请在「规则」中选择分流方案。",
+            count("groups"), count("ruleSets"), count("rules"))));
+    }
     if !skipped.is_empty() || !warnings.is_empty() {
         let mut box_view = view()
             .gap_1()

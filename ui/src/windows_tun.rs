@@ -162,7 +162,7 @@ fn apply(ui: Ui, action: Action) {
             ui.message.set(if action == Action::Uninstall {
                 "已卸载 Windows TUN 服务".into()
             } else {
-                format!("服务安装成功 · {}（仅 IPv4 FakeIP）", feedback(&status).0)
+                format!("服务安装成功 · {}", feedback(&status).0)
             });
             ui.tun_service.set(status.tun_service.clone());
             ui.status.set(status);
@@ -187,8 +187,9 @@ mod tests {
             "platform":"windows","supported":true,"running":false,"canOneClickInstall":false
         }});
         assert!(toggle_action(&core(&status)).is_err());
-        status["tunService"]["installHint"] = json!("需要启用 Windows UAC 管理员确认");
-        assert_eq!(toggle_action(&core(&status)), Err("需要启用 Windows UAC 管理员确认"));
+        let hint = "Windows 管理员提升设置为「无需提示」。请让管理员恢复 UAC 确认提示后再授权安装 TUN 服务。";
+        status["tunService"]["installHint"] = json!(hint);
+        assert_eq!(toggle_action(&core(&status)), Err(hint));
         status["tunService"]["canOneClickInstall"] = json!(true);
         assert_eq!(toggle_action(&core(&status)), Ok(Action::Install));
         status["tunService"]["running"] = json!(true);

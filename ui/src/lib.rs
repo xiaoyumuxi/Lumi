@@ -7,6 +7,8 @@ mod prefs;
 mod state;
 mod widgets;
 mod windows_tun;
+#[cfg(windows)]
+mod windows_entry;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 mod updates;
 
@@ -88,6 +90,8 @@ pub fn App() -> impl IntoElement {
     // A user close takes the window out of the tree; the app keeps running
     // (explicit quit mode), so the dock icon, tray and shortcut reopen it by
     // setting this back to open.
+    #[cfg(windows)]
+    windows_entry::redirect_standalone_runner();
     let window_open = signal(true);
     if is_desktop() {
         desktop_shell::bind_main_window(window_open);
@@ -882,6 +886,10 @@ fn sidebar_footer_body(ui: Ui) -> View {
             } else {
                 "仅 Tailscale · 直连"
             }
+        } else if status.read_error.is_some() {
+            "订阅状态未知"
+        } else if status.loading() {
+            "正在读取订阅…"
         } else if active_id.is_empty() {
             "未选择订阅"
         } else {

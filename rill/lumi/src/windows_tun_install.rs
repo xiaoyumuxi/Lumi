@@ -162,6 +162,18 @@ fn wide(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain([0]).collect()
 }
 
+#[cfg(any(windows, test))]
+fn check_consent(setting: &str, value: u32) -> Result<(), String> {
+    match (setting, value) {
+        ("EnableLUA", 1) | ("ConsentPromptBehaviorAdmin", 1..=5) => Ok(()),
+        ("EnableLUA", 0) => Err("Windows UAC 已关闭。请启用 UAC 后再授权安装 TUN 服务。".into()),
+        ("ConsentPromptBehaviorAdmin", 0) => Err(
+            "Windows 管理员提升设置为「无需提示」。请让管理员恢复 UAC 确认提示后再授权安装 TUN 服务。".into(),
+        ),
+        _ => Err(format!("无法识别 Windows UAC 策略 {setting}，不能确认管理员授权方式")),
+    }
+}
+
 #[cfg(windows)]
 fn caller() -> Result<String, String> {
     // Capture TokenUser BEFORE elevation, not the account entered at the
@@ -185,7 +197,13 @@ fn caller() -> Result<String, String> {
         {
             return Err("请以普通桌面用户运行 Lumi 并通过 UAC 授权".into());
         }
-        for key in [w!("EnableLUA"), w!("ConsentPromptBehaviorAdmin")] {
+        for (key, setting) in [
+            (w!("EnableLUA"), "EnableLUA"),
+            (
+                w!("ConsentPromptBehaviorAdmin"),
+                "ConsentPromptBehaviorAdmin",
+            ),
+        ] {
             let mut value = 0u32;
             let mut len = 4;
             if RegGetValueW(
@@ -197,10 +215,12 @@ fn caller() -> Result<String, String> {
                 (&raw mut value).cast(),
                 &mut len,
             ) != ERROR_SUCCESS
-                || value == 0
             {
-                return Err("需要启用 Windows UAC 管理员确认".into());
+                return Err(format!(
+                    "无法读取 Windows UAC 策略 {setting}，不能确认管理员授权方式"
+                ));
             }
+            check_consent(setting, value)?;
         }
         // TOKEN_USER followed by a variable-length SID, pointer-aligned.
         let mut data = [0usize; 32];
@@ -766,6 +786,20 @@ try {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uac_requires_explicit_consent() {
+        let lua = "EnableLUA";
+        let admin = "ConsentPromptBehaviorAdmin";
+        assert!(check_consent(lua, 0).unwrap_err().contains("已关闭"));
+        assert!(check_consent(admin, 0).unwrap_err().contains("无需提示"));
+        assert!(check_consent(lua, 1).is_ok());
+        for policy in 1..=5 {
+            assert!(check_consent(admin, policy).is_ok());
+        }
+        assert!(check_consent(lua, 2).is_err());
+        assert!(check_consent(admin, 6).is_err());
+    }
 
     #[test]
     fn release_identity_is_optional() {

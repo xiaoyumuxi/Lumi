@@ -112,9 +112,9 @@ pub(super) fn settings(ui: Ui) -> View {
                     })))
         }));
     let (tun_title, tun_description) = if cfg!(windows) {
-        ("Windows TUN（仅 IPv4 FakeIP）", "仅处理 IPv4 FakeIP 地址范围内的流量，不接管默认路由或 IPv6。")
+        ("Windows TUN", "接管 IPv4 FakeIP；新版服务可接管未被其他网卡占用的内置 Tailscale 设备地址（TCP，UDP 需新版组网助手）。不接管默认路由或 IPv6。")
     } else {
-        ("TUN 全局接管（增强模式）", "把整台电脑的网络流量都接过来，适合终端、游戏等不认系统代理的软件")
+        ("TUN 模式", "通过 FakeIP 接管域名流量，启用内置组网分流时另接管 Tailscale IPv4 网段。不替换系统默认路由。")
     };
     let tun_card = group(tun_title, tun_description, None)
                 .child(dynamic(move || {

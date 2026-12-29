@@ -682,7 +682,7 @@ impl TailscaleManager {
         base.insert("message".into(), json!(message));
         base.insert("config".into(), config_from_base(base));
 
-        let subnets: Vec<String> = base
+        let mut subnets: Vec<String> = base
             .get("advertisedSubnets")
             .and_then(V::as_array)
             .map(|list| {
@@ -693,7 +693,15 @@ impl TailscaleManager {
             })
             .unwrap_or_default();
         let mut st = self.lock();
-        let changed = st.config.enabled && st.running && st.advertised_subnets != subnets;
+        if st.socks.map(|a| a.to_string()).as_deref() != base.get("socksAddr").and_then(V::as_str) {
+            return false;
+        }
+        subnets.sort_unstable();
+        subnets.dedup();
+        let changed = st.config.enabled
+            && st.running
+            && st.config.accept_routes
+            && st.advertised_subnets != subnets;
         st.advertised_subnets = subnets;
         changed
     }
@@ -713,6 +721,59 @@ impl TailscaleManager {
         let accept_changed = next.accept_routes != prev_cfg.accept_routes;
         let exit_changed = next.exit_node != prev_cfg.exit_node;
         let prefs_changed = hostname_changed || accept_changed || exit_changed;
+        if next.enabled && was_running && !control_changed && prefs_changed && !self.dry_run() {
+            let (control, token) = {
+                let st = self.lock();
+                (
+                    st.control.ok_or("内置 Tailscale 控制通道不可用")?,
+                    st.token.clone(),
+                )
+            };
+            let apply = |cfg: &Config| {
+                let mut prefs = Map::new();
+                if hostname_changed {
+                    prefs.insert("hostname".into(), json!(cfg.hostname));
+                }
+                if accept_changed {
+                    prefs.insert("acceptRoutes".into(), json!(cfg.accept_routes));
+                }
+                if exit_changed {
+                    prefs.insert("exitNode".into(), json!(cfg.exit_node));
+                }
+                control_json(
+                    control,
+                    token.clone(),
+                    "POST",
+                    "/prefs",
+                    Some(V::Object(prefs)),
+                    PREFS_TIMEOUT,
+                )
+            };
+            // The helper may have applied the change before a status read failed.
+            // Compensate on either RPC or persistence failure. Never publish the
+            // new preferences to route_config until both operations succeed.
+            let result = apply(&next).and_then(|body| {
+                save_config(&self.data_dir, &next)?;
+                Ok(body)
+            });
+            let body = match result {
+                Ok(body) => body,
+                Err(mut e) => {
+                    if apply(&prev_cfg).is_err() {
+                        e.push_str("；无法确认已恢复原设置，请重新连接 Tailscale");
+                    }
+                    self.lock().last_error = e.clone();
+                    return Err(e);
+                }
+            };
+            {
+                let mut st = self.lock();
+                st.config = next;
+                st.last_error.clear();
+            }
+            let (status, changed) = self.status_with(Some(body));
+            return Ok((status, changed || accept_changed || exit_changed));
+        }
         save_config(&self.data_dir, &next)?;
         {
             let mut st = self.lock();
@@ -735,36 +796,7 @@ impl TailscaleManager {
             }
             route_changed = true;
         } else if prefs_changed {
-            let mut prefs = Map::new();
-            if hostname_changed {
-                prefs.insert("hostname".into(), json!(next.hostname));
-            }
-            if accept_changed {
-                prefs.insert("acceptRoutes".into(), json!(next.accept_routes));
-            }
-            if exit_changed {
-                prefs.insert("exitNode".into(), json!(next.exit_node));
-            }
-            if !prefs.is_empty() && !self.dry_run() {
-                let (control, token) = {
-                    let st = self.lock();
-                    (st.control, st.token.clone())
-                };
-                if let Some(control) = control {
-                    control_json(
-                        control,
-                        token,
-                        "POST",
-                        "/prefs",
-                        Some(V::Object(prefs)),
-                        PREFS_TIMEOUT,
-                    )
-                    .inspect_err(|e| {
-                        self.lock().last_error = e.clone();
-                    })?;
-                    route_changed = true;
-                }
-            }
+            route_changed = accept_changed || exit_changed;
         }
         let (status, subnets_changed) = self.status_snapshot();
         Ok((status, route_changed || subnets_changed))
@@ -1611,6 +1643,40 @@ mod tests {
         find_binary: || None,
         keep_enabled: false,
     };
+
+    #[test]
+    fn rejected_preferences_do_not_become_the_new_baseline() {
+        let dir = env::temp_dir().join(format!("lumi-prefs-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let manager = TailscaleManager::with_options(dir.clone(), false, None);
+        let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        {
+            let mut st = manager.lock();
+            st.config.enabled = true;
+            st.running = true;
+            st.control = Some(socket.local_addr().unwrap());
+            save_config(&dir, &st.config).unwrap();
+        }
+        let server = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let (mut stream, _) = socket.accept().unwrap();
+                let mut input = [0; 4096];
+                let _ = stream.read(&mut input).unwrap();
+                stream
+                    .write_all(b"HTTP/1.1 502 Error\r\nContent-Length: 2\r\n\r\n{}")
+                    .unwrap();
+            }
+        });
+        for _ in 0..2 {
+            let update = parse_config_body(&json!({"exitNode":"100.64.0.9"})).unwrap();
+            assert!(manager.apply_config(update).is_err());
+            assert!(manager.lock().config.exit_node.is_empty());
+            assert!(load_config(&dir, &HOST).exit_node.is_empty());
+        }
+        server.join().unwrap();
+        manager.lock().control = None;
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn startup_diagnostics_are_bounded_and_never_echo_helper_output() {

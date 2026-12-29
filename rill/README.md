@@ -20,7 +20,7 @@ Rill 与 Lumi 同仓维护，可独立构建和测试。桌面开发启动器默
 | [src/flow.rs](src/flow.rs) | `FlowManager`：TCP/UDP 选路、连接追踪与计量，UDP 会话复用、取消和回收 |
 | [src/outbound](src/outbound/) | 通用模型、协议驱动（Direct / VLESS / HY2 / SS / Trojan / VMess / SOCKS5）、工厂和动态模块适配 |
 | [lumi](lumi/) | 桌面后台服务（`lumi-core`）：配置、订阅、规则集、Worker、API、系统代理、TUN 服务与 Tailscale 管理 |
-| [tun-helper](tun-helper/) | 桌面特权 TUN 助手（`lumi-tun-helper`）：macOS `utun` 与 Windows Wintun（仅 IPv4 FakeIP） |
+| [tun-helper](tun-helper/) | 桌面特权 TUN 助手（`lumi-tun-helper`）：macOS `utun` 与 Windows Wintun（IPv4 FakeIP 和内置 Tailscale 设备路由） |
 | [mobile](mobile/) | Android arm64 Rust VPN 适配层：将 `VpnService` 的 TUN 文件描述符接入 Rill Flow 层 |
 | [types](types/) | 守护进程和 Android 核心告诉界面的状态、设置与订阅摘要的类型 |
 | [loader](loader/) · [sdk](sdk/) · [modules](modules/) · [tools](tools/) | （[已冻结](MODULES.md)）ABI v3 验签加载、模块 SDK、独立动态库（`direct` / `vless` / `hy2` / `ss`）和构建验证工具 |
@@ -112,7 +112,7 @@ cargo run --locked -- --preset presets/socks5-hy2.json --server node.example:443
 | `ss` / `shadowsocks` | `RILL_SS_PASSWORD` | AEAD：`aes-256-gcm` / `aes-128-gcm` / `chacha20-poly1305`，支持 TCP 与 UDP |
 | `trojan` | `RILL_TROJAN_PASSWORD` | TLS 或 WSS；TLS 下支持 TCP/UDP，WebSocket 下禁用 UDP |
 | `vmess` | `RILL_VMESS_UUID` | 仅 AEAD（`auto` / `aes-128-gcm` / `chacha20-poly1305` / `none`），可选 `--tls` 或 WSS；WebSocket 下禁用 UDP |
-| `socks5` / `tailscale` | 无 | 仅限回环地址、无认证的 SOCKS5（TCP），用于连接本机 Tailscale / tsnet 入口 |
+| `socks5` / `tailscale` | 无 | 仅限回环地址的无认证 SOCKS5；新版内置 tsnet 助手支持 TCP 和 IPv4 UDP。UDP 每个目标单独关联，固定来源端口，不支持分片，不回退系统直连 |
 
 ```sh
 # 在 rill/ 下，二选一
@@ -150,6 +150,10 @@ curl --proxy socks5h://127.0.0.1:1080 --noproxy '' --max-time 20 https://service
 客户端必须支持 SOCKS5 UDP ASSOCIATE，并在使用期间保持 TCP 控制连接。只接受控制连接对端的回环地址，按声明端口或首个合法报文锁定发送端口。丢弃 SOCKS 碎片，不支持 BIND。Direct 每目标一个 UDP socket；VLESS 使用标准命令 0x02，每目标一条带长度帧的 TCP 流，不是 XUDP；HY2 使用原生多目标 UDP 会话，要求上游启用 UDP。关联成功只表示本地中继就绪，上游失败不回退直连。
 
 最多同时 128 个关联。Direct 和 VLESS 每关联最多 64 个目标，全局最多 512 条目标流，每流排队 8 包，超限丢包。目标流和 HY2 上游 UDP 会话空闲约 60 秒回收，控制连接关闭释放关联。
+
+### Windows IPv4 数据面验收
+
+在仓库根目录运行 `packaging/verify-windows-network.ps1`。该脚本构建真实 Rill 和临时双节点 tsnet 测试网络，使用内存设备代替 Wintun，验证 DNS、FakeIP、设备 IP、MagicDNS、TCP 和 UDP。可加 `-WindowsDnsClient`，临时在未占用的 `127.0.0.2:53/TCP` 上使用 Windows `Resolve-DnsName` 显式查询。路由检查只读；不安装服务、不改系统 DNS、路由或订阅。测试不覆盖系统自动选择 DNS、Wintun 驱动、实际公网出口或默认路由接管。
 
 ## 实现边界
 

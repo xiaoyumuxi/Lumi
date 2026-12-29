@@ -8,7 +8,7 @@ use netstack_smoltcp::{
 use rill::socks::Target;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{Arc, Mutex},
@@ -48,10 +48,29 @@ pub trait PacketIo: Sync + Send {
 /// Rill restores TCP targets itself, but UDP ASSOCIATE only restores the
 /// sender hint. Never hand a synthetic address to a UDP driver as a real IP.
 /// Learn only exact Rill-generated A replies, not arbitrary upstream records.
+#[derive(Default)]
+struct Names {
+    values: HashMap<Ipv4Addr, String>,
+    order: VecDeque<Ipv4Addr>,
+}
+impl Names {
+    fn remember(&mut self, ip: Ipv4Addr, name: String, capacity: usize) {
+        if !self.values.contains_key(&ip) {
+            if self.values.len() >= capacity
+                && let Some(old) = self.order.pop_front()
+            {
+                self.values.remove(&old);
+            }
+            self.order.push_back(ip);
+        }
+        self.values.insert(ip, name);
+    }
+}
+
 #[derive(Default, Clone)]
 struct FakeDns {
     peer: Option<Ipv4Addr>,
-    names: Arc<Mutex<HashMap<Ipv4Addr, String>>>,
+    names: Arc<Mutex<Names>>,
 }
 impl FakeDns {
     fn answer(&self, query: &[u8], answer: Vec<u8>) -> Vec<u8> {
@@ -83,15 +102,19 @@ impl FakeDns {
             if matches!(octets, [198, 18 | 19, _, _]) && answer == wire::build_a_response(&q, ip, 1)
             {
                 let mut names = self.names.lock().unwrap_or_else(|e| e.into_inner());
-                if names.len() >= rill::dns::FakeIpPool::DEFAULT_CAPACITY
-                    && !names.contains_key(&ip)
-                {
-                    names.clear()
-                }
-                names.insert(ip, q.qname);
+                names.remember(ip, q.qname, rill::dns::FakeIpPool::DEFAULT_CAPACITY);
             }
         }
         answer
+    }
+    fn udp_answer(&self, query: &[u8], answer: Vec<u8>, mtu: u16) -> Vec<u8> {
+        use rill::dns::wire;
+        if answer.len() + 28 > usize::from(mtu)
+            && let Ok(q) = wire::parse_query(query)
+        {
+            return wire::build_truncated(&q);
+        }
+        self.answer(query, answer)
     }
     fn udp_target(&self, dst: SocketAddr) -> Option<Target> {
         if self.peer.is_none() {
@@ -100,10 +123,18 @@ impl FakeDns {
         let IpAddr::V4(ip) = dst.ip() else {
             return None;
         };
+        // The Windows stack filter admits CGNAT only for an owned /32.
+        // A real device address has no synthetic DNS mapping. All other
+        // non-mapped addresses still fail closed below.
+        #[cfg(windows)]
+        if lumi_tun_helper::windows_routes::device(ip) {
+            return Some(Target::from(dst));
+        }
         let domain = self
             .names
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .values
             .get(&ip)?
             .clone();
         Some(Target {
@@ -130,6 +161,8 @@ fn incomplete_udp(ip: &[u8]) -> bool {
 }
 
 pub struct Plane {
+    #[cfg(windows)]
+    pub(crate) peers: crate::windows::peers::Peers,
     dns: FakeDns,
     config: DataPlaneConfig,
     stack: netstack_smoltcp::Stack,
@@ -144,19 +177,32 @@ impl Plane {
     }
     #[cfg(any(windows, test))]
     pub fn for_fakeip(config: DataPlaneConfig, plan: crate::transaction::Plan) -> io::Result<Self> {
+        #[cfg(windows)]
+        let peers = crate::windows::peers::Peers::default();
+        #[cfg(windows)]
+        let allowed = peers.clone();
         let builder = StackBuilder::default().add_ip_filter_fn(move |src, dst| {
             let IpAddr::V4(ip) = *dst else { return false };
-            *src == plan.local
-                && (u32::from(ip) ^ u32::from(plan.network)) >> (32 - plan.prefix) == 0
+            if *src != plan.local {
+                return false;
+            }
+            #[cfg(windows)]
+            if lumi_tun_helper::windows_routes::device(ip) {
+                return allowed.owns(ip);
+            }
+            (u32::from(ip) ^ u32::from(plan.network)) >> (32 - plan.prefix) == 0
         });
-        Self::build(
+        let plane = Self::build(
             config,
             builder,
             FakeDns {
                 peer: Some(plan.dns),
                 ..Default::default()
             },
-        )
+        )?;
+        #[cfg(windows)]
+        let plane = Self { peers, ..plane };
+        Ok(plane)
     }
     fn build(config: DataPlaneConfig, builder: StackBuilder, dns: FakeDns) -> io::Result<Self> {
         let (stack, Some(runner), Some(udp), Some(tcp)) = builder
@@ -171,6 +217,8 @@ impl Plane {
         };
 
         Ok(Self {
+            #[cfg(windows)]
+            peers: Default::default(),
             config,
             stack,
             runner,
@@ -187,6 +235,7 @@ impl Plane {
             udp,
             tcp,
             dns,
+            ..
         } = self;
         let (mut sink, mut packets) = stack.split();
         let (udp_read, mut udp_write) = udp.split();
@@ -196,7 +245,7 @@ impl Plane {
         tokio::select! {
             result = runner => result,
             result = serve_tcp(tcp, mixed_port, dns_port,dns.clone()) => result,
-            result = serve_udp(udp_read, mixed_port, dns_port, replies,dns.clone()) => result,
+            result = serve_udp(udp_read, mixed_port, dns_port, replies,dns.clone(),config.mtu) => result,
             result = async {
                 while let Some(msg) = reply_queue.recv().await {
                     if udp_write.send(msg).await.is_err() {
@@ -272,6 +321,7 @@ async fn serve_udp(
     dns_port: u16,
     replies: mpsc::Sender<UdpMsg>,
     dns: FakeDns,
+    mtu: u16,
 ) -> io::Result<()> {
     let mut tasks: JoinSet<()> = JoinSet::new();
     #[allow(clippy::type_complexity)]
@@ -295,7 +345,7 @@ async fn serve_udp(
                         if let Ok(answer) =
                             forward_dns_packet(upstream_dns, &query, DNS_FORWARD_TIMEOUT).await
                         {
-                            let _ = replies.send((dns.answer(&query,answer), dst, src)).await;
+                            let _ = replies.send((dns.udp_answer(&query,answer,mtu), dst, src)).await;
                         }
                     });
                     continue;
@@ -392,6 +442,29 @@ mod tests {
     const A: &[u8] =
         b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x04lumi\x07invalid\x00\x00\x01\x00\x01";
     #[test]
+    fn bounded_names_evict_only_the_oldest_mapping() {
+        let mut names = Names::default();
+        let ip = |n| Ipv4Addr::new(198, 18, 0, n);
+        for n in [3, 4, 4, 5] {
+            names.remember(ip(n), n.to_string(), 2);
+        }
+        assert_eq!(names.order.len(), 2);
+        assert!(!names.values.contains_key(&ip(3)));
+        assert_eq!(names.values[&ip(4)], "4");
+        assert_eq!(names.values[&ip(5)], "5");
+    }
+
+    #[test]
+    fn dns_over_mtu_requests_tcp_retry() {
+        let dns = FakeDns::default();
+        let q = wire::parse_query(A).unwrap();
+        let large = vec![0; 1473];
+        assert_eq!(dns.udp_answer(A, large, 1500), wire::build_truncated(&q));
+        let fits = vec![0; 1472];
+        assert_eq!(dns.udp_answer(A, fits.clone(), 1500), fits);
+    }
+
+    #[test]
     fn synthetic_answers_only_and_no_unknown_udp_fallback() {
         let dns = FakeDns {
             peer: Some(Ipv4Addr::new(198, 18, 0, 2)),
@@ -426,6 +499,9 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    mod e2e;
+
     #[tokio::test]
     async fn raw_ip_dns_then_socks_udp_roundtrip_and_device_eof() -> io::Result<()> {
         use crate::udp_test::{Route, assert_packet, packet};
@@ -436,6 +512,7 @@ mod tests {
             mixed_port: route.mixed_port,
             dns_port: upstream.local_addr()?.port(),
             fake_ip_range: "198.18.0.0/15".into(),
+            tailnet: false,
             mtu: 1500,
         };
         let plan = Plan::new(&params).unwrap();

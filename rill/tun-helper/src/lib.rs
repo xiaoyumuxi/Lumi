@@ -20,6 +20,9 @@ use tokio::{
     time::timeout,
 };
 
+#[cfg(windows)]
+pub mod windows_routes;
+
 pub const SERVICE_LABEL: &str = "com.lumi.tun";
 pub const PLIST_PATH: &str = "/Library/LaunchDaemons/com.lumi.tun.plist";
 pub const DEFAULT_SOCKET: &str = "/var/run/lumi-tun.sock";
@@ -89,6 +92,7 @@ pub struct StartParams {
     pub dns_port: u16,
     pub fake_ip_range: String,
     pub mtu: u16,
+    pub tailnet: bool,
 }
 
 impl StartParams {
@@ -133,6 +137,10 @@ impl StartParams {
             mixed_port,
             dns_port,
             fake_ip_range: range,
+            tailnet: match value.get("tailnet") {
+                Some(v) => v.as_bool().ok_or("无效的 Tailscale 路由开关")?,
+                None => true, // legacy macOS core always requests the CGNAT route
+            },
             mtu,
         })
     }
@@ -244,6 +252,13 @@ pub fn route_plan(utun: &str, fake_ip_range: &str, mtu: u16) -> Result<Vec<Vec<S
             utun.into(),
         ],
     ])
+}
+
+/// Apply the same ownership decision to setup and cleanup on macOS.
+pub fn restrict_tailnet(plan: &mut Vec<Vec<String>>, enabled: bool) {
+    if !enabled {
+        plan.retain(|cmd| !cmd.iter().any(|v| v == TAILSCALE_CGNAT_CIDR));
+    }
 }
 
 pub fn route_cleanup_plan(utun: &str, fake_ip_range: &str) -> Result<Vec<Vec<String>>, String> {
@@ -633,7 +648,7 @@ pub const WINTUN_AMD64_SHA256: &str =
 
 pub fn windows_install_plan() -> Value {
     json!({
-        "title": "Windows 10 19041+ x64，管理员 Windows PowerShell 手动安装（仅 IPv4 FakeIP）",
+        "title": "Windows 10 19041+ x64，管理员 Windows PowerShell 手动安装（IPv4）",
         "commands": [
             r"# 请先用桌面用户运行 whoami /user，记录本人 SID。管理员新建 C:\Program Files\LumiTun；仅 SYSTEM 和管理员可写，拒绝链接、重解析点、已有不可信目录。",
             r"# 放入经独立可信发布摘要或签名验证的 lumi-tun-helper.exe，不能验证时停止。不要提权运行下载目录、应用目录或开发目录中的程序。",
@@ -686,7 +701,7 @@ pub fn print_install_plan(binary: &str, listen: Option<&str>) -> String {
         let plan = windows_install_plan();
         for key in ["commands", "uninstallCommands"] {
             out.push_str(if key == "commands" {
-                "Windows 10 19041+ x64 管理员 Windows PowerShell 安装（仅 IPv4 FakeIP）:\n"
+                "Windows 10 19041+ x64 管理员 Windows PowerShell 安装（IPv4）:\n"
             } else {
                 "\n卸载:\n"
             });
@@ -754,6 +769,37 @@ mod tests {
             parse_http_request(b"POST /start HTTP/1.1\r\nContent-Length: 10\r\n\r\n{}").is_err()
         );
         assert!(parse_http_request(b"broken").is_err());
+    }
+
+    #[test]
+    fn mac_setup_and_cleanup_respect_tailnet_ownership() {
+        for mut commands in [
+            route_plan("utun4", DEFAULT_FAKEIP_RANGE, 1500).unwrap(),
+            route_cleanup_plan("utun4", DEFAULT_FAKEIP_RANGE).unwrap(),
+        ] {
+            restrict_tailnet(&mut commands, true);
+            assert_eq!(commands.len(), 3);
+            restrict_tailnet(&mut commands, false);
+            assert_eq!(commands.len(), 2);
+            assert!(!commands.iter().flatten().any(|s| s == TAILSCALE_CGNAT_CIDR));
+            assert!(commands.iter().flatten().any(|s| s == DEFAULT_FAKEIP_RANGE));
+        }
+    }
+
+    #[test]
+    fn tailnet_flag_is_explicit_and_backwards_compatible() {
+        let parse = |v: Value| StartParams::from_json(&v.to_string());
+        assert!(
+            parse(json!({"mixedPort":7890,"dnsPort":5353}))
+                .unwrap()
+                .tailnet
+        );
+        assert!(
+            !parse(json!({"mixedPort":7890,"dnsPort":5353,"tailnet":false}))
+                .unwrap()
+                .tailnet
+        );
+        assert!(parse(json!({"mixedPort":7890,"dnsPort":5353,"tailnet":"false"})).is_err());
     }
 
     #[test]

@@ -131,6 +131,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         res = server => res,
         res = shutdown => res,
         _ = api::schedule_subscriptions(shared.clone()) => Ok(()),
+        _ = tailscale::maintain_routes(shared.clone()) => Ok(()),
     };
     shared.lock().await.stop().await?;
     result?;

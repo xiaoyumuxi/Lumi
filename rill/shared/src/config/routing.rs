@@ -25,6 +25,10 @@ pub(super) fn tailscale_socks_valid(addr: &str) -> bool {
         .is_ok_and(|socket| socket.ip().is_loopback() && socket.port() != 0)
 }
 
+pub fn tailnet_rule_count(ts: &TailscaleRouteConfig) -> usize {
+    tailscale_rule_values(ts).len()
+}
+
 pub(super) fn tailscale_rule_values(ts: &TailscaleRouteConfig) -> Vec<Value> {
     let mut rules = vec![
         json!({"type": "IP-CIDR", "payload": "100.64.0.0/10", "target": TAILSCALE_OUTBOUND}),
@@ -262,6 +266,15 @@ pub(super) fn profile_route<'a>(
     }
     let preference = injection_override(active(settings, profiles)?)?;
     Ok(route.filter(|ts| ts.applies_to(preference)))
+}
+
+/// Match the same profile override as the worker, not merely a running helper.
+pub fn injects_tailnet(
+    settings: &Value,
+    profiles: &[Value],
+    route: Option<&TailscaleRouteConfig>,
+) -> bool {
+    profile_route(settings, profiles, route).is_ok_and(|r| r.is_some())
 }
 
 /// Routing document the worker actually runs for these settings. In

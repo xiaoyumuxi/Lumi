@@ -25,6 +25,8 @@ On desktop and Android, open **Rules → Per-protocol routing**. In rule mode, a
 
 `lumi-shared` handles JSON storage, routing updates and plan compilation. Rill compiles predicates to in-memory `.rrs` before publishing a plan, without creating files per rule. Actions and first-match order belong to the plan, not the protocol drivers. Readers accept v1/v2; ordinary sets still use v2 and NETWORK/MATCH use v3. On Android, paste text, an HTTPS URL or a `base64:`-prefixed `.rrs` under Rules. Tap a set to add a RULE-SET reference before MATCH. Refresh remote sets manually. Copy a policy to set a default or bind it to the active subscription (bindings take precedence). Mobile backups include custom sets as local copies without their download URLs.
 
+**Windows TUN installation:** Launch Lumi as a normal desktop process with the matching x64 helper and official Wintun library. One-click installation still requires Windows consent. If UAC is off or administrator elevation is set to proceed without prompting, Lumi refuses installation and does not change system policy. A running service does not by itself indicate an active tunnel.
+
 **Flow management:** Android TUN and desktop SOCKS5 rule mode share routing, tracking and UDP session management in Rill. Each ingress reuses sessions by source and original destination and supports multiple replies. Rule or node changes invalidate UDP sessions, while established TCP connections keep their original outbound. Unsupported or failed UDP proxy flows never fall back to direct. Desktop global mode still uses driver-managed UDP associations.
 
 ## Protocols and import formats
@@ -40,7 +42,7 @@ These are Rill outbounds. Desktop HTTP (plain forwarding & CONNECT), SOCKS5 and 
 | VMess | ✓ | Native transport | AEAD (alterId = 0), TLS, WS, gRPC; no UDP over WS or gRPC |
 | WireGuard (experimental) | ✓ | ✓ | Single peer, IPv4 / IPv6, PSK, AllowedIPs, MTU (1280–9000), keepalive, in-tunnel DNS |
 | Direct | ✓ | ✓ | Built-in route, not an imported node |
-| SOCKS5 | ✓ | — | Loopback only, for the local Tailscale helper |
+| SOCKS5 | ✓ | IPv4 | Loopback only. UDP requires the updated Tailscale helper, one destination per association; no fragmentation |
 
 | Format | Entry point | Supported content |
 | --- | --- | --- |
@@ -84,7 +86,7 @@ Sustained TCP problems trigger paired HTTPS HEAD checks to fixed Apple and Cloud
 | [rill/src/flow.rs](rill/src/flow.rs) | `FlowManager`: TCP/UDP routing, connection tracking, traffic accounting and UDP session reuse and cleanup |
 | [rill/shared/](rill/shared/) | `lumi-shared`: configuration validation, subscriptions, node conversion and routing configuration for desktop and Android |
 | [rill/lumi/](rill/lumi/) | Desktop adapter (`lumi-core`): workers, HTTP API, persistence and OS integration |
-| [rill/tun-helper/](rill/tun-helper/) | Privileged desktop TUN helper (`lumi-tun-helper`): macOS `utun` and Windows Wintun (IPv4 FakeIP only) |
+| [rill/tun-helper/](rill/tun-helper/) | Privileged desktop TUN helper (`lumi-tun-helper`): macOS `utun` and Windows Wintun (IPv4 FakeIP and embedded Tailscale device routes) |
 | [rill/modules/](rill/modules/) | Signed dynamic outbound modules (`direct` / `vless` / `hy2` / `ss`) |
 | [rill/mobile/](rill/mobile/) | Android arm64 Rust VPN adapter: connects the `VpnService` TUN file descriptor to Rill’s Flow layer |
 | [tailscale-helper/](tailscale-helper/) | Embedded userspace Tailscale helper (`lumi-tailscale`, Go `tsnet`) |

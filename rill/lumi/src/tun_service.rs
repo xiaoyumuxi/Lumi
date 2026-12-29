@@ -425,6 +425,18 @@ impl TunServiceClient {
             } else {
                 "Windows TUN 服务运行中，隧道未启用"
             });
+            let mut message = message.to_owned();
+            if active && let Ok(reply) = &health {
+                let managed = reply["managedPeers"].as_u64().unwrap_or(0);
+                let skipped = reply["skippedPeers"].as_u64().unwrap_or(0);
+                if managed + skipped > 0 {
+                    message.push_str(&format!(
+                        " · 组网 IPv4 路由：已接管 {managed} 台，系统已有路由或未接管 {skipped} 台"
+                    ));
+                } else if reply.get("managedPeers").is_none() {
+                    message.push_str(" · 旧版服务不支持设备路由，请更新 TUN 服务");
+                }
+            }
             let preflight = windows_install::available();
             let available = preflight.is_ok();
             let unsigned = windows_install::unsigned();
@@ -491,8 +503,19 @@ impl TunServiceClient {
         }))
     }
 
-    pub fn start(
+    #[cfg(windows)]
+    pub(crate) fn set_peers(peers: &[std::net::Ipv4Addr]) -> Result<(), String> {
+        platform_request("POST", "/peers", Some(&json!({"peers": peers}))).map(drop)
+    }
+
+    #[cfg(test)]
+    pub fn start(&self, mixed: u16, dns: u16, range: &str) -> Result<StartState, String> {
+        self.start_with_routes(false, mixed, dns, range)
+    }
+
+    pub fn start_with_routes(
         &self,
+        tailnet: bool,
         mixed_port: u16,
         dns_port: u16,
         fake_ip_range: &str,
@@ -526,6 +549,7 @@ impl TunServiceClient {
             "mixedPort": params.mixed_port,
             "dnsPort": params.dns_port,
             "fakeIpRange": params.fake_ip_range,
+            "tailnet": tailnet,
         });
         // Engine launches Rill only after this call. Preparing must not be
         // mistaken for a working tunnel; /health owns the active transition.

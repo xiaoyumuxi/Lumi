@@ -13,13 +13,6 @@ pub struct Plan {
 }
 
 impl Plan {
-    // Default and broad uplink routes are expected; never shadow an existing
-    // FakeIP prefix, including a single host exception inside our range.
-    pub fn conflicts(self, destination: Ipv4Addr, prefix: u8) -> bool {
-        let common = prefix.min(self.prefix);
-        common >= 15 && (u32::from(destination) ^ u32::from(self.network)) >> (32 - common) == 0
-    }
-
     pub fn new(p: &StartParams) -> Result<Self, String> {
         let (network, prefix) = validate_fakeip_range(&p.fake_ip_range)?;
         // Never let a control request capture LAN, public, or loopback routes.
@@ -322,6 +315,7 @@ mod tests {
             ),
             ([198, 19, 9, 0], 24, [198, 19, 9, 1], [198, 19, 9, 2], 1500)
         );
+        #[cfg(windows)]
         for (dst, prefix, conflict) in [
             ("0.0.0.0", 0, false),
             ("198.18.0.0", 15, true),
@@ -330,7 +324,12 @@ mod tests {
             ("198.19.8.0", 24, false),
             ("198.18.0.0", 16, false),
         ] {
-            assert_eq!(plan.conflicts(dst.parse().unwrap(), prefix), conflict);
+            let row = lumi_tun_helper::windows_routes::Route {
+                ip: dst.parse().unwrap(),
+                prefix,
+                index: 1,
+            };
+            assert_eq!(row.overlaps(plan.network, plan.prefix), conflict);
         }
         for range in [
             "198.18.0.0/14",

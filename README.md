@@ -40,7 +40,7 @@
 | VMess | ✓ | 原生传输 | AEAD（alterId = 0），支持 TLS、WS、gRPC；WS / gRPC 不转发 UDP |
 | WireGuard（实验性） | ✓ | ✓ | 单 Peer，IPv4 / IPv6、PSK、AllowedIPs、MTU（1280–9000）、Keepalive、隧道内 DNS |
 | Direct | ✓ | ✓ | 内置直连路由，不是订阅节点 |
-| SOCKS5 | ✓ | — | 仅回环地址，供本地 Tailscale 助手使用 |
+| SOCKS5 | ✓ | IPv4 | 仅回环地址，UDP 需新版内置 Tailscale 助手，不支持分片 |
 
 | 导入格式 | 入口或结构 | 支持内容 |
 | --- | --- | --- |
@@ -69,6 +69,12 @@
 2. **选择节点**：启用配置后，在代理页批量测速，按延迟排序并切换节点。
 3. **开启代理**：桌面端可在仪表盘开启系统代理或 TUN（macOS 可在应用内一键安装 `lumi-tun-helper` 后台服务）；Android 首次连接时按系统提示授权 VPN。
 
+**从 Clash Verge 迁移**：请从开始菜单打开 Lumi。导入会保留兼容节点，不会原样迁移 DNS、策略组和规则；在「规则」中选择分流方案。Windows 开启 TUN 前会检查 FakeIP 冲突，不会替你关闭其他代理。请先关闭旧客户端的 TUN 或选择不重叠的受支持网段。
+
+**Windows 一键安装 TUN**：从普通桌面权限启动 Lumi，使用带有匹配助手和官方 Wintun 的 x64 安装包。点击「授权安装并启用 TUN」后仍需在 Windows 授权窗口确认。如果 UAC 已关闭，或管理员提升策略为「无需提示」，Lumi 会拒绝一键安装，不会自行更改系统策略。安装服务与隧道激活是两步，请以「TUN 已激活」为准。
+
+**桌面组网**：从仅 Tailscale 切换到普通订阅不再关闭内置组网，需要时请在 Tailscale 页关闭。新版内置助手支持 TCP 与 IPv4 UDP。UDP 通过 tsnet 用户态网络发送，需可达的设备、子网或出口；不可达时不回退系统直连。TUN 不替换默认路由。Windows 需同步更新 TUN 服务；最多接管 256 个已知设备的 IPv4 主机路由，跳过系统已有的组网路由。macOS 仅在启用内置分流时申请组网网段。规则检查模拟的是进入 Lumi 后的策略，并非系统实际路径。
+
 想确认流量走了哪条线路？打开「连接」查看实时请求和代理链。如果网站打不开，可以先用连通性检测检查目标地址，再结合规则和日志排查。
 
 **自动网络诊断**：macOS、Windows 和 Android 首页会提示当前网络或 VPN 线路异常，Android 的 VPN 常驻通知也会同步更新。点击线路提示可以选节点，其他异常可进入连通性检测。系统明确报告断网时优先提示断网；双路都失败且系统无法确认断网时，不猜测故障归属。
@@ -86,7 +92,7 @@
 | [rill/src/flow.rs](rill/src/flow.rs) | 统一 Flow 管理层：TCP/UDP 选路、连接追踪、流量统计与 UDP 会话复用和回收 |
 | [rill/shared/](rill/shared/) | 桌面与 Android 共用的 `lumi-shared`：配置校验、订阅、节点转换与路由配置 |
 | [rill/lumi/](rill/lumi/) | 桌面适配层（`lumi-core`）：Worker、HTTP API、持久化与系统集成 |
-| [rill/tun-helper/](rill/tun-helper/) | 桌面特权 TUN 助手（`lumi-tun-helper`）：macOS `utun` 与 Windows Wintun（仅 IPv4 FakeIP） |
+| [rill/tun-helper/](rill/tun-helper/) | 桌面特权 TUN 助手（`lumi-tun-helper`）：macOS `utun` 与 Windows Wintun（IPv4 FakeIP 和内置 Tailscale 设备路由） |
 | [rill/modules/](rill/modules/) | 可独立构建与验签加载的动态协议模块（`direct` / `vless` / `hy2` / `ss`） |
 | [rill/mobile/](rill/mobile/) | Android arm64 Rust VPN 适配层：将 `VpnService` 的 TUN 文件描述符接入 Rill Flow 层 |
 | [tailscale-helper/](tailscale-helper/) | 内嵌用户态 Tailscale 助手（`lumi-tailscale`，基于 Go `tsnet`） |

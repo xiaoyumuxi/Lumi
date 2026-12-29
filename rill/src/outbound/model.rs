@@ -369,7 +369,7 @@ impl NodeConfig {
     }
 
     pub fn udp(&self) -> bool {
-        !matches!(self, Self::Socks5 { .. }) && self.transport().is_none()
+        self.transport().is_none()
     }
 
     pub fn server(&self) -> Option<&Server> {
@@ -602,7 +602,7 @@ mod tests {
             (
                 json!({"type":"socks5","server":"127.0.0.1:1080"}),
                 "Tailscale",
-                false,
+                true,
             ),
         ] {
             let node: NodeConfig = serde_json::from_value(config.clone()).unwrap();

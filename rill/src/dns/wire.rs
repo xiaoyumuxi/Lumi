@@ -201,6 +201,13 @@ pub fn build_empty_noerror(query: &DnsQuery) -> Vec<u8> {
     header(query, RCODE_NOERROR, 0)
 }
 
+/// Ask the client to retry over TCP rather than emitting an oversized IP datagram.
+pub fn build_truncated(query: &DnsQuery) -> Vec<u8> {
+    let mut response = build_empty_noerror(query);
+    response[2] |= 2;
+    response
+}
+
 pub fn build_rcode(query: &DnsQuery, rcode: u8) -> Vec<u8> {
     header(query, rcode, 0)
 }

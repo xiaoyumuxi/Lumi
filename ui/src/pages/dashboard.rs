@@ -3,6 +3,18 @@ use super::*;
 
 pub(super) fn dashboard(ui: Ui) -> View {
     let status = ui.status.get();
+    if is_desktop() && let Some(error) = &status.read_error {
+        let hint = if cfg!(windows) {
+            "暂时无法读取订阅和节点，无需重新导入。请从开始菜单打开 Lumi，或运行 Lumi.exe 后重试。"
+        } else {
+            "暂时无法读取订阅和节点，无需重新导入。请重新打开 Lumi 后重试。"
+        };
+        return card().p(px(24.)).gap_3()
+            .child(headline("无法读取 Lumi 后台状态"))
+            .child(note(hint))
+            .child(warning_box(error.clone()))
+            .child(row().child(button("重新连接", true, move || ui.refresh())));
+    }
     let profiles = ui.profiles.get();
     let tail = ui.tail.get();
     let wide = window().width >= px(1080.);
@@ -565,8 +577,16 @@ pub(super) fn quick_nodes_card(ui: Ui, status: &Core, span: u16) -> View {
             move || ui.test_all_node_delays()))
             .child(dashboard_link("全部节点 →", move || ui.navigate(1))),
     ));
+    if status.tailscale_only {
+        return card().col_span(span).p(px(19.)).gap_2()
+            .child(headline("仅 Tailscale"))
+            .child(note("此模式不使用普通代理节点，可在 Tailscale 中管理设备与出口。"))
+            .child(row().child(button("管理设备与出口", false, move || ui.navigate(3))));
+    }
     if nodes.is_empty() {
-        c = c.child(dashed_note("还没有节点，请先在「订阅」页添加订阅。"));
+        c = c.child(dashed_note(if status.loading() || !data["nodes"].is_array() {
+            "暂未读取到节点列表。"
+        } else { "还没有节点，请先在「订阅」页添加订阅。" }));
     } else {
         let mut list = view().gap_2();
         for node in nodes.iter().take(4) {
