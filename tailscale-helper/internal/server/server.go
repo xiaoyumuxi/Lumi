@@ -450,6 +450,12 @@ func (m *Manager) DialContext(ctx context.Context, network, address string) (net
 	if ts == nil {
 		return nil, errors.New("server: tsnet is not started")
 	}
+	if network == "udp4" || network == "udp" {
+		return dialTailnetUDP(ctx, ts, address)
+	}
+	if network != "tcp" {
+		return nil, errors.New("server: unsupported SOCKS network")
+	}
 	return ts.Dial(ctx, network, address)
 }
 

@@ -335,7 +335,10 @@ pub(super) fn tailnet(ui: Ui) -> View {
                         update_tail_route(ui, json!({"acceptRoutes": !accept_routes}));
                     })))
                 .child(network_info("通告子网", if advertised.is_empty() { "无".into() } else { advertised }))
-                .child(note("100.64.0.0/10 和 *.ts.net 自动走 Tailscale。"));
+                .child(note("组网规则只处理进入 Lumi 的连接。UDP 需要新版内置组网助手，失败时不会改走直连。"))
+                .child(note(if cfg!(windows) && live_status.tun_active == Some(true) {
+                    text_of(&live_status.tun().message).to_owned()
+                } else { "直接访问设备 IP 需要对应的系统路由或 TUN。".to_owned() }));
             split_cards(c, routes)
         }))
         .child(card()

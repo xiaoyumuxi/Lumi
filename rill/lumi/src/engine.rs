@@ -300,7 +300,10 @@ impl Daemon {
                 .as_str()
                 .unwrap_or(DEFAULT_FAKEIP_RANGE);
             let dns_port = dns_listen.map(|addr| addr.port()).unwrap_or(0);
-            self.tun_service.start(mixed, dns_port, range)?;
+            let tailnet =
+                config::injects_tailnet(&self.settings, &self.profiles, tailscale_route.as_ref());
+            self.tun_service
+                .start_with_routes(tailnet, mixed, dns_port, range)?;
         }
         let worker = match Worker::start(
             node.name,
@@ -360,7 +363,23 @@ impl Daemon {
     /// Rebuild the Rill worker pool/routing after the embedded Tailscale
     /// helper starts, stops or changes its advertised subnet routes.
     pub(crate) async fn refresh_after_tailscale_change(&mut self) {
-        if self.worker.is_none() {
+        let Some(worker) = &self.worker else { return };
+        // Only the routing document changes on an exit/subnet update. A new
+        // helper socket, however, requires replacing the worker's outbound pool.
+        let route = self.tailscale().route_config();
+        if let Some(ts) = route.as_ref()
+            && worker.tailnet_socket.as_deref() == Some(ts.socks_addr.as_str())
+            && config::injects_tailnet(&self.settings, &self.profiles, Some(ts))
+            && let Ok(Some(routing)) = config::effective_routing_document(
+                &self.settings,
+                &self.profiles,
+                &self.dir,
+                Some(ts),
+            )
+            && worker.update_rules(routing).await.is_ok()
+        {
+            self.logs
+                .push("info", "daemon", "已热更新 Tailscale 分流，保留当前连接");
             return;
         }
         if let Err(e) = self.stop().await {
@@ -478,17 +497,14 @@ impl Daemon {
         Ok(true)
     }
     pub(crate) async fn apply(&mut self, mut next: V, activate: bool) -> Result<(), String> {
-        let was_tailscale = config::active_is_tailscale(&self.settings, &self.profiles);
-        let helper = if state::settle_switch(&self.settings, &mut next)? {
-            let is_tailscale = config::active_is_tailscale(&next, &self.profiles);
-            state::Helper::after(was_tailscale, is_tailscale)
-        } else {
-            state::Helper::Keep
-        };
+        // Desktop tailnet connectivity is independent of the public subscription.
+        // Explicit disable and deletion still stop it; mobile owns a separate VPN.
+        let switching = state::settle_switch(&self.settings, &mut next)?;
+        let start_tailnet = switching && config::active_is_tailscale(&next, &self.profiles);
         let named = self.validate_routes(&next)?;
         self.check();
         let running = self.worker.is_some();
-        if helper == state::Helper::Start {
+        if start_tailnet {
             self.tailscale().ensure_enabled_and_running().await?;
         }
         if named
@@ -497,11 +513,7 @@ impl Daemon {
             || next["autoSwitch"] == true
             || next["directFallback"] == true
         {
-            let tailscale_route = if helper == state::Helper::Stop {
-                None
-            } else {
-                self.tailscale().route_config()
-            };
+            let tailscale_route = self.tailscale().route_config();
             config::worker_plan(&next, &self.profiles, &self.dir, tailscale_route.as_ref())?;
         }
         // Withdrawing a permission also ends the connections that used it.
@@ -510,7 +522,7 @@ impl Daemon {
             || ["autoSwitch", "directFallback"]
                 .iter()
                 .any(|key| self.settings[*key] == true && next[*key] != true);
-        if running && !activate && !revoked && helper == state::Helper::Keep {
+        if running && !activate && !revoked && !switching {
             let route = self.tailscale().route_config();
             if self.apply_live(&next, route.as_ref()).await? {
                 return Ok(());
@@ -518,9 +530,6 @@ impl Daemon {
         }
         if running || activate {
             self.stop().await?;
-        }
-        if helper == state::Helper::Stop {
-            self.tailscale().disable_and_stop().await;
         }
         // A revoked permission must not come back if the replacement worker cannot start.
         let prev = std::mem::replace(&mut self.settings, next);

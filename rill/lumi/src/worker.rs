@@ -22,6 +22,7 @@ const POOL_STDIN_LIMIT: usize = 2 * 1024 * 1024;
 
 pub struct Worker {
     pub(crate) selected_node: String,
+    pub(crate) tailnet_socket: Option<String>,
     child: Child,
     pid: u32,
     ipc: SocketAddr,
@@ -76,6 +77,13 @@ impl Worker {
         {
             return Err("Rill requires a distinct loopback --dns-listen address".into());
         }
+        let tailnet_socket = pool["nodes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|n| n["name"] == "TAILSCALE" && n["config"]["type"] == "socks5")
+            .and_then(|n| n["config"]["server"].as_str())
+            .map(str::to_owned);
         // Nodes and their credentials travel only through this document.
         let pool = serde_json::to_vec(&pool).map_err(|_| "invalid pool JSON".to_owned())?;
         if pool.len() > POOL_STDIN_LIMIT {
@@ -126,6 +134,7 @@ impl Worker {
             return Err(error);
         }
         Ok(Self {
+            tailnet_socket,
             selected_node,
             child,
             pid,

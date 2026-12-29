@@ -3,8 +3,8 @@
 // Tailscale userspace network stack to local processes (e.g. Rill's
 // TAILSCALE outbound) without creating any system TUN interface.
 //
-// Only the no-authentication greeting and the CONNECT command (IPv4, IPv6
-// and domain addresses) are supported, per RFC 1928.
+// RFC 1928: no-authentication greeting, CONNECT, and source-pinned IPv4
+// UDP ASSOCIATE (one IPv4 or domain target per Rill flow).
 package socks
 
 import (
@@ -24,22 +24,23 @@ import (
 )
 
 const (
-	version5    = 0x05
-	methodNoAu  = 0x00
-	methodNone  = 0xFF
-	cmdConnect  = 0x01
-	atypIPv4    = 0x01
-	atypDomain  = 0x03
-	atypIPv6    = 0x04
-	repSuccess  = 0x00
-	repGeneral  = 0x01
-	repNotAllow = 0x02
-	repNetUnr   = 0x03
-	repHostUnr  = 0x04
-	repConnRef  = 0x05
-	repTTL      = 0x06
-	repCmdUnsup = 0x07
-	repAddrTyp  = 0x08
+	version5     = 0x05
+	methodNoAu   = 0x00
+	methodNone   = 0xFF
+	cmdConnect   = 0x01
+	cmdAssociate = 0x03
+	atypIPv4     = 0x01
+	atypDomain   = 0x03
+	atypIPv6     = 0x04
+	repSuccess   = 0x00
+	repGeneral   = 0x01
+	repNotAllow  = 0x02
+	repNetUnr    = 0x03
+	repHostUnr   = 0x04
+	repConnRef   = 0x05
+	repTTL       = 0x06
+	repCmdUnsup  = 0x07
+	repAddrTyp   = 0x08
 )
 
 const (
@@ -66,8 +67,9 @@ type Config struct {
 	DialTimeout time.Duration
 }
 
-// Server is a loopback-only SOCKS5 CONNECT proxy.
+// Server is a loopback-only SOCKS5 proxy.
 type Server struct {
+	udpSlots         chan struct{}
 	ln               net.Listener
 	dial             DialContext
 	handshakeTimeout time.Duration
@@ -135,6 +137,7 @@ func Listen(cfg Config) (*Server, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{
+		udpSlots:         make(chan struct{}, 128),
 		ln:               ln,
 		dial:             cfg.Dial,
 		handshakeTimeout: handshakeTimeout,
@@ -310,6 +313,14 @@ func (s *Server) handle(client net.Conn) {
 		return
 	}
 	cmd, atyp := rh[1], rh[3]
+	if cmd == cmdAssociate {
+		if atyp != atypIPv4 {
+			_ = writeReply(client, repAddrTyp, nil)
+			return
+		}
+		s.associate(client, br)
+		return
+	}
 	if cmd != cmdConnect {
 		_ = writeReply(client, repCmdUnsup, nil)
 		return
@@ -459,6 +470,8 @@ func writeReply(w io.Writer, rep byte, bound net.Addr) error {
 	var port int
 	if tcp, ok := bound.(*net.TCPAddr); ok && tcp != nil {
 		ip, port = tcp.IP, tcp.Port
+	} else if udp, ok := bound.(*net.UDPAddr); ok && udp != nil {
+		ip, port = udp.IP, udp.Port
 	}
 	if ip4 := ip.To4(); ip4 != nil {
 		buf = append(buf, atypIPv4)

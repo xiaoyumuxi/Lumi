@@ -166,6 +166,135 @@ fn runtime_code(error: &str) -> StatusCode {
     }
 }
 
+// Device routes must not depend on the UI polling the dashboard. Only install
+// them if the actual worker has the embedded outbound and the first rule owns
+// the entire tailnet range. Exclude self, non-CGNAT and service addresses.
+#[cfg(windows)]
+fn device_ips(status: &V) -> Vec<std::net::Ipv4Addr> {
+    if status["backendState"] != "Running" || status["running"] != true {
+        return vec![];
+    }
+    let mut ips: Vec<_> = status["peers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| p["self"] != true)
+        .filter_map(|p| p["ip"].as_str()?.parse::<std::net::Ipv4Addr>().ok())
+        .filter(|ip| lumi_tun_helper::windows_routes::device(*ip))
+        .filter(|ip| {
+            status["tailscaleIPs"]
+                .as_array()
+                .is_none_or(|own| !own.contains(&json!(ip)))
+        })
+        .collect();
+    ips.sort_unstable();
+    ips.dedup();
+    ips.truncate(256);
+    ips
+}
+
+#[cfg(windows)]
+async fn sync_devices(d: &crate::Daemon, status: &V) {
+    let Some(worker) = &d.worker else { return };
+    if d.settings["tunMode"] != true
+        || d.tun_service.is_dry_run()
+        || worker.tailnet_socket.is_none()
+    {
+        return;
+    }
+    let mut ips = device_ips(status);
+    let route = d.tailscale().route_config();
+    if !ips.is_empty() {
+        let target = format!("{}:443", ips[0]);
+        let uses_tailnet = |m: V| {
+            m["ruleIndex"] == 0
+                && m["action"] == "TAILSCALE"
+                && m["resolvedOutbound"] == "TAILSCALE"
+        };
+        // A host route captures both protocols, even if a protocol-specific
+        // bypass would send just one of them outside the embedded network.
+        let valid = route
+            .as_ref()
+            .is_some_and(|r| Some(&r.socks_addr) == worker.tailnet_socket.as_ref())
+            && crate::config::injects_tailnet(&d.settings, &d.profiles, route.as_ref())
+            && rill::exit_route::parse_routes(&d.settings["exitRoute"]).is_ok_and(|r| r.is_empty())
+            && status["socksAddr"].as_str() == worker.tailnet_socket.as_deref()
+            && worker
+                .match_rule(&target, "tcp")
+                .await
+                .is_ok_and(uses_tailnet)
+            && worker
+                .match_rule(&target, "udp")
+                .await
+                .is_ok_and(uses_tailnet);
+        if !valid {
+            ips.clear();
+        }
+    }
+    // Keep the daemon lock until the bounded exchange completes: a late
+    // response must not apply an old peer list to a replacement session.
+    if !matches!(
+        tokio::task::spawn_blocking(move || crate::tun_service::TunServiceClient::set_peers(&ips))
+            .await,
+        Ok(Ok(()))
+    ) {
+        d.logs.push(
+            "debug",
+            "tailscale",
+            "设备路由未同步，请检查 Windows TUN 服务是否运行并已更新",
+        );
+    }
+}
+
+pub(crate) async fn maintain_routes(shared: crate::Shared) {
+    loop {
+        let manager = manager_for_shared(&shared).await;
+        let enabled = {
+            let d = shared.lock().await;
+            d.worker.is_some()
+                && (manager.route_config().is_some()
+                    || d.worker
+                        .as_ref()
+                        .is_some_and(|w| w.tailnet_socket.is_some()))
+        };
+        if enabled {
+            let (status, changed) = manager.status_snapshot().await;
+            let mut d = shared.lock().await;
+            // Do not apply a stale response from a helper replaced during the poll.
+            if status["socksAddr"].as_str().filter(|s| !s.is_empty())
+                != manager
+                    .route_config()
+                    .as_ref()
+                    .map(|r| r.socks_addr.as_str())
+            {
+                drop(d);
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                continue;
+            }
+            if changed {
+                d.refresh_after_tailscale_change().await;
+            }
+            #[cfg(windows)]
+            sync_devices(&d, &status).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn hosts_are_scoped_to_live_remote_devices() {
+    let mut status = json!({"running":true,"backendState":"Running","tailscaleIPs":["100.64.0.1"],
+        "peers":[{"ip":"100.64.0.1"},{"ip":"100.64.0.2"},{"ip":"100.64.0.2"},
+            {"ip":"100.100.100.100"},{"ip":"192.168.1.2"},{"ip":"::1"}]});
+    assert_eq!(
+        device_ips(&status),
+        vec![std::net::Ipv4Addr::new(100, 64, 0, 2)]
+    );
+    status["backendState"] = json!("NeedsLogin");
+    assert!(device_ips(&status).is_empty());
+}
+
 async fn status_route(ApiState(shared): ApiState<crate::Shared>) -> Json<V> {
     let manager = manager_for_shared(&shared).await;
     let (status, changed) = manager.status_snapshot().await;

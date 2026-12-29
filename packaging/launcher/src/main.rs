@@ -142,7 +142,9 @@ fn supervise(bin: &Path, data: &Path) -> io::Result<()> {
     }
     let mut runner = Command::new(bin.join(platform::UI));
     #[cfg(windows)]
-    runner.env_remove("NSH_APP_DIR"); // Always load the packaged sibling nsh/.
+    runner
+        .env_remove("NSH_APP_DIR")
+        .env("LUMI_SUPERVISED_UI", "1");
     let mut ui = runner.current_dir(bin).spawn()?;
     let result = monitor(&mut daemon.0, &mut ui);
     let _ = stop(&mut ui, cfg!(unix));

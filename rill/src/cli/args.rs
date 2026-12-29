@@ -24,7 +24,7 @@ pub const USAGE: &str = "rill [--listen IP:PORT] [--name NAME] [--timeout-ms MS]
     [--ws-host HOST (--ws-path PATH | --ws-path-env)]
     UUID is read only from RILL_VMESS_UUID. AEAD only; TCP and UDP (UDP is disabled over WebSocket).
   socks5 | tailscale --server LOOPBACK_IP:PORT
-    Loopback SOCKS5 proxy only (no authentication), for local Tailscale/tsnet links. TCP only.
+    Loopback SOCKS5 proxy only (no authentication), for local Tailscale/tsnet links. UDP requires a compatible local helper.
 Loopback only (default 127.0.0.1:1080). Timeout: 1..86400000 ms (default 15000).
 Set RILL_VLESS_UUID, RILL_HY2_AUTH, RILL_SS_PASSWORD, RILL_TROJAN_PASSWORD or RILL_VMESS_UUID.
 Rates are positive integer Mbit/s. --plain requires a loopback server IP and excludes --ca and --sni.

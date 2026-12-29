@@ -1,17 +1,16 @@
-//! Loopback SOCKS5 outbound (used to reach a local Tailscale/tsnet SOCKS proxy).
+//! Loopback SOCKS5 outbound for the embedded Tailscale/tsnet proxy.
 use super::Outbound;
 use crate::{
     dispatch::Driver,
     model::Server,
-    socks::{Host, Target},
+    socks::{self, Host, Target},
+    udp,
 };
-use std::{
-    io,
-    net::{IpAddr, SocketAddr},
-};
+use std::{io, net::SocketAddr, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
+    net::{TcpStream, UdpSocket},
+    time::{sleep, timeout},
 };
 
 pub(crate) fn build(server: Server) -> Result<Outbound, &'static str> {
@@ -22,17 +21,15 @@ pub(crate) fn build(server: Server) -> Result<Outbound, &'static str> {
     Ok(Outbound::new(Socks5 { address }))
 }
 
+#[derive(Clone, Copy)]
 struct Socks5 {
     address: SocketAddr,
 }
 
-impl Driver for Socks5 {
-    type Connection = TcpStream;
-
-    async fn open(&self, target: &Target) -> io::Result<TcpStream> {
+impl Socks5 {
+    async fn greet(self) -> io::Result<TcpStream> {
         let mut stream = TcpStream::connect(self.address).await?;
         let _ = stream.set_nodelay(true);
-        // RFC 1928 greeting: version 5, one method, no authentication.
         stream.write_all(&[5, 1, 0]).await?;
         let mut greeting = [0; 2];
         stream.read_exact(&mut greeting).await?;
@@ -42,63 +39,119 @@ impl Driver for Socks5 {
                 "SOCKS5 authentication rejected",
             ));
         }
-        let mut request = Vec::with_capacity(32);
-        request.extend_from_slice(&[5, 1, 0]);
-        match &target.host {
-            Host::Ip(IpAddr::V4(ip)) => {
-                request.push(1);
-                request.extend_from_slice(&ip.octets());
-            }
-            Host::Ip(IpAddr::V6(ip)) => {
-                request.push(4);
-                request.extend_from_slice(&ip.octets());
-            }
-            Host::Domain(name) => {
-                let len = u8::try_from(name.len())
-                    .ok()
-                    .filter(|len| *len > 0)
-                    .ok_or(io::Error::from(io::ErrorKind::InvalidInput))?;
-                request.push(3);
-                request.push(len);
-                request.extend_from_slice(name.as_bytes());
-            }
-        }
-        request.extend_from_slice(&target.port.to_be_bytes());
-        stream.write_all(&request).await?;
+        Ok(stream)
+    }
 
+    async fn request(
+        stream: &mut TcpStream,
+        cmd: u8,
+        target: &Target,
+    ) -> io::Result<Option<SocketAddr>> {
+        if matches!(&target.host, Host::Domain(name) if !(1..=255).contains(&name.len())) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        stream.write_all(&target.packet([5, cmd, 0], &[])).await?;
         let mut head = [0; 4];
         stream.read_exact(&mut head).await?;
-        if head[0] != 5 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid SOCKS5 reply",
-            ));
+        if head[0] != 5 || head[2] != 0 {
+            return Err(io::ErrorKind::InvalidData.into());
         }
         if head[1] != 0 {
             return Err(reply_error(head[1]));
         }
-        match head[3] {
+        let ip = match head[3] {
             1 => {
-                let mut rest = [0; 4 + 2];
-                stream.read_exact(&mut rest).await?;
+                let mut bytes = [0; 4];
+                stream.read_exact(&mut bytes).await?;
+                bytes.into()
             }
             4 => {
-                let mut rest = [0; 16 + 2];
-                stream.read_exact(&mut rest).await?;
+                let mut bytes = [0; 16];
+                stream.read_exact(&mut bytes).await?;
+                bytes.into()
             }
             3 => {
                 let len = stream.read_u8().await? as usize;
-                let mut rest = vec![0; len + 2];
-                stream.read_exact(&mut rest).await?;
+                stream.read_exact(&mut [0; 257][..len + 2]).await?;
+                return Ok(None);
             }
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "invalid SOCKS5 bound address",
-                ));
+            _ => return Err(io::ErrorKind::InvalidData.into()),
+        };
+        Ok(Some(SocketAddr::new(ip, stream.read_u16().await?)))
+    }
+
+    async fn relay(self) -> io::Result<(TcpStream, UdpSocket)> {
+        let mut control = self.greet().await?;
+        let socket = UdpSocket::bind((control.local_addr()?.ip(), 0)).await?;
+        let hint = Target::from(socket.local_addr()?);
+        let relay = Self::request(&mut control, 3, &hint)
+            .await?
+            .filter(|addr| {
+                addr.ip().is_loopback() && addr.ip() == self.address.ip() && addr.port() != 0
+            })
+            .ok_or(io::ErrorKind::PermissionDenied)?;
+        // Pin both ends. Never resolve a BND domain or send to a nonlocal relay.
+        socket.connect(relay).await?;
+        Ok((control, socket))
+    }
+
+    async fn run(self, mut flow: udp::Flow, deadline: Duration) -> io::Result<()> {
+        let (mut control, socket) = timeout(deadline, self.relay()).await??;
+        let mut buf = vec![0; udp::BUFFER];
+        loop {
+            tokio::select! {
+                _ = control.read_u8() => return Ok(()),
+                _ = sleep(udp::IDLE) => return Ok(()),
+                data = flow.recv() => {
+                    let Some(data) = data else {return Ok(())};
+                    let packet = flow.dst.packet([0;3], &data);
+                    if packet.len() <= 65507 { timeout(udp::IDLE, socket.send(&packet)).await??; }
+                }
+                n = socket.recv(&mut buf) => {
+                    if let Some((source, payload)) = socks::datagram(&buf[..n?])
+                        && source == flow.dst {
+                        flow.respond(&source, payload).await;
+                    }
+                }
             }
         }
+    }
+}
+
+impl Driver for Socks5 {
+    type Connection = TcpStream;
+
+    async fn open(&self, target: &Target) -> io::Result<TcpStream> {
+        let mut stream = self.greet().await?;
+        Self::request(&mut stream, 1, target).await?;
         Ok(stream)
+    }
+
+    async fn udp_flow(&self, flow: udp::Flow, deadline: Duration) -> io::Result<()> {
+        self.run(flow, deadline).await
+    }
+
+    async fn associate(
+        &self,
+        control: TcpStream,
+        hint: Target,
+        deadline: Duration,
+    ) -> io::Result<()> {
+        let resolver = udp::resolver();
+        udp::serve_fixed(control, hint, deadline, |mut flow| {
+            let driver = *self;
+            let dns = resolver.clone();
+            async move {
+                if let Some(dns) = dns {
+                    flow.dst = dns.restore_target(&flow.dst);
+                    if matches!(flow.dst.host, Host::Ip(ip) if dns.is_fake_ip(ip)) {
+                        return Err(io::ErrorKind::HostUnreachable.into());
+                    }
+                }
+                driver.run(flow, deadline).await
+            }
+        })
+        .await
     }
 }
 

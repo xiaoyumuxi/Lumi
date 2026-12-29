@@ -10,7 +10,7 @@ use windows_sys::{
     core::GUID,
 };
 
-fn check(code: u32) -> io::Result<()> {
+pub(super) fn check(code: u32) -> io::Result<()> {
     if code == 0 {
         Ok(())
     } else {
@@ -18,7 +18,7 @@ fn check(code: u32) -> io::Result<()> {
     }
 }
 
-fn addr(ip: Ipv4Addr) -> SOCKADDR_INET {
+pub(super) fn addr(ip: Ipv4Addr) -> SOCKADDR_INET {
     SOCKADDR_INET {
         Ipv4: SOCKADDR_IN {
             sin_family: AF_INET,
@@ -30,30 +30,6 @@ fn addr(ip: Ipv4Addr) -> SOCKADDR_INET {
             ..Default::default()
         },
     }
-}
-
-/// Reject existing FakeIP routes (including more-specific exceptions) before
-/// even creating an adapter. Never send the probe to an unrelated uplink.
-pub fn check_routes(plan: Plan) -> io::Result<()> {
-    let mut table = std::ptr::null_mut();
-    // SAFETY: GetIpForwardTable2 returns a counted array allocated by IP Helper.
-    unsafe {
-        check(GetIpForwardTable2(AF_INET, &mut table))?;
-        let rows = std::slice::from_raw_parts(
-            (&raw const (*table).Table).cast::<MIB_IPFORWARD_ROW2>(),
-            (*table).NumEntries as usize,
-        );
-        let conflict = rows.iter().any(|row| {
-            let dest = row.DestinationPrefix;
-            let ip = Ipv4Addr::from(dest.Prefix.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes());
-            plan.conflicts(ip, dest.PrefixLength)
-        });
-        FreeMibTable(table.cast());
-        if conflict {
-            return Err(io::Error::other("FakeIP 网段已有路由，拒绝覆盖"));
-        }
-    }
-    Ok(())
 }
 
 pub fn check_path(luid: NET_LUID_LH, plan: Plan) -> io::Result<()> {

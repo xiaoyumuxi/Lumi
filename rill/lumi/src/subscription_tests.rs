@@ -1376,6 +1376,66 @@ async fn connections_and_batch_delays_report_stopped_without_worker() {
 }
 
 #[tokio::test]
+#[ignore = "requires LUMI_RILL_BIN and LUMI_TAILSCALE_DRY_RUN=1"]
+async fn real_worker_tailnet_hot_routes_and_profile_switch() {
+    assert_eq!(std::env::var("LUMI_TAILSCALE_DRY_RUN").as_deref(), Ok("1"));
+    let dir = tempfile::tempdir().unwrap();
+    let s = fixture(dir.path());
+    let _ = add_tailscale_profile(State(s.clone()), None).await.unwrap();
+    {
+        let mut d = s.lock().await;
+        let worker = d.worker.as_ref().unwrap();
+        let pid = worker.pid();
+        let route = d.tailscale().route_config().unwrap();
+        assert_eq!(worker.tailnet_socket.as_ref(), Some(&route.socks_addr));
+        let before = worker.match_rule("100.70.1.2:443", "tcp").await.unwrap();
+        assert_eq!(before["ruleIndex"], 0);
+        assert_eq!(before["resolvedOutbound"], "TAILSCALE");
+        let public = "example.org:443";
+        assert_eq!(
+            worker.match_rule(public, "tcp").await.unwrap()["action"],
+            "DIRECT"
+        );
+        let change =
+            lumi_shared::tailscale::parse_config_body(&json!({"exitNode":"100.70.1.2"})).unwrap();
+        let manager = d.tailscale();
+        let (_, changed) =
+            lumi_shared::tailscale::TailscaleManager::apply_config(&manager, change).unwrap();
+        assert!(changed);
+        d.refresh_after_tailscale_change().await;
+        let worker = d.worker.as_ref().unwrap();
+        assert_eq!(worker.pid(), pid);
+        assert_eq!(
+            worker.match_rule(public, "tcp").await.unwrap()["resolvedOutbound"],
+            "TAILSCALE"
+        );
+    }
+    let _ = select(State(s.clone()), Json(json!({"payload":CLASH,"name":"A"})))
+        .await
+        .unwrap();
+    let _ = save_rules(State(s.clone()), Json(json!({"mode":"rule","rules":[{"type":"DOMAIN","payload":"example.org","target":"DIRECT"}]}))).await.unwrap();
+    let user = rules_match(State(s.clone()), Json(json!({"query":"example.org"})))
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(user["userRuleIndex"], 0);
+    assert_eq!(user["ruleIndex"], 3);
+    let auto = rules_match(
+        State(s.clone()),
+        Json(json!({"query":"100.70.1.2","network":"udp"})),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(auto["automaticTailnet"], true);
+    assert_eq!(auto["viaTailnet"], true);
+    assert!(auto["userRuleIndex"].is_null());
+    let mut d = s.lock().await;
+    assert!(d.tailscale().route_config().is_some());
+    d.stop().await.unwrap();
+}
+
+#[tokio::test]
 #[ignore = "build rill and set LUMI_RILL_BIN to its absolute path"]
 async fn real_worker_hot_switch_connections_and_batch_delays() {
     let dir = tempfile::tempdir().unwrap();
@@ -1434,20 +1494,27 @@ async fn real_worker_hot_switch_connections_and_batch_delays() {
         .unwrap();
     assert_eq!(closed["closed"], false);
 
-    // Plaintext delay URL is rejected before dialing; results stay normalized.
-    let Json(delays) = nodes_delays(
+    // URL policy is enforced at the daemon boundary before dialing, even when running.
+    let (code, Json(error)) = nodes_delays(
         State(s.clone()),
         Bytes::from_static(br#"{"names":["A"],"url":"http://example.com/","timeoutMs":1000}"#),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    assert_eq!(error["error"], "无效的测速地址");
+    let Json(delays) = nodes_delays(
+        State(s.clone()),
+        Bytes::from_static(br#"{"names":["A"],"url":"https://example.invalid/","timeoutMs":1000}"#),
     )
     .await
     .unwrap();
     let row = &delays["results"][0];
     assert_eq!(row["node"], "A");
     assert_eq!(row["ok"], false);
-    assert_eq!(row["delayMs"], 0);
     assert_eq!(row["httpStatus"], 0);
-    assert_eq!(row["error"], "invalid url");
     assert!(row["checkedAt"].as_u64().unwrap() > 0);
+    assert!(!row["error"].as_str().unwrap().is_empty());
 
     // Switching back is also hot.
     let Json(back) = nodes_select(State(s.clone()), Json(json!({"name": "A"})))

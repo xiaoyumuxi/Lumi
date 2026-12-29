@@ -326,13 +326,16 @@ fn new_plan_form(ui: Ui, creating: Signal<bool>) -> View {
 fn mode_notice(ui: Ui) -> View {
     let status = ui.status.get();
     let mode = status.mode();
+    if status.tailscale_only && !status.tailscale_exit_node {
+        return warning_box("仅 Tailscale 未选择出口：组网外的连接直连，不使用下方规则。");
+    }
     if !matches!(mode, "global" | "direct") {
         return nothing();
     }
     let text = if mode == "global" {
-        "当前是全局模式，所有流量都走代理，下面的规则暂不生效。"
+        "全局模式：进入 Lumi 的流量默认走代理。已启用的 Tailscale 自动分流仍优先。"
     } else {
-        "当前是直连模式，下面的规则暂不生效。"
+        "直连模式：普通流量直连。已启用的 Tailscale 自动分流仍优先。"
     };
     view()
         .flex_row()
@@ -821,9 +824,26 @@ fn match_card(ui: Ui) -> View {
         }));
     }
     card()
-        .child(plain_header("查一个网站怎么走", "", None))
+        .child(plain_header("查一个网站怎么走", "模拟当前生效方案，不代表系统已接管该连接", None))
         .child(input.child(button("检查", true, move || run_match(ui))))
         .child(dynamic(move || match_result(ui)))
+}
+
+fn desktop_reason(result: &Value) -> String {
+    let rule = string(result, "rule");
+    if result["automaticTailnet"] == true {
+        return format!("Tailscale 自动规则 · {rule}");
+    }
+    if rule == "PROTOCOL-BYPASS" { return "当前协议已设置为跳过规则".into(); }
+    if let Some(i) = result["userRuleIndex"].as_u64() {
+        return format!("生效方案第 {} 条 · {rule}", i + 1);
+    }
+    match string(result, "mode") {
+        "global" => "全局模式默认出口".into(),
+        "direct" => "直连模式默认出口".into(),
+        _ if rule.is_empty() || rule == "MATCH" => "按默认策略处理".into(),
+        _ => rule.to_owned(),
+    }
 }
 
 fn match_result(ui: Ui) -> View {
@@ -835,6 +855,8 @@ fn match_result(ui: Ui) -> View {
         let kind = string(&result, "targetKind");
         let target = string(&result, "target");
         let action = match kind {
+            _ if result["viaTailnet"] == true && result["network"] == "udp" => "内置 Tailscale · UDP（需新版助手）".to_owned(),
+            _ if result["viaTailnet"] == true => "内置 Tailscale".to_owned(),
             "direct" => "直连".to_owned(),
             "reject" => "拦截".to_owned(),
             "node" if !target.is_empty() && !target.eq_ignore_ascii_case("GLOBAL") => {
@@ -843,17 +865,13 @@ fn match_result(ui: Ui) -> View {
             "tailscale" => "Tailscale".to_owned(),
             _ => "走代理".to_owned(),
         };
-        let rule = match (result["matched"] == true, result["ruleIndex"].as_u64()) {
-            (true, Some(i)) => format!("命中第 {} 条规则", i + 1),
-            (true, None) => string(&result, "rule").to_owned(),
-            _ => String::new(),
-        };
-        (action, rule)
+        (action, desktop_reason(&result))
     } else {
         (target_label(string(&result, "action")), string(&result, "rule").to_owned())
     };
     let status = ui.status.get();
     let reason = match status.mode() {
+        _ if is_desktop() => rule,
         "global" => "全局模式下不看规则".to_owned(),
         "direct" => "直连模式下不看规则".to_owned(),
         _ if rule.is_empty() || rule == "MATCH" => "没有命中具体规则，按默认处理".to_owned(),
@@ -905,6 +923,14 @@ pub(super) fn subscription_plan(ui: Ui, id: String, bound: &str) -> View {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_rules_are_not_numbered_as_user_rules() {
+        let result = json!({"ruleIndex": 4, "userRuleIndex": 0, "rule":"DOMAIN,example.org"});
+        assert!(desktop_reason(&result).starts_with("生效方案第 1 条"));
+        let auto = json!({"automaticTailnet":true,"mode":"direct","rule":"IP-CIDR,100.64.0.0/10"});
+        assert!(desktop_reason(&auto).starts_with("Tailscale 自动规则"));
+    }
 
     #[test]
     fn new_rules_stay_ahead_of_the_catch_all() {

@@ -34,7 +34,7 @@ pub(super) fn subscription(ui: Ui) -> View {
                         .on_submit(move |_: &str| preview_subscription(ui, false))))
                 .child(icon_button(Icon::Eye, "显示或隐藏链接", move || reveal.update(|v| *v = !*v)))
                 .child(icon_button(Icon::Copy, "复制链接", move || ui.copy_text("订阅链接", ui.draft.get_untracked())))
-                .child(button("导入全部", true, move || { reveal.set(false); preview_subscription(ui, false); }))
+                .child(button("导入节点", true, move || { reveal.set(false); preview_subscription(ui, false); }))
                 .child(button("新建", false, move || expanded.update(|v| *v = !*v))))
             .child(dynamic(move || {
                 if !expanded.get() { return view(); }
@@ -118,7 +118,7 @@ pub(super) fn preview_subscription(ui: Ui, paste: bool) {
             let needs_review = ["warnings", "skipped"].iter().any(|key| data[*key].as_array().is_some_and(|v| !v.is_empty()));
             ui.preview.set(data);
             ui.message.set(String::new());
-            if !needs_review { save_preview(ui); }
+            if !needs_review && !has_unmigrated_policy(&ui.preview.get_untracked()) { save_preview(ui); }
         },
     );
 }
@@ -308,7 +308,7 @@ pub(super) fn profile_item(ui: Ui, p: &Profile, active_id: &str) -> View {
         return item
             .child(row().justify_between().child(title).child(actions))
             .child(note(
-                "不使用代理节点，只连接 Tailscale 网络，可选一台设备作为出口。换用其他订阅时会自动停用 Tailscale。",
+                "不使用代理节点，只连接 Tailscale 网络，可选一台设备作为出口。切换普通订阅后仍保持组网，可在 Tailscale 页单独关闭。",
             ))
             .child(plan_row(ui, p));
     }

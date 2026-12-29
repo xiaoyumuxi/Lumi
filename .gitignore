@@ -42,6 +42,9 @@
 !/rill/tun-helper/Cargo.toml
 !/rill/tun-helper/src/
 !/rill/tun-helper/src/*.rs
+!/rill/tun-helper/src/plane/
+!/rill/tun-helper/src/plane/tests/
+!/rill/tun-helper/src/plane/tests/e2e.rs
 !/rill/shared/
 !/rill/shared/Cargo.toml
 !/rill/shared/src/

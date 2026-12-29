@@ -1,10 +1,12 @@
 //! Windows SCM entry, SID-restricted local control and session supervision.
 #[path = "windows_network.rs"]
 mod network;
+#[path = "windows_peers.rs"]
+pub(crate) mod peers;
 #[path = "wintun.rs"]
 mod wintun;
 #[path = "windows_worker.rs"]
-mod worker;
+pub(crate) mod worker;
 
 use crate::{
     plane::{DataPlaneConfig, Plane},
@@ -150,6 +152,8 @@ fn pipe(first: bool) -> io::Result<NamedPipeServer> {
 
 struct Job {
     owner: u32,
+    peers: peers::Peers,
+    tailnet: bool,
     active: Arc<AtomicBool>,
     admit: Option<oneshot::Sender<()>>,
     stop: oneshot::Sender<()>,
@@ -182,11 +186,12 @@ async fn supervise(
     if !alive() {
         return Err(io::Error::other("Lumi 或 Rill 已退出"));
     }
-    network::check_routes(plan)?;
+    lumi_tun_helper::windows_routes::preflight(&params.fake_ip_range)?;
     let (session, luid) = driver.open()?;
     let mut tx = Transaction::new(network::Adapter::snapshot(luid, plan)?);
     // Keep an adapter reference outside both futures until every inverse has
     // run. A plane exit (including clean EOF) is always a tunnel failure.
+    let devices = peers::DeviceRoutes::new(luid, plane.peers.clone())?;
     let forwarding = plane.run(session.clone());
     tokio::pin!(forwarding);
     let outcome = tokio::select! {
@@ -201,19 +206,31 @@ async fn supervise(
                 if !alive(){return Err(io::Error::other("上游已退出"))}
                 worker.check_ports(&params)
             }).await?;
+            devices.sync()?;
             active.store(true,Ordering::Release);
+            let mut timeouts = 0;
             loop {
                 sleep(Duration::from_secs(2)).await;
                 if !alive(){return Err(io::Error::other("Lumi 或 Rill 已退出"))}
                 worker.check_ports(&params)?;
-                worker::probe(&params).await?;
                 tx.verify_dns()?;
                 network::check_path(luid,plan)?;
-                worker::dns(plan.local,plan.dns,53).await?;
+                devices.sync()?;
+                // Tolerate brief resume jitter, never an ownership or routing change.
+                let result = async {
+                    worker::probe(&params).await?;
+                    worker::dns(plan.local,plan.dns,53).await
+                }.await;
+                match result {
+                    Ok(()) => timeouts = 0,
+                    Err(e) if e.kind() == io::ErrorKind::TimedOut && timeouts < 2 => timeouts += 1,
+                    Err(e) => return Err(e),
+                }
             }
         }=>result,
     };
     active.store(false, Ordering::Release);
+    drop(devices);
     match tx.rollback() {
         Ok(()) => outcome,
         Err(e) => Err(io::Error::other(format!("{outcome:?}; TUN 回滚失败: {e}"))),
@@ -245,13 +262,26 @@ impl State {
             return Err("TUN 已由另一个进程占用".into());
         }
         match request["op"].as_str() {
+            Some("/peers") => {
+                let job = self.job.as_ref().ok_or("TUN 未运行")?;
+                if !job.tailnet {
+                    return Err("当前会话未启用组网分流".into());
+                }
+                job.peers.request(&request["params"]["peers"])?;
+                Ok(json!({"ok":true}))
+            }
             Some("/health") => {
+                let (managed, skipped) = self
+                    .job
+                    .as_ref()
+                    .map(|j| j.peers.counts())
+                    .unwrap_or_default();
                 let active = self
                     .job
                     .as_ref()
                     .is_some_and(|j| j.active.load(Ordering::Acquire) && !j.task.is_finished());
                 Ok(
-                    json!({"ok":true,"service":WINDOWS_SERVICE,"version":HELPER_VERSION,"active":active,"pending":self.job.is_some()&&!active,"error":self.error}),
+                    json!({"ok":true,"service":WINDOWS_SERVICE,"version":HELPER_VERSION,"managedPeers":managed,"skippedPeers":skipped,"active":active,"pending":self.job.is_some()&&!active,"error":self.error}),
                 )
             }
             Some("/prepare") => {
@@ -260,6 +290,9 @@ impl State {
                 }
                 let p = StartParams::from_json(&request["params"].to_string())?;
                 let plan = Plan::new(&p)?;
+                // Return migration conflicts synchronously, before the core commits tunMode.
+                lumi_tun_helper::windows_routes::preflight(&p.fake_ip_range)
+                    .map_err(|e| e.to_string())?;
                 let plane = Plane::for_fakeip(
                     DataPlaneConfig {
                         mixed_port: p.mixed_port,
@@ -272,6 +305,8 @@ impl State {
                 let (stop, rx) = oneshot::channel();
                 let active = Arc::new(AtomicBool::new(false));
                 let (admit, accepted) = oneshot::channel();
+                let peers = plane.peers.clone();
+                let tailnet = p.tailnet;
                 let work = supervise(driver.clone(), owner, p, plan, plane, active.clone(), rx);
                 let task = tokio::spawn(async move {
                     if accepted.await.is_err() {
@@ -281,6 +316,8 @@ impl State {
                 });
                 self.job = Some(Job {
                     owner,
+                    peers,
+                    tailnet,
                     active,
                     admit: Some(admit),
                     stop,

@@ -71,6 +71,7 @@ mod platform {
         fd: OwnedFd,
         utun: String,
         fake_ip_range: String,
+        tailnet: bool,
         tasks: Vec<JoinHandle<io::Result<()>>>,
         dns_restore: Vec<(String, Vec<String>)>,
     }
@@ -316,7 +317,8 @@ mod platform {
             let (gateway, iface) = parse_default_route(&String::from_utf8_lossy(&out.stdout));
             eprintln!("{HELPER_VERSION}: saved default gateway={gateway:?} interface={iface:?}");
         }
-        let plan = route_plan(&utun, &params.fake_ip_range, params.mtu)?;
+        let mut plan = route_plan(&utun, &params.fake_ip_range, params.mtu)?;
+        lumi_tun_helper::restrict_tailnet(&mut plan, params.tailnet);
         let mut applied: Vec<Vec<String>> = Vec::new();
         for cmd in &plan {
             if let Err(e) = run(cmd) {
@@ -404,6 +406,7 @@ mod platform {
             fd: keep,
             utun,
             fake_ip_range: params.fake_ip_range.clone(),
+            tailnet: params.tailnet,
             tasks,
             dns_restore,
         })
@@ -432,7 +435,8 @@ mod platform {
             }
             flush_dns_cache();
             match route_cleanup_plan(&self.utun, &self.fake_ip_range) {
-                Ok(plan) => {
+                Ok(mut plan) => {
+                    lumi_tun_helper::restrict_tailnet(&mut plan, self.tailnet);
                     for cmd in plan {
                         if let Err(e) = run(&cmd) {
                             first_error.get_or_insert(e);

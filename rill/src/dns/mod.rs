@@ -814,6 +814,36 @@ impl DnsResolver {
 
     fn valid_response(query: &DnsQuery, answer: &[u8]) -> bool {
         wire::response_id(answer) == Some(query.id)
+            && answer[2] & 0x78 == 0
+            && answer[4..6] == [0, 1]
+            && wire::read_name(answer, wire::HEADER_LEN).is_ok_and(|(name, end)| {
+                name == query.qname
+                    && answer.get(end..end + 2) == Some(&query.qtype.to_be_bytes())
+                    && answer.get(end + 2..end + 4) == Some(&query.qclass.to_be_bytes())
+            })
+    }
+
+    // The desktop helper always speaks UDP to the worker, even when its
+    // client retried over TCP. Resolve truncation here, against the same DNS
+    // server, rather than returning TC forever or using the OS resolver.
+    async fn retry_direct_tcp(
+        packet: &[u8],
+        query: &DnsQuery,
+        server: SocketAddr,
+    ) -> io::Result<Vec<u8>> {
+        let mut stream = tokio::net::TcpStream::connect(server).await?;
+        stream.write_u16(packet.len() as u16).await?;
+        stream.write_all(packet).await?;
+        let len = stream.read_u16().await? as usize;
+        if !(wire::HEADER_LEN..=65507).contains(&len) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let mut answer = vec![0; len];
+        stream.read_exact(&mut answer).await?;
+        if !Self::valid_response(query, &answer) || answer[2] & 2 != 0 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(answer)
     }
 
     async fn exchange_direct_async(
@@ -833,19 +863,16 @@ impl DnsResolver {
             socket.send(packet).await?;
             let mut buf = vec![0u8; MAX_DNS_UDP];
             let n = socket.recv(&mut buf).await?;
-            Ok::<_, io::Error>(buf[..n].to_vec())
+            buf.truncate(n);
+            if !Self::valid_response(query, &buf) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            if buf[2] & 2 != 0 {
+                return Self::retry_direct_tcp(packet, query, server).await;
+            }
+            Ok(buf)
         };
-        let answer = match timeout(DNS_TIMEOUT, exchange).await {
-            Ok(result) => result?,
-            Err(_) => return Err(io::ErrorKind::TimedOut.into()),
-        };
-        if !Self::valid_response(query, &answer) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid upstream DNS response",
-            ));
-        }
-        Ok(answer)
+        timeout(DNS_TIMEOUT, exchange).await?
     }
 
     fn exchange_direct_blocking(
@@ -871,6 +898,23 @@ impl DnsResolver {
                 io::ErrorKind::InvalidData,
                 "invalid upstream DNS response",
             ));
+        }
+        if answer[2] & 2 != 0 {
+            let packet = packet.to_vec();
+            let query = query.clone();
+            return std::thread::Builder::new()
+                .name("rill-dns-retry".into())
+                .spawn(move || {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()?;
+                    rt.block_on(async {
+                        timeout(DNS_TIMEOUT, Self::retry_direct_tcp(&packet, &query, server))
+                            .await?
+                    })
+                })?
+                .join()
+                .map_err(|_| io::Error::other("DNS retry failed"))?;
         }
         Ok(answer.to_vec())
     }

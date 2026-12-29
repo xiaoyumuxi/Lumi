@@ -836,6 +836,21 @@ async fn rules_match(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
         .unwrap_or("");
     let decision = plan.evaluate_for(protocol, network, &target);
     let matched = decision.rule_index.is_some();
+    let injected = config::injects_tailnet(&d.settings, &d.profiles, ts_route.as_ref());
+    let offset = ts_route
+        .as_ref()
+        .filter(|_| injected)
+        .map_or(0, config::tailnet_rule_count);
+    let automatic = decision.rule_index.is_some_and(|i| i < offset);
+    let user_index = decision
+        .rule_index
+        .and_then(|i| i.checked_sub(offset))
+        .filter(|_| mode == rill::router::RoutingMode::Rule)
+        .filter(|_| {
+            !(injected
+                && config::no_active_profile(&d.settings, &d.profiles)
+                && ts_route.as_ref().is_some_and(|r| !r.exit_node))
+        });
     let (target_name, target_kind, policy) = match &decision.action {
         rill::router::RuleAction::Direct => ("DIRECT".to_owned(), "direct", "直接连接".to_owned()),
         rill::router::RuleAction::Reject => ("REJECT".to_owned(), "reject", "拒绝连接".to_owned()),
@@ -871,6 +886,10 @@ async fn rules_match(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
         "mode": mode.as_str(),
         "matched": matched,
         "ruleIndex": decision.rule_index,
+        "userRuleIndex": user_index,
+        "automaticTailnet": automatic,
+        "activePlan":config::active_rule_profile_id(&d.settings,&d.profiles),
+        "viaTailnet":injected && target_name == "TAILSCALE",
         "rule": decision.rule_label,
         "target": target_name,
         "targetKind": target_kind,
@@ -1156,6 +1175,9 @@ async fn rule_profiles_save(State(s): State<Shared>, Json(body): Json<V>) -> Rep
     if let (Some(worker), Some(routing)) = (&d.worker, hot_routing)
         && let Err(e) = worker.update_rules(routing).await
     {
+        d.settings = prev;
+        save(&d.dir.join("settings.json"), &d.settings)
+            .map_err(|_| bad("规则未生效，恢复原配置文件失败，请检查磁盘权限"))?;
         return Err(bad(e));
     }
     d.logs.push(
@@ -1197,6 +1219,9 @@ async fn rule_profiles_set_default(State(s): State<Shared>, Json(body): Json<V>)
     if let (Some(worker), Some(routing)) = (&d.worker, hot_routing)
         && let Err(e) = worker.update_rules(routing).await
     {
+        d.settings = prev;
+        save(&d.dir.join("settings.json"), &d.settings)
+            .map_err(|_| bad("规则未生效，恢复原配置文件失败，请检查磁盘权限"))?;
         return Err(bad(e));
     }
     Ok(Json(json!({
@@ -1308,6 +1333,14 @@ fn merge_settings_patch(obj: &serde_json::Map<String, V>, next: &mut V) -> Resul
     Ok(())
 }
 
+#[cfg(windows)]
+fn preflight_tun(settings: &V) -> Result<(), String> {
+    let range = settings["dns"]["fakeIpRange"]
+        .as_str()
+        .unwrap_or(lumi_tun_helper::DEFAULT_FAKEIP_RANGE);
+    lumi_tun_helper::windows_routes::preflight(range).map_err(|e| e.to_string())
+}
+
 async fn patch(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
     let mut d = s.lock().await;
     let obj = body.as_object().ok_or_else(|| bad("object required"))?;
@@ -1320,6 +1353,10 @@ async fn patch(State(s): State<Shared>, Json(body): Json<V>) -> Reply {
     let mut next = d.settings.clone();
     merge_settings_patch(obj, &mut next).map_err(bad)?;
     config::validate(&next).map_err(bad)?;
+    #[cfg(windows)]
+    if next["tunMode"] == true && d.settings["tunMode"] != true && !d.tun_service.is_dry_run() {
+        preflight_tun(&next).map_err(bad)?;
+    }
     let routing_only = obj
         .keys()
         .all(|key| matches!(key.as_str(), "mode" | "rules"));
@@ -1520,7 +1557,13 @@ async fn tun_service_install(State(s): State<Shared>, body: Bytes) -> Reply {
             Some(_) => return Err(bad("enableTun 必须为布尔值")),
         }
     };
-    let dry_run = s.lock().await.tun_service.is_dry_run();
+    let d = s.lock().await;
+    let dry_run = d.tun_service.is_dry_run();
+    #[cfg(windows)]
+    if enable_tun && !dry_run && d.settings["tunMode"] != true {
+        preflight_tun(&d.settings).map_err(bad)?;
+    }
+    drop(d);
     let guard = reserve_tun_admin(dry_run).map_err(bad)?;
     let _guard = tun_admin_task(guard, Duration::from_secs(90), move || {
         crate::tun_service::TunServiceClient::install_blocking(dry_run)
