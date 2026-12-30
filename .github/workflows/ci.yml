@@ -86,6 +86,8 @@ jobs:
           cargo test --locked --manifest-path rill/Cargo.toml -p lumi-core -p lumi-shared
       - name: Build and verify test installer (macOS)
         if: runner.os == 'macOS'
+        env:
+          LUMI_VERIFY_RUNNER: ${{ runner.environment }}
         run: bash packaging/build-macos.sh --mode test
       - name: Build and verify test installer (Windows)
         if: runner.os == 'Windows'

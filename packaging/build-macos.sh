@@ -328,6 +328,11 @@ done
 stop_daemon
 [[ "$smoke_ok" -eq 1 ]] || { echo "Bundled lumi-core smoke test failed" >&2; exit 1; }
 
+if [[ "${LUMI_VERIFY_RUNNER:-}" == github-hosted ]]; then
+  echo "==> Checking macOS launcher restart via Launch Services"
+  python3 -I "$script_dir/verify-macos.py" "$verified_app" "$smoke_dir"
+fi
+
 echo "==> Writing update archive and DMG"
 update_zip_name="Lumi-${version}-macOS-arm64.update.zip"
 if [[ "$mode" == "release" ]]; then
