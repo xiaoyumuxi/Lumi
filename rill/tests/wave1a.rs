@@ -279,10 +279,8 @@ async fn pool_stdin_hot_switch_preserves_existing_connections() {
             "Tailscale"
         };
         assert_eq!(proxies["proxies"]["A"]["type"], protocol);
-        assert_eq!(
-            proxies["proxies"]["B"]["udp"],
-            cfg!(feature = "static-vless")
-        );
+        // Both plain VLESS and the loopback Tailscale SOCKS5 driver support UDP.
+        assert_eq!(proxies["proxies"]["B"]["udp"], true);
         assert_eq!(proxies["proxies"]["A"]["history"], json!([]));
 
         let mut conn1 = socks_connect(running.proxy, "127.0.0.1:80").await;

@@ -59,6 +59,22 @@ fn main() {
     let marker = Path::new("Lumi/nsh/old-install-only");
     let staged = app.stage(Path::new("full.zip")).unwrap();
     assert_eq!(fs::read(marker).unwrap(), b"old");
+    if std::env::args().nth(1).as_deref() == Some("rollback") {
+        // NSH 0.11 moves the old entries first. Deny rename of a *new*
+        // entry so finish must undo already-completed moves, not just fail stage.
+        use std::os::windows::fs::OpenOptionsExt;
+        let scratch = fs::read_dir(".").unwrap().map(|e| e.unwrap().path())
+            .find(|p| p.file_name().unwrap().to_string_lossy()
+                .starts_with(".nsh-updater-staged-")).unwrap();
+        let locked = fs::OpenOptions::new().read(true).share_mode(0)
+            .open(scratch.join(launcher)).unwrap();
+        assert!(staged.finish().is_err());
+        drop(locked);
+        // The locked file may have prevented Staged::drop from removing its scratch.
+        if scratch.exists() { fs::remove_dir_all(scratch).unwrap(); }
+        assert_eq!(fs::read(marker).unwrap(), b"old");
+        return;
+    }
     assert_eq!(staged.finish().unwrap(), launcher);
     assert!(!marker.exists());
 }
@@ -222,6 +238,11 @@ def main():
         # Same version: distinguish an actual swap from a successful no-op.
         with (app / 'nsh/old-install-only').open('xb') as marker:
             marker.write(b'old')
+        before = desktop.windows_hashes(app)
+        subprocess.run([probe, 'rollback'], cwd=work, env=env, timeout=45, check=True)
+        ra.require(not list(work.glob('.nsh-updater-*')) and desktop.windows_hashes(app) == before,
+                   'Failed NSH swap did not restore the complete old installation')
+        print('Offline NSH rollback verified after a blocked staged rename', flush=True)
         # Delete a required sibling in the stopped copy; only the full package can restore it.
         (app / 'lumi-tun-helper.exe').unlink()
         subprocess.run([probe], cwd=work, env=env, timeout=45, check=True)
