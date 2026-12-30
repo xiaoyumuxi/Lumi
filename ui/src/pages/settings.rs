@@ -231,7 +231,7 @@ pub(super) fn settings(ui: Ui) -> View {
                         "只用浏览器上网时，开上面的「系统代理」就够了。"
                     }, tun_toggle));
                     let (title, hint) = if cfg!(windows) {
-                        ("Windows TUN 服务", "服务运行不代表隧道已激活，需等待内核和 Wintun 探测通过。")
+                        ("Windows TUN 服务", "新版服务会在激活前检查 Wintun 转发和 Windows 默认 DNS。若其他 TUN 抢先解析，请先关闭冲突的 TUN 再重试。")
                     } else {
                         ("后台服务", "TUN 由它负责，安装一次后开关 TUN 不用再输密码。")
                     };
