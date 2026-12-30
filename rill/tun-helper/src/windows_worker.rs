@@ -159,6 +159,88 @@ pub async fn probe(p: &StartParams) -> io::Result<()> {
     .await?
 }
 
+/// A per-session challenge: a configured adapter DNS address is not proof that
+/// Windows actually selected it. Only the in-flight test name is answered here.
+#[derive(Clone, Default)]
+pub(crate) struct SystemDns(std::sync::Arc<std::sync::Mutex<Option<Challenge>>>);
+
+struct Challenge {
+    name: String,
+    address: Ipv4Addr,
+    seen: bool,
+}
+
+impl SystemDns {
+    pub(crate) fn answer(&self, packet: &[u8]) -> Option<Vec<u8>> {
+        use rill::dns::wire;
+        // Avoid locking or parsing normal queries. The nonce is 32 hex digits.
+        if packet.get(12) != Some(&32) {
+            return None;
+        }
+        let mut state = self.0.lock().ok()?;
+        let probe = state.as_mut()?;
+        let query = wire::parse_query(packet).ok()?;
+        if query.qname != probe.name || query.qclass != wire::CLASS_IN {
+            return None;
+        }
+        if query.qtype == wire::TYPE_A {
+            probe.seen = true;
+            Some(wire::build_a_response(&query, probe.address, 0))
+        } else {
+            Some(wire::build_empty_noerror(&query))
+        }
+    }
+
+    pub(crate) fn begin(&self, address: Ipv4Addr) -> io::Result<String> {
+        use ring::rand::{SecureRandom, SystemRandom};
+        let mut nonce = [0; 16];
+        SystemRandom::new()
+            .fill(&mut nonce)
+            .map_err(|_| io::Error::other("无法生成 DNS 探测名"))?;
+        let name = format!("{:032x}.test", u128::from_be_bytes(nonce));
+        *self.0.lock().unwrap() = Some(Challenge {
+            name: name.clone(),
+            address,
+            seen: false,
+        });
+        // Absolute name, no user suffix, profile data or real target domain.
+        Ok(name + ".")
+    }
+
+    pub(crate) fn finish(&self, mut answers: impl Iterator<Item = std::net::SocketAddr>) -> bool {
+        let Some(probe) = self.0.lock().unwrap().take() else {
+            return false;
+        };
+        probe.seen
+            && answers.next().is_some_and(|a| a.ip() == probe.address)
+            && answers.all(|a| a.ip() == probe.address)
+    }
+
+    pub(crate) async fn verify(&self, address: Ipv4Addr) -> io::Result<()> {
+        // Let the Windows DNS client observe the interface change. Never bind
+        // to a server or reuse a name (even a negative result can be cached).
+        for delay in [150, 400, 800] {
+            sleep(Duration::from_millis(delay)).await;
+            let name = self.begin(address)?;
+            let result = timeout(
+                Duration::from_secs(2),
+                tokio::net::lookup_host((name.as_str(), 0)),
+            )
+            .await;
+            if let Ok(Ok(answers)) = result {
+                if self.finish(answers) {
+                    return Ok(());
+                }
+            } else {
+                self.0.lock().unwrap().take();
+            }
+        }
+        Err(io::Error::other(
+            "Windows 默认 DNS 未通过 Lumi 验证。请检查其他 TUN、VPN 或系统 DNS 策略，关闭冲突的 TUN 后重试。",
+        ))
+    }
+}
+
 pub async fn dns(local: Ipv4Addr, ip: Ipv4Addr, port: u16) -> io::Result<()> {
     // Non-IN class: Rill answers REFUSED locally, without DNS or Internet I/O.
     let query =

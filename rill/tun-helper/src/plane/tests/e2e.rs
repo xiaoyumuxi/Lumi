@@ -72,6 +72,7 @@ async fn worker(outbound: SocketAddr, direct: SocketAddr) -> io::Result<(Process
 
 struct Device {
     plan: Plan,
+    system_dns: crate::windows::worker::SystemDns,
     tx: mpsc::Sender<Vec<u8>>,
     rx: mpsc::Receiver<Vec<u8>>,
     task: tokio::task::JoinHandle<io::Result<()>>,
@@ -92,11 +93,18 @@ impl Device {
         }
         let (tx, input) = mpsc::channel(8);
         let (output, rx) = mpsc::channel(8);
+        let system_dns = plane.system_dns();
         let task = tokio::spawn(plane.run(Raw {
             input: tokio::sync::Mutex::new(input),
             output,
         }));
-        Ok(Self { plan, tx, rx, task })
+        Ok(Self {
+            plan,
+            system_dns,
+            tx,
+            rx,
+            task,
+        })
     }
     async fn receive(&mut self) -> io::Result<Vec<u8>> {
         timeout(Duration::from_secs(5), self.rx.recv())
@@ -171,6 +179,53 @@ impl Device {
         assert_eq!(&data[2..], answer);
         Ok(())
     }
+}
+
+#[tokio::test]
+async fn system_dns_requires_an_observed_current_challenge() -> io::Result<()> {
+    // No worker listens here. Both UDP and TCP challenges must terminate locally.
+    let upstream = UdpSocket::bind(LOCAL).await?;
+    let mut device = Device::start(
+        &StartParams {
+            mixed_port: 7890,
+            dns_port: upstream.local_addr()?.port(),
+            mtu: 1500,
+            fake_ip_range: "198.19.0.0/24".into(),
+            tailnet: false,
+        },
+        None,
+    )?;
+    let dns = (device.plan.dns, 53);
+    let probe = device.system_dns.clone();
+    let answer = SocketAddr::from((dns.0, 0));
+    let query = || -> io::Result<Vec<u8>> {
+        let name = probe.begin(dns.0)?;
+        let mut q = A[..12].to_vec();
+        for label in name.trim_end_matches('.').split('.') {
+            q.push(label.len() as u8);
+            q.extend_from_slice(label.as_bytes());
+        }
+        q.extend_from_slice(&[0, 0, 1, 0, 1]);
+        Ok(q)
+    };
+    let stale = query()?;
+    assert!(!probe.finish([answer].into_iter())); // cached or unrelated response
+    let udp = query()?;
+    assert!(probe.answer(&stale).is_none());
+    assert!(probe.answer(A).is_none());
+    let expected = wire::build_a_response(&wire::parse_query(&udp)?, dns.0, 0);
+    device.exchange(dns, &udp, &expected).await?;
+    assert!(!probe.finish([answer, SocketAddr::from(LOCAL)].into_iter()));
+    let tcp = query()?;
+    let expected = wire::build_a_response(&wire::parse_query(&tcp)?, dns.0, 0);
+    device.tcp_exchange(dns.0, dns.1, &tcp, &expected).await?;
+    assert!(probe.finish([answer].into_iter()));
+    assert!(probe.answer(&tcp).is_none());
+    assert_eq!(
+        upstream.try_recv(&mut [0; 512]).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    device.stop().await
 }
 
 #[tokio::test]

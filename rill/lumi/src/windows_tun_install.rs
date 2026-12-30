@@ -617,7 +617,8 @@ function CheckAcl($acl, $mask) {
     if ($null -eq $raw.DiscretionaryAcl) { throw 'Null DACL' }
     foreach ($ace in $raw.DiscretionaryAcl) {
         if ($ace.AceType -notin @('AccessAllowed','AccessDenied')) { throw 'Unknown ACE' }
-        if ($ace.AceType -eq 'AccessAllowed' -and !($ace.AceFlags -band 8) -and
+        # Windows PowerShell 5.1 cannot apply -band directly to the byte-backed AceFlags enum.
+        if ($ace.AceType -eq 'AccessAllowed' -and !([int]$ace.AceFlags -band 8) -and
             ($ace.AccessMask -band $mask) -and $ace.SecurityIdentifier.Value -notin $trusted) {
             throw 'Untrusted writer'
         }
@@ -854,6 +855,40 @@ mod tests {
         data[68] = 0xaa;
         assert!(helper_image(&data, "version", false).is_none());
         assert!(helper_image(&data[..20], "version", false).is_none());
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn windows_powershell_checks_effective_acl_writers() {
+        // Only run the production ACL predicate on in-memory descriptors. No UAC or disk edits.
+        let (_, host) = system_host().unwrap();
+        let start = INSTALLER.find("function CheckAcl(").unwrap();
+        let end = INSTALLER.find("function Verify(").unwrap();
+        let script = [
+            "$ErrorActionPreference = 'Stop'\n$trusted = @('S-1-5-32-544','S-1-5-18')\n",
+            &INSTALLER[start..end],
+            r#"
+$acl = [Security.AccessControl.DirectorySecurity]::new()
+$acl.SetSecurityDescriptorSddlForm('O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;CIIO;FA;;;BU)(A;;FR;;;BU)')
+CheckAcl $acl 0x500D0156
+$acl.SetSecurityDescriptorSddlForm('O:BAD:P(A;;FA;;;BA)(A;;FA;;;BU)')
+try { CheckAcl $acl 0x500D0156 } catch {
+    if ($_.Exception.Message -eq 'Untrusted writer') { exit 0 }
+    throw
+}
+exit 1
+"#,
+        ]
+        .concat();
+        let result = std::process::Command::new(host)
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
     }
 
     #[test]

@@ -380,8 +380,18 @@ pub async fn serve_dns_tcp(listener: TcpListener, upstream: SocketAddr) -> io::R
 }
 
 pub async fn serve_dns_tcp_conn(
+    stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    upstream: SocketAddr,
+    filter: impl Fn(&[u8], Vec<u8>) -> Vec<u8>,
+) -> io::Result<()> {
+    serve_dns_tcp_with_local(stream, upstream, |_| None, filter).await
+}
+
+/// Answer the current Windows resolver challenge locally, before any upstream I/O.
+pub async fn serve_dns_tcp_with_local(
     mut stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     upstream: SocketAddr,
+    local: impl Fn(&[u8]) -> Option<Vec<u8>>,
     filter: impl Fn(&[u8], Vec<u8>) -> Vec<u8>,
 ) -> io::Result<()> {
     loop {
@@ -396,10 +406,13 @@ pub async fn serve_dns_tcp_conn(
         }
         let mut query = vec![0u8; len];
         timeout(DNS_TCP_IDLE, stream.read_exact(&mut query)).await??;
-        let answer = filter(
-            &query,
-            forward_dns_packet(upstream, &query, DNS_FORWARD_TIMEOUT).await?,
-        );
+        let answer = match local(&query) {
+            Some(answer) => answer,
+            None => filter(
+                &query,
+                forward_dns_packet(upstream, &query, DNS_FORWARD_TIMEOUT).await?,
+            ),
+        };
         let size = u16::try_from(answer.len()).map_err(|_| io::ErrorKind::InvalidData)?;
         stream.write_all(&size.to_be_bytes()).await?;
         stream.write_all(&answer).await?;

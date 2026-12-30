@@ -69,10 +69,19 @@ impl Names {
 
 #[derive(Default, Clone)]
 struct FakeDns {
+    #[cfg(windows)]
+    system: crate::windows::worker::SystemDns,
     peer: Option<Ipv4Addr>,
     names: Arc<Mutex<Names>>,
 }
 impl FakeDns {
+    fn local_answer(&self, _query: &[u8]) -> Option<Vec<u8>> {
+        #[cfg(windows)]
+        if self.peer.is_some() {
+            return self.system.answer(_query);
+        }
+        None
+    }
     fn answer(&self, query: &[u8], answer: Vec<u8>) -> Vec<u8> {
         use rill::dns::wire;
         if self.peer.is_none() {
@@ -171,6 +180,10 @@ pub struct Plane {
     tcp: StackTcpListener,
 }
 impl Plane {
+    #[cfg(windows)]
+    pub(crate) fn system_dns(&self) -> crate::windows::worker::SystemDns {
+        self.dns.system.clone()
+    }
     #[cfg(target_os = "macos")]
     pub fn new(config: DataPlaneConfig) -> io::Result<Self> {
         Self::build(config, StackBuilder::default(), FakeDns::default())
@@ -294,7 +307,10 @@ async fn serve_tcp(
                 let dns=dns.clone();
                 tasks.spawn(async move {
                     if dns.peer.is_some() && dns.intercept(dst) {
-                        let _ = lumi_tun_helper::serve_dns_tcp_conn(stream, (Ipv4Addr::LOCALHOST, dns_port).into(), |q,a|dns.answer(q,a)).await;
+                        let _ = lumi_tun_helper::serve_dns_tcp_with_local(
+                            stream, (Ipv4Addr::LOCALHOST, dns_port).into(),
+                            |q| dns.local_answer(q), |q,a| dns.answer(q,a),
+                        ).await;
                     } else {
                         let _ = forward_tcp(stream, dst, mixed_port).await;
                     }
@@ -342,7 +358,9 @@ async fn serve_udp(
                     let query = data;
                     tasks.spawn(async move {
                         let _permit = permit;
-                        if let Ok(answer) =
+                        if let Some(answer) = dns.local_answer(&query) {
+                            let _ = replies.send((answer, dst, src)).await;
+                        } else if let Ok(answer) =
                             forward_dns_packet(upstream_dns, &query, DNS_FORWARD_TIMEOUT).await
                         {
                             let _ = replies.send((dns.udp_answer(&query,answer,mtu), dst, src)).await;

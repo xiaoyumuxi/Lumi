@@ -121,10 +121,20 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
 }
 
 fn pipe(first: bool) -> io::Result<NamedPipeServer> {
-    // FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE. GENERIC_WRITE would
-    // inadvertently grant FILE_CREATE_PIPE_INSTANCE to the desktop account.
     let sid = SID.get().ok_or_else(|| io::Error::other("缺少用户 SID"))?;
-    let sddl = wide(&format!("D:P(A;;GA;;;SY)(A;;0x00100003;;;{sid})"));
+    create_pipe(WINDOWS_PIPE, sid, first)
+}
+
+fn create_pipe(name: &str, sid: &str, first: bool) -> io::Result<NamedPipeServer> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_WRITE_DATA, SYNCHRONIZE,
+    };
+    // CreateFileW also checks FILE_READ_ATTRIBUTES when opening a named pipe.
+    // Do not use GENERIC_WRITE: it includes FILE_CREATE_PIPE_INSTANCE.
+    const ACCESS: u32 = FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+    const _: () =
+        assert!(ACCESS & windows_sys::Win32::Storage::FileSystem::FILE_CREATE_PIPE_INSTANCE == 0);
+    let sddl = wide(&format!("D:P(A;;GA;;;SY)(A;;0x{ACCESS:08X};;;{sid})"));
     let mut descriptor = ptr::null_mut();
     unsafe {
         if ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -144,10 +154,28 @@ fn pipe(first: bool) -> io::Result<NamedPipeServer> {
         let result = ServerOptions::new()
             .first_pipe_instance(first)
             .reject_remote_clients(true)
-            .create_with_security_attributes_raw(WINDOWS_PIPE, (&raw mut attrs).cast());
+            .create_with_security_attributes_raw(name, (&raw mut attrs).cast());
         LocalFree(descriptor);
         result
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn desktop_can_open_control_pipe_without_instance_rights() {
+    use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::*;
+    let name = format!(r"\\.\pipe\LumiTun-test-{}", std::process::id());
+    // The server and client run under the same token in this test. Use the
+    // token's owner SID to exercise the real DACL without needing SCM or UAC.
+    let server = create_pipe(&name, "OW", true).unwrap();
+    let _client = OpenOptions::new()
+        .access_mode(FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE)
+        .custom_flags(FILE_FLAG_OVERLAPPED)
+        .security_qos_flags(SECURITY_IDENTIFICATION)
+        .open(&name)
+        .unwrap();
+    server.connect().await.unwrap();
 }
 
 struct Job {
@@ -192,6 +220,7 @@ async fn supervise(
     // Keep an adapter reference outside both futures until every inverse has
     // run. A plane exit (including clean EOF) is always a tunnel failure.
     let devices = peers::DeviceRoutes::new(luid, plane.peers.clone())?;
+    let system_dns = plane.system_dns();
     let forwarding = plane.run(session.clone());
     tokio::pin!(forwarding);
     let outcome = tokio::select! {
@@ -206,6 +235,13 @@ async fn supervise(
                 if !alive(){return Err(io::Error::other("上游已退出"))}
                 worker.check_ports(&params)
             }).await?;
+            // The explicit DNS round trip above proves the data path, not that
+            // applications use it. On failure the outer rollback also undoes DNS.
+            system_dns.verify(plan.dns).await?;
+            if !alive(){return Err(io::Error::other("Lumi 或 Rill 已退出"))}
+            worker.check_ports(&params)?;
+            tx.verify_dns()?;
+            network::check_path(luid,plan)?;
             devices.sync()?;
             active.store(true,Ordering::Release);
             let mut timeouts = 0;
