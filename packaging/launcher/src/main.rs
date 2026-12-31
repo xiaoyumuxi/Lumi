@@ -1,8 +1,13 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+#[cfg(windows)]
+#[path = "../../../ui/src/updates/windows_package.rs"]
+mod package;
 #[cfg_attr(windows, path = "windows.rs")]
 #[cfg_attr(unix, path = "unix.rs")]
 mod platform;
+#[cfg(windows)]
+mod update;
 #[cfg(any(windows, test))]
 mod windows_package;
 
@@ -93,7 +98,7 @@ impl Drop for Daemon {
     }
 }
 
-fn supervise(bin: &Path, data: &Path) -> io::Result<()> {
+fn supervise(bin: &Path, data: &Path) -> io::Result<bool> {
     #[cfg(windows)]
     platform::check_package(bin)?;
     // Never adopt or shut down an existing listener.
@@ -135,19 +140,32 @@ fn supervise(bin: &Path, data: &Path) -> io::Result<()> {
         sleep(POLL);
     }
     if STOP.load(Ordering::Relaxed) {
-        return Ok(());
+        return Ok(false);
     }
     if daemon.0.try_wait()?.is_some() {
         return Err(io::Error::other("lumi-core exited before UI launch"));
     }
     let mut runner = Command::new(bin.join(platform::UI));
     #[cfg(windows)]
-    runner
-        .env_remove("NSH_APP_DIR")
-        .env("LUMI_SUPERVISED_UI", "1");
+    let session = tempfile::Builder::new()
+        .prefix("lumi-update-")
+        .tempdir_in(data)
+        .ok();
+    #[cfg(windows)]
+    {
+        runner
+            .env_remove("NSH_APP_DIR")
+            .env_remove(package::SESSION)
+            .env("LUMI_SUPERVISED_UI", "1");
+        if let Some(dir) = &session {
+            runner.env(package::SESSION, dir.path());
+        }
+    }
     let mut ui = runner.current_dir(bin).spawn()?;
     let result = monitor(&mut daemon.0, &mut ui);
-    let _ = stop(&mut ui, cfg!(unix));
+    let ui_status = stop(&mut ui, cfg!(unix));
+    #[cfg(unix)]
+    let _ = ui_status;
     #[cfg(windows)]
     {
         let status = stop(&mut daemon.0, true)?;
@@ -156,8 +174,17 @@ fn supervise(bin: &Path, data: &Path) -> io::Result<()> {
                 "lumi-core shutdown failed ({status}); check system proxy settings"
             )));
         }
+        if result.is_ok()
+            && status.success()
+            && ui_status?.success()
+            && let Some(dir) = &session
+        {
+            return update::install(bin, dir.path()).map_err(|err| {
+                io::Error::other(format!("Lumi 更新失败，请重新打开应用并重试：{err}"))
+            });
+        }
     }
-    result
+    result.map(|_| false)
 }
 
 fn monitor(daemon: &mut Child, ui: &mut Child) -> io::Result<()> {
@@ -186,7 +213,18 @@ fn run() -> io::Result<()> {
     let Some(_guard) = platform::acquire(&data)? else {
         return Ok(());
     };
-    supervise(env::current_exe()?.parent().unwrap(), &data)
+    let exe = env::current_exe()?;
+    let bin = exe.parent().unwrap();
+    #[cfg(windows)]
+    update::cleanup(bin);
+    let _restart = supervise(bin, &data)?;
+    #[cfg(windows)]
+    if _restart {
+        // Only the new supervisor may outlive our kill-on-close Job.
+        drop(_guard);
+        update::relaunch(bin)?;
+    }
+    Ok(())
 }
 
 fn main() -> ExitCode {

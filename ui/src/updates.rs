@@ -1,5 +1,9 @@
-//! Windows checks signed manifests only. The UI shares the launcher's install
-//! root, but the launcher still owns a kill-on-close Job. Keep staging disabled.
+//! NSH owns signed manifests and patches. On Windows the launcher installs
+//! after shutdown so the UI cannot restart without its supervisor.
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+mod windows_package;
 use super::Ui;
 use nsh_core::prelude::*;
 #[cfg(not(windows))]
@@ -25,12 +29,22 @@ pub(super) enum Status {
     InvalidConfig,
     #[cfg(not(windows))]
     Prompt,
-    #[cfg(any(windows, test))]
+    #[cfg(windows)]
     Available,
-    #[cfg(any(windows, test))]
+    #[cfg(windows)]
     NoOffer,
-    #[cfg(any(windows, test))]
+    #[cfg(windows)]
     Failed,
+    #[cfg(windows)]
+    Downloading,
+    #[cfg(windows)]
+    DownloadFailed,
+    #[cfg(windows)]
+    ReadyFull,
+    #[cfg(windows)]
+    ReadyDelta,
+    #[cfg(windows)]
+    RestartFailed,
 }
 
 impl Status {
@@ -44,11 +58,21 @@ impl Status {
             Self::Checking => "正在检查更新…",
             Self::Unavailable => "当前环境不支持内置更新，请查看官方发布页",
             Self::InvalidConfig => "签名更新未配置或配置无效，请查看官方发布页",
-            #[cfg(any(windows, test))]
-            Self::Available => "签名清单有新版本，请到官方发布页手动下载",
-            #[cfg(any(windows, test))]
+            #[cfg(windows)]
+            Self::Available => "有新版本，点击检查更新可重新选择安装方式",
+            #[cfg(windows)]
+            Self::Downloading => "正在下载并校验更新…",
+            #[cfg(windows)]
+            Self::DownloadFailed => "下载或校验失败，未安装更新，请重试",
+            #[cfg(windows)]
+            Self::ReadyDelta => "增量更新已就绪，退出 Lumi 时安装",
+            #[cfg(windows)]
+            Self::RestartFailed => "无法安排重启，请退出后重新打开 Lumi",
+            #[cfg(windows)]
+            Self::ReadyFull => "完整更新已就绪，退出 Lumi 时安装",
+            #[cfg(windows)]
             Self::NoOffer => "签名清单未提供适用的新版本",
-            #[cfg(any(windows, test))]
+            #[cfg(windows)]
             Self::Failed => "清单获取或验签失败，无法确认更新状态",
             #[cfg(not(windows))]
             Self::Prompt => "以 NSH 提示为准，无提示时无法确认更新状态",
@@ -117,55 +141,8 @@ fn preflight(id: &str, version: &str) -> Result<Config, Status> {
     Ok(config)
 }
 
-#[cfg(any(windows, test))]
-fn signed_check(
-    config: &Config,
-    platform: &str,
-    get: impl Fn(&str, u64) -> Option<Vec<u8>>,
-) -> Status {
-    let Some(url) = config.signature_url() else {
-        return Status::InvalidConfig;
-    };
-    let Some(manifest) = get(&config.manifest_url(), 1 << 20) else {
-        return Status::Failed;
-    };
-    let Some(signature) = get(&url, 4096) else {
-        return Status::Failed;
-    };
-    match config.check(&manifest, Some(&signature), platform) {
-        Ok(Some(_)) => Status::Available,
-        Ok(None) => Status::NoOffer,
-        Err(_) => Status::Failed,
-    }
-}
-
 #[cfg(windows)]
-fn manual_check(config: &Config) -> Status {
-    use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .https_only(true)
-        .tls_config(
-            TlsConfig::builder()
-                .provider(TlsProvider::NativeTls)
-                .root_certs(RootCerts::PlatformVerifier)
-                .build(),
-        )
-        .timeout_global(Some(std::time::Duration::from_secs(20)))
-        .build()
-        .into();
-    signed_check(config, &nsh_updater::platform(), |url, limit| {
-        let mut response = agent.get(url).call().ok()?;
-        if response.status() != 200 {
-            return None;
-        }
-        response
-            .body_mut()
-            .with_config()
-            .limit(limit)
-            .read_to_vec()
-            .ok()
-    })
-}
+pub(super) use windows::restart;
 
 pub(super) fn check(ui: Ui) {
     request(ui, false);
@@ -173,7 +150,14 @@ pub(super) fn check(ui: Ui) {
 
 fn request(ui: Ui, quiet: bool) {
     #[cfg(windows)]
-    let _ = quiet;
+    if let Some(status) = windows::ready() {
+        ui.release_status.set(status);
+        return;
+    }
+    #[cfg(windows)]
+    if ui.release_status.get_untracked() == Status::Downloading {
+        return;
+    }
     if ui.release_status.get_untracked() == Status::Checking {
         return;
     }
@@ -186,16 +170,15 @@ fn request(ui: Ui, quiet: bool) {
         return;
     };
     ui.release_status.set(Status::Checking);
-    ui.owner.run(|| {
+    // Windows downloads and their status outlive a window closed to the tray.
+    #[cfg(windows)]
+    let owner = Owner::detached();
+    #[cfg(not(windows))]
+    let owner = ui.owner;
+    owner.run(|| {
         spawn(async move {
             #[cfg(windows)]
-            let status = blocking(move || {
-                preflight(&id, &version)
-                    .map(|config| manual_check(&config))
-                    .unwrap_or_else(|status| status)
-            })
-            .await
-            .unwrap_or(Status::Unavailable);
+            let status = windows::request(ui, id, version, quiet).await;
             #[cfg(not(windows))]
             let status = match blocking(move || preflight(&id, &version)).await {
                 Ok(Ok(_)) => {
@@ -222,9 +205,12 @@ pub(super) fn open(ui: Ui) {
 }
 
 fn preference(dir: &Path, save: Option<bool>) -> io::Result<bool> {
-    let file = dir.join("desktop-auto-check.json");
+    bool_pref(&dir.join("desktop-auto-check.json"), save, true)
+}
+
+fn bool_pref(file: &Path, save: Option<bool>, default: bool) -> io::Result<bool> {
     if let Some(enabled) = save {
-        fs::create_dir_all(dir)?;
+        fs::create_dir_all(file.parent().unwrap())?;
         let temp = file.with_extension(format!("{}.tmp", std::process::id()));
         let mut output = fs::File::create_new(&temp)?;
         let result = (|| {
@@ -241,12 +227,21 @@ fn preference(dir: &Path, save: Option<bool>) -> io::Result<bool> {
     }
     match fs::read(file) {
         Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(default),
         Err(e) => Err(e),
     }
 }
 
 pub(super) fn sync_preference(ui: Ui, save: Option<bool>) {
+    sync_preferences(ui, save, None);
+}
+
+#[cfg(windows)]
+pub(super) fn auto_install(ui: Ui, enabled: bool) {
+    sync_preferences(ui, None, Some(enabled));
+}
+
+fn sync_preferences(ui: Ui, save: Option<bool>, install: Option<bool>) {
     if ui.update_pending.get_untracked() {
         return;
     }
@@ -257,20 +252,36 @@ pub(super) fn sync_preference(ui: Ui, save: Option<bool>) {
     ui.update_pending.set(true);
     ui.owner.run(|| {
         spawn(async move {
-            match blocking(move || preference(&dir, save)).await {
-                Ok(Ok(enabled)) => {
+            match blocking(move || -> io::Result<_> {
+                let enabled = preference(&dir, save)?;
+                #[cfg(windows)]
+                let automatic = bool_pref(&dir.join("desktop-auto-install.json"), install, false)?;
+                #[cfg(not(windows))]
+                let automatic = ();
+                Ok((enabled, automatic))
+            })
+            .await
+            {
+                Ok(Ok((enabled, _automatic))) => {
+                    #[cfg(windows)]
+                    {
+                        ui.update_auto_install.set(_automatic);
+                        if let Some(status) = windows::ready() {
+                            ui.release_status.set(status);
+                        }
+                    }
                     ui.update_auto_check.set(enabled);
                     if ui
                         .release_status
                         .get_untracked()
-                        .should_check_on_start(enabled, save)
+                        .should_check_on_start(enabled, save.or(install))
                         && !STARTED.swap(true, Ordering::Relaxed)
                     {
                         request(ui, true);
                     }
                 }
                 _ => ui.message.set(
-                    if save.is_some() {
+                    if save.or(install).is_some() {
                         "自动检查偏好保存失败"
                     } else {
                         "读取偏好失败，已跳过自动检查"
@@ -346,40 +357,6 @@ mod tests {
     }
 
     #[test]
-    fn windows_checks_only_signed_metadata() {
-        // Disposable test vector: 32 bytes of 0x01.
-        let mut config = Config::default();
-        config.id = "test".into();
-        config.version = "1.0.0".into();
-        config.github = Some("owner/repo".into());
-        config.public_key = Some("iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w=".into());
-        let platform = "windows-x86_64";
-        let manifest =
-            br#"{"id":"test","version":"2.0.0","platforms":{"windows-x86_64":{"url":"Lumi.zip"}}}"#;
-        let sig =
-            nsh_updater::sign("AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=", manifest).unwrap();
-        let check = |config: &Config, bytes: &[u8], signature: Option<&[u8]>| {
-            signed_check(config, platform, |url, _| {
-                if url == config.manifest_url() {
-                    return Some(bytes.to_vec());
-                }
-                assert_eq!(Some(url), config.signature_url().as_deref());
-                signature.map(<[u8]>::to_vec)
-            })
-        };
-        let signed = Some(sig.as_bytes());
-        assert_eq!(check(&config, manifest, signed), Status::Available);
-        assert_eq!(check(&config, manifest, None), Status::Failed);
-        let mut changed = manifest.to_vec();
-        changed.push(b' ');
-        assert_eq!(check(&config, &changed, signed), Status::Failed);
-        config.version = "2.0.0".into();
-        assert_eq!(check(&config, manifest, signed), Status::NoOffer);
-        config.public_key = None;
-        assert_eq!(check(&config, manifest, None), Status::InvalidConfig);
-    }
-
-    #[test]
     fn startup_respects_preference_and_manual_checks() {
         assert!(Status::Idle.should_check_on_start(true, None));
         assert!(!Status::Idle.should_check_on_start(false, None));
@@ -394,6 +371,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("lumi-update-test-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         assert!(preference(&dir, None).unwrap());
+        let install = dir.join("desktop-auto-install.json");
+        assert!(!bool_pref(&install, None, false).unwrap());
+        assert!(bool_pref(&install, Some(true), false).unwrap());
+        assert!(bool_pref(&install, None, false).unwrap());
         for enabled in [false, true] {
             preference(&dir, Some(enabled)).unwrap();
             assert_eq!(preference(&dir, None).unwrap(), enabled);

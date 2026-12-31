@@ -45,7 +45,8 @@ def build_probe(work):
     (work / 'Cargo.toml').write_text(manifest)
     shutil.copyfile(ui / 'Cargo.lock', work / 'Cargo.lock')
     # Bind the probe explicitly to the launcher, not NSH's in-process UI restart target.
-    (work / 'handoff.rs').write_text('''
+    shared = (ui / 'src/updates/windows_package.rs').as_posix()
+    (work / 'handoff.rs').write_text(f'#[path = "{shared}"] mod package;\n' + '''
 use nsh_updater::{Config, install::Installation};
 use std::{fs, path::Path};
 
@@ -53,7 +54,7 @@ fn main() {
     let launcher = Path::new("Lumi/Lumi.exe");
     let bytes = fs::read("Lumi/nsh/assets/nsh-updater.json").unwrap();
     let config = Config::parse(&bytes).unwrap();
-    assert!(config.public_key.is_some());
+    assert!(package::pinned(&config));
     let app = Installation::of(launcher, &config.id, &bytes).unwrap();
     assert!(app.can_install());
     let marker = Path::new("Lumi/nsh/old-install-only");
@@ -77,6 +78,18 @@ fn main() {
     }
     assert_eq!(staged.finish().unwrap(), launcher);
     assert!(!marker.exists());
+    let root = Path::new("Lumi");
+    package::check_layout(root).unwrap();
+    // Catch drift in the exact file set used to rebuild NSH delta bases.
+    let managed = Path::new("managed");
+    for file in package::FILES {
+        let dst = managed.join(file);
+        fs::create_dir_all(dst.parent().unwrap()).unwrap();
+        fs::hard_link(root.join(file), dst).unwrap();
+    }
+    let reference = nsh_updater::delta::base(managed, std::io::sink()).unwrap();
+    fs::remove_dir_all(managed).unwrap();
+    assert_eq!(app.delta_base(std::io::sink()).unwrap(), reference);
 }
 ''')
     subprocess.run(['cargo', 'build', '--locked', '--offline', '--bin', 'handoff',

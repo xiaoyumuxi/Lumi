@@ -60,7 +60,14 @@ pub fn acquire(_: &Path) -> io::Result<Option<OwnedHandle>> {
             SetForegroundWindow(hwnd);
             return Ok(None);
         }
-        // Join before spawning so a worker cannot escape on a startup race.
+        join_job()?;
+        Ok(Some(guard))
+    }
+}
+
+pub fn join_job() -> io::Result<()> {
+    // Join before spawning so a worker cannot escape on a startup race.
+    unsafe {
         let job = CreateJobObjectW(null(), null());
         if job.is_null() {
             return Err(io::Error::last_os_error());
@@ -81,7 +88,7 @@ pub fn acquire(_: &Path) -> io::Result<Option<OwnedHandle>> {
         }
         // Closing this would also kill the launcher. Let process exit close it.
         std::mem::forget(handle);
-        Ok(Some(guard))
+        Ok(())
     }
 }
 
