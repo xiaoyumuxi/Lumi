@@ -237,6 +237,12 @@ impl LogBuffer {
             exit,
             status["acceptRoutes"] == true
         );
+        let unstable = status["exitWarning"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty());
+        if unstable {
+            summary.push_str(" · 出口节点探测异常");
+        }
         if relay {
             summary.push_str(" · 直连暂不可用，正在使用中继");
         }
@@ -249,7 +255,11 @@ impl LogBuffer {
         }
         if status["enabled"] == true || status["running"] == true || failed {
             self.push(
-                if failed || relay { "warn" } else { "info" },
+                if failed || relay || unstable {
+                    "warn"
+                } else {
+                    "info"
+                },
                 "tailscale",
                 &summary,
             );

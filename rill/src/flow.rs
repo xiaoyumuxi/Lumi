@@ -95,6 +95,11 @@ impl FlowManager {
             name,
             decision.rule_label,
         );
+        if let (Some(index), Some(start)) = (decision.rule_index, plan.exit_rule_start)
+            && index < start
+        {
+            guard.exclude_from_health();
+        }
         Ok(Session { driver, guard })
     }
 

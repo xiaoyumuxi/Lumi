@@ -90,6 +90,35 @@ func handshakeNoAuth(t *testing.T, c net.Conn) {
 	}
 }
 
+func TestSlowConnectHasFreshReplyDeadline(t *testing.T) {
+	for _, success := range []bool{true, false} {
+		synctest.Test(t, func(t *testing.T) {
+			client, local := net.Pipe()
+			defer client.Close()
+			upstream, remote := net.Pipe()
+			defer remote.Close()
+			defer upstream.Close()
+			s := &Server{ctx: context.Background(), handshakeTimeout: defaultHandshakeTimeout,
+				dialTimeout: defaultDialTimeout, dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+					if !success {
+						<-ctx.Done()
+						return nil, ctx.Err()
+					}
+					time.Sleep(12 * time.Second)
+					return upstream, nil
+				}}
+			go func() { defer local.Close(); s.handle(local) }()
+			handshakeNoAuth(t, client)
+			if _, err := client.Write(domainRequest(cmdConnect, "example.invalid", 443)); err != nil {
+				t.Fatal(err)
+			}
+			if r := readReply(t, client); (r.rep == repSuccess) != success {
+				t.Fatalf("unexpected CONNECT reply: %v", r)
+			}
+		})
+	}
+}
+
 func ipv4Request(cmd byte, ip net.IP, port int) []byte {
 	ip4 := ip.To4()
 	req := []byte{version5, cmd, 0x00, atypIPv4}

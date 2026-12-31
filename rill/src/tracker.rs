@@ -182,6 +182,7 @@ pub struct ConnEntry {
 
 pub struct Tracker {
     pub(crate) health: Arc<Health>,
+    pub(crate) exit_health: Arc<Health>,
     shards: usize,
     buckets: Vec<Mutex<HashMap<u64, ConnEntry>>>,
     next_id: AtomicU64,
@@ -200,6 +201,12 @@ pub struct ConnGuard {
 }
 
 impl ConnGuard {
+    pub(crate) fn exclude_from_health(&self) {
+        if let Some(sample) = &self.counters.observation {
+            sample.cancel();
+        }
+    }
+
     pub fn connected(&self) {
         emit(Level::Debug, "rill", || {
             format!(
@@ -295,8 +302,10 @@ pub async fn wait_cancel(cancel: &Notify) {
 impl Tracker {
     pub fn new(shards: usize) -> Arc<Self> {
         let shards = shards.max(1);
+        let health = Arc::new(Health::default());
         Arc::new(Self {
-            health: Arc::default(),
+            exit_health: Arc::new(health.sibling()),
+            health,
             shards,
             buckets: (0..shards).map(|_| Mutex::new(HashMap::new())).collect(),
             next_id: AtomicU64::new(1),
@@ -338,7 +347,7 @@ impl Tracker {
             self.upload_total.clone(),
             self.download_total.clone(),
             if network == "tcp" {
-                self.health.begin(&outbound)
+                self.observe_outbound(&outbound)
             } else {
                 None
             },

@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"math/bits"
 	"net/netip"
 	"slices"
 	"time"
@@ -12,7 +13,7 @@ import (
 
 // Preserve traversal attempts even while the desktop has no window.
 func (m *Manager) monitorPaths(watch context.Context, b Backend) {
-	ticker := time.NewTicker(30 * time.Second)
+	ticker := time.NewTicker(10 * time.Second)
 	defer ticker.Stop()
 	for {
 		select {
@@ -34,6 +35,8 @@ func (m *Manager) monitorPaths(watch context.Context, b Backend) {
 type pathResult struct {
 	last    time.Time
 	relayed bool
+	exit    bool
+	failed  uint8 // last three completed DISCO rounds, not packet loss
 	ips     []string
 }
 
@@ -53,6 +56,7 @@ func (m *Manager) recordDirectPing(ip netip.Addr) {
 		// Invalidate the older probe's start time before it can publish a result.
 		path.last = time.Now()
 		path.relayed = false
+		path.failed = 0
 		m.paths[target] = path
 		if m.probeTarget == target && m.cancelProbe != nil {
 			m.cancelProbe()
@@ -61,9 +65,10 @@ func (m *Manager) recordDirectPing(ip netip.Addr) {
 	}
 }
 
-// At most one active probe per helper. Probe the selected exit first, then
-// rotate through active peers. Never wait for NAT traversal on the data path.
-func (m *Manager) preferDirect(status StatusResponse) string {
+// One bounded DISCO round at a time. An exit gets priority; other online
+// peers rotate by oldest due time, including peers with no application traffic.
+func (m *Manager) preferDirect(status *StatusResponse) string {
+	status.ExitWarning = ""
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	select {
@@ -87,14 +92,22 @@ func (m *Manager) preferDirect(status StatusResponse) string {
 	for i := range status.Peers {
 		p := &status.Peers[i]
 		p.Relayed = false
-		if len(p.IPs) == 0 || !p.Online || p.CurAddr != "" {
+		if len(p.IPs) == 0 {
 			continue
 		}
 		exit := p.ExitNode
 		if status.ExitNode != "" {
 			exit = status.ExitNode == p.ID || slices.Contains(p.IPs, status.ExitNode)
 		}
-		if !exit && !p.Active {
+		if !p.Online {
+			if exit {
+				status.ExitWarning = "Tailscale 出口节点离线，请检查出口设备或切换出口"
+			}
+			continue
+		}
+		// A cached endpoint isn't a successful exit probe. Check even a
+		// direct exit, but don't wake already-direct ordinary peers.
+		if !exit && p.CurAddr != "" {
 			continue
 		}
 		ip, err := netip.ParseAddr(p.IPs[0])
@@ -102,14 +115,38 @@ func (m *Manager) preferDirect(status StatusResponse) string {
 			continue
 		}
 		prior := m.paths[ip]
+		if prior.exit != exit {
+			prior = pathResult{exit: exit}
+			if m.probeTarget == ip && m.cancelProbe != nil {
+				m.cancelProbe()
+			}
+		}
+		// After a long gap (e.g. resume), scheduling a new round must not
+		// make the old failures look recent again.
+		if exit && now.Sub(prior.last) >= 90*time.Second {
+			prior.failed = 0
+		}
+		if p.CurAddr != "" {
+			prior.relayed = false
+		}
 		prior.ips = p.IPs
 		live[ip] = prior
 		p.Relayed = prior.relayed
 		if exit && p.Relayed {
 			warning = "Tailscale 出口节点 " + ip.String() + " 正在使用中继，延迟可能较高。"
 		}
-		if now.Sub(prior.last) >= time.Minute && (!next.IsValid() || (exit && !selected) || (exit == selected && prior.last.Before(oldest))) {
-			next, oldest, selected = ip, prior.last, exit
+		if exit && bits.OnesCount8(prior.failed) >= 2 {
+			status.ExitWarning = "Tailscale 出口链路不稳定，近期多次探测失败"
+		}
+		interval := 5 * time.Minute
+		if exit {
+			interval = 20 * time.Second
+		} else if p.Active {
+			interval = time.Minute
+		}
+		due := prior.last.Add(interval)
+		if !now.Before(due) && (!next.IsValid() || (exit && !selected) || (exit == selected && due.Before(oldest))) {
+			next, oldest, selected = ip, due, exit
 		}
 	}
 	m.paths = live
@@ -130,18 +167,23 @@ func (m *Manager) preferDirect(status StatusResponse) string {
 }
 
 func (m *Manager) probePath(ctx context.Context, b Backend, ip netip.Addr, started time.Time) {
-	relayed := false
+	var relayed, failed bool
 	defer func() {
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		m.probing = false
+		if p, ok := m.paths[ip]; ok && p.last == started && ctx.Err() != context.Canceled {
+			p.failed = (p.failed << 1) & 7
+			if failed || ctx.Err() == context.DeadlineExceeded {
+				p.failed |= 1
+			} else {
+				p.relayed = relayed
+			}
+			m.paths[ip] = p
+		}
 		m.cancelProbe()
 		m.cancelProbe = nil
 		m.probeTarget = netip.Addr{}
-		if p, ok := m.paths[ip]; ok && p.last == started {
-			p.relayed = relayed
-			m.paths[ip] = p
-		}
 	}()
 	for i := 0; i < 3; i++ {
 		if i > 0 {
@@ -158,6 +200,7 @@ func (m *Manager) probePath(ctx context.Context, b Backend, ip netip.Addr, start
 		}
 		result, err := b.Ping(ctx, ip, tailcfg.PingDisco)
 		if err != nil || !confirmedRelay(result) {
+			failed = err != nil || result == nil || result.Err != "" || result.Endpoint == ""
 			return
 		}
 	}

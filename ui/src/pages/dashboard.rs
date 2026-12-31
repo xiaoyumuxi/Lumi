@@ -169,10 +169,20 @@ pub(super) fn with_network_health(card: View, ui: Ui, status: &Core) -> View {
     if !nsh_core::element::network().online() {
         return card.child(warning_box("当前网络不可用，请检查网络连接".to_owned()));
     }
-    let Some(health) = &status.network_health else { return card };
     let mut card = card;
+    if is_desktop() && status.tailscale_exit_node
+        && let Some(msg) = ui.tail.with(|t| state::exit_warning(t).map(str::to_owned))
+    {
+        card = card.child(warning_box(format!("{msg}  ›"))
+            .role(AccessibilityRole::Button).label(msg).on_press(move || ui.navigate(3)));
+    }
+    let Some(health) = &status.network_health else { return card };
     if let Some(message) = health.warning() {
-        let tab = if matches!(health.state.as_str(), "vpn_down" | "vpn_slow") { 1 } else { 7 };
+        let tab = match health.state.as_str() {
+            "vpn_down" | "vpn_slow" => 1,
+            "exit_down" | "exit_slow" | "forwarding_error" => 3,
+            _ => 7,
+        };
         card = card.child(
             warning_box(format!("{message}  ›"))
                 .role(AccessibilityRole::Button)
@@ -189,6 +199,10 @@ pub(super) fn with_network_health(card: View, ui: Ui, status: &Core) -> View {
 // Both home screens also show the manual, warmed-up node test separately.
 pub(super) fn first_response_label(health: &lumi_types::NetworkHealth) -> Option<String> {
     match health.state.as_str() {
+        "exit_healthy" | "exit_slow" => Some(format!(
+            "首次响应 · 直连 {} ms · Tailscale 出口 {} ms",
+            health.direct_ms?, health.vpn_ms?
+        )),
         "healthy" | "local_slow" | "vpn_slow" => Some(format!(
             "首次响应 · 直连 {} ms · VPN {} ms",
             health.direct_ms?, health.vpn_ms?
@@ -428,9 +442,10 @@ pub(super) fn tailscale_card(ui: Ui, t: &Value, span: u16) -> View {
             "需要登录 Tailscale，请到 Tailscale 页完成登录。",
         ));
     } else if running {
-        let mut peers: Vec<_> = t["devices"].as_array().or_else(|| t["peers"].as_array())
-            .into_iter().flatten().collect();
-        peers.sort_by_key(|p| (p["self"] != true, p["online"] != true));
+        let mut peers: Vec<_> = t["self"].as_object().map(|_| &t["self"]).into_iter()
+            .chain(t["peers"].as_array().into_iter().flatten()).collect();
+        if peers.is_empty() { peers.extend(t["devices"].as_array().into_iter().flatten()); }
+        peers.sort_by_key(|p| (p["self"] != true, p["exitNode"] != true, p["online"] != true));
         if peers.is_empty() {
             c = c.child(dashed_note("暂无设备。"));
         }
@@ -447,8 +462,12 @@ pub(super) fn tailscale_card(ui: Ui, t: &Value, span: u16) -> View {
                 ("本机", Tone::Blue)
             } else if !online {
                 ("离线", Tone::Slate)
-            } else if peer["exitNode"] == true || peer["exitNodeOption"] == true {
-                ("Exit", Tone::Sky)
+            } else if peer["exitNode"] == true && !string(peer, "curAddr").is_empty() {
+                ("出口直连", Tone::Green)
+            } else if peer["relayed"] == true {
+                (if peer["exitNode"] == true { "出口中继" } else { "中继" }, Tone::Amber)
+            } else if peer["exitNode"] == true {
+                ("出口", Tone::Sky)
             } else if !string(peer, "curAddr").is_empty() {
                 ("直连", Tone::Green)
             } else {

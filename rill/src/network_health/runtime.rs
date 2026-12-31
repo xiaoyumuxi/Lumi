@@ -52,6 +52,29 @@ impl Default for Health {
 }
 
 impl Health {
+    pub(crate) fn sibling(&self) -> Self {
+        Self {
+            changed: self.changed.clone(),
+            ..Self::default()
+        }
+    }
+
+    fn configure(&self, primary: Option<String>) {
+        let mut s = self.state();
+        s.primary = primary;
+        s.generation = s.generation.wrapping_add(1);
+        if s.published != Diagnosis::LocalOffline {
+            s.monitor.reset();
+        }
+        s.latencies = (None, None);
+        self.publish(&mut s);
+    }
+
+    fn snapshot(&self) -> (Diagnosis, (Option<u32>, Option<u32>)) {
+        let s = self.state();
+        (s.monitor.diagnosis(self.now()), s.latencies)
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -168,19 +191,50 @@ impl Tracker {
 
     pub fn reset_network_health(&self) {
         self.health.reset(false);
+        self.exit_health.reset(false);
     }
 
     pub fn network_offline(&self) {
         self.health.reset(true);
+        self.exit_health.reset(true);
+    }
+
+    pub(crate) fn observe_outbound(&self, name: &str) -> Option<Observation> {
+        // DIRECT hints go to one monitor only, never double-probe a mixed session.
+        if name == "TAILSCALE" {
+            self.exit_health
+                .begin(name)
+                .or_else(|| self.health.begin(name))
+        } else if name == "DIRECT" {
+            self.health
+                .begin(name)
+                .or_else(|| self.exit_health.begin(name))
+        } else {
+            self.health.begin(name)
+        }
     }
 
     /// Only an allow-listed snapshot crosses the API boundary.
     pub fn network_health(&self) -> Value {
-        let (diagnosis, (direct, vpn)) = {
-            let s = self.health.state();
-            (s.monitor.diagnosis(self.health.now()), s.latencies)
+        let main = self.health.snapshot();
+        let exit = self.exit_health.snapshot();
+        let severity = |d| match d {
+            Diagnosis::LocalOffline => 6,
+            Diagnosis::ForwardingError => 5,
+            Diagnosis::VpnDown | Diagnosis::LocalSlow => 4,
+            Diagnosis::VpnSlow => 3,
+            Diagnosis::Uncertain => 2,
+            Diagnosis::Healthy => 1,
+            Diagnosis::Unmeasured => 0,
         };
+        let via_exit = severity(exit.0) > severity(main.0);
+        let (diagnosis, (direct, vpn)) = if via_exit { exit } else { main };
         let state = match diagnosis {
+            Diagnosis::ForwardingError => "forwarding_error",
+            Diagnosis::VpnDown if via_exit => "exit_down",
+            Diagnosis::VpnSlow if via_exit => "exit_slow",
+            Diagnosis::Healthy if via_exit => "exit_healthy",
+            Diagnosis::Uncertain if via_exit => "exit_unknown",
             Diagnosis::Unmeasured => return Value::Null,
             Diagnosis::Healthy => "healthy",
             Diagnosis::VpnDown => "vpn_down",
@@ -195,7 +249,7 @@ impl Tracker {
     /// Failover attempts precede registration with the tracker. Only the
     /// primary failure is relevant; successful connections report a first byte.
     pub fn primary_dial_failed(&self, primary: &str, error: &io::Error) {
-        if let Some(observation) = self.health.begin(primary) {
+        if let Some(observation) = self.observe_outbound(primary) {
             observation.failed(error);
         }
     }
@@ -210,35 +264,46 @@ impl Tracker {
         let mut plans = router.subscribe();
         let mut selections = pool.subscribe_selection();
         loop {
-            let mode = plans.borrow_and_update().mode;
+            let plan = plans.borrow_and_update().clone();
             selections.borrow_and_update();
             let (name, vpn) = pool.active();
-            let enabled = mode != RoutingMode::Direct
+            let enabled = plan.mode != RoutingMode::Direct
                 && !matches!(pool.primary_protocol(), "Direct" | "Other" | "Tailscale");
-            {
-                let mut s = self.health.state();
-                s.primary = enabled.then_some(name);
-                s.generation = s.generation.wrapping_add(1);
-                if s.published != Diagnosis::LocalOffline {
-                    s.monitor.reset();
-                }
-                s.latencies = (None, None);
-                self.health.publish(&mut s);
-            }
+            let exit = (plan.mode != RoutingMode::Direct && plan.exit_rule_start.is_some())
+                .then(|| pool.tailscale_driver())
+                .flatten();
+            self.health.configure(enabled.then_some(name));
+            self.exit_health
+                .configure(exit.as_ref().map(|_| "TAILSCALE".into()));
             tokio::select! {
                 biased;
                 _ = selections.changed() => (),
-                _ = plans.wait_for(|plan| plan.mode != mode) => (),
-                _ = self.health.drive(|target| {
-                    let (a, b) = (direct.clone(), vpn.clone());
-                    async move { tokio::join!(health_probe(a, target), health_probe(b, target)) }
-                }), if enabled => (),
+                // Changing exits can keep both mode and loopback socket identical.
+                _ = plans.changed() => (),
+                _ = self.health.compare_paths(&direct, &vpn), if enabled => (),
+                _ = async {
+                    if let Some(driver) = exit {
+                        self.exit_health.compare_paths(&direct, &driver).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => (),
             }
         }
     }
 }
 
 impl Health {
+    async fn compare_paths(&self, direct: &Arc<Outbound>, via: &Arc<Outbound>) {
+        self.drive(|target| async move {
+            tokio::join!(
+                health_probe(direct.clone(), target),
+                health_probe(via.clone(), target)
+            )
+        })
+        .await
+    }
+
     async fn drive<F: Future<Output = (Sample, Sample)>>(&self, measure: impl Fn(Target) -> F) {
         loop {
             let (probe, generation, due) = {

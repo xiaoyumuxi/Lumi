@@ -6,6 +6,8 @@
 
 use crate::state::Ui;
 
+type NetworkAlert = nsh_core::element::Signal<(String, bool)>;
+
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
     use super::*;
@@ -149,7 +151,34 @@ mod native {
 
     /// Binds the main window's `open` state and answers the OS asking the
     /// app to show itself (Dock icon click, Finder, a later launch).
-    pub(super) fn bind_main_window_impl(open: nsh_core::element::Signal<bool>) {
+    pub(super) fn bind_main_window_impl(open: nsh_core::element::Signal<bool>, alert: NetworkAlert) {
+        // App-owned, not window-owned: the window is reclaimed after 10 min.
+        // Only read the two local snapshots while no window is polling them.
+        let polling = signal(false);
+        nsh_core::prelude::set_interval(std::time::Duration::from_secs(10), move || {
+            if open.get_untracked() || polling.get_untracked() { return; }
+            polling.set(true);
+            spawn(async move {
+                let snapshot = tray_alert().await;
+                polling.set(false);
+                if !open.get_untracked() && let Some(msg) = snapshot {
+                    let (last, enabled) = alert.get_untracked();
+                    if last != msg { alert.set((msg, enabled)); }
+                }
+            });
+        });
+        let notified = signal(String::new());
+        effect(move || {
+            let (message, enabled) = alert.get();
+            let next = if enabled { message } else { String::new() };
+            if next == notified.get_untracked() { return; }
+            if next.is_empty() {
+                nsh_core::element::close_notification("lumi-network");
+            } else {
+                notify_impl("lumi-network", "Lumi 网络提醒", &next);
+            }
+            notified.set(next);
+        });
         MAIN_WINDOW_OPEN.with(|cell| {
             *cell.borrow_mut() = Some(open);
         });
@@ -163,7 +192,9 @@ mod native {
         effect(move || {
             if !open.get() {
                 MAIN_WINDOW.with(|w| w.borrow_mut().take());
-                set_tray(Some(tray().tooltip("Lumi").menu([
+                let (msg, _) = alert.get();
+                let tooltip = if msg.is_empty() { "Lumi".to_owned() } else { format!("Lumi · {msg}") };
+                set_tray(Some(tray().tooltip(tooltip).menu([
                     MenuItem::new("显示 Lumi").on_select(show_main_window),
                     MenuItem::separator(),
                     MenuItem::new("退出 Lumi").on_select(quit),
@@ -185,7 +216,18 @@ mod native {
         now.saturating_duration_since(start).as_secs() >= 600
     }
 
-    pub(super) fn install_impl(ui: Ui) {
+    async fn tray_alert() -> Option<String> {
+        let status = lumi_types::read::<lumi_types::Status>(crate::backend::get("/api/v1/status").await.ok()?);
+        if status.busy { return None; }
+        let tail = if status.running() && status.tailscale_exit_node {
+            crate::backend::get("/api/v1/tailscale/status").await.ok()?
+        } else {
+            serde_json::Value::Null
+        };
+        Some(crate::state::network_alert(&status, &tail))
+    }
+
+    pub(super) fn install_impl(ui: Ui, alert: NetworkAlert) {
         // Closing the window keeps the app alive in the tray.
         set_quit_mode(QuitMode::Explicit);
         let main_window = current_window();
@@ -251,7 +293,10 @@ mod native {
         });
         effect(move || {
             let Some((running,node)) = tray_state.get() else { return; };
-            let tooltip = if running {
+            let (msg, _) = alert.get();
+            let tooltip = if !msg.is_empty() {
+                format!("Lumi · {msg}")
+            } else if running {
                 if node.is_empty() {
                     "Lumi · 运行中".to_owned()
                 } else {
@@ -286,15 +331,16 @@ mod native {
             ));
         });
 
-        let relayed = signal(false);
         effect(move || {
-            let msg = ui.tail.with(|t| t["directWarning"].as_str().unwrap_or_default().to_owned());
-            let warn = !msg.is_empty();
-            if warn && !relayed.get_untracked() {
-                ui.message.set(msg.clone());
-                if ui.notify_enabled.get_untracked() { notify_impl("lumi-relay", "Tailscale", &msg); }
-            }
-            relayed.set(warn);
+            let status = ui.status.get();
+            let enabled = ui.notify_enabled.get();
+            let last = alert.get_untracked();
+            let msg = if status.loading() || status.busy || status.read_error.is_some() {
+                last.0.clone()
+            } else {
+                ui.tail.with(|t| crate::state::network_alert(&status, t))
+            };
+            if last.0 != msg || last.1 != enabled { alert.set((msg, enabled)); }
         });
         // Core state transitions can surface a native notification.
         let last_state = signal(None);
@@ -367,7 +413,8 @@ mod native {
     }
 
     pub(super) fn notify_impl(id: &str, title: &str, body: &str) {
-        let _ = show_notification(Notification::new(id, title, body));
+        let notification = Notification::new(id, title, body);
+        spawn(async move { let _ = show_notification(notification).await; });
     }
 
     pub(super) fn load_launch_at_login_impl(ui: Ui) {
@@ -592,17 +639,17 @@ mod native {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn install(ui: Ui) {
-    native::install_impl(ui);
+pub fn install(ui: Ui, alert: NetworkAlert) {
+    native::install_impl(ui, alert);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn bind_main_window(open: nsh_core::element::Signal<bool>) {
-    native::bind_main_window_impl(open);
+pub fn bind_main_window(open: nsh_core::element::Signal<bool>, alert: NetworkAlert) {
+    native::bind_main_window_impl(open, alert);
 }
 
 #[cfg(target_arch = "wasm32")]
-pub fn bind_main_window(_open: nsh_core::element::Signal<bool>) {}
+pub fn bind_main_window(_open: nsh_core::element::Signal<bool>, _alert: NetworkAlert) {}
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn apply_shortcuts(ui: Ui, toggle_window: &str, toggle_core: &str) {
@@ -635,7 +682,7 @@ pub fn import_backup_file(ui: Ui) {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub fn install(_ui: Ui) {}
+pub fn install(_ui: Ui, _alert: NetworkAlert) {}
 
 #[cfg(target_arch = "wasm32")]
 pub fn apply_shortcuts(ui: Ui, toggle_window: &str, toggle_core: &str) {
