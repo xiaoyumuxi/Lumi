@@ -317,7 +317,7 @@ pub fn compile_routing_value(
     for key in object.keys() {
         if !matches!(
             key.as_str(),
-            "mode" | "rules" | "ruleSets" | "protocolRouting"
+            "mode" | "rules" | "ruleSets" | "protocolRouting" | "exitRuleStart"
         ) {
             return Err(format!("unknown routing field: {key}"));
         }
@@ -341,6 +341,20 @@ pub fn compile_routing_value(
         Some(value) => parse_rule_sets_value(value)?,
     };
     let mut plan = RulePlan::compile(mode, &specs, &rule_sets)?;
+    if let Some(start) = object.get("exitRuleStart") {
+        let count = start
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| n > 0 && n <= plan.rules.len())
+            .ok_or("invalid exitRuleStart")?;
+        if plan.rules[..count]
+            .iter()
+            .any(|rule| rule.action.label() != "TAILSCALE")
+        {
+            return Err("invalid tailnet rule prefix".into());
+        }
+        plan.exit_rule_start = Some(count);
+    }
     plan.protocol_routing = protocol_routing(value)?;
     Ok(plan)
 }
@@ -370,6 +384,7 @@ pub fn protocol_routing(settings: &Value) -> Result<HashMap<String, bool>, Strin
 
 #[derive(Clone, Debug)]
 pub struct RulePlan {
+    pub(crate) exit_rule_start: Option<usize>,
     protocol_routing: HashMap<String, bool>,
     pub mode: RoutingMode,
     pub rules: Vec<CompiledRule>,
@@ -387,6 +402,7 @@ impl RulePlan {
         Self {
             mode,
             rules: Vec::new(),
+            exit_rule_start: None,
             protocol_routing: HashMap::new(),
             default_action: RuleAction::Outbound("GLOBAL".to_string()),
         }
@@ -407,6 +423,7 @@ impl RulePlan {
         Ok(Self {
             mode,
             rules,
+            exit_rule_start: None,
             protocol_routing: HashMap::new(),
             default_action: RuleAction::Outbound("GLOBAL".to_string()),
         })

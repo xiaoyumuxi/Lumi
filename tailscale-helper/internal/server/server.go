@@ -123,6 +123,7 @@ type PeerResponse struct {
 // StatusResponse is the stable JSON shape returned by /status, /login and
 // /prefs.
 type StatusResponse struct {
+	ExitWarning       string         `json:"exitWarning,omitempty"`
 	DirectWarning     string         `json:"directWarning"`
 	Installed         bool           `json:"installed"`
 	Embedded          bool           `json:"embedded"`
@@ -1017,7 +1018,7 @@ func (m *Manager) buildStatus(st *ipnstate.Status) StatusResponse {
 		resp.AdvertisedSubnets = append(resp.AdvertisedSubnets, s)
 	}
 	sort.Strings(resp.AdvertisedSubnets)
-	resp.DirectWarning = m.preferDirect(resp)
+	resp.DirectWarning = m.preferDirect(&resp)
 
 	return resp
 }

@@ -82,7 +82,7 @@ pub(super) fn tailnet(ui: Ui) -> View {
     let search = signal(false);
     let measurements = signal(json!({}));
     view().child(dynamic(move || {
-        let msg = ui.tail.with(|t| string(t,"directWarning").to_owned());
+        let msg = ui.tail.with(|t| state::exit_warning(t).unwrap_or_default().to_owned());
         if msg.is_empty() { nothing() } else { warning_box(msg) }
     }))
         .gap_4()

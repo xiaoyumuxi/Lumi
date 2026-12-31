@@ -599,6 +599,9 @@ impl TailscaleManager {
         base.insert("available".into(), json!(true));
         base.insert("installed".into(), json!(true));
         base.insert("running".into(), json!(running));
+        if running && let Some(warning) = body["exitWarning"].as_str() {
+            base.insert("exitWarning".into(), json!(warning));
+        }
         if running && let Some(warning) = body["directWarning"].as_str() {
             base.insert("directWarning".into(), json!(warning));
         }

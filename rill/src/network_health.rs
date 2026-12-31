@@ -32,6 +32,8 @@ pub enum Sample {
     Timeout,
     /// Transport failure, not an HTTP status, rule rejection or cancellation.
     Failed,
+    /// The local loopback helper failed before any remote CONNECT request.
+    HelperFailed,
     /// Missing measurement, blocked by policy, cancelled or invalid target.
     Unavailable,
 }
@@ -47,6 +49,7 @@ pub enum Diagnosis {
     LocalOffline,
     VpnSlow,
     VpnDown,
+    ForwardingError,
     /// Repeated connectivity problems, but not enough evidence to assign blame.
     Uncertain,
 }
@@ -94,7 +97,7 @@ impl Window {
         }
         let latency = match sample {
             Sample::Success(ms) => Some(ms.min(u16::MAX as u32) as u16),
-            Sample::Failed | Sample::Timeout => None,
+            Sample::Failed | Sample::HelperFailed | Sample::Timeout => None,
             Sample::Unavailable => return false,
         };
         let jump = self.seen != 0
@@ -120,6 +123,7 @@ fn compare(direct: Sample, vpn: Sample) -> Diagnosis {
     use Diagnosis::*;
     use Sample::*;
     match (direct, vpn) {
+        (_, HelperFailed) => ForwardingError,
         (Unavailable, _) | (_, Unavailable) => Unmeasured,
         (Success(d), Timeout | Failed) if d <= 300 => VpnDown,
         (Success(d), Success(v)) if d <= 300 && v >= 600 && v >= d * 3 => VpnSlow,

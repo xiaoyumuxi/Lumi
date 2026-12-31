@@ -22,7 +22,7 @@ pub(super) fn screen(ui: Ui, tab: usize) -> View {
                 return picker;
             }
             let mut body = view().gap_3().child(dynamic(move || {
-                let warning = ui.tail.with(|t| string(t, "directWarning").to_owned());
+                let warning = ui.tail.with(|t| state::exit_warning(t).unwrap_or_default().to_owned());
                 if warning.is_empty() { view() } else { warning_box(warning) }
             }));
             body = if tab == 0 { body.child(dynamic(move || home(ui))) } else { body.child(tailscale(ui)) };

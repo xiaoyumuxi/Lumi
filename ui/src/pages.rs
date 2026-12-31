@@ -406,11 +406,29 @@ mod tests {
             vpn_ms: Some(1290),
         };
         assert_eq!(first_response_label(&health).as_deref(), Some("首次响应 · 直连 40 ms · VPN 1290 ms"));
+        health.state = "exit_slow".into();
+        assert_eq!(first_response_label(&health).as_deref(), Some("首次响应 · 直连 40 ms · Tailscale 出口 1290 ms"));
         health.state = "unknown".into();
         assert_eq!(first_response_label(&health), None);
         health.state = "local_slow".into();
         health.vpn_ms = None;
         assert_eq!(first_response_label(&health), None);
+    }
+
+    #[test]
+    fn network_alert_prioritizes_confirmed_failure_and_clears_on_recovery() {
+        let mut status: Status = read(json!({"coreState":"running", "tailscaleExitNode":true}));
+        let mut tail = json!({"directWarning":"peer address", "exitWarning":"出口离线"});
+        assert_eq!(state::network_alert(&status, &tail), "出口离线");
+        tail["exitWarning"] = Value::Null;
+        let alert = state::network_alert(&status, &tail);
+        assert!(alert.contains("中继") && !alert.contains("peer address"));
+        status.network_health = Some(read(json!({"state":"forwarding_error"})));
+        assert!(state::network_alert(&status, &tail).contains("转发服务"));
+        status.network_health = None;
+        status.tailscale_exit_node = false;
+        assert!(state::network_alert(&status, &tail).is_empty());
+        assert!(state::network_alert(&Status::default(), &tail).is_empty());
     }
 
     #[test]

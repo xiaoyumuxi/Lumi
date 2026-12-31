@@ -93,14 +93,15 @@ pub fn App() -> impl IntoElement {
     #[cfg(windows)]
     windows_entry::redirect_standalone_runner();
     let window_open = signal(true);
+    let network_alert = signal((String::new(), false));
     if is_desktop() {
-        desktop_shell::bind_main_window(window_open);
+        desktop_shell::bind_main_window(window_open, network_alert);
     }
     app_window()
         .id("main")
         .open(window_open)
         .on_open_change(move |change| window_open.set(change.open))
-        .content(|| {
+        .content(move || {
             let ui = Ui::new();
             #[cfg(not(target_arch = "wasm32"))]
             prefs::install(ui);
@@ -113,7 +114,7 @@ pub fn App() -> impl IntoElement {
                 })
             });
             if is_desktop() {
-                desktop_shell::install(ui);
+                desktop_shell::install(ui, network_alert);
                 desktop_shell::load_launch_at_login(ui);
                 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
                 updates::sync_preference(ui, None);

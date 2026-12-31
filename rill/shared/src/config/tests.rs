@@ -927,6 +927,21 @@ fn pool_injects_tailscale_outbound_and_split_rules() {
     assert_eq!(rules[5]["payload"], "corp.example");
     assert_eq!(rules[6]["type"], "MATCH");
 
+    assert!(pool["routing"].get("exitRuleStart").is_none());
+    let with_exit = TailscaleRouteConfig {
+        exit_node: true,
+        ..ts.clone()
+    };
+    for mode in ["global", "direct", "rule"] {
+        let doc = routing_document(&json!({"mode":mode}), Path::new("."), Some(&with_exit))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            doc["exitRuleStart"].as_u64(),
+            (mode != "direct").then_some(5)
+        );
+        crate::runtime::compile(&doc).unwrap();
+    }
     // Global / direct modes are preserved for every non-Tailscale flow via
     // a trailing MATCH while Tailscale rules stay first.
     let ts_empty = TailscaleRouteConfig {

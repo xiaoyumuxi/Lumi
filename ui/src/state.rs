@@ -46,6 +46,22 @@ pub(super) const DEFAULT_DNS_FAKE_RANGE: &str = "198.18.0.0/15";
 pub(super) const DEFAULT_DNS_DIRECT: &str = "223.5.5.5:53";
 pub(super) const DEFAULT_DNS_REMOTE: &str = "1.1.1.1:53";
 
+/// An exit DISCO failure is independent of internet reachability. Keep
+/// direct peer addresses out of the system notification and tray tooltip.
+pub(crate) fn exit_warning(tail: &Value) -> Option<&str> {
+    tail["exitWarning"].as_str().filter(|s| !s.is_empty()).or_else(|| {
+        tail["directWarning"].as_str().filter(|s| !s.is_empty())
+            .map(|_| "Tailscale 出口正在使用中继，已在后台尝试直连")
+    })
+}
+
+pub(crate) fn network_alert(status: &Status, tail: &Value) -> String {
+    if !status.running() { return String::new(); }
+    let warning = status.network_health.as_ref().and_then(|h| h.warning());
+    warning.or_else(|| if status.tailscale_exit_node { exit_warning(tail) } else { None })
+        .unwrap_or_default().to_owned()
+}
+
 /// The last thing heard from the core: its status, or why there is none.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Core {
@@ -471,7 +487,7 @@ impl Ui {
             return;
         }
         let tab = self.tab.get_untracked();
-        let tail = is_desktop() && matches!(tab, 0 | 3);
+        let tail = is_desktop() && (matches!(tab, 0 | 3) || self.status.with_untracked(|s| s.tailscale_exit_node));
         let want_nodes = matches!(tab, 0 | 1 | 4 | 8);
         let want_rules = matches!(tab, 2 | 4);
         let want_connectivity = tab == 7 && self.conn_targets.get_untracked().is_null();
@@ -562,7 +578,6 @@ impl Ui {
                 self.polling.set(false);
                 // A mutation or a change of data source invalidates this snapshot.
                 if self.revision.get() != rev
-                    || tail != (is_desktop() && matches!(self.tab.get(), 0 | 3))
                     || tab != self.tab.get()
                 {
                     self.refresh();

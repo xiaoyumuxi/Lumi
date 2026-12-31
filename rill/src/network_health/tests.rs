@@ -93,6 +93,7 @@ fn outliers_cannot_accumulate_over_time_or_across_gaps() {
 fn corroborated_verdicts_use_both_paths() {
     for (direct, vpn, expected) in [
         (Success(25), Success(150), Healthy),
+        (Success(35), HelperFailed, ForwardingError),
         (Success(35), Timeout, VpnDown),
         (Success(300), Failed, VpnDown),
         (Success(90), Success(950), VpnSlow),

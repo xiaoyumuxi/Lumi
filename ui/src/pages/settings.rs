@@ -403,9 +403,18 @@ pub(super) fn settings(ui: Ui) -> View {
         }))
         .child(dynamic(move || {
             let enabled = ui.notify_enabled.get();
-            setting("连接状态提醒", "内核启动或停止时，弹出系统提示通知", toggle(enabled, "连接状态提醒", move || {
-                ui.notify_enabled.set(!enabled);
-                ui.message.set(if enabled { "状态变更通知已关闭" } else { "状态变更通知已开启" }.into());
+            setting("连接状态提醒", "内核启停、网络异常或出口中继时发送系统通知。关闭后首页仍会提示。", toggle(enabled, "连接状态提醒", move || {
+                if enabled {
+                    ui.notify_enabled.set(false);
+                    ui.message.set("系统通知已关闭，首页仍会提示网络异常".into());
+                    return;
+                }
+                ui.owner.run(|| spawn(async move {
+                    let granted = nsh_core::element::request_notification_permission().await
+                        == nsh_core::notifications::NotificationPermission::Granted;
+                    ui.notify_enabled.set(granted);
+                    ui.message.set(if granted { "连接状态提醒已开启" } else { "系统未允许通知，首页仍会提示网络异常" }.into());
+                }));
             }))
         }))
         .child(setting("呼出 / 隐藏窗口快捷键", "随时按组合键快速打开或收起主界面",

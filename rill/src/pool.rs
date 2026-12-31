@@ -492,6 +492,12 @@ impl OutboundPool {
         state.primary.clone()
     }
 
+    pub(crate) fn tailscale_driver(&self) -> Option<Arc<Outbound>> {
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let node = state.nodes.get("TAILSCALE")?;
+        (node.protocol == "Tailscale").then(|| node.driver.clone())
+    }
+
     pub fn primary_protocol(&self) -> &'static str {
         let state = self.state.read().unwrap_or_else(|e| e.into_inner());
         state
@@ -1198,15 +1204,26 @@ pub(crate) async fn health_probe(
     let Ok(parsed) = parse_probe_url(url, false) else {
         return Sample::Unavailable;
     };
-    match timeout(
-        Duration::from_secs(3),
-        probe_once(driver, parsed, None, None),
-    )
+    match timeout(Duration::from_secs(3), async {
+        let started = Instant::now();
+        let remote = driver.open(&parsed.target).await.map_err(|e| {
+            if e.get_ref()
+                .is_some_and(|cause| cause.is::<crate::outbound::socks5::HelperHandshake>())
+            {
+                Sample::HelperFailed
+            } else {
+                Sample::Failed
+            }
+        })?;
+        probe_connected(driver, remote, parsed, None, None, started)
+            .await
+            .map_err(|_| Sample::Failed)
+    })
     .await
     {
         Ok(Ok((delay, code))) if code == expected => Sample::Success(delay as u32),
         Ok(Ok(_)) => Sample::Unavailable,
-        Ok(Err(_)) => Sample::Failed,
+        Ok(Err(sample)) => sample,
         Err(_) => Sample::Timeout,
     }
 }
@@ -1224,6 +1241,17 @@ async fn probe_once(
         .open(&parsed.target)
         .await
         .map_err(|error| format!("open failed: {error}"))?;
+    probe_connected(driver, remote, parsed, ca, warmup_ms, started).await
+}
+
+async fn probe_connected(
+    driver: Arc<Outbound>,
+    remote: Box<dyn crate::outbound::Stream>,
+    parsed: ProbeUrl,
+    ca: Option<&Path>,
+    warmup_ms: Option<u64>,
+    started: Instant,
+) -> Result<(u64, u16), String> {
     let connector = TlsConnector::from(tls_config(ca)?);
     let server_name =
         ServerName::try_from(parsed.host.clone()).map_err(|_| "invalid server name".to_string())?;

@@ -211,6 +211,13 @@ pub fn routing_document(
     let (sets, encoded) = crate::rulesets::load_referenced(data_dir, &specs)?;
     rill::router::RulePlan::compile(effective_mode, &specs, &sets)?;
     let mut doc = json!({"mode":effective_mode.as_str(),"rules":rules,"ruleSets":encoded});
+    // Only a configured exit may carry Internet probes. The automatic
+    // tailnet/subnet prefix is private traffic, never evidence about the exit.
+    if let Some(ts) =
+        tailscale_route.filter(|ts| ts.exit_node && mode != rill::router::RoutingMode::Direct)
+    {
+        doc["exitRuleStart"] = json!(tailnet_rule_count(ts));
+    }
     if settings.get("protocolRouting").is_some()
         && (tailscale_route.is_none() || mode == rill::router::RoutingMode::Rule)
     {

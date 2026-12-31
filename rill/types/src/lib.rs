@@ -132,6 +132,10 @@ impl NetworkHealth {
             "local_offline" => Some("当前网络不可用，请检查网络连接"),
             "vpn_slow" => Some("VPN 线路较慢，建议切换节点"),
             "vpn_down" => Some("VPN 线路不可用，请切换节点"),
+            "exit_down" => Some("经 Tailscale 出口访问公网失败，请检查或切换出口"),
+            "exit_slow" => Some("经 Tailscale 出口访问公网较慢，请检查出口线路"),
+            "exit_unknown" => Some("Tailscale 出口与本地网络检测异常，请检查连通性"),
+            "forwarding_error" => Some("Lumi 无法连接内置 Tailscale 转发服务，请检查组网状态"),
             "unknown" => Some("连接异常，请检测连通性"),
             _ => None,
         }

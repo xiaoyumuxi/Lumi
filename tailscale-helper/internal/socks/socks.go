@@ -377,6 +377,14 @@ func (s *Server) handle(client net.Conn) {
 	dialCtx, cancel := context.WithTimeout(s.ctx, s.dialTimeout)
 	upstream, err := s.dial(dialCtx, "tcp", address)
 	cancel()
+	// CONNECT is already parsed. A slow dial may outlast the greeting
+	// deadline; give the reply its own bounded write, even on dial failure.
+	if client.SetDeadline(time.Now().Add(s.handshakeTimeout)) != nil {
+		if upstream != nil {
+			_ = upstream.Close()
+		}
+		return
+	}
 	if err != nil || upstream == nil {
 		if err == nil {
 			err = errors.New("dial returned nil connection")

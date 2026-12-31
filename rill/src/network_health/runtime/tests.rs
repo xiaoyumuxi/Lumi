@@ -134,6 +134,90 @@ async fn route_loss_cancels_in_flight_measurements_and_stays_quiet() {
 }
 
 #[tokio::test]
+async fn exit_is_opt_in_and_independent_from_proxy_and_private_subnets() {
+    use crate::{flow::FlowManager, router::compile_routing_value, socks::Target as Address};
+    for mixed in [false, true] {
+        let driver = Arc::new(
+            NodeConfig::Direct { module_dir: None }
+                .build_in_process()
+                .unwrap(),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let via = Arc::new(
+            NodeConfig::Socks5 {
+                server: listener.local_addr().unwrap().to_string().parse().unwrap(),
+            }
+            .build()
+            .unwrap(),
+        );
+        let pool = if mixed {
+            let pool = OutboundPool::new("A".into(), "VLESS", false, driver.clone());
+            pool.add_node("TAILSCALE".into(), via.clone(), "Tailscale", true)
+                .unwrap();
+            pool
+        } else {
+            OutboundPool::new("TAILSCALE".into(), "Tailscale", true, via.clone())
+        };
+        let tracker = Tracker::new(1);
+        let router = pool.router();
+        let worker = tracker.monitor_network(&pool, Some(driver.clone()));
+        tokio::pin!(worker);
+        assert!(futures_util::poll!(&mut worker).is_pending());
+        assert!(tracker.observe_outbound("TAILSCALE").is_none());
+        let route = json!({"mode":"rule", "exitRuleStart":1, "rules":[
+            {"type":"IP-CIDR", "payload":"100.64.0.0/10", "target":"TAILSCALE"},
+            {"type":"MATCH", "target":if mixed {"TAILSCALE"} else {"GLOBAL"}}
+        ]});
+        let plan = compile_routing_value(&route, RoutingMode::Rule, true).unwrap();
+        router.replace_plan(plan.clone());
+        assert!(futures_util::poll!(&mut worker).is_pending());
+        assert_eq!(tracker.observe_outbound("A").is_some(), mixed);
+        let flows = FlowManager::new(router.clone(), pool.clone(), Some(driver), tracker.clone());
+        // Close only the local SOCKS greeting. No target address leaves this process.
+        for (target, seen) in [("100.64.0.1:443", 0), ("public.invalid:443", 1)] {
+            let addr = Address::from_address(target).unwrap();
+            let (result, ()) = tokio::join!(flows.open_tcp(0, String::new(), &addr), async {
+                drop(listener.accept().await.unwrap());
+            });
+            assert!(result.is_err());
+            assert_eq!(tracker.exit_health.state().monitor.windows[1].seen, seen);
+        }
+        let (sample, ()) = tokio::join!(health_probe(via, Target::Primary), async {
+            drop(listener.accept().await.unwrap());
+        });
+        assert_eq!(sample, Sample::HelperFailed);
+        let stale = register(&tracker, "TAILSCALE");
+        for _ in 0..2 {
+            register(&tracker, "TAILSCALE").failed("拨号", &io::ErrorKind::TimedOut.into());
+        }
+        assert!(tracker.health.state().monitor.next_probe_at().is_none());
+        assert!(
+            tracker
+                .exit_health
+                .state()
+                .monitor
+                .next_probe_at()
+                .is_some()
+        );
+        let check = tracker
+            .exit_health
+            .drive(|_| std::future::ready((Sample::Success(35), Sample::Timeout)));
+        tokio::pin!(check);
+        let mut changes = tracker.subscribe_network_health();
+        tokio::select! {
+            _ = &mut check => panic!("monitor stopped"),
+            res = timeout(Duration::from_secs(3), changes.changed()) => res.unwrap().unwrap(),
+        }
+        assert_eq!(tracker.network_health()["state"], "exit_down");
+        router.replace_plan(plan);
+        assert!(futures_util::poll!(&mut worker).is_pending());
+        stale.failed("拨号", &io::ErrorKind::TimedOut.into());
+        assert_eq!(tracker.exit_health.state().monitor.windows[1].seen, 0);
+        assert!(tracker.network_health().is_null());
+    }
+}
+
+#[tokio::test]
 async fn node_switch_invalidates_old_connections_and_direct_mode_disables_probes() {
     let driver = Arc::new(
         NodeConfig::Direct { module_dir: None }

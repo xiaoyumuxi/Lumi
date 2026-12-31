@@ -118,11 +118,27 @@ impl Socks5 {
     }
 }
 
+// Distinguish an unavailable loopback helper from an upstream CONNECT
+// rejection. Preserve the original kind for logs and retry policy.
+#[derive(Debug)]
+pub(crate) struct HelperHandshake(io::Error);
+
+impl std::fmt::Display for HelperHandshake {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "local SOCKS5 handshake: {}", self.0)
+    }
+}
+
+impl std::error::Error for HelperHandshake {}
+
 impl Driver for Socks5 {
     type Connection = TcpStream;
 
     async fn open(&self, target: &Target) -> io::Result<TcpStream> {
-        let mut stream = self.greet().await?;
+        let mut stream = self
+            .greet()
+            .await
+            .map_err(|e| io::Error::new(e.kind(), HelperHandshake(e)))?;
         Self::request(&mut stream, 1, target).await?;
         Ok(stream)
     }
