@@ -107,10 +107,10 @@ jobs:
               if not z.namelist() or z.testzip() or any(n.startswith(('./', '/')) for n in z.namelist()):
                   raise SystemExit('Invalid update archive')
           print('Verified', archive)
-      - name: Verify Windows launcher and offline NSH full-package handoff
+      - name: Verify Windows launcher, rollback and signed cross-version updates
         if: matrix.os == 'windows-2025' && runner.environment == 'github-hosted'
         shell: pwsh
-        timeout-minutes: 8
+        timeout-minutes: 25
         env:
           LUMI_VERIFY_RUNNER: ${{ runner.environment }}
         run: |
