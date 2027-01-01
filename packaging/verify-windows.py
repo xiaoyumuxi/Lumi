@@ -1,4 +1,4 @@
-"""GitHub-hosted Windows only: offline same-build handoff, NOT an automatic update."""
+"""GitHub-hosted Windows only: offline NSH swaps and signed cross-version updates."""
 import http.client
 import json
 import os
@@ -45,7 +45,8 @@ def build_probe(work):
     (work / 'Cargo.toml').write_text(manifest)
     shutil.copyfile(ui / 'Cargo.lock', work / 'Cargo.lock')
     # Bind the probe explicitly to the launcher, not NSH's in-process UI restart target.
-    (work / 'handoff.rs').write_text('''
+    shared = (ui / 'src/updates/windows_package.rs').as_posix()
+    (work / 'handoff.rs').write_text(f'#[path = "{shared}"] mod package;\n' + '''
 use nsh_updater::{Config, install::Installation};
 use std::{fs, path::Path};
 
@@ -53,7 +54,7 @@ fn main() {
     let launcher = Path::new("Lumi/Lumi.exe");
     let bytes = fs::read("Lumi/nsh/assets/nsh-updater.json").unwrap();
     let config = Config::parse(&bytes).unwrap();
-    assert!(config.public_key.is_some());
+    assert!(package::pinned(&config));
     let app = Installation::of(launcher, &config.id, &bytes).unwrap();
     assert!(app.can_install());
     let marker = Path::new("Lumi/nsh/old-install-only");
@@ -77,6 +78,18 @@ fn main() {
     }
     assert_eq!(staged.finish().unwrap(), launcher);
     assert!(!marker.exists());
+    let root = Path::new("Lumi");
+    package::check_layout(root).unwrap();
+    // Catch drift in the exact file set used to rebuild NSH delta bases.
+    let managed = Path::new("managed");
+    for file in package::FILES {
+        let dst = managed.join(file);
+        fs::create_dir_all(dst.parent().unwrap()).unwrap();
+        fs::hard_link(root.join(file), dst).unwrap();
+    }
+    let reference = nsh_updater::delta::base(managed, std::io::sink()).unwrap();
+    fs::remove_dir_all(managed).unwrap();
+    assert_eq!(app.delta_base(std::io::sink()).unwrap(), reference);
 }
 ''')
     subprocess.run(['cargo', 'build', '--locked', '--offline', '--bin', 'handoff',
@@ -161,7 +174,7 @@ def ready(app, launcher):
                     for p in core.children()) and ui.is_running() and launcher.is_running())
 
 
-def check_launch(app, env, ports):
+def check_launch(app, env, ports, upgrade=None):
     import _winapi
     import psutil
     import win32event
@@ -193,6 +206,8 @@ def check_launch(app, env, ports):
                 stable = 0
             if stable >= 3:
                 print(f'Launcher {pid}: visible UI and running bundled core/worker verified', flush=True)
+                if upgrade:
+                    verify_upgrade(app, env, launcher, process, ports, upgrade)
                 return
             time.sleep(0.5)
         raise TimeoutError('Packaged UI/core readiness timed out')
@@ -215,6 +230,166 @@ def check_launch(app, env, ports):
             job.Close()
             thread.Close()
             process.Close()
+
+
+def verify_upgrade(app, env, launcher, process, ports, mode):
+    import psutil
+    import win32event
+    import win32gui
+    import win32process
+
+    home = Path(env['HOME'])
+    data = Path(env['APPDATA']) / 'Lumi-Rill'
+    session, = data.glob('lumi-update-*')
+    ready_dir = session / 'ready'
+    for _ in range(180):
+        if (ready_dir / 'delta.tar').is_file():
+            break
+        ra.require(launcher.is_running() and not (ready_dir / 'full.zip').exists(),
+                   'Unexpected exit or full fallback in signed delta test')
+        time.sleep(0.25)
+    else:
+        raise TimeoutError('No signed incremental payload from packaged UI')
+    ra.require(not (ready_dir / 'restart').exists(), 'Unrequested automatic restart')
+    # Disable further checks before the replacement UI starts.
+    for base in ('APPDATA', 'LOCALAPPDATA'):
+        (Path(env[base]) / ra.APP_ID / 'desktop-auto-check.json').write_text('false')
+    if mode == 'exit':
+        ui, = [p for p in launcher.children() if Path(p.exe()) == app / 'Lumi-ui.exe']
+        def close(hwnd, _):
+            if (win32process.GetWindowThreadProcessId(hwnd)[1] == ui.pid
+                    and win32gui.GetWindowText(hwnd) == 'Lumi' and win32gui.IsWindowVisible(hwnd)):
+                win32gui.PostMessage(hwnd, 0x0010, 0, 0)  # WM_CLOSE on our own window only
+        win32gui.EnumWindows(close, None)
+        for _ in range(80):
+            if (home / 'in-tray').exists():
+                break
+            time.sleep(0.1)
+        ra.require((home / 'in-tray').exists() and ui.is_running() and launcher.is_running()
+                   and (ready_dir / 'delta.tar').exists(), 'Window close did not retain the update')
+    (home / mode).touch()
+    ra.require(win32event.WaitForSingleObject(process, 60000) == win32event.WAIT_OBJECT_0
+               and win32process.GetExitCodeProcess(process) == 0, 'Update supervisor failed')
+    if mode == 'exit':
+        ra.require(ports_free(ports), 'Unexpected restart on tray exit')
+        return
+    # The new supervisor is outside the old Job, but still inside the test's outer Job.
+    deadline = time.monotonic() + 55
+    while time.monotonic() < deadline:
+        for p in psutil.process_iter(['pid', 'ppid', 'exe']):
+            if p.info['ppid'] != launcher.pid or Path(p.info['exe'] or '') != app / 'Lumi.exe':
+                continue
+            try:
+                if ready(app, p):
+                    print(f'Update restarted launcher {launcher.pid} -> {p.pid}, UI, core and worker', flush=True)
+                    p.kill()
+                    p.wait(10)
+                    return
+            except (psutil.NoSuchProcess, OSError, http.client.HTTPException):
+                pass
+        time.sleep(0.5)
+    raise TimeoutError('Replacement supervisor did not start the packaged process tree')
+
+
+def cross_version(work, packaged, tag):
+    # No release key, external feed, or test switches in the distribution. Build a
+    # previous-version client from this PR (released 0.2.5 has no installer).
+    src = work / 'source'
+    desktop.stage_ui(src)
+    launcher = src / 'packaging/launcher'
+    shutil.copytree(HERE / 'launcher/src', launcher / 'src')
+    for name in ('Cargo.toml', 'Cargo.lock', 'build.rs'):
+        shutil.copyfile(HERE / 'launcher' / name, launcher / name)
+    project = json.loads((src / 'nsh.json').read_bytes())
+    subprocess.run(['nsh', 'keygen', 'fixture'], cwd=work, check=True, capture_output=True)
+    public = (work / 'fixture.pub').read_text().strip()
+    project['updater']['publicKey'] = public
+    project.update(version='0.1.0', build=1)
+    (src / 'nsh.json').write_text(json.dumps(project), encoding='utf-8')
+
+    # Only the test client's transport and user input are driven offline. The
+    # check, authorization, download, install and relaunch paths are unchanged.
+    def insert(file, anchor, replacement):
+        path = src / 'ui/src' / file
+        text = path.read_text(encoding='utf-8')
+        ra.require(text.count(anchor) == 1, 'Update fixture anchor changed: ' + anchor)
+        path.write_text(text.replace(anchor, replacement), encoding='utf-8')
+
+    insert('updates/windows.rs', 'fn get(url: &str, seconds: u64)', '''
+fn get(url: &str, _: u64) -> io::Result<File> {
+    let name = url.rsplit('/').next().unwrap();
+    assert!(name.ends_with(".patch") || matches!(name, "latest.json" | "latest.json.sig"));
+    File::open(PathBuf::from(env::var_os("FIXTURE").unwrap()).join(name))
+}
+#[allow(dead_code)]
+fn network_get(url: &str, seconds: u64)''')
+    insert('lib.rs', 'updates::sync_preference(ui, None);', '''updates::sync_preference(ui, None);
+                let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+                set_interval(std::time::Duration::from_millis(250), move || {
+                    if home.join("restart").exists() { updates::restart(ui); }
+                });''')
+    insert('desktop_shell.rs', 'if !open.get() {\n                MAIN_WINDOW.with', '''if !open.get() {
+                let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+                std::fs::write(home.join("in-tray"), []).unwrap();
+                nsh_core::prelude::set_interval(std::time::Duration::from_millis(250), move || {
+                    if home.join("exit").exists() { quit(); }
+                });
+                MAIN_WINDOW.with''')
+    out = work / 'nsh-out'
+    subprocess.run(['nsh', 'package', '.', '--target', 'windows', '--out', out],
+                   cwd=src, check=True, timeout=900)
+    old, _ = desktop.stage_windows(out, work / 'baseline')
+    target = work / 'cargo'
+    subprocess.run(['cargo', 'build', '--release', '--locked', '--offline', '--target-dir', target],
+                   cwd=launcher, check=True, timeout=360)
+    shutil.copyfile(target / 'release/lumi-launcher.exe', old / 'Lumi.exe')
+    for name in (*ra.WINTUN_SHA256, *(ra.WINDOWS_EXES - {'Lumi.exe', 'Lumi-ui.exe'})):
+        (old / name).parent.mkdir(exist_ok=True, parents=True)
+        shutil.copyfile(packaged / name, old / name)
+
+    # Keep the exact target binaries; only the copied feed's public key changes.
+    new = work / 'target-app'
+    shutil.copytree(packaged, new)
+    feed = new / 'nsh/assets/nsh-updater.json'
+    feed.write_text(json.dumps(dict(json.loads(feed.read_bytes()), publicKey=public)), encoding='utf-8')
+    project.update(version=tag[1:], build=json.loads((ROOT / 'nsh.json').read_bytes())['build'])
+    (src / 'nsh.json').write_text(json.dumps(project), encoding='utf-8')
+    dist = work / 'dist'
+    dist.mkdir()
+    def archive(directory, version):
+        dest = dist / ra.nsh_archives(version)['windows-x86_64']
+        with zipfile.ZipFile(dest, 'x', compression=zipfile.ZIP_DEFLATED) as z:
+            for path in sorted(desktop.windows_hashes(directory)):
+                info = zipfile.ZipInfo('Lumi/' + path)
+                info.external_attr = (0o100755 if path.endswith('.exe') else 0o100644) << 16
+                z.writestr(info, (directory / path).read_bytes(), compress_type=zipfile.ZIP_DEFLATED)
+        with zipfile.ZipFile(dest) as z:
+            ra.windows_layout(z, version, public, native=True)
+        return dest
+    previous = archive(old, 'v0.1.0')
+    current = archive(new, tag)
+    subprocess.run(['nsh', 'update-manifest', '--entry', src, '--out', dist, '--base-url',
+                    ra.nsh_base(tag), '--previous', previous, current, '--key', work / 'fixture.secret'],
+                   cwd=work, check=True, capture_output=True, timeout=180)
+    ra.require(list(dist.glob('*.patch')), 'Expected a real CLI-generated Windows delta')
+    expected = desktop.windows_hashes(new)
+    for mode in ('exit', 'restart'):
+        case = work / mode
+        app = case / 'Lumi'
+        shutil.copytree(old, app)
+        (app / 'unins000.dat').write_bytes(b'preserve')
+        env, ports = isolated_env(case)
+        env['FIXTURE'] = str(dist)
+        for base in ('APPDATA', 'LOCALAPPDATA'):
+            prefs = Path(env[base]) / ra.APP_ID
+            prefs.mkdir(exist_ok=True)
+            for pref in ('desktop-auto-check.json', 'desktop-auto-install.json'):
+                (prefs / pref).write_text('true')
+        check_launch(app, env, ports, mode)
+        actual = desktop.windows_hashes(app)
+        ra.require(all(actual.get(k) == v for k, v in expected.items())
+                   and (app / 'unins000.dat').read_bytes() == b'preserve', 'Incorrect update payload')
+        print(f'Signed Windows delta 0.1.0 -> {tag}: {mode} verified', flush=True)
 
 
 def main():
@@ -250,6 +425,7 @@ def main():
                    'NSH left staging files or changed the package')
         print('Offline NSH stage/finish verified; explicitly restarting Lumi.exe', flush=True)
         check_launch(app, env, ports)
+        cross_version(work, app, tag)
 
 
 if __name__ == '__main__':

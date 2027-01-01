@@ -83,6 +83,7 @@ jobs:
           nsh --version
           nsh check .
           cargo test --locked --manifest-path ui/Cargo.toml --lib
+          cargo test --locked --manifest-path packaging/launcher/Cargo.toml
           cargo test --locked --manifest-path rill/Cargo.toml -p lumi-core -p lumi-shared
       - name: Build and verify test installer (macOS)
         if: runner.os == 'macOS'
@@ -106,10 +107,10 @@ jobs:
               if not z.namelist() or z.testzip() or any(n.startswith(('./', '/')) for n in z.namelist()):
                   raise SystemExit('Invalid update archive')
           print('Verified', archive)
-      - name: Verify Windows launcher and offline NSH full-package handoff
+      - name: Verify Windows launcher, rollback and signed cross-version updates
         if: matrix.os == 'windows-2025' && runner.environment == 'github-hosted'
         shell: pwsh
-        timeout-minutes: 8
+        timeout-minutes: 25
         env:
           LUMI_VERIFY_RUNNER: ${{ runner.environment }}
         run: |

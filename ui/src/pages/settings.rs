@@ -470,13 +470,29 @@ pub(super) fn settings(ui: Ui) -> View {
                 toggle(auto, "自动检查更新", move || updates::sync_preference(ui, Some(!auto)))
             };
             #[cfg(windows)]
-            let (startup, policy) = ("启动时检查签名清单，不下载或安装更新。", "Windows 已禁用内置安装，请从官方发布页手动下载安装包。");
+            let action = match status {
+                updates::Status::Downloading => badge("下载中…", Tone::Slate, false),
+                updates::Status::ReadyFull | updates::Status::ReadyDelta => button("立即重启", true, move || updates::restart(ui)),
+                _ => action,
+            };
+            #[cfg(windows)]
+            let (startup, policy) = ("启动时检查新版本，默认先询问是否安装。", "优先下载增量补丁，不适用时改用完整更新包。安装时会短暂中断连接。");
             #[cfg(not(windows))]
             let (startup, policy) = ("启动时静默检查。若已授权 NSH 自动安装，可在退出时安装。", "由 NSH 验签并优先通过增量补丁更新完整应用，安装结果请重启后核对版本。");
             let mut card = group("应用更新", format!("当前版本 v{} · {}", updates::current(), status.label()), Some(action))
                 .child(setting("自动检查更新", startup, preference))
                 .child(setting("签名更新", policy, badge("NSH", Tone::Slate, false)))
                 .child(setting("手动获取", "GitHub · xiaoyumuxi/Lumi-release", button("查看官方发布页", false, move || updates::open(ui))));
+            #[cfg(windows)]
+            {
+                let automatic = ui.update_auto_install.get();
+                let control = if ui.update_pending.get() {
+                    badge("同步中…", Tone::Slate, false)
+                } else {
+                    toggle(automatic, "自动下载并安装", move || updates::auto_install(ui, !automatic))
+                };
+                card = card.child(setting("自动下载并安装", "开启自动检查后，允许后台下载，在托盘选择「退出 Lumi」时安装。关闭窗口不会安装。", control));
+            }
             if updates::is_translocated() {
                 card = card.child(dashed_note("当前运行在 macOS 只读隔离路径（AppTranslocation），无法应用内增量更新。请在终端执行 xattr -dr com.apple.quarantine /Applications/Lumi.app 后重启 Lumi。"));
             }

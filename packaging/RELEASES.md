@@ -25,7 +25,10 @@ python -B packaging/test_installers.py
 - 唯一浮动入口 `https://github.com/xiaoyumuxi/Lumi-release/releases/latest/download/latest.json`，旁置 `latest.json.sig`。清单内容全部使用 `https://github.com/xiaoyumuxi/Lumi-release/releases/download/vX.Y.Z/`。不要改写签名后的 JSON。两个 `.update.zip` 保持原样，另从它们生成 `Lumi-X.Y.Z-macos-aarch64.tar.gz`（`Lumi.app/Contents/...`）和 `Lumi-X.Y.Z-windows-x86_64.zip`（`Lumi/...`）。禁止拿加 sidecar 前的 UI 包替代。发布前检查内置 `nsh/assets/nsh-updater.json`、完整应用结构、签名、目标版本和每个 URL、长度、摘要；草稿附件同本地逐一核对。三行安装包校验和、旧签名清单、Android BSDIFF 不变。
 - Windows `.update.zip` 从安装根开始，不带外层目录；NSH ZIP 只加一层 `Lumi/`。该目录下直接放启动器 `Lumi.exe`、NSH runner `Lumi-ui.exe`、`nsh/app.json`、`nsh/assets/nsh-updater.json` 和 `lumi-core.exe`、`rill.exe`、`lumi-tailscale.exe`、`lumi-tun-helper.exe`。拒绝旧 `ui/` 子树、重复套层、混装或缺件，不在发布阶段重命名旧包。
 - 历史安装包仍按原合约读取。v0.0.7 使用 `nexa-core` + TSX，无 NSH 基线；切换至 v0.1.0 时桌面仅发全量。此后取最高较低稳定版的已签名原生归档，验证签名、附件元数据和下载摘要后，仅对布局兼容的平台传 `--previous`。完整旧 `ui/` 布局不作为新 Windows 差分基线，其他平台独立处理。CLI 只保留不超过全量 90% 的 `.from-X.Y.Z.patch`；基线校验失败则停止。镜像验签后按原字节复制，不执行附件。
-- **真机验证前，Windows 仅验签并提示手动安装完整安装包**，不自动应用全量或差分。须在 Windows 真机确认整包替换、失败回滚及重启经 `Lumi.exe` 启动，而非直接启动 `Lumi-ui.exe`。macOS 也要验证重启经过 launcher。`release.yml` 目前使用 test 模式；清单签名不等于 Developer ID、公证或 Authenticode。未完成验证前不要触发发布。
+- Windows 从含本次修复的版本开始支持应用内更新；旧版仅检查清单，需退出后用完整安装包过渡一次。启动自动检查和自动下载授权分开保存，后者默认关闭。UI 仅用 `ui/src/updates/windows_package.rs` 列出的发行文件重建 NSH 基线，排除 Inno 卸载器和用户文件。无匹配补丁、基线不符或补丁失败时回退签名清单指定的全量 ZIP。应用退出前不会替换运行文件。
+- 启动器等待 UI 和内核正常退出，再用编译时绑定的源和公钥重新验签、校验版本与摘要。NSH 0.11.0 的 Windows 原位安装会移除非安装器附加文件，默认重启目标又是 UI，因此仅在隔离目录执行 `stage/finish`，再按受管文件列表替换，重命名失败逆序回滚。新增或删除发行文件时必须同步核对布局，旧版无法识别的新布局需手动安装。仅「更新并重启」启动新的 `Lumi.exe`，退出时安装不自动拉起。断电或强制终止不是可回滚的文件操作失败，必要时使用完整安装包修复。
+- Windows 托管 CI 先验证同版 NSH 全量替换和占用回滚，再用本分支代码构建低版本测试客户端（不是旧发行版）。仅在临时目录使用一次性密钥、离线文件传输和退出/重启操作驱动，目标为当前打包产物副本（仅替换更新配置的测试公钥）。检查 CLI 生成的签名补丁、关闭窗口驻留、托盘退出路径、重启后进程树及受管文件摘要。该测试不覆盖线上网络或人工点击托盘菜单。测试副本不得分发。
+- 发布前仍须验证 Windows 真实跨版本升级、失败回滚、托盘退出与重启后的进程树，以及 macOS 重启经过 launcher。`release.yml` 目前使用 test 模式；清单签名不等于 Developer ID、公证或 Authenticode。未完成验证前不要触发发布。
 - Windows 未签名构建（未在编译期设置 `LUMI_WIN_THUMBPRINT`）的 TUN 一键安装只跳过发布者签名校验，保留路径、SID、会话、目录 ACL 和文件 SHA-256 校验，并在界面标出「未签名构建」；配置发布证书并切回 `-Mode release` 后恢复签名校验。
 
 ## 启用（需两仓库维护者分别审核，本文不执行任何发布操作）
