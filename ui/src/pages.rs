@@ -416,6 +416,27 @@ mod tests {
     }
 
     #[test]
+    fn home_network_hint_follows_the_route_even_without_a_worker() {
+        let mut status = Status::default();
+        assert!(home_network_warning(false, &status).unwrap().contains("切换"));
+        assert_eq!(home_network_warning(true, &status), None);
+        status = read(json!({"coreState":"running", "networkHealth":{"state":"vpn_down","directMs":40}}));
+        assert_eq!(home_network_warning(true, &status), None);
+        assert!(status.network_health.as_ref().unwrap().warning().unwrap().contains("切换节点"));
+        status.busy = true;
+        assert!(home_network_warning(false, &status).unwrap().contains("手机热点"));
+        status.busy = false;
+        for state in ["local_offline", "unknown", "exit_unknown"] {
+            status.network_health = Some(read(json!({"state":state})));
+            assert!(home_network_warning(true, &status).unwrap().contains("Wi-Fi"));
+        }
+        for state in ["healthy", "vpn_down", "exit_down", "forwarding_error", "unknown"] {
+            status.network_health = Some(read(json!({"state":state,"directMs":30})));
+            assert_eq!(home_network_warning(true, &status), None);
+        }
+    }
+
+    #[test]
     fn network_alert_prioritizes_confirmed_failure_and_clears_on_recovery() {
         let mut status: Status = read(json!({"coreState":"running", "tailscaleExitNode":true}));
         let mut tail = json!({"directWarning":"peer address", "exitWarning":"出口离线"});

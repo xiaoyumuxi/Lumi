@@ -244,7 +244,7 @@ fn home(ui: Ui) -> View {
                 )
                 .child(power),
         );
-    let hero = if running { with_network_health(hero, ui, &s) } else { hero };
+    let hero = with_network_health(hero, ui, &s);
     let hero = hero
         .child(
             line()

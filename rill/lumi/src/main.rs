@@ -14,16 +14,6 @@ use api::app;
 use engine::{Core, Daemon};
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 type Shared = Arc<Core>;
-async fn quit() {
-    #[cfg(unix)]
-    {
-        let mut term =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
-        tokio::select! {_=term.recv()=>{},_=tokio::signal::ctrl_c()=>{}}
-    }
-    #[cfg(not(unix))]
-    let _ = tokio::signal::ctrl_c().await;
-}
 
 #[cfg(any(windows, test))]
 async fn launcher_quit(mut pipe: impl std::io::Read + Send + 'static) -> std::io::Result<()> {
@@ -69,6 +59,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("invalid daemon arguments".into());
     }
     let listener = tokio::net::TcpListener::bind(listen).await?;
+    // A quit during startup must not terminate the process halfway through
+    // applying the system proxy. Queue the signal until cleanup can run.
+    #[cfg(unix)]
+    let (mut term, mut interrupt) = {
+        use tokio::signal::unix::{SignalKind, signal};
+        (
+            signal(SignalKind::terminate())?,
+            signal(SignalKind::interrupt())?,
+        )
+    };
     std::fs::create_dir_all(&dir)?;
     let (settings, mut profiles) = config::load(&dir)?;
     // Older node-only imports have lost provider policy; keep their counts
@@ -124,7 +124,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if supervised {
             return launcher_quit(std::io::stdin()).await;
         }
-        quit().await;
+        #[cfg(unix)]
+        tokio::select! {
+            _ = term.recv() => {},
+            _ = interrupt.recv() => {},
+        }
+        #[cfg(not(unix))]
+        tokio::signal::ctrl_c().await?;
         Ok(())
     };
     let result = tokio::select! {

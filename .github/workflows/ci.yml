@@ -93,6 +93,9 @@ jobs:
       - name: Build and verify test installer (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          # Reuse NSH dependencies for the second, isolated upgrade fixture.
+          CARGO_TARGET_DIR: ${{ runner.temp }}/lumi-nsh-target
         run: ./packaging/build-windows.ps1 -Mode test
       - uses: actions/setup-python@v5
         with:
@@ -113,6 +116,7 @@ jobs:
         timeout-minutes: 25
         env:
           LUMI_VERIFY_RUNNER: ${{ runner.environment }}
+          CARGO_TARGET_DIR: ${{ runner.temp }}/lumi-nsh-target
         run: |
           python -m pip install --only-binary=:all: --no-deps psutil==7.0.0 pywin32==310
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
