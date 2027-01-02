@@ -387,12 +387,18 @@ fn network_get(url: &str, seconds: u64)''')
             for pref in ('desktop-auto-check.json', 'desktop-auto-install.json'):
                 (prefs / pref).write_text('true')
         check_launch(app, env, ports, mode)
+        # Windows can keep the old launcher mapped until its process exits.
+        # Let the next launch verify the receipt and remove its own backup.
+        if (app / '.lumi-update-previous.exe').exists():
+            check_launch(app, env, ports)
         # The installer owns this file. Verify it separately before checking
         # the exact distribution layout, which forbids any uninstaller files.
         ra.require(marker.is_file() and not marker.is_symlink() and marker.read_bytes() == b'preserve',
                    'Update modified the installer marker')
         marker.rename(case / marker.name)
-        ra.require(desktop.windows_hashes(app) == expected, 'Incorrect update payload')
+        actual = desktop.windows_hashes(app)
+        changed = [name for name in actual.keys() | expected.keys() if actual.get(name) != expected.get(name)]
+        ra.require(not changed, f'Incorrect update payload: {sorted(changed)}')
         print(f'Signed Windows delta 0.1.0 -> {tag}: {mode} verified', flush=True)
 
 
