@@ -59,6 +59,10 @@
 !/rill/lumi/Cargo.toml
 !/rill/lumi/src/
 !/rill/lumi/src/*.rs
+!/rill/lumi/src/sysproxy/
+!/rill/lumi/src/sysproxy/macos.rs
+!/rill/lumi/src/sysproxy/macos/
+!/rill/lumi/src/sysproxy/macos/tests.rs
 !/rill/Cargo.lock
 !/rill/presets/
 !/rill/README.md

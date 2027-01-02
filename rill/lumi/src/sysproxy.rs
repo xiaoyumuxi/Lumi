@@ -6,20 +6,8 @@
 
 use std::sync::Mutex;
 
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
-pub struct ProxyState {
-    pub enabled: bool,
-    pub server: String,
-    pub port: u16,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ServiceSnapshot {
-    pub name: String,
-    pub web: ProxyState,
-    pub secure: ProxyState,
-    pub socks: ProxyState,
-}
+#[cfg(any(target_os = "macos", test))]
+mod macos;
 
 // Preserve the registry type and exact bytes (including empty, unterminated
 // or non-REG_SZ values). None means absent, never a query failure.
@@ -37,9 +25,10 @@ struct RegistrySnapshot {
     applied: Values,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SavedSnapshot {
-    pub services: Vec<ServiceSnapshot>,
+    #[cfg(any(target_os = "macos", test))]
+    proxies: Vec<macos::Proxy>,
     pub port: u16,
     registry: Option<RegistrySnapshot>,
 }
@@ -77,50 +66,8 @@ pub fn parse_network_services(output: &str) -> Vec<String> {
         .collect()
 }
 
-/// Parse `networksetup -getwebproxy`-style output into a proxy state.
-#[cfg(any(target_os = "macos", test))]
-pub fn parse_proxy_state(output: &str) -> ProxyState {
-    let mut state = ProxyState::default();
-    for line in output.lines() {
-        let Some((key, value)) = line.split_once(':') else {
-            continue;
-        };
-        let value = value.trim();
-        match key.trim().to_ascii_lowercase().as_str() {
-            "enabled" => {
-                state.enabled = matches!(
-                    value.to_ascii_lowercase().as_str(),
-                    "yes" | "true" | "1" | "on"
-                );
-            }
-            "server" => state.server = value.to_string(),
-            "port" => state.port = value.parse().unwrap_or(0),
-            _ => {}
-        }
-    }
-    state
-}
-
 fn env_flag(name: &str) -> bool {
     std::env::var(name).is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
-}
-
-fn dry_snapshot(port: u16) -> SavedSnapshot {
-    let state = ProxyState {
-        enabled: false,
-        server: String::new(),
-        port: 0,
-    };
-    SavedSnapshot {
-        services: vec![ServiceSnapshot {
-            name: "Wi-Fi".into(),
-            web: state.clone(),
-            secure: state.clone(),
-            socks: state,
-        }],
-        port,
-        registry: None,
-    }
 }
 
 pub struct SysProxyManager {
@@ -178,10 +125,7 @@ impl SysProxyManager {
             .lock()
             .map_err(|_| "无法锁定系统代理状态".to_string())?;
         if self.dry_run {
-            match guard.as_mut() {
-                Some(saved) => saved.port = mixed_port,
-                None => *guard = Some(dry_snapshot(mixed_port)),
-            }
+            guard.get_or_insert_default().port = mixed_port;
             return Ok(());
         }
         platform::apply(&mut guard, mixed_port)
@@ -217,146 +161,23 @@ mod platform {
     use super::*;
     use std::process::Command;
 
-    const NETWORKSETUP: &str = "/usr/sbin/networksetup";
-
-    fn run(args: &[&str]) -> Result<(), String> {
-        let output = Command::new(NETWORKSETUP)
+    fn networksetup(args: &[&str]) -> Result<String, String> {
+        let output = Command::new("/usr/sbin/networksetup")
             .args(args)
             .output()
             .map_err(|e| format!("执行 networksetup 失败: {e}"))?;
         if !output.status.success() {
-            return Err(format!("networksetup {} 失败", args.first().unwrap_or(&"")));
+            return Err(format!("networksetup {} 失败", args[0]));
         }
-        Ok(())
-    }
-
-    fn query(args: &[&str]) -> Result<String, String> {
-        let output = Command::new(NETWORKSETUP)
-            .args(args)
-            .output()
-            .map_err(|e| format!("执行 networksetup 失败: {e}"))?;
-        if !output.status.success() {
-            return Err(format!("networksetup {} 失败", args.first().unwrap_or(&"")));
-        }
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-    }
-
-    fn apply_kind(service: &str, kind: Kind, server: &str, port: u16) -> Result<(), String> {
-        match kind {
-            Kind::Http => {
-                run(&["-setwebproxy", service, server, &port.to_string()])?;
-                run(&["-setwebproxystate", service, "on"])
-            }
-            Kind::Https => {
-                run(&["-setsecurewebproxy", service, server, &port.to_string()])?;
-                run(&["-setsecurewebproxystate", service, "on"])
-            }
-            Kind::Socks => {
-                run(&["-setsocksfirewallproxy", service, server, &port.to_string()])?;
-                run(&["-setsocksfirewallproxystate", service, "on"])
-            }
-        }
-    }
-
-    fn disable_kind(service: &str, kind: Kind) -> Result<(), String> {
-        match kind {
-            Kind::Http => run(&["-setwebproxystate", service, "off"]),
-            Kind::Https => run(&["-setsecurewebproxystate", service, "off"]),
-            Kind::Socks => run(&["-setsocksfirewallproxystate", service, "off"]),
-        }
-    }
-
-    #[derive(Clone, Copy)]
-    enum Kind {
-        Http,
-        Https,
-        Socks,
-    }
-
-    fn restore_state(service: &str, kind: Kind, state: &ProxyState) -> Result<(), String> {
-        if state.enabled && !state.server.is_empty() && state.port != 0 {
-            apply_kind(service, kind, &state.server, state.port)
-        } else {
-            disable_kind(service, kind)
-        }
-    }
-
-    fn read_state(service: &str, kind: Kind) -> Result<ProxyState, String> {
-        let flag = match kind {
-            Kind::Http => "-getwebproxy",
-            Kind::Https => "-getsecurewebproxy",
-            Kind::Socks => "-getsocksfirewallproxy",
-        };
-        Ok(parse_proxy_state(&query(&[flag, service])?))
-    }
-
-    fn restore_services(services: &[ServiceSnapshot]) -> Result<(), String> {
-        let mut first_error = None;
-        for svc in services {
-            for (kind, state) in [
-                (Kind::Http, &svc.web),
-                (Kind::Https, &svc.secure),
-                (Kind::Socks, &svc.socks),
-            ] {
-                if let Err(e) = restore_state(&svc.name, kind, state) {
-                    first_error.get_or_insert(e);
-                }
-            }
-        }
-        match first_error {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+        String::from_utf8(output.stdout).map_err(|_| "networksetup 输出无效".into())
     }
 
     pub fn apply(guard: &mut Option<SavedSnapshot>, port: u16) -> Result<(), String> {
-        if let Some(saved) = guard.as_mut() {
-            // Already active: re-point the existing saved snapshot at the new port.
-            for svc in &saved.services {
-                for kind in [Kind::Http, Kind::Https, Kind::Socks] {
-                    if let Err(e) = apply_kind(&svc.name, kind, "127.0.0.1", port) {
-                        let _ = restore_services(&saved.services);
-                        *guard = None;
-                        return Err(e);
-                    }
-                }
-            }
-            saved.port = port;
-            return Ok(());
-        }
-        let listing = query(&["-listallnetworkservices"])?;
-        let services = parse_network_services(&listing);
-        if services.is_empty() {
-            return Err("未找到可用的网络服务".into());
-        }
-        let mut snapshots = Vec::new();
-        for service in &services {
-            snapshots.push(ServiceSnapshot {
-                name: service.clone(),
-                web: read_state(service, Kind::Http)?,
-                secure: read_state(service, Kind::Https)?,
-                socks: read_state(service, Kind::Socks)?,
-            });
-        }
-        for svc in &snapshots {
-            for kind in [Kind::Http, Kind::Https, Kind::Socks] {
-                if let Err(e) = apply_kind(&svc.name, kind, "127.0.0.1", port) {
-                    let _ = restore_services(&snapshots);
-                    return Err(e);
-                }
-            }
-        }
-        *guard = Some(SavedSnapshot {
-            services: snapshots,
-            port,
-            registry: None,
-        });
-        Ok(())
+        macos::apply(guard, port, &mut networksetup)
     }
 
     pub fn restore(guard: &mut Option<SavedSnapshot>) -> Result<(), String> {
-        let snapshot = guard.take().ok_or("没有需要还原的系统代理快照")?;
-        restore_services(&snapshot.services)
+        macos::restore(guard, &mut networksetup)
     }
 }
 
@@ -477,9 +298,8 @@ mod registry {
         // Keep the first baseline through port changes and failed rollbacks.
         // clear()/Drop can retry any remaining writes or WinINet refresh.
         let saved = guard.get_or_insert_with(|| SavedSnapshot {
-            services: Vec::new(),
             port,
-            registry: None,
+            ..Default::default()
         });
         if let Some(previous) = &mut saved.registry {
             previous.applied = applied;
@@ -892,23 +712,6 @@ USB 10/100/1000 LAN\n\
                 "USB 10/100/1000 LAN".to_string()
             ]
         );
-    }
-
-    #[test]
-    fn parse_proxy_state_handles_enabled_and_disabled() {
-        let on = parse_proxy_state(
-            "Enabled: Yes\nServer: 127.0.0.1\nPort: 7890\nAuthenticated Proxy Enabled: 0\n",
-        );
-        assert_eq!(
-            on,
-            ProxyState {
-                enabled: true,
-                server: "127.0.0.1".into(),
-                port: 7890
-            }
-        );
-        let off = parse_proxy_state("Enabled: No\nServer: \nPort: 0\n");
-        assert!(!off.enabled && off.server.is_empty() && off.port == 0);
     }
 
     #[test]

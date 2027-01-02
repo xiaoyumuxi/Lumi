@@ -9,11 +9,12 @@ pub(super) fn dashboard(ui: Ui) -> View {
         } else {
             "暂时无法读取订阅和节点，无需重新导入。请重新打开 Lumi 后重试。"
         };
-        return card().p(px(24.)).gap_3()
+        let panel = card().p(px(24.)).gap_3()
             .child(headline("无法读取 Lumi 后台状态"))
             .child(note(hint))
             .child(warning_box(error.clone()))
             .child(row().child(button("重新连接", true, move || ui.refresh())));
+        return with_network_health(panel, ui, &status);
     }
     let profiles = ui.profiles.get();
     let tail = ui.tail.get();
@@ -159,15 +160,36 @@ pub(super) fn active_strip(ui: Ui, status: &Core, span: u16) -> View {
     with_network_health(card_view, ui, status)
 }
 
-pub(super) fn with_network_health(card: View, ui: Ui, status: &Core) -> View {
-    if !status.running() || status.busy || status.loading() || !text_of(&status.read_error).is_empty()
-        || !text_of(&status.last_error).is_empty()
-    {
-        return card;
+// NSH treats an unknown route as online. A definite loss of the default
+// route is independent of the last worker snapshot and notification settings.
+pub(super) fn home_network_warning(online: bool, status: &Status) -> Option<&'static str> {
+    let offline = "网络已断开，请重新连接，或切换 Wi-Fi、手机热点";
+    if !online {
+        return Some(offline);
     }
-    // NSH treats an unknown route as online; only a definite link loss wins.
-    if !nsh_core::element::network().online() {
-        return card.child(warning_box("当前网络不可用，请检查网络连接".to_owned()));
+    if !status.running() || status.busy {
+        return None;
+    }
+    let health = status.network_health.as_ref()?;
+    match health.state.as_str() {
+        "local_offline" => Some(offline),
+        "unknown" | "exit_unknown" if health.direct_ms.is_none() && health.vpn_ms.is_none() => {
+            Some("直连和代理检测均未收到响应，可切换 Wi-Fi 或手机热点后重试")
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn with_network_health(card: View, ui: Ui, status: &Core) -> View {
+    let online = nsh_core::element::network().online();
+    let hint = home_network_warning(online, status);
+    if !online || !status.running() || status.busy || status.loading()
+        || !text_of(&status.read_error).is_empty() || !text_of(&status.last_error).is_empty()
+    {
+        if let Some(message) = hint {
+            return card.child(warning_box(message).role(AccessibilityRole::Alert).label(message));
+        }
+        return card;
     }
     let mut card = card;
     if is_desktop() && status.tailscale_exit_node
@@ -177,7 +199,7 @@ pub(super) fn with_network_health(card: View, ui: Ui, status: &Core) -> View {
             .role(AccessibilityRole::Button).label(msg).on_press(move || ui.navigate(3)));
     }
     let Some(health) = &status.network_health else { return card };
-    if let Some(message) = health.warning() {
+    if let Some(message) = hint.or_else(|| health.warning()) {
         let tab = match health.state.as_str() {
             "vpn_down" | "vpn_slow" => 1,
             "exit_down" | "exit_slow" | "forwarding_error" => 3,

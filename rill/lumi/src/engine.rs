@@ -140,13 +140,9 @@ impl Daemon {
             self.started = 0;
             self.speed.reset();
             self.error = "Rill exited unexpectedly".into();
-            if let Err(e) = self.sysproxy.clear() {
-                let message = format!("恢复系统代理失败: {e}");
-                self.logs.push("error", "daemon", &message);
-                self.error.push_str(&format!("; {message}"));
+            if let Err(e) = self.restore_network() {
+                self.error.push_str(&format!("; {e}"));
             }
-            let _ = self.tun_service.stop();
-            self.dns_listen = None;
             self.logs
                 .push("error", "daemon", "Rill worker exited unexpectedly");
         }
@@ -223,33 +219,47 @@ impl Daemon {
             ..Status::default()
         }
     }
+    // The system proxy and TUN DNS can both point at Rill. Detach them
+    // while it is still serving, including on restart and failed startup.
+    fn restore_network(&mut self) -> Result<(), String> {
+        let mut errors = Vec::new();
+        if let Err(first) = self.sysproxy.clear() {
+            // Retry a transient failure before closing the listener. The
+            // proxy manager checks ownership again on each restore attempt.
+            self.logs
+                .push("warn", "daemon", &format!("重试恢复系统代理: {first}"));
+            if let Err(e) = self.sysproxy.clear() {
+                errors.push(format!("恢复系统代理失败: {e}"));
+            }
+        }
+        if let Err(e) = self.tun_service.stop() {
+            errors.push(format!("停止独立 TUN 服务失败: {e}"));
+        }
+        self.dns_listen = None;
+        if errors.is_empty() {
+            return Ok(());
+        }
+        let message = errors.join("; ");
+        self.logs.push("error", "daemon", &message);
+        Err(message)
+    }
+
     pub(crate) async fn stop(&mut self) -> Result<(), String> {
         self.error.clear();
         self.started = 0;
         self.speed.reset();
-        let mut result = Ok(());
-        if let Some(mut w) = self.worker.take() {
-            if let Err(e) = w.stop().await {
-                self.logs
-                    .push("error", "daemon", &format!("停止核心失败: {e}"));
-                result = Err(e);
-            } else {
-                self.logs.push("info", "daemon", "Rill worker stopped");
-            }
+        let restored = self.restore_network();
+        let Some(mut worker) = self.worker.take() else {
+            return restored;
+        };
+        let stopped = worker.stop().await;
+        match &stopped {
+            Ok(()) => self.logs.push("info", "daemon", "Rill worker stopped"),
+            Err(e) => self
+                .logs
+                .push("error", "daemon", &format!("停止核心失败: {e}")),
         }
-        if let Err(e) = self.sysproxy.clear() {
-            self.logs
-                .push("error", "daemon", &format!("恢复系统代理失败: {e}"));
-            if result.is_ok() {
-                result = Err(e);
-            }
-        }
-        if let Err(e) = self.tun_service.stop() {
-            self.logs
-                .push("error", "daemon", &format!("停止独立 TUN 服务失败: {e}"));
-        }
-        self.dns_listen = None;
-        result
+        restored.and(stopped)
     }
     fn validate_routes(&self, settings: &V) -> Result<bool, String> {
         config::validate(settings)?;
@@ -319,20 +329,15 @@ impl Daemon {
         {
             Ok(worker) => worker,
             Err(e) => {
-                if tun_mode {
-                    let _ = self.tun_service.stop();
-                }
+                let _ = self.restore_network();
                 return Err(e);
             }
         };
         if self.settings["systemProxy"] == true
             && let Err(e) = self.sysproxy.apply(mixed)
         {
-            let mut worker = worker;
-            let _ = worker.stop().await;
-            if tun_mode {
-                let _ = self.tun_service.stop();
-            }
+            self.worker = Some(worker);
+            let _ = self.stop().await;
             return Err(e);
         }
         let pid = worker.pid();
@@ -568,11 +573,9 @@ impl Daemon {
 
 impl Drop for Daemon {
     fn drop(&mut self) {
-        // Drop the worker first (kill_on_drop), then stop the embedded
-        // Tailscale child so no orphan process is left behind on shutdown.
+        // Retry incomplete restores before kill_on_drop closes the listener.
+        let _ = self.restore_network();
         let _ = self.worker.take();
-        let _ = self.sysproxy.clear();
-        let _ = self.tun_service.stop();
         self.tailscale().shutdown();
     }
 }

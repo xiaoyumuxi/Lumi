@@ -377,7 +377,8 @@ fn network_get(url: &str, seconds: u64)''')
         case = work / mode
         app = case / 'Lumi'
         shutil.copytree(old, app)
-        (app / 'unins000.dat').write_bytes(b'preserve')
+        marker = app / 'unins000.dat'
+        marker.write_bytes(b'preserve')
         env, ports = isolated_env(case)
         env['FIXTURE'] = str(dist)
         for base in ('APPDATA', 'LOCALAPPDATA'):
@@ -386,9 +387,12 @@ fn network_get(url: &str, seconds: u64)''')
             for pref in ('desktop-auto-check.json', 'desktop-auto-install.json'):
                 (prefs / pref).write_text('true')
         check_launch(app, env, ports, mode)
-        actual = desktop.windows_hashes(app)
-        ra.require(all(actual.get(k) == v for k, v in expected.items())
-                   and (app / 'unins000.dat').read_bytes() == b'preserve', 'Incorrect update payload')
+        # The installer owns this file. Verify it separately before checking
+        # the exact distribution layout, which forbids any uninstaller files.
+        ra.require(marker.is_file() and not marker.is_symlink() and marker.read_bytes() == b'preserve',
+                   'Update modified the installer marker')
+        marker.rename(case / marker.name)
+        ra.require(desktop.windows_hashes(app) == expected, 'Incorrect update payload')
         print(f'Signed Windows delta 0.1.0 -> {tag}: {mode} verified', flush=True)
 
 

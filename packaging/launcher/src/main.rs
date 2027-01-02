@@ -166,14 +166,14 @@ fn supervise(bin: &Path, data: &Path) -> io::Result<bool> {
     let ui_status = stop(&mut ui, cfg!(unix));
     #[cfg(unix)]
     let _ = ui_status;
+    let status = stop(&mut daemon.0, true)?;
+    if result.is_ok() && !status.success() && status.code() != Some(42) {
+        return Err(io::Error::other(format!(
+            "lumi-core shutdown failed ({status}); check system proxy settings"
+        )));
+    }
     #[cfg(windows)]
     {
-        let status = stop(&mut daemon.0, true)?;
-        if result.is_ok() && !status.success() && status.code() != Some(42) {
-            return Err(io::Error::other(format!(
-                "lumi-core shutdown failed ({status}); check system proxy settings"
-            )));
-        }
         if result.is_ok()
             && status.success()
             && ui_status?.success()
